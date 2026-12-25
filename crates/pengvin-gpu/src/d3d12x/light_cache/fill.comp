@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D shaded;
+layout(binding = 1) uniform writeonly image2D lit;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    uvec2 size = picture();
+    if (any(greaterThanEqual(p, size))) return;
+    uint at = p.y * size.x + p.x;
+    uint light = frame.radiance.at[at];
+    if (light != UNLIT) {
+        imageStore(lit, ivec2(p), vec4(unpackLight(light), 1.0));
+        return;
+    }
+    vec3 c = texelFetch(shaded, ivec2(p), 0).rgb;
+    if (!any(isnan(c)) && !any(isinf(c))) frame.radiance.at[at] = packLight(c);
+}

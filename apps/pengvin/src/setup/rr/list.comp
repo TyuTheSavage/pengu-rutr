@@ -1,0 +1,35 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Mask { uint bits[]; };
+// Those of `Cells` and `Listing` in gate.hpp.
+layout(push_constant) uniform Constants {
+    uint width; uint height; uint reach; uint span; uint turned; uint first; uint stride; uint rows;
+    uint columns; uint count; uint behind; uint band; uint bands; uint to; uint sizes;
+};
+
+// Lists the groups of a pass that a traced pixel is near, so that no other is started: thousands of empty ones take
+// longer than what glass or water need themselves.
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+    uvec2 group = uvec2(at % columns, at / columns);
+    uint column = group.x * width >> 4, top = group.y * height, word = first + (column >> 5);
+    bool open = at < count;
+    if (open) {
+        uint both = bits[min(top >> 3, rows - 1u) * stride + word] | bits[min(top + reach >> 3, rows - 1u) * stride + word];
+        open = (both >> (column & 31u) & span) != 0u;
+    }
+    if (!open) return;
+    uint turn = min((top + behind) / band, bands - 1u);
+    for (;;) {
+        uint now = subgroupBroadcastFirst(turn);
+        if (now != turn) continue;
+        uvec4 same = subgroupBallot(true);
+        uint begin = 0u;
+        if (subgroupElect()) begin = atomicAdd(bits[sizes + now * 3u], subgroupBallotBitCount(same));
+        uint row = (max(now * band, behind) - behind) / height * uint(now != 0u);
+        bits[to + row * columns + subgroupBroadcastFirst(begin) + subgroupBallotExclusiveBitCount(same)] =
+            turned != 0u ? group.y | group.x << 16 : group.x | group.y << 16;
+        break;
+    }
+}

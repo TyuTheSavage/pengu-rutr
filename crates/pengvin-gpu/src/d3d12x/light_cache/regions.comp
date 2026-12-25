@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint ALARMS = 2u;
+const uint CALM = 64u;
+
+void whole() {
+    Region all = frame.regions.at[frame.regionMask + 1u];
+    vec2 votes = all.kept.yz * 0.5 + vec2(frame.counters.apart, frame.counters.compared);
+    if (cut(all) || (votes.y >= 64.0 && votes.x > 0.5 * votes.y)) {
+        all.changed = frame.now;
+        votes = vec2(0.0);
+    }
+    all.kept = vec3(frame.exposure.at[1], votes);
+    all.sums = uvec4(floatBitsToUint(sunlight()), 1u);
+    frame.regions.at[frame.regionMask + 1u] = all;
+}
+
+void sweep(uint n) {
+    uint turns = max((frame.slotMask + 1u) / (frame.regionMask + 1u), 1u);
+    uint slot = n * turns + frame.now % turns;
+    uvec2 held = frame.slots.at[slot];
+    if (held.x == 0u) return;
+    uint state = frame.cells.at[slot].state;
+    if (((frame.now - held.y) & 0xffffu) > FORGOTTEN) {
+        frame.slots.at[slot] = uvec2(0u);
+    } else if ((state & SAMPLES) != 0u && ((frame.now - (state >> 16u)) & 0xffffu) > FORGOTTEN) {
+        frame.cells.at[slot].state = 0u;
+    }
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    if (n == 0u) whole();
+    sweep(n);
+    Region region = frame.regions.at[n];
+    if (region.sums.z == 0u && region.kept.z == 0.0) return;
+    vec3 kept = region.kept * (region.kept.z > 16.0 ? 0.75 : 0.97) + vec3(region.sums.xyz) * vec3(1.0 / 16.0, 1.0 / 16.0, 1.0);
+    if (kept.z < 0.5) kept = vec3(0.0);
+    float limit = 0.12 + 1.2 / sqrt(max(kept.z, 1.0));
+    bool drifted = kept.z >= 6.0 && abs(kept.x - kept.y) > limit * max(min(kept.x, kept.y), 0.01 * kept.z);
+    uint cells = region.sums.w & 0xffffu;
+    bool alarmed = region.sums.w >> 16u >= ALARMS + (cells + CALM - 1u) / CALM;
+    if (drifted || alarmed) {
+        region.changed = frame.now;
+        kept = vec3(0.0);
+    }
+    region.kept = kept;
+    region.sums = uvec4(0u);
+    frame.regions.at[n] = region;
+}

@@ -1,0 +1,19 @@
+# Native Linux ABI v1.1 mod for PengVIn: F11 in-title cheat menu.
+# Build from the workspace:
+#   cargo build -p cheat-menu
+[package]
+name = "cheat-menu"
+version = "0.1.0"
+edition.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "cheat_menu"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[lints]
+workspace = true

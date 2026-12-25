@@ -1,0 +1,609 @@
+import { Ink, Locale, Motion, Modal, Pressable, Glyph, Action, ActionKind, Card, Select, Toggle, TextArea, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, MonoText, Badge, Tone } from "kit.slint";
+import { ListView, ScrollView } from "kit.slint";
+import { Privacy, ReadFailure, DeliveryIssue, LocalFile, Record, DataRow, DataLine, Confirm, FileGlyph } from "privacy.slint";
+
+export struct ReportItem { id: string, title: string, when: string, status: string, tone: Tone, news: bool }
+export struct TeamMessage { text: string, when: string, when-time: string }
+export struct Note { text: string, waiting: bool }
+export struct Cover { x: float, y: float, w: float, h: float }
+export struct Offer { file: LocalFile, review: bool }
+
+export global Reports {
+    in property <[ReportItem]> items;
+    in property <string> open-id;
+    in property <[string]> categories;
+    in property <int> category: -1;
+    in-out property <string> actual;
+    in-out property <string> expected;
+    in property <int> text-limit: 4000;
+    in property <[LocalFile]> attachments;
+    // How much the attachments hold, and the most they may.
+    in property <string> attachments-size;
+    in property <string> attachments-limit;
+    in property <[Offer]> suggestions;
+    in property <[Record]> records;
+    in property <LocalFile> trouble;
+    in property <bool> has-context;
+    in property <bool> with-context;
+    in property <string> hint;
+    in property <string> problem;
+    in property <bool> sending;
+    in property <bool> preparing;
+    in property <ReportItem> open;
+    in property <string> open-actual;
+    in property <string> open-expected;
+    // English, with `open-file-count` in place of {count}.
+    in property <string> open-files;
+    in property <int> open-file-count;
+    in property <bool> open-context;
+    in property <[Note]> open-notes;
+    in property <int> open-step: -1;
+    in property <bool> open-stuck;
+    in property <string> open-note;
+    in property <[TeamMessage]> open-replies;
+    in property <string> failure;
+    in property <bool> can-retry;
+    in property <int> open-pr;
+    in property <string> open-fixed-in;
+    in property <bool> open-can-reply;
+    in-out property <string> follow-up;
+    in property <bool> review-open;
+    in property <image> review-image;
+    in property <string> review-name;
+    in property <string> review-detail;
+    in property <[Cover]> covers;
+    in property <bool> review-busy;
+    in property <bool> sheet-open;
+    in property <string> sheet-title;
+    // English, with `sheet-time` in place of its placeholder, if it has one.
+    in property <string> sheet-detail;
+    in property <string> sheet-time;
+    in property <[DataRow]> sheet-rows;
+    in property <[string]> sheet-lines;
+    in property <string> sheet-accept;
+    in property <string> sheet-decline;
+    in property <string> chart-line;
+    in property <float> chart-mark;
+    in property <float> chart-worst-x;
+    in property <float> chart-worst-y;
+    in property <string> chart-worst;
+    in property <string> chart-top;
+    // The seconds of the chart before and after the marked moment.
+    in property <string> chart-before;
+    in property <string> chart-after;
+    in property <string> offer-title;
+    in property <string> offer-detail;
+    in property <string> news-id;
+    in property <string> news-title;
+    in property <string> news-detail;
+    callback start();
+    callback refresh();
+    callback retry();
+    callback clear-draft();
+    callback select(string);
+    callback pick-category(int);
+    callback add-files();
+    callback add-evidence(string);
+    callback add-record(string);
+    callback review-trouble();
+    callback include-context(bool);
+    callback review-context();
+    callback accept-sheet();
+    callback decline-sheet();
+    callback close-sheet();
+    callback remove(string);
+    callback save-copy(string);
+    callback submit();
+    callback send-follow-up();
+    callback inspect();
+    callback export();
+    callback erase();
+    callback cover(float, float, float, float);
+    callback undo-cover();
+    callback accept-review();
+    callback cancel-review();
+    callback take-offer();
+    callback dismiss-offer();
+    callback open-news();
+    callback dismiss-news();
+}
+
+component Label inherits Text { color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+
+component ReportRail inherits Pressable {
+    in property <ReportItem> item;
+    in property <bool> selected;
+    height: Ink.row-height;
+    accessible-role: AccessibleRole.list-item; accessible-label: Locale.t(root.item.title); accessible-item-selected: root.selected;
+    activate => { Reports.select(root.item.id); }
+    Rectangle {
+        border-radius: Ink.control-radius; background: root.selected ? Ink.selected : transparent;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        HorizontalLayout {
+            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: root.selected || root.item.news ? Ink.semibold : Ink.medium; overflow: elide; }
+                Text {
+                    text: Locale.t(root.item.status); font-size: Ink.caption-size; overflow: elide;
+                    color: root.item.tone == Tone.warn ? Ink.warn-text : root.item.tone == Tone.ok ? Ink.ok : root.item.tone == Tone.accent ? Ink.link : Ink.muted;
+                }
+            }
+            if root.item.news: VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Ink.accent; } }
+            if !root.item.news: Text { text: Locale.t(root.item.when); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+        }
+    }
+}
+
+component AttachmentRow inherits Rectangle {
+    in property <LocalFile> item;
+    in property <bool> offered;
+    in property <bool> review: root.item.image;
+    in property <bool> enabled: true;
+    callback add();
+    height: 52px; border-radius: Ink.control-radius; background: root.offered ? transparent : Ink.control;
+    border-width: root.offered ? 1px : 0px; border-color: Ink.line;
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-2; spacing: Ink.space-3;
+        FileGlyph { file: root.item; }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: root.offered ? Locale.t(root.item.kind) : root.item.name; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; overflow: elide; }
+            Text {
+                text: root.item.sensitive ? Locale.t("May hold personal data from memory")
+                    : root.offered ? Locale.fill(Locale.t(root.item.when), "", root.item.when-time) : Locale.t(root.item.kind);
+                color: root.item.sensitive ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; overflow: elide;
+            }
+        }
+        Text { text: root.item.size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+        if !root.offered: VerticalLayout { alignment: center; IconButton { icon: "save"; quiet: true; size: 36px; colour: Ink.muted; enabled: root.enabled; accessible-label: Locale.fill(Locale.t("Save a copy of {file}"), "file", root.item.name); activate => { Reports.save-copy(root.item.path); } } }
+        if !root.offered: VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 36px; colour: Ink.muted; enabled: root.enabled; accessible-label: Locale.fill(Locale.t("Remove {file}"), "file", root.item.name); activate => { Reports.remove(root.item.path); } } }
+        if root.offered: VerticalLayout { alignment: center; Action { label: root.review ? Locale.t("Review") : Locale.t("Attach"); target-height: Ink.compact-height; enabled: root.enabled; accessible-label: Locale.fill(root.review ? Locale.t("Review {file}") : Locale.t("Attach {file}"), "file", Locale.t(root.item.kind)); activate => { root.add(); } } }
+    }
+}
+
+component ContextRow inherits Rectangle {
+    height: 52px; border-radius: Ink.control-radius;
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+        VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: Locale.t("Include system details"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; overflow: elide; }
+            Text { text: Locale.t("Hardware and settings for this report only"); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
+        VerticalLayout { alignment: center; TextLink { label: Locale.t("Review"); accessible-label: Locale.t("Review system details"); activate => { Reports.review-context(); } } }
+        VerticalLayout { alignment: center; Toggle { checked: Reports.with-context; label: Locale.t("Include system details"); enabled: !Reports.sending; toggled(on) => { Reports.include-context(on); } } }
+    }
+}
+
+component Steps inherits HorizontalLayout {
+    in property <int> at;
+    in property <bool> stuck;
+    property <[string]> names: [Locale.t("Received"), Locale.t("Investigating"), Locale.t("Fix in progress"), Locale.t("Fixed")];
+    spacing: Ink.space-2;
+    for name[i] in root.names: HorizontalLayout {
+        horizontal-stretch: i < root.names.length - 1 ? 1 : 0; spacing: Ink.space-2;
+        VerticalLayout { alignment: center;
+            Rectangle {
+                width: 10px; height: 10px; border-radius: 5px;
+                background: i > root.at ? transparent : i == root.at && root.stuck ? Ink.warn : root.at == root.names.length - 1 ? Ink.ok : Ink.accent;
+                border-width: i > root.at ? 1.5px : 0px; border-color: Ink.disabled;
+            }
+        }
+        Text {
+            text: name; font-size: Ink.caption-size; vertical-alignment: center;
+            color: i == root.at ? Ink.text : i < root.at ? Ink.muted : Ink.disabled;
+            font-weight: i == root.at ? Ink.semibold : Ink.regular;
+        }
+        if i < root.names.length - 1: VerticalLayout { alignment: center; horizontal-stretch: 1;
+            Rectangle { height: 1px; min-width: Ink.space-3; background: i < root.at ? Ink.muted : Ink.line; }
+        }
+    }
+}
+
+component ReportForm inherits VerticalLayout {
+    in property <bool> free;
+    property <bool> over: Reports.actual.character-count > Reports.text-limit || Reports.expected.character-count > Reports.text-limit;
+    property <bool> short: root.height < 520px;
+    property <string> warning: Reports.problem != "" ? Reports.problem : root.over ? Locale.fill(Locale.t("Each text holds up to {count} characters."), "count", Reports.text-limit) : "";
+    ScrollView {
+        vertical-stretch: 1;
+        content-width: self.visible-width;
+        content-height: form.preferred-height;
+        form := VerticalLayout {
+            width: parent.width;
+            padding: Ink.space-5; spacing: Ink.space-3; alignment: start;
+            HorizontalLayout {
+                spacing: Ink.space-4;
+                Label { text: Locale.t("Kind of problem"); vertical-alignment: center; horizontal-stretch: 1; }
+                Select {
+                    width: Ink.control-column-width; model: Reports.categories; current-index: Reports.category;
+                    display-value: Reports.category >= 0 ? Reports.categories[Reports.category] : Locale.t("Choose");
+                    picked(index) => { Reports.pick-category(index); }
+                }
+            }
+            Label { text: Locale.t("What happened"); }
+            TextArea { height: root.short ? 88px : 104px; label: Locale.t("What happened"); text <=> Reports.actual; error: Reports.actual.character-count > Reports.text-limit; }
+            Label { text: Locale.t("What you expected"); }
+            TextArea { height: root.short ? 60px : 76px; label: Locale.t("What you expected"); text <=> Reports.expected; error: Reports.expected.character-count > Reports.text-limit; }
+            if Reports.has-context: ContextRow {}
+            HorizontalLayout {
+                padding-top: Ink.space-2; spacing: Ink.space-3; height: Ink.compact-height + Ink.space-2;
+                Label { text: Locale.t("Attachments"); vertical-alignment: center; }
+                Text { text: Reports.attachments-size == "" ? "" : Locale.fill(Locale.fill(Locale.t("{size} of {limit}"), "size", Reports.attachments-size), "limit", Reports.attachments-limit); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; horizontal-stretch: 1; }
+                Action { label: Locale.t("Add files…"); icon: "plus"; target-height: Ink.compact-height; enabled: !Reports.sending && !Reports.preparing; activate => { Reports.add-files(); } }
+            }
+            for item in Reports.attachments: AttachmentRow { item: item; enabled: !Reports.sending && !Reports.preparing; }
+            if Reports.trouble.kind != "": Caption { text: Locale.t("From the launcher"); }
+            if Reports.trouble.kind != "": AttachmentRow { item: Reports.trouble; offered: true; review: true; enabled: !Reports.sending && !Reports.preparing; add => { Reports.review-trouble(); } }
+            if Reports.suggestions.length > 0 || Reports.records.length > 0: Caption { text: Locale.t("From your sessions"); }
+            for offer in Reports.suggestions: AttachmentRow { item: offer.file; offered: true; review: offer.review; enabled: !Reports.sending && !Reports.preparing; add => { Reports.add-evidence(offer.file.path); } }
+            for item in Reports.records: AttachmentRow {
+                item: { kind: item.title, when: item.when, when-time: item.when-time, size: item.size };
+                offered: true; review: true; enabled: !Reports.sending && !Reports.preparing;
+                add => { Reports.add-record(item.id); }
+            }
+            if Reports.hint != "": Caption { text: Locale.t(Reports.hint); }
+        }
+    }
+    Rectangle { height: 1px; background: Ink.line-soft; }
+    HorizontalLayout {
+        padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-4;
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            if root.warning != "": Text { text: root.warning; color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }
+            if root.warning == "": Text { text: Locale.t("After delivery, the team keeps reports for 30 days and attachments for 14 days."); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+        }
+        Action {
+            kind: ActionKind.primary; icon: "send";
+            label: Reports.preparing ? Locale.t("Reading attachment…") : Reports.sending ? Locale.t("Preparing report…") : Locale.t("Send report");
+            enabled: !Privacy.blocked && !Reports.sending && !Reports.preparing && !root.over && Reports.category >= 0 && Reports.actual != "";
+            activate => { Reports.submit(); }
+        }
+    }
+}
+
+component ReportTrack inherits VerticalLayout {
+    ScrollView {
+        vertical-stretch: 1;
+        content-width: self.visible-width;
+        content-height: track.preferred-height;
+        track := VerticalLayout {
+            width: parent.width;
+            padding: Ink.space-5; spacing: Ink.space-4; alignment: start;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout {
+                    spacing: 2px; horizontal-stretch: 1;
+                    SectionTitle { text: Locale.t(Reports.open.title); }
+                    Caption { text: Locale.t(Reports.open.when); }
+                }
+                VerticalLayout { alignment: center; Badge { label: Reports.open.status; tone: Reports.open.tone; } }
+            }
+            if Reports.open-step >= 0: Steps { at: Reports.open-step; stuck: Reports.open-stuck; }
+            if Reports.open-note != "": Caption { text: Locale.t(Reports.open-note); }
+            if Reports.failure != "": DeliveryIssue {
+                message: Reports.failure;
+                can-retry: Reports.can-retry;
+                retry => { Reports.retry(); }
+            }
+            if Reports.open-replies.length > 0 || Reports.open-pr > 0 || Reports.open-fixed-in != "": Rectangle {
+                border-radius: Ink.control-radius; background: Ink.well;
+                VerticalLayout {
+                    padding: Ink.space-4; spacing: Ink.space-2;
+                    for message[index] in Reports.open-replies: VerticalLayout {
+                        spacing: Ink.space-2;
+                        if index > 0: Rectangle { height: 1px; background: Ink.line; }
+                        HorizontalLayout {
+                            spacing: Ink.space-2;
+                            Caption { text: Locale.t("PengVIn team"); horizontal-stretch: 1; }
+                            Caption { text: Locale.fill(Locale.t(message.when), "", message.when-time); }
+                        }
+                        BodyText { text: message.text; }
+                    }
+                    if Reports.open-pr > 0 || Reports.open-fixed-in != "": HorizontalLayout {
+                        spacing: Ink.space-4; alignment: start;
+                        if Reports.open-fixed-in != "": Text { text: Locale.fill(Locale.t("Fixed in build {build}"), "build", Reports.open-fixed-in); color: Ink.ok; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+                        if Reports.open-pr > 0: Text { text: Locale.fill(Locale.t("Pull request #{number}"), "number", Reports.open-pr); color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
+                    }
+                }
+            }
+            if Reports.open-can-reply && !Privacy.blocked: VerticalLayout {
+                spacing: Ink.space-2;
+                Label { text: Locale.t("Add details"); }
+                TextArea { height: 88px; label: Locale.t("Add details"); text <=> Reports.follow-up; error: Reports.follow-up.character-count > Reports.text-limit; }
+                HorizontalLayout {
+                    spacing: Ink.space-4;
+                    Text {
+                        text: Reports.problem; color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Action {
+                        label: Reports.sending ? Locale.t("Saving the details…") : Locale.t("Send details"); icon: "send"; target-height: Ink.compact-height;
+                        enabled: !Reports.sending && Reports.follow-up != "" && Reports.follow-up.character-count <= Reports.text-limit;
+                        activate => { Reports.send-follow-up(); }
+                    }
+                }
+            }
+            if Reports.open-actual != "": VerticalLayout {
+                spacing: Ink.space-1;
+                Caption { text: Locale.t("What happened"); }
+                BodyText { text: Reports.open-actual; }
+            }
+            if Reports.open-expected != "": VerticalLayout {
+                spacing: Ink.space-1;
+                Caption { text: Locale.t("What you expected"); }
+                BodyText { text: Reports.open-expected; }
+            }
+            if Reports.open-files != "" || Reports.open-context: VerticalLayout {
+                spacing: Ink.space-1;
+                if Reports.open-files != "": Caption { text: Locale.fill(Locale.t(Reports.open-files), "count", Reports.open-file-count); }
+                if Reports.open-context: Caption { text: Locale.t("System details included"); }
+            }
+            if Reports.open-notes.length > 0: VerticalLayout {
+                spacing: Ink.space-2;
+                Caption { text: Locale.t("Details you added"); }
+                for note in Reports.open-notes: VerticalLayout {
+                    spacing: 2px;
+                    BodyText { text: note.text; }
+                    if note.waiting: Caption { text: Locale.t("Waiting to send"); }
+                }
+            }
+        }
+    }
+    Rectangle { height: 1px; background: Ink.line-soft; }
+    HorizontalLayout {
+        padding-left: Ink.space-5; padding-right: Ink.space-3; padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
+        if !erase.asking: VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Caption { text: Locale.t("Report ID"); }
+            HorizontalLayout {
+                spacing: Ink.space-2; alignment: start;
+                MonoText { text: Reports.open-id; vertical-alignment: center; overflow: elide; }
+                clip := TextInput { visible: false; width: 0px; height: 0px; text: Reports.open-id; read-only: true; }
+                TextLink {
+                    property <bool> copied;
+                    property <string> shown: Reports.open-id;
+                    changed shown => { self.copied = false; }
+                    label: self.copied ? Locale.t("Copied") : Locale.t("Copy"); size: Ink.caption-size;
+                    activate => { clip.select-all(); clip.copy(); clip.clear-selection(); self.copied = true; }
+                }
+            }
+        }
+        if erase.asking: Rectangle { horizontal-stretch: 1; }
+        if !erase.asking: VerticalLayout { alignment: center; TextLink { label: Locale.t("Inspect"); activate => { Reports.inspect(); } } }
+        if !erase.asking: Action { label: Locale.t("Export…"); activate => { Reports.export(); } }
+        erase := Confirm { question: Locale.t("Delete all copies of this report?"); confirmed => { Reports.erase(); } }
+    }
+}
+
+export component ReportsPage inherits Rectangle {
+    in property <bool> free;
+    callback privacy();
+    callback back();
+    property <length> gap: root.height < 620px ? Ink.space-4 : Ink.space-5;
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: root.gap + Ink.space-2; padding-bottom: root.gap + Ink.space-2;
+        spacing: root.gap;
+        HorizontalLayout {
+            height: Ink.control-height; spacing: Ink.space-3;
+            PageTitle { text: Locale.t("Problem reports"); vertical-alignment: center; horizontal-stretch: 1; }
+            Action { label: Locale.t("Privacy"); icon: "shield"; activate => { root.privacy(); } }
+            Action { label: Locale.t("Settings"); icon: "arrow-left"; kind: ActionKind.quiet; activate => { root.back(); } }
+        }
+        if Privacy.blocked: Caption { text: Locale.t("Unblock Iroh in Privacy to send reports and check for replies."); }
+        HorizontalLayout {
+            spacing: Ink.space-5; vertical-stretch: 1;
+            Card {
+                width: Ink.rail-width;
+                VerticalLayout {
+                    padding: Ink.space-2; spacing: Ink.space-2;
+                    HorizontalLayout {
+                        height: Ink.control-height; spacing: Ink.space-1;
+                        Pressable {
+                            horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.list-item; accessible-label: Locale.t("New report"); accessible-item-selected: Reports.open-id == "";
+                            activate => { Reports.start(); }
+                            Rectangle {
+                                border-radius: Ink.control-radius; background: Reports.open-id == "" ? Ink.selected : transparent;
+                                HorizontalLayout {
+                                    padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+                                    VerticalLayout { alignment: center; Glyph { name: "plus"; colour: Reports.open-id == "" ? Ink.text : Ink.muted; } }
+                                    Text { text: Locale.t("New report"); color: Ink.text; font-size: Ink.body-size; font-weight: Reports.open-id == "" ? Ink.semibold : Ink.medium; vertical-alignment: center; horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+                        if Reports.items.length > 0 && !Privacy.blocked: VerticalLayout { alignment: center; IconButton { icon: "refresh"; quiet: true; size: 36px; colour: Ink.muted; enabled: !Privacy.busy; accessible-label: Locale.t("Refresh report status"); activate => { Reports.refresh(); } } }
+                    }
+                    Rectangle { height: 1px; background: Ink.line-soft; }
+                    if Privacy.error != "": ReadFailure { }
+                    if Reports.items.length == 0 && Privacy.error == "": VerticalLayout { vertical-stretch: 1; alignment: start; padding: Ink.space-3; Caption { text: Locale.t("No reports yet."); color: Ink.disabled; } }
+                    if Reports.items.length > 0: ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            alignment: start; spacing: Ink.space-1;
+                            for item in Reports.items: ReportRail { item: item; selected: item.id == Reports.open-id; }
+                        }
+                    }
+                }
+            }
+            Card {
+                horizontal-stretch: 1;
+                if Reports.open-id == "": ReportForm { free: root.free; }
+                if Reports.open-id != "": ReportTrack {}
+            }
+        }
+    }
+}
+
+export component ReviewModal inherits Modal {
+    dim: 0.80;
+    TouchArea {}
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { if !Reports.review-busy { Reports.cancel-review(); } return accept; }
+            if event.text == "z" && event.modifiers.control { Reports.undo-cover(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: Ink.space-5; y: Ink.space-5; width: parent.width - Ink.space-5 * 2; height: parent.height - Ink.space-5 * 2;
+        background: Ink.raised; border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        VerticalLayout {
+            padding: Ink.space-4; spacing: Ink.space-3;
+            HorizontalLayout {
+                spacing: Ink.space-3; height: Ink.compact-height;
+                SectionTitle { text: Locale.t("Review the screenshot"); vertical-alignment: center; }
+                Text { text: Reports.review-detail; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                IconButton { icon: "x"; quiet: true; size: 36px; enabled: !Reports.review-busy; accessible-label: Locale.t("Cancel"); activate => { Reports.cancel-review(); } }
+            }
+            stage := Rectangle {
+                vertical-stretch: 1; background: Ink.well; border-radius: Ink.control-radius; clip: true;
+                property <float> ratio: Reports.review-image.width / max(1, Reports.review-image.height);
+                property <length> fit-width: min(self.width, self.height * self.ratio);
+                property <length> fit-height: self.fit-width / max(0.01, self.ratio);
+                sheet := Rectangle {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    width: stage.fit-width; height: stage.fit-height;
+                    Image { width: parent.width; height: parent.height; source: Reports.review-image; image-fit: fill; }
+                    for area in Reports.covers: Rectangle {
+                        x: area.x * sheet.width; y: area.y * sheet.height; width: area.w * sheet.width; height: area.h * sheet.height;
+                        background: #000000;
+                    }
+                    drag := TouchArea {
+                        mouse-cursor: crosshair;
+                        enabled: !Reports.review-busy;
+                        property <length> left: clamp(min(self.pressed-x, self.mouse-x), 0px, self.width);
+                        property <length> top: clamp(min(self.pressed-y, self.mouse-y), 0px, self.height);
+                        property <length> right: clamp(max(self.pressed-x, self.mouse-x), 0px, self.width);
+                        property <length> bottom: clamp(max(self.pressed-y, self.mouse-y), 0px, self.height);
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.up && event.button == PointerEventButton.left
+                                && self.right - self.left > 3px && self.bottom - self.top > 3px {
+                                Reports.cover(self.left / self.width, self.top / self.height, (self.right - self.left) / self.width, (self.bottom - self.top) / self.height);
+                            }
+                        }
+                    }
+                    if drag.pressed: Rectangle {
+                        x: drag.left; y: drag.top; width: drag.right - drag.left; height: drag.bottom - drag.top;
+                        background: #000000; border-width: 1px; border-color: Ink.focus;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Ink.space-3; height: Ink.control-height;
+                VerticalLayout { alignment: center; Glyph { name: "eye-off"; colour: Ink.muted; } }
+                Text { text: Locale.t("Drag across an area to hide it."); color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; horizontal-stretch: 1; }
+                Action { label: Locale.t("Undo"); icon: "undo"; kind: ActionKind.quiet; enabled: Reports.covers.length > 0 && !Reports.review-busy; activate => { Reports.undo-cover(); } }
+                Action { label: Locale.t("Cancel"); enabled: !Reports.review-busy; activate => { Reports.cancel-review(); } }
+                Action {
+                    kind: ActionKind.primary; label: Reports.review-busy ? Locale.t("Saving the copy…") : Locale.t("Attach to report");
+                    enabled: !Reports.review-busy; activate => { Reports.accept-review(); }
+                }
+            }
+        }
+    }
+}
+
+component FrameChart inherits VerticalLayout {
+    spacing: Ink.space-2; vertical-stretch: 0;
+    HorizontalLayout {
+        spacing: Ink.space-4; height: 20px;
+        Text { text: Locale.t("Frame time"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; horizontal-stretch: 1; }
+        HorizontalLayout {
+            spacing: Ink.space-2; horizontal-stretch: 0;
+            VerticalLayout { alignment: center; Rectangle { width: 2px; height: 12px; background: Ink.accent; } }
+            Text { text: Locale.t("Marked moment"); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            spacing: Ink.space-2; horizontal-stretch: 0;
+            VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Ink.warn; } }
+            Text { text: Locale.t("Worst frame"); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+            Text { text: Reports.chart-worst; color: Ink.text; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; }
+        }
+    }
+    Rectangle {
+        height: plot.height + Ink.space-2; background: Ink.well; border-radius: Ink.control-radius; clip: true;
+        plot := Rectangle {
+            y: Ink.space-2; width: parent.width; height: self.width / 5;
+            Rectangle { y: 0; height: 1px; background: Ink.line-soft; }
+            Rectangle { y: parent.height / 2; height: 1px; background: Ink.line-soft; }
+            Path {
+                viewbox-width: 1000; viewbox-height: 200;
+                commands: Reports.chart-line + " V 200 H 0 Z";
+                fill: Ink.text.with-alpha(0.08);
+            }
+            Path {
+                height: (parent.width - self.stroke-width) / 5 + self.stroke-width;
+                viewbox-width: 1000; viewbox-height: 200;
+                commands: Reports.chart-line;
+                stroke: Ink.text; stroke-width: 1px;
+            }
+            Rectangle {
+                x: parent.width * Reports.chart-mark - 1px; y: -Ink.space-2; width: 2px; height: parent.height + Ink.space-2;
+                background: Ink.accent;
+            }
+            Rectangle {
+                x: parent.width * Reports.chart-worst-x - 5px; y: parent.height * Reports.chart-worst-y - 5px; width: 10px; height: 10px;
+                border-radius: 5px; background: Ink.warn; border-width: 2px; border-color: Ink.well;
+            }
+            Text { x: Ink.space-2; y: Ink.space-1; text: Reports.chart-top; color: Ink.muted; font-size: Ink.caption-size; }
+        }
+    }
+    HorizontalLayout {
+        height: 16px;
+        Text { text: Locale.fill(Locale.t("{seconds} s before"), "seconds", Reports.chart-before); color: Ink.muted; font-size: Ink.caption-size; horizontal-stretch: 1; }
+        Text { text: Locale.fill(Locale.t("{seconds} s after"), "seconds", Reports.chart-after); color: Ink.muted; font-size: Ink.caption-size; horizontal-alignment: right; }
+    }
+}
+
+export component DataModal inherits Modal {
+    dim: 0.80;
+    TouchArea {}
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { Reports.close-sheet(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: min(parent.width - Ink.space-5 * 2, 720px); height: parent.height - Ink.space-5 * 2;
+        x: (parent.width - self.width) / 2; y: Ink.space-5;
+        background: Ink.raised; border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        VerticalLayout {
+            padding: Ink.space-4; spacing: Ink.space-3;
+            HorizontalLayout {
+                spacing: Ink.space-3; height: Ink.compact-height;
+                SectionTitle { text: Locale.t(Reports.sheet-title); vertical-alignment: center; }
+                Text { text: Locale.fill(Locale.t(Reports.sheet-detail), "", Reports.sheet-time); color: Ink.muted;
+ font-size: Ink.caption-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                IconButton { icon: "x"; quiet: true; size: 36px; accessible-label: Locale.t("Close"); activate => { Reports.close-sheet(); } }
+            }
+            if Reports.chart-line != "": FrameChart {}
+            Rectangle {
+                vertical-stretch: 1; background: Ink.well; border-radius: Ink.control-radius; clip: true;
+                if Reports.sheet-lines.length == 0: ListView {
+                    width: parent.width; height: parent.height;
+                    for item in Reports.sheet-rows: DataLine { item: item; }
+                }
+                if Reports.sheet-lines.length > 0: ListView {
+                    x: Ink.space-3; y: Ink.space-2; width: parent.width - Ink.space-3; height: parent.height - Ink.space-2 * 2;
+                    for line in Reports.sheet-lines: HorizontalLayout {
+                        padding-right: Ink.space-4;
+                        MonoText { text: line; wrap: char-wrap; }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Ink.space-3; height: Ink.control-height; alignment: end;
+                Action { label: Reports.sheet-decline; activate => { Reports.decline-sheet(); } }
+                Action { kind: ActionKind.primary; label: Reports.sheet-accept; activate => { Reports.accept-sheet(); } }
+            }
+        }
+    }
+}

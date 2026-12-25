@@ -1,0 +1,38 @@
+[package]
+name = "pengvin-gui"
+description = "The windows of `pengvin gui`, compiled from Slint apart from the code that fills them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["interpreted"]
+interpreted = [
+    "dep:data-encoding",
+    "dep:i-slint-compiler",
+    "dep:slint-interpreter",
+    "dep:spin_on",
+    "dep:url",
+]
+
+[dependencies]
+pengvin-linux.workspace = true
+i-slint-compiler = { version = "=1.19.1", default-features = false, features = ["std", "serde"], optional = true }
+i-slint-core = { version = "=1.19.1", default-features = false }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "unstable-winit-030", "renderer-femtovg", "renderer-software"] }
+slint-interpreter = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "internal", "internal-mcu-interpreter"], optional = true }
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+png = "0.18"
+rfd = "0.17"
+
+[build-dependencies]
+data-encoding = { version = "2", optional = true }
+i-slint-compiler = { version = "=1.19.1", default-features = false, features = ["std", "rust", "serde", "display-diagnostics"], optional = true }
+slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
+spin_on = { version = "0.1", optional = true }
+url = { version = "2", optional = true }
+
+[lints]
+workspace = true

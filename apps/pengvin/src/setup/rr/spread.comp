@@ -1,0 +1,34 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Mask { uint bits[]; };
+layout(push_constant) uniform Constants { uint stride; uint rows; int reach; uint to; uint from; uint groups; uint count; };
+
+// Read several at once: one after another, the hundreds of words around one take longer than a small pass does.
+const int BATCH = 8;
+
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+    if (reach == 0) {
+        // The passes are dispatched with the group counts copied here, so none runs where nothing is traced.
+        if (at < count && bits[0] != 0u) bits[groups + count + at] = bits[groups + at];
+        return;
+    }
+    if (at >= rows * stride) return;
+    int row = int(at / stride);
+    uint word = at % stride, size = rows * stride;
+    uvec3 beside = uvec3(max(word, 1u) - 1u, word, min(word + 1u, stride - 1u)), around = uvec3(0u);
+    [[dont_unroll]] for (int first = -2 * reach; first <= 2 * reach; first += BATCH) {
+        uvec3 seen[BATCH * 3];
+        [[unroll]] for (int i = 0; i < BATCH * 3; ++i) {
+            uint line = from + uint(clamp(row + min(first + i / 3, 2 * reach), 0, int(rows) - 1)) * stride + size * uint(i % 3);
+            seen[i] = uvec3(bits[line + beside.x], bits[line + beside.y], bits[line + beside.z]);
+        }
+        [[unroll]] for (int i = 0; i < BATCH * 3; ++i) around |= seen[i];
+    }
+    uint left = word == 0u ? 0u : around.x, right = word + 1u == stride ? 0u : around.z, open = around.y;
+    for (int x = 1; x <= reach; ++x)
+        open |= around.y << x | around.y >> x | left >> (32 - x) | right << (32 - x);
+    bits[to + at] = open;
+    if (open != 0u) bits[0] = 1u;
+}

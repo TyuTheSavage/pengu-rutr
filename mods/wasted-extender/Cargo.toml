@@ -1,0 +1,19 @@
+# Wasted Extender - native PengVIn mod (ABI v1).
+# Build from the workspace:
+#   cargo build -p wasted-extender
+[package]
+name = "wasted-extender"
+version = "1.10.0"
+edition.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "wasted_extender"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[lints]
+workspace = true

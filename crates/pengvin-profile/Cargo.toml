@@ -1,0 +1,33 @@
+[package]
+name = "pengvin-profile"
+description = "Recordings of a profiled run: the .pvprof format, the recorder the run's supervisor drives, and what the cli reads back from one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libdeflater.workspace = true
+flate2.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+rustc-demangle.workspace = true
+object = { workspace = true, features = ["elf"] }
+pengvin-probe.workspace = true
+iced-x86 = { workspace = true, optional = true }
+gimli.workspace = true
+pengvin-loader = { workspace = true, optional = true }
+pengvin-linux = { workspace = true, optional = true }
+
+[features]
+default = ["read"]
+read = []
+record = ["dep:iced-x86", "pengvin-probe/profiling", "dep:pengvin-loader", "dep:pengvin-linux"]
+
+[[example]]
+name = "s27_saved_laps"
+required-features = ["read"]
+
+[lints]
+workspace = true

@@ -1,0 +1,70 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+struct Whole { uint64_t destination; uint first; uint count; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Singles { uint64_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Wholes { Whole data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Value { uint64_t data; };
+
+layout(push_constant, std430) uniform Input {
+    Counts counts;
+    Singles singles;
+    Wholes wholes;
+    uint first;
+    uint rows;
+    uint sums;
+    uint empty;
+} pc;
+
+shared uint low[64];
+shared uint high[64];
+
+void put(uint64_t destination, uint64_t samples) {
+    if (destination != 0ul) {
+        bool any = (destination & 1ul) != 0ul;
+        Value(destination & ~7ul).data = any ? uint64_t(samples != 0ul) : samples;
+    }
+}
+
+uint place(uint box, uint row) {
+    return ((box >> 6) * 16u + row) * 64u + (box & 63u);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    low[lane] = 0;
+    high[lane] = 0;
+    barrier();
+    for (uint i = lane; i < pc.rows; i += 64) {
+        uint samples = 0;
+        for (uint row = 0; row < 16; ++row) {
+            samples += pc.counts.data[place(pc.first + i, row)];
+        }
+        if (uint64_t(pc.singles) != 0ul) {
+            put(pc.singles.data[i], samples);
+        }
+        for (uint k = 0; k < pc.sums; ++k) {
+            Whole whole = pc.wholes.data[k];
+            if (i - whole.first < whole.count) {
+                atomicAdd(low[k], samples & 0xffffu);
+                atomicAdd(high[k], samples >> 16);
+            }
+        }
+    }
+    barrier();
+    if (lane < pc.sums) {
+        put(pc.wholes.data[lane].destination, (uint64_t(high[lane]) << 16) + low[lane]);
+    }
+    if (pc.empty != 0) {
+        for (uint i = lane; i < pc.rows; i += 64) {
+            for (uint row = 0; row < 16; ++row) {
+                pc.counts.data[place(pc.first + i, row)] = 0;
+            }
+        }
+    }
+}

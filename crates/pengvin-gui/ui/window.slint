@@ -1,0 +1,80 @@
+import { Ink, Locale, IconButton } from "kit.slint";
+
+export enum WindowAction { minimize, toggle-maximize, close }
+
+export component FramedWindow inherits Window {
+    icon: @image-url("../assets/icon-256.png");
+    default-font-family: "Inter";
+    no-frame: true;
+    background: transparent;
+    resize-border-width: root.square ? 0px : 8px;
+    private property <bool> square: root.maximized || root.full-screen;
+    callback request-minimize();
+
+    init => {
+        Ink.window-maximized = root.square;
+        Ink.window-width = root.width;
+        Ink.window-height = root.height;
+    }
+    changed width => { Ink.window-width = self.width; }
+    changed height => { Ink.window-height = self.height; }
+    changed square => { Ink.window-maximized = root.square; }
+
+    public function handle-window-action(action: WindowAction) {
+        if action == WindowAction.minimize {
+            root.request-minimize();
+        } else if action == WindowAction.toggle-maximize {
+            if root.full-screen { root.full-screen = false; }
+            else { root.maximized = !root.maximized; }
+        } else {
+            root.close();
+        }
+    }
+
+    Rectangle {
+        background: Ink.page;
+        border-radius: Ink.window-radius;
+        @children
+    }
+}
+
+component WindowButton inherits IconButton {
+    quiet: true;
+    size: 32px;
+    colour: Ink.muted;
+}
+
+export component TitleBar inherits Rectangle {
+    callback action(WindowAction);
+    callback pressed-empty();
+    in property <length> pad: Ink.space-3;
+    out property <length> controls-width: buttons.preferred-width;
+    height: 48px;
+
+    WindowMoveArea {
+        width: parent.width; height: parent.height;
+        TouchArea {
+            double-clicked => { root.action(WindowAction.toggle-maximize); }
+            pointer-event(e) => { if e.kind == PointerEventKind.down { root.pressed-empty(); } }
+        }
+    }
+    @children
+    buttons := HorizontalLayout {
+        x: parent.width - root.pad - self.width; y: (parent.height - self.height) / 2;
+        width: self.preferred-width; height: self.preferred-height;
+        spacing: Ink.space-1;
+        WindowButton {
+            icon: "minus"; accessible-label: Locale.t("Minimize");
+            activate => { root.action(WindowAction.minimize); }
+        }
+        WindowButton {
+            icon: Ink.window-maximized ? "squares" : "square";
+            accessible-label: Ink.window-maximized ? Locale.t("Restore") : Locale.t("Maximize");
+            activate => { root.action(WindowAction.toggle-maximize); }
+        }
+        WindowButton {
+            icon: "x"; accessible-label: Locale.t("Close window");
+            activate => { root.action(WindowAction.close); }
+        }
+    }
+}

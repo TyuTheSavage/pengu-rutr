@@ -1,0 +1,13 @@
+[package]
+name = "cac-render"
+version = "0.1.0"
+edition.workspace = true
+authors = ["Villain <https://github.com/Villain-GH>"]
+description = "Villain Wear renderer foundation: canvas publication between the UI thread and the Present thread, dirty rectangles, premultiplication, input ownership and cursor. No game or Windows code; host-tested."
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

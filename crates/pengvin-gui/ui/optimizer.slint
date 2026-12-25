@@ -1,0 +1,270 @@
+import { Ink, Locale, GraphicsHelp, ImpactLabel, Modal, Action, ActionKind, Caption, IconButton, ScrollView, SectionTitle, Select, Slider, TextField, Segmented } from "kit.slint";
+
+export struct SetupChoice { key: string, label: string, options: [string], selected: int, enabled: bool }
+export struct GraphicsChange { key: string, label: string, before: string, after: string }
+export struct TrialResult {
+    name: string, average: string, low: string, displayed: string,
+    hitches: int, worst: string, vram: string, target: string, missed: bool, comparison: bool,
+}
+
+export global Optimizer {
+    in property <bool> opened;
+    changed opened => { GraphicsHelp.dismiss(); }
+    in property <string> hardware;
+    in property <[SetupChoice]> fields;
+    in-out property <int> priority: 2;
+    in-out property <string> target;
+    in-out property <bool> lows;
+    in-out property <int> limit: 3;
+    in property <bool> reviewing;
+    changed reviewing => { GraphicsHelp.dismiss(); }
+    in property <[GraphicsChange]> changes;
+    changed changes => { GraphicsHelp.dismiss(); }
+    in property <string> summary;
+    in property <string> estimate;
+    in property <[TrialResult]> results;
+    in property <string> note;
+    in property <string> progress;
+    in property <bool> tested;
+    in property <bool> compare-current;
+    in property <bool> prefer-current;
+    in property <bool> adjustment;
+    callback adjust();
+    in property <bool> restore;
+    callback restore-best();
+    in-out property <string> name;
+    callback open();
+    callback pick(int, int);
+    callback suggest();
+    callback edit();
+    callback test(bool, bool);
+    callback save(bool);
+    callback close();
+}
+
+component Setup inherits VerticalLayout {
+    spacing: Ink.space-4;
+    property <[string]> priorities: [Locale.t("Performance"), Locale.t("Favor performance"), Locale.t("Balanced"), Locale.t("Favor quality"), Locale.t("Quality")];
+    VerticalLayout {
+        spacing: Ink.space-1;
+        ImpactLabel {
+            title: Locale.t("Graphics priority"); weight: Ink.medium;
+            impact: {
+                visual: Locale.t("Favor quality to preserve finer detail in distant objects, shadows and reflections."),
+                performance: Locale.t("Favor performance to raise rendered FPS by lowering demanding settings."),
+            };
+        }
+        Slider {
+            label: Locale.t("Graphics priority"); minimum: 0; maximum: 4; step: 1;
+            value: Optimizer.priority; value-width: 0px; marked: true; mark: 2;
+            committed(v) => { Optimizer.priority = round(v); }
+        }
+        HorizontalLayout {
+            padding-right: Ink.space-3;
+            for name[i] in root.priorities: Caption {
+                text: name;
+                width: (parent.width - Ink.space-3) * (i == 0 || i == 4 ? 0.125 : 0.25);
+                color: Optimizer.priority == i ? Ink.link : Ink.muted;
+                font-weight: Optimizer.priority == i ? Ink.semibold : 400;
+                horizontal-alignment: i == 0 ? left : i == 4 ? right : center;
+            }
+        }
+    }
+    Rectangle { height: 1px; background: Ink.line; }
+    Caption { text: Locale.t("Choose Auto to let the optimizer change a setting."); }
+    for field[i] in Optimizer.fields: HorizontalLayout {
+        spacing: Ink.space-4;
+        ImpactLabel { title: Locale.t(field.label); key: field.key; horizontal-stretch: 1; }
+        Select {
+            width: 380px; enabled: field.enabled; accessible-label: Locale.t(field.label);
+            model: field.options; current-index: field.selected;
+            picked(index) => { Optimizer.pick(i, index); }
+        }
+    }
+    HorizontalLayout {
+        spacing: Ink.space-3;
+        ImpactLabel {
+            title: Locale.t("Rendered FPS target"); horizontal-stretch: 1;
+            impact: {
+                visual: Locale.t("A higher target can trade fine detail for smoother motion."),
+                performance: Locale.t("Average measures overall speed and 1% low tracks the slowest frames, both before frame generation."),
+            };
+        }
+        TextField { width: 96px; label: Locale.t("Rendered FPS target"); placeholder: Locale.t("Auto"); input-type: InputType.number; text <=> Optimizer.target; }
+        Segmented {
+            width: 272px; label: Locale.t("Rendered FPS metric"); model: [Locale.t("Average"), Locale.t("1% low")];
+            current: Optimizer.lows ? 1 : 0; picked(i) => { Optimizer.lows = i == 1; }
+        }
+    }
+}
+
+component ResultRow inherits HorizontalLayout {
+    in property <TrialResult> trial;
+    in property <bool> header;
+    property <color> ink: root.header || root.trial.comparison ? Ink.muted : Ink.text;
+    spacing: Ink.space-2;
+    Text {
+        text: root.header ? Locale.t("Test") : root.trial.name;
+        color: root.ink; horizontal-stretch: 1;
+        font-size: root.header ? Ink.caption-size : Ink.label-size;
+    }
+    for cell[i] in [
+        root.header ? Locale.t("Rendered FPS") : root.trial.average,
+        root.header ? Locale.t("1% low") : root.trial.low,
+        root.header ? Locale.t("Displayed FPS") : root.trial.displayed,
+        root.header ? Locale.t("Hitches") : "\{root.trial.hitches}",
+        root.header ? Locale.t("Worst") : root.trial.worst,
+        root.header ? Locale.t("Peak VRAM") : root.trial.vram,
+    ]: Text {
+        text: cell; horizontal-alignment: right;
+        width: i == 1 || i == 3 ? 55px : i == 4 ? 65px : i == 5 ? 83px : 95px;
+        font-size: root.header ? Ink.caption-size : Ink.label-size;
+        color: root.header ? root.ink : (i == 3 || i == 4) && root.trial.hitches > 0 ? Ink.warn-text
+            : i == (Optimizer.lows ? 1 : 0) && !root.trial.comparison ? Ink.link : root.ink;
+    }
+    if Optimizer.target != "": Text {
+        text: root.header ? Locale.t("Target") : root.trial.target;
+        color: root.trial.missed ? Ink.warn-text : root.ink;
+        font-size: root.header ? Ink.caption-size : Ink.label-size;
+        width: 92px; horizontal-alignment: right;
+    }
+}
+
+component Review inherits VerticalLayout {
+    vertical-stretch: 1;
+    spacing: Ink.space-3;
+    Text { text: Optimizer.summary; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; wrap: word-wrap; }
+    if Optimizer.results.length == 0: Text { text: Optimizer.estimate; color: Ink.link; font-size: Ink.body-size; font-weight: Ink.medium; wrap: word-wrap; }
+    if Optimizer.results.length > 0: VerticalLayout {
+        spacing: Ink.space-1; vertical-stretch: 0;
+        ResultRow { header: true; }
+        for result in Optimizer.results: ResultRow { trial: result; }
+    }
+    HorizontalLayout {
+        spacing: Ink.space-3;
+        Caption { text: Locale.t("Setting"); horizontal-stretch: 1; }
+        Caption { text: Locale.t("Current"); width: 174px; }
+        Caption { text: Optimizer.prefer-current ? Locale.t("Proposed") : Locale.t("Recommended"); width: 174px; }
+    }
+    ScrollView {
+        vertical-stretch: 1; content-width: self.visible-width;
+        VerticalLayout {
+            alignment: start;
+            if Optimizer.changes.length == 0: Caption {
+                text: Optimizer.tested ? Locale.t("Keep your current settings.") : Locale.t("Your settings already match.");
+            }
+            for change in Optimizer.changes: VerticalLayout {
+                HorizontalLayout {
+                    padding-top: Ink.space-2; padding-bottom: Ink.space-2;
+                    padding-right: Ink.space-3; spacing: Ink.space-3;
+                    ImpactLabel { title: Locale.t(change.label); key: change.key; horizontal-stretch: 1; max-lines: 0; }
+                    Text { text: Locale.t(change.before); color: Ink.muted; font-size: Ink.body-size; width: 174px; wrap: word-wrap; vertical-alignment: center; }
+                    Text { text: Locale.t(change.after); color: Ink.text; font-size: Ink.body-size; width: 162px; wrap: word-wrap; vertical-alignment: center; font-weight: Ink.medium; }
+                }
+                Rectangle { height: 1px; background: Ink.line; }
+            }
+        }
+    }
+}
+
+export component OptimizerModal inherits Modal {
+    in property <bool> running;
+    in property <bool> stopping;
+    in property <bool> force-available;
+    in property <string> status;
+    in property <int> cancel;
+    callback stop();
+    callback force-stop();
+    property <bool> saving;
+    function back() {
+        if GraphicsHelp.active > 0 { GraphicsHelp.dismiss(); }
+        else if !root.running { Optimizer.close(); }
+    }
+    changed cancel => { root.back(); }
+    FocusScope {
+        width: parent.width; height: parent.height;
+        focus-on-tab-navigation: false; focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.back(); return accept; }
+            reject
+        }
+        TouchArea {}
+        Rectangle {
+            width: min(parent.width - 80px, 760px); height: min(parent.height - 48px, 662px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: @linear-gradient(180deg, Ink.raised, Ink.page);
+            border-radius: Ink.card-radius; drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 10px; drop-shadow-color: #000000a0;
+            VerticalLayout {
+                padding: Ink.space-6; spacing: Ink.space-4;
+                HorizontalLayout {
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: Ink.space-1;
+                        Text { text: !Optimizer.reviewing ? Locale.t("Find optimized settings") : Optimizer.prefer-current ? Locale.t("Compare settings") : Locale.t("Recommended settings"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                        Caption { text: Optimizer.hardware; }
+                    }
+                    if !root.running: IconButton { icon: "x"; quiet: true; accessible-label: Locale.t("Close"); activate => { Optimizer.close(); } }
+                }
+                if !Optimizer.reviewing: Setup {}
+                if !Optimizer.reviewing: Rectangle { vertical-stretch: 1; }
+                if Optimizer.reviewing: Review {}
+                if Optimizer.note != "": Text { text: Locale.t(Optimizer.note); color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; }
+                if !Optimizer.reviewing: HorizontalLayout {
+                    alignment: end; spacing: Ink.space-2;
+                    Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { Optimizer.close(); } }
+                    Action { label: Locale.t("Show recommendation"); kind: ActionKind.primary; activate => { Optimizer.suggest(); } }
+                }
+                if root.running: HorizontalLayout {
+                    spacing: Ink.space-3;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: Ink.space-1;
+                        SectionTitle { text: Locale.t(Optimizer.progress); }
+                        Caption { text: Locale.t(root.status); }
+                    }
+                    Action {
+                        label: root.force-available ? Locale.t("Force quit") : root.stopping ? Locale.t("Stopping…") : Locale.t("Stop");
+                        icon: "stop"; kind: ActionKind.danger;
+                        enabled: !root.stopping || root.force-available;
+                        activate => { if root.force-available { root.force-stop(); } else { root.stop(); } }
+                    }
+                }
+                if Optimizer.reviewing && !root.running && !root.saving: VerticalLayout {
+                    vertical-stretch: 0; spacing: Ink.space-3;
+                    HorizontalLayout {
+                        spacing: Ink.space-2;
+                        Action { label: Optimizer.tested ? Locale.t("Retest · 30 s") : Locale.t("City test · 30 s"); activate => { Optimizer.test(false, false); } }
+                        Action { label: Optimizer.compare-current ? Locale.t("Compare current · 150 s") : Locale.t("Verify in Rush hour · 150 s"); activate => { Optimizer.test(true, false); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        ImpactLabel {
+                            title: Locale.t("Max tests"); colour: Ink.muted; text-size: Ink.caption-size;
+                            impact: {
+                                visual: Locale.t("More tests can find a sharper picture at the same frame rate."),
+                                performance: Locale.t("When Auto-tune tests your current settings, that run counts toward the limit."),
+                            };
+                        }
+                        Select { width: 80px; accessible-label: Locale.t("Max tests"); model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]; current-index: Optimizer.limit - 1; picked(i) => { Optimizer.limit = i + 1; } }
+                        Action { label: Locale.t("Auto-tune"); activate => { Optimizer.test(false, true); } }
+                    }
+                    Caption { text: Locale.t("Times exclude loading and warmup."); vertical-stretch: 0; }
+                    Rectangle { height: 1px; background: Ink.line; }
+                    HorizontalLayout {
+                        spacing: Ink.space-2;
+                        Action { label: Locale.t("Back"); icon: "arrow-left"; kind: ActionKind.quiet; activate => { Optimizer.edit(); } }
+                        if Optimizer.restore: Action { label: Locale.t("Best tested"); activate => { Optimizer.restore-best(); } }
+                        if Optimizer.adjustment: Action { label: Locale.t("Review adjustment"); activate => { Optimizer.adjust(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Action { label: Locale.t("Save as new profile…"); activate => { root.saving = true; } }
+                        Action { label: Locale.t("Apply"); kind: Optimizer.prefer-current ? ActionKind.secondary : ActionKind.primary; enabled: Optimizer.changes.length > 0; activate => { Optimizer.save(false); } }
+                    }
+                }
+                if root.saving: HorizontalLayout {
+                    spacing: Ink.space-2;
+                    TextField { label: Locale.t("New profile name"); placeholder: Locale.t("New profile name"); text <=> Optimizer.name; }
+                    Action { label: Locale.t("Cancel"); activate => { root.saving = false; } }
+                    Action { label: Locale.t("Save profile"); kind: ActionKind.primary; enabled: Optimizer.name != ""; activate => { Optimizer.save(true); } }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,61 @@
+#version 460
+// The RT local shadow composite, part 1 of 2 (port of rt_local_shadow_tile_scan.comp of Hufflez's Linux build).
+//
+// Per 8x8 tile: the primary tile map (BankedFormat2ATargets[idx], read only: next frame's history) against the
+// secondary (hair / non-BVH) tile map (DenoiseFormat2ATarget), which is overwritten with the composite that t231
+// then reads. Tile values: 0xffffffff none, 0 shadowed, 1-255 uniform 8-bit, >= 256 atlas slot + 256.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D u_prim_map;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D u_sec_map;
+layout(set = 0, binding = 2) buffer Counters {
+    uint count;
+} counters;
+layout(set = 0, binding = 3) writeonly buffer Work {
+    uvec2 items[];
+} work;
+
+layout(push_constant) uniform Push {
+    uint tile_w;
+    uint tile_h;
+    uint max_slots;
+    uint prim_slots;
+    uint sec_slots;
+    uint product;
+} pc;
+
+uint combine(uint p, uint s) {
+    return pc.product != 0u ? (p * s + 127u) / 255u : min(p, s);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.tile_w || gid.y >= pc.tile_h)
+        return;
+    ivec2 at = ivec2(gid);
+
+    uint p = imageLoad(u_prim_map, at).r;
+    if (p >= 256u + pc.prim_slots) {
+        imageStore(u_sec_map, at, uvec4(0xffffffffu, 0u, 0u, 0u));
+        return;
+    }
+    uint s = imageLoad(u_sec_map, at).r;
+    if (s >= 256u + pc.sec_slots)
+        s = pc.product != 0u ? 0u : 255u;
+
+    uint out_value;
+    if (p == 0u || s == 0u) {
+        out_value = 0u;
+    } else if (p < 256u && s < 256u) {
+        out_value = combine(p, s);
+    } else {
+        uint wi = atomicAdd(counters.count, 1u);
+        if (wi < pc.max_slots) {
+            out_value = 256u + wi;
+            work.items[wi] = uvec2(p, s);
+        } else {
+            out_value = combine(min(p, 255u), min(s, 255u));
+        }
+    }
+    imageStore(u_sec_map, at, uvec4(out_value, 0u, 0u, 0u));
+}

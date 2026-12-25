@@ -1,0 +1,21 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer.glsl"
+layout(binding = 1) uniform texture2D surfaces;
+layout(binding = 2) uniform texture2D depths;
+
+Layer layerAt(ivec2 p) {
+    uvec4 bytes = uvec4(round(texelFetch(surfaces, p, 0) * 255.0));
+    uint roughness = bytes.a & 63u;
+    uint facing = bytes.r | (bytes.g << 8) | (bytes.b << 16);
+    return Layer(roughness == 0u ? 0u : facing, float(roughness) / 63.0, texelFetch(depths, p, 0).x);
+}
+
+vec2 drift(ivec2 p, vec2 uv, float z, vec2 invSize) {
+    return vec2(0.0);
+}
+
+void main() {
+    prepare(0.02);
+}

@@ -1,0 +1,514 @@
+import { RunDetails } from "study.slint";
+import { Ink, Locale, Pressable, Glyph, Action, ActionKind, Card, Select, Segmented, MonoText, IconButton, SectionTitle, BodyText, Caption } from "kit.slint";
+import { ScrollView, ListView } from "kit.slint";
+import { Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, ActivityRow, AdminExperiment, AdminRun, Destination, StudioMachine, IndexRow } from "experiment-model.slint";
+import { Back, CenterIcon, Empty, Facts, FrameLine, Panel, Phases, Pin, Readout, Rule, Search, Selection } from "experiment-controls.slint";
+
+component RailTabs inherits Rectangle {
+    in property <int> section;
+    callback select(int);
+    height: 44px;
+    Rule { y: parent.height - self.height; }
+    HorizontalLayout {
+        for title[i] in [Locale.t("Queue"), Locale.t("Results"), Locale.t("Machines")]: Pressable {
+            property <bool> current: root.section == i;
+            accessible-role: tab; accessible-label: title; accessible-item-selected: self.current;
+            horizontal-stretch: 1; preferred-width: 0px;
+            activate => { root.select(i); }
+            Text { text: title; font-size: Ink.body-size; font-weight: root.section == i ? Ink.semibold : Ink.medium;
+                color: root.section == i || parent.hovered ? Ink.text : Ink.muted;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            if self.current: Rectangle { height: 2px; y: parent.height - self.height; background: Ink.accent; }
+        }
+    }
+}
+
+component IndexList inherits VerticalLayout {
+    in property <int> section;
+    in property <[AdminExperiment]> queue;
+    in property <[StudioMachine]> devices;
+    callback reset();
+    property <bool> machines: root.section == 2;
+    property <bool> results: root.section == 1;
+    property <string> query;
+    property <int> status;
+    property <[IndexRow]> rows: ExperimentViews.index(root.queue, root.devices, root.section, root.query, root.status);
+    out property <Destination> current;
+    property <string> key: root.current.key;
+    function select-current() { root.current = ExperimentViews.pick(root.rows, root.key); }
+    init => { root.select-current(); }
+    changed rows => { root.select-current(); }
+    changed query => { list.content-y = 0px; root.reset(); }
+    changed status => { list.content-y = 0px; root.reset(); }
+    spacing: Ink.space-3;
+    HorizontalLayout { spacing: Ink.space-2;
+        Search { hint: root.machines ? Locale.t("Search machines") : root.results ? Locale.t("Search results") : Locale.t("Search experiments"); query <=> root.query; horizontal-stretch: 1; }
+        Select { width: 132px;
+            model: root.machines ? [Locale.t("All"), Locale.t("Online"), Locale.t("Running"), Locale.t("Idle"), Locale.t("Offline")]
+                : root.results ? [Locale.t("All"), Locale.t("With data"), Locale.t("Failures"), Locale.t("Still open")]
+                : [Locale.t("All"), Locale.t("Open"), Locale.t("Running"), Locale.t("Waiting"), Locale.t("Completed"), Locale.t("Closed"), Locale.t("Unsigned"), Locale.t("Expired")];
+            current-index: root.status; picked(i) => { root.status = i; }
+        }
+    }
+    if root.rows.length == 0: Empty { vertical-stretch: 1;
+        title: root.query != "" || root.status != 0 ? Locale.t("No matches") : root.machines ? Locale.t("No machines yet") : root.results ? Locale.t("No results yet") : Locale.t("Queue empty");
+        action: root.status != 0 ? Locale.t("Clear filters") : "";
+        activate => { root.query = ""; root.status = 0; }
+    }
+    list := ListView { visible: root.rows.length > 0; vertical-stretch: 1;
+        for row in root.rows: Pressable {
+            property <bool> current: root.key == row.destination.key;
+            height: 76px; accessible-role: button; accessible-label: row.destination.title + " " + Locale.fill(Locale.t(row.state), "count", row.state-count) + " " + Locale.fill(Locale.t(row.failures), "count", row.failure-count);
+
+            activate => { root.reset(); root.current = row.destination; }
+            if self.current: Selection {}
+            VerticalLayout { padding-left: Ink.space-4; padding-right: Ink.space-3; spacing: 7px; alignment: center;
+                HorizontalLayout { spacing: Ink.space-2;
+                    BodyText { text: row.destination.title; font-weight: root.key == row.destination.key ? Ink.semibold : Ink.medium;
+                        horizontal-stretch: 1; min-width: 0px; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                    if row.priority: CenterIcon { icon: "arrow-up-right"; tone: Ink.text; }
+                }
+                HorizontalLayout { spacing: Ink.space-2;
+                    if !root.machines: MonoText { text: "#" + row.destination.key; color: Ink.muted; }
+                    if row.active: VerticalLayout { alignment: center; Pin {} }
+                    if row.state != "": Caption { text: Locale.fill(Locale.t(row.state), "count", row.state-count); wrap: no-wrap; color: row.active ? Ink.ok : Ink.muted; }
+                    if row.failures != "": Caption { text: Locale.fill(Locale.t(row.failures), "count", row.failure-count); wrap: no-wrap; color: Ink.warn-text; }
+                    Caption { text: Locale.fill(Locale.t(row.note), "count", row.note-count); horizontal-alignment: right; wrap: no-wrap; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+}
+
+component StudioRail inherits VerticalLayout {
+    out property <int> section;
+    function select(i: int) { ExperimentNav.reset(); root.section = i; }
+    out property <Destination> current: root.section == 2 ? machines.current : root.section == 1 ? results.current : queue.current;
+    spacing: Ink.space-4;
+    RailTabs { section: root.section; select(i) => { root.select(i); } }
+    Rectangle { vertical-stretch: 1;
+        queue := IndexList { queue: Dashboard.queue; devices: Dashboard.machines; reset => { ExperimentNav.reset(); }
+            section: 0; visible: root.section == 0; width: parent.width; height: parent.height; }
+        results := IndexList { queue: Dashboard.queue; devices: Dashboard.machines; reset => { ExperimentNav.reset(); }
+            section: 1; visible: root.section == 1; width: parent.width; height: parent.height; }
+        machines := IndexList { queue: Dashboard.queue; devices: Dashboard.machines; reset => { ExperimentNav.reset(); }
+            section: 2; visible: root.section == 2; width: parent.width; height: parent.height; }
+    }
+}
+
+component VisitRow inherits Pressable {
+    callback visit(Destination);
+    in property <Destination> to;
+    in property <string> subtitle;
+    in property <string> note;
+    accessible-role: button; accessible-label: root.to.title;
+    activate => { root.visit(root.to); }
+    HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-3;
+        if root.to.machine: CenterIcon { icon: "monitor"; }
+        if !root.to.machine: MonoText { text: "#" + root.to.key; color: Ink.muted; vertical-alignment: center; }
+        VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px; spacing: Ink.space-1;
+            BodyText { text: root.to.title; font-weight: Ink.medium; wrap: word-wrap; }
+            if root.subtitle != "": Caption { text: root.subtitle; }
+        }
+        if root.note != "": Caption { text: root.note; vertical-alignment: center; }
+        CenterIcon {}
+    }
+}
+
+component LiveRun inherits Card {
+    callback visit(Destination);
+    in property <ActivityRow> run;
+    in property <int> now;
+    in property <bool> on-machine;
+    property <int> age: max(0, root.now - root.run.seen);
+    property <int> stage-time: max(0, root.run.elapsed - root.run.since);
+    property <bool> has-count: root.run.shaders != "";
+    property <bool> waiting-count: root.run.stage == "Preparing shaders" && !root.has-count;
+    property <Destination> to: root.on-machine ? {machine: false, key: root.run.experiment, title: root.run.title} : {machine: true, key: root.run.machine, title: root.run.gpu};
+    VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
+        Pressable { accessible-role: button; accessible-label: root.to.title;
+            activate => { root.visit(root.to); }
+            HorizontalLayout { spacing: Ink.space-3; padding-top: Ink.space-1; padding-bottom: Ink.space-1;
+                if !root.on-machine: CenterIcon { icon: "monitor"; tone: Ink.text; }
+                if root.on-machine: MonoText { text: "#" + root.run.experiment; color: Ink.muted; vertical-alignment: center; }
+                BodyText { text: root.to.title; font-weight: Ink.semibold; font-size: 16px; vertical-alignment: center; wrap: word-wrap; }
+                Rectangle { horizontal-stretch: 1; }
+                if root.run.running: Caption { text: Locale.t("Elapsed"); vertical-alignment: center; }
+                if root.run.running: MonoText { text: ExperimentViews.clock(root.run.elapsed); font-size: 18px; font-weight: Ink.medium; vertical-alignment: center; }
+                CenterIcon {}
+            }
+        }
+        if root.run.running: Phases { names: root.run.phases; step: root.run.step; status: root.run.stage; fraction: root.run.fraction; }
+        if !root.run.running: Caption { text: Locale.t("Waiting for the first update"); }
+        if root.run.running && (root.has-count || root.waiting-count): HorizontalLayout { spacing: Ink.space-3;
+            if root.has-count: MonoText { text: floor(root.run.fraction * 100) + "%"; font-weight: Ink.semibold; }
+            Caption { text: root.has-count ? Locale.fill(Locale.fill(Locale.t(root.run.shaders), "done", root.run.shaders-done), "total", root.run.shaders-total) : Locale.t("Waiting for the shader count"); horizontal-stretch: 1; }
+            if root.has-count && root.run.advanced >= 0 && root.age + root.run.elapsed - root.run.advanced >= 10: Caption { text: Locale.fill(Locale.t("Last progress {time}"), "time", ExperimentViews.age(root.age + root.run.elapsed - root.run.advanced)); }
+        }
+        if root.run.running && root.run.frames.active: FrameLine { frames: root.run.frames; elapsed: root.run.elapsed; since: root.run.since; age: root.age; }
+        if root.run.shader-stats.length > 0: HorizontalLayout { spacing: Ink.space-5;
+            for item in root.run.shader-stats: Readout { label: item.label; value: item.value; preferred-width: 0px; }
+        }
+        HorizontalLayout { spacing: Ink.space-4;
+            if root.run.since >= 0 && (!root.run.observed || root.stage-time > 0): Caption { text: Locale.fill(root.run.observed ? Locale.t("In stage for at least {time}") : Locale.t("In stage for {time}"), "time", ExperimentViews.clock(root.stage-time)); }
+            if root.run.pass != "": Caption { text: Locale.fill(Locale.fill(Locale.t(root.run.pass), "pass", root.run.pass-number), "total", root.run.pass-total); }
+
+            if root.run.resolution != "": Caption { text: root.run.resolution; }
+            Rectangle { horizontal-stretch: 1; }
+            if root.run.seen > 0: Caption { text: Locale.fill(Locale.t("Last contact {time}"), "time", ExperimentViews.age(root.age)); }
+        }
+    }
+}
+
+component LastRun inherits VisitRow {
+    in property <ActivityRow> run;
+    in property <int> now;
+    in property <bool> on-machine;
+    to: root.on-machine ? {machine: false, key: root.run.experiment, title: root.run.title} : {machine: true, key: root.run.machine, title: root.run.gpu};
+    subtitle: root.run.running ? Locale.fill(Locale.fill(Locale.t("{stage} at {time}"), "stage", Locale.t(root.run.stage)), "time", ExperimentViews.clock(root.run.elapsed)) : Locale.t("Reservation expired");
+    note: root.on-machine || root.run.seen == 0 ? "" : Locale.fill(Locale.t("Last contact {time}"), "time", ExperimentViews.age(root.now - root.run.seen));
+}
+
+component Measurements inherits Card {
+    in property <bool> busy;
+    callback visit(Destination);
+    callback open-run(string);
+    in property <AdminExperiment> entry;
+    in-out property <int> metric;
+    in-out property <int> sort;
+    in-out property <int> reference;
+    property <string> query;
+    property <bool> compare: root.entry.variants > 1;
+    property <int> version-choice: -1;
+    property <bool> previous: root.entry.earlier.length > 0 && (root.version-choice == 1 || (root.version-choice < 0 && root.entry.runs.length == 0));
+    property <[AdminRun]> source: root.previous ? root.entry.earlier : root.entry.runs;
+    property <bool> measured: !root.previous && root.entry.metrics.length > 0;
+    property <bool> single: !root.previous && root.entry.summary.length > 0;
+    property <[AdminRun]> runs: root.query == "" ? root.source : ExperimentViews.run-filter(root.source, root.query);
+    property <string> key: root.entry.key;
+    changed key => { root.query = ""; root.version-choice = -1; }
+    VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
+        if root.entry.earlier.length > 0: Segmented { width: 304px; label: Locale.t("Experiment version");
+            model: [Locale.fill(Locale.t("Current ({count})"), "count", root.entry.runs.length), Locale.fill(Locale.t("Earlier ({count})"), "count", root.entry.earlier.length)];
+            current: root.previous ? 1 : 0;
+            picked(i) => { root.version-choice = i; root.query = ""; }
+        }
+        if !root.previous && root.entry.device && !root.single: SectionTitle { text: Locale.t("Device initialization time"); }
+        if !root.previous && root.entry.failed > 0 && root.entry.runs.length > 1: Caption { text: Locale.fill(Locale.fill(Locale.t("{failed} of {count} runs failed"), "failed", root.entry.failed), "count", root.entry.runs.length); color: Ink.warn-text; }
+        if root.single: HorizontalLayout { spacing: Ink.space-3;
+            for item in root.entry.summary: Readout { label: item.label; value: item.value; preferred-width: 0px; min-width: 0px; }
+        }
+        if root.measured && !root.single && (!root.entry.device || root.entry.runs.length > 1): HorizontalLayout { spacing: Ink.space-2;
+            if root.entry.device: Rectangle { horizontal-stretch: 1; }
+            if root.entry.metrics.length == 1 && !root.entry.device: Caption { text: root.entry.metrics[0]; horizontal-stretch: 1; vertical-alignment: center; }
+            if root.entry.metrics.length > 1: Select { horizontal-stretch: 1; model: root.entry.metrics; current-index: root.metric; picked(i) => { root.metric = i; } }
+            if root.entry.runs.length > 1: Select { width: 174px; model: [Locale.t("Latest first"), Locale.t("By GPU"), Locale.t("By CPU"), Locale.t("By driver"), root.compare ? Locale.t("Highest reference") : Locale.t("Highest value")]; current-index: root.sort; picked(i) => { root.sort = i; } }
+        }
+        if root.compare && root.measured: HorizontalLayout { spacing: Ink.space-3;
+            Caption { text: Locale.t("Compare with"); vertical-alignment: center; }
+            Select { horizontal-stretch: 1; model: root.entry.choices; current-index: root.reference; picked(i) => { root.reference = i; } }
+        }
+        if !root.previous && root.entry.samples > 1: VerticalLayout { spacing: Ink.space-2;
+            Caption { text: Locale.fill(Locale.t("Median across {count} runs"), "count", root.entry.samples); }
+            for row in root.entry.medians: HorizontalLayout { spacing: Ink.space-3;
+                if root.compare: BodyText { text: row.label; horizontal-stretch: 1; }
+                MonoText { text: row.value; font-size: 17px; }
+            }
+        }
+        if root.source.length > 6 || root.query != "": Search { hint: Locale.t("Search GPU, CPU or driver"); query <=> root.query; }
+        if root.runs.length == 0: Caption { text: root.query == "" ? Locale.t("No runs on this version yet") : Locale.t("No matching runs"); }
+        if root.runs.length > 0: ListView { height: min(root.runs.length * (72px + (root.compare && root.measured ? root.entry.variants * 28px : 0px)), 480px);
+            property <string> key: root.key; property <string> query: root.query;
+            changed key => { self.content-y = 0px; } changed query => { self.content-y = 0px; }
+            for run in root.runs: VerticalLayout {
+                height: 72px + run.measurements.length * 28px;
+                Rule {}
+                HorizontalLayout { spacing: Ink.space-2;
+                    Pressable { accessible-role: button; accessible-label: run.gpu + " " + run.detail; enabled: !root.busy;
+                        horizontal-stretch: 1; min-width: 0px;
+                        activate => { root.open-run(run.key); }
+                        VerticalLayout { padding-left: Ink.space-2; padding-right: Ink.space-2; alignment: center;
+                            HorizontalLayout { height: 64px; spacing: Ink.space-3;
+                                VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px; spacing: Ink.space-1;
+                                    BodyText { text: root.sort == 2 && run.cpu != "" ? run.cpu : run.gpu; font-weight: Ink.medium; wrap: no-wrap; overflow: elide; }
+                                    if run.failed: Caption { text: run.detail; color: Ink.warn-text; wrap: no-wrap; overflow: elide; }
+                                    if !run.failed: Caption { text: run.mismatch != "" ? run.mismatch : root.sort == 2 && run.cpu != "" ? run.gpu : root.sort == 3 && run.driver != "" ? run.driver : root.entry.shaders && run.cpu != "" ? run.cpu : run.at; color: run.mismatch != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
+                                }
+                                if root.single && ((root.entry.shaders && run.cpu != "") || run.mismatch != ""): Caption { text: run.at; vertical-alignment: center; }
+                                if !run.failed && !root.single && (!run.counted || run.measurements.length == 0): BodyText { text: run.detail; horizontal-alignment: right; vertical-alignment: center; font-weight: Ink.semibold; color: run.failed ? Ink.warn-text : Ink.text; }
+                                CenterIcon {}
+                            }
+                            for point[i] in run.measurements: HorizontalLayout { height: 28px; spacing: Ink.space-3;
+                                Caption { text: root.entry.choices[i]; horizontal-stretch: 1; }
+                                MonoText { text: point.reading; }
+                                if point.absolute != "": MonoText { text: point.absolute; width: 114px; horizontal-alignment: right; color: Ink.muted; }
+                                MonoText { width: 92px; horizontal-alignment: right; color: Ink.muted; text: point.change; }
+                            }
+                        }
+                    }
+                    VerticalLayout { alignment: start; padding-top: Ink.space-3;
+                        Pressable { accessible-role: button; accessible-label: Locale.fill(Locale.t("View machine {gpu}"), "gpu", run.gpu); height: 44px;
+                            width: 44px;
+                            activate => { root.visit({machine: true, key: run.machine, title: run.gpu}); }
+                            HorizontalLayout { alignment: center; spacing: Ink.space-2; padding-left: Ink.space-2; padding-right: Ink.space-2;
+                                CenterIcon { icon: "monitor"; tone: Ink.text; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component QueueActions inherits Action {
+    in property <AdminExperiment> entry;
+    in property <bool> busy;
+    callback change(string, string, string);
+    property <string> key: root.entry.open ? root.entry.key : "";
+    changed key => { if menu.is-open { menu.close(); } }
+    label: Locale.t("Manage"); icon: "sliders";
+    activate => { menu.show(); }
+    menu := PopupWindow {
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        width: 360px;
+        x: root.width - self.width; y: root.height + Ink.space-2;
+        panel := Panel {
+            property <bool> closing;
+            VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
+                if !panel.closing: VerticalLayout { spacing: Ink.space-3;
+                    HorizontalLayout { spacing: Ink.space-2;
+                        SectionTitle { text: Locale.t("Priority"); vertical-alignment: center; horizontal-stretch: 1; }
+                        IconButton { icon: "x"; size: 32px; quiet: true; accessible-label: Locale.t("Dismiss controls"); activate => { menu.close(); } }
+                    }
+                    Segmented { label: Locale.t("Priority"); enabled: !root.busy; model: [Locale.t("Low"), Locale.t("Normal"), Locale.t("High")];
+                        current: root.entry.priority == "Low" ? 0 : root.entry.priority == "High" ? 2 : 1;
+                        picked(i) => { if self.current != i { root.change(["lower", "normal", "raise"][i], root.key, ""); } } }
+                    if root.entry.above != "" || root.entry.below != "": HorizontalLayout { spacing: Ink.space-3;
+                        Action { label: Locale.t("Move up"); enabled: !root.busy && root.entry.above != "";
+                            activate => { root.change("move", root.key, root.entry.above); } }
+                        Action { label: Locale.t("Move down"); enabled: !root.busy && root.entry.below != "";
+                            activate => { root.change("move", root.entry.below, root.key); } }
+                    }
+                    Rule {}
+                    Action { label: Locale.t("Close experiment"); kind: ActionKind.danger; enabled: !root.busy; activate => { panel.closing = true; } }
+                }
+                if panel.closing: VerticalLayout { spacing: Ink.space-4;
+                    SectionTitle { text: Locale.fill(Locale.t("Close #{number}?"), "number", root.key); }
+                    BodyText { text: root.entry.running + root.entry.reserved > 0 ? Locale.t("This cancels active reservations and stops new runs.") : Locale.t("No new runs will be accepted."); }
+                    HorizontalLayout { spacing: Ink.space-3; alignment: end;
+                        Action { label: Locale.t("Cancel"); activate => { panel.closing = false; } }
+                        Action { label: Locale.t("Close experiment"); kind: ActionKind.danger; enabled: !root.busy;
+                            activate => { root.change("close", root.key, ""); menu.close(); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Plan inherits Card {
+    in property <AdminExperiment> entry;
+    VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
+        HorizontalLayout { spacing: Ink.space-3;
+            SectionTitle { text: Locale.t("Run settings"); horizontal-stretch: 1; }
+            Caption { text: Locale.t(root.entry.plan); vertical-alignment: center; }
+        }
+        Facts { items: root.entry.facts; }
+    }
+}
+
+component ExperimentPane inherits VerticalLayout {
+    in property <bool> busy;
+    in property <int> now;
+    callback visit(Destination);
+    callback open-run(string);
+    callback change(string, string, string);
+    in property <AdminExperiment> entry;
+    in property <bool> results-first;
+    in-out property <int> metric;
+    in-out property <int> sort;
+    in-out property <int> reference;
+    property <int> remaining: root.entry.target - root.entry.done - root.entry.running - root.entry.reserved;
+    property <bool> waiting: root.entry.open && root.remaining > 0;
+    property <bool> results: root.entry.runs.length > 0 || root.entry.earlier.length > 0;
+    spacing: Ink.space-4;
+    HorizontalLayout { spacing: Ink.space-4;
+        VerticalLayout { spacing: Ink.space-2; alignment: center; horizontal-stretch: 1; min-width: 0px;
+            HorizontalLayout { spacing: Ink.space-3; alignment: start;
+                MonoText { text: "#" + root.entry.key; color: Ink.muted; }
+                Caption { text: !root.entry.open ? Locale.t(root.entry.state) : root.entry.target == 1 ? Locale.t("1 machine requested") : Locale.fill(Locale.t("{count} machines requested"), "count", root.entry.target); }
+                if root.entry.priority != "Normal" && root.entry.open: Caption { text: root.entry.priority == "High" ? Locale.t("High priority") : Locale.t("Low priority"); }
+            }
+            SectionTitle { text: root.entry.title; font-size: 22px; wrap: word-wrap; }
+        }
+        if root.entry.open: VerticalLayout { alignment: center;
+            QueueActions { entry: root.entry; busy: root.busy; change(kind, id, before) => { root.change(kind, id, before); } }
+        }
+    }
+    if root.results-first && root.results: Measurements { busy: root.busy; visit(to) => { root.visit(to); } open-run(key) => { root.open-run(key); }
+        entry: root.entry; metric <=> root.metric; sort <=> root.sort; reference <=> root.reference; }
+    if root.entry.activity.length > 0: VerticalLayout { spacing: Ink.space-3;
+        for row in root.entry.activity: LiveRun { now: root.now; visit(to) => { root.visit(to); } run: row; }
+    }
+    if root.waiting: Card {
+        VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
+            HorizontalLayout { spacing: Ink.space-3;
+                SectionTitle { text: root.remaining == 1 ? Locale.t("1 open spot") : Locale.fill(Locale.t("{count} open spots"), "count", root.remaining); horizontal-stretch: 1; }
+                if root.entry.available.length > 0: Caption { text: Locale.fill(Locale.t("{count} compatible"), "count", root.entry.available.length); vertical-alignment: center; }
+            }
+            if root.entry.reason != "": BodyText { text: Locale.t(root.entry.reason); color: Ink.muted; }
+
+            if root.entry.available.length > 0: VerticalLayout {
+                for m in root.entry.available: VerticalLayout {
+                    Rule {}
+                    VisitRow { visit(dest) => { root.visit(dest); } to: { machine: true, key: m.machine, title: m.gpu };
+                        note: m.experiment == "" ? Locale.t("Idle") : Locale.fill(Locale.t("Busy with #{number}"), "number", m.experiment); }
+                }
+            }
+        }
+    }
+    if !root.results-first && root.results: Measurements { busy: root.busy; visit(to) => { root.visit(to); } open-run(key) => { root.open-run(key); }
+        entry: root.entry; metric <=> root.metric; sort <=> root.sort; reference <=> root.reference; }
+    if root.entry.disconnected.length > 0: VerticalLayout { spacing: Ink.space-2;
+        SectionTitle { text: Locale.t("Last reported activity"); font-size: Ink.body-size; color: Ink.muted; }
+        for row in root.entry.disconnected: LastRun { now: root.now; visit(to) => { root.visit(to); } run: row; }
+    }
+    Plan { entry: root.entry; }
+}
+
+component RecentRun inherits Pressable {
+    in property <bool> busy;
+    callback open-run(string);
+    in property <AdminRun> run;
+    accessible-role: button; accessible-label: root.run.title + " " + root.run.detail;
+    enabled: !root.busy;
+    activate => { root.open-run(root.run.key); }
+    HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-3;
+        VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px; spacing: 6px;
+            BodyText { text: root.run.title; font-weight: Ink.medium; wrap: word-wrap; }
+            HorizontalLayout { spacing: Ink.space-4; alignment: start;
+                Caption { text: root.run.at; }
+                if root.run.duration != "": Caption { text: Locale.fill(Locale.t("{time} measured"), "time", root.run.duration); }
+            }
+            if root.run.failed: Caption { text: root.run.detail; color: Ink.warn-text; wrap: word-wrap; }
+            if root.run.mismatch != "": Caption { text: root.run.mismatch; color: Ink.warn-text; }
+        }
+        VerticalLayout { alignment: center; spacing: 6px;
+            if root.run.reading != "": MonoText { text: root.run.reading; horizontal-alignment: right; font-weight: Ink.medium; }
+            if !root.run.failed && (root.run.reading == "" || !root.run.counted): BodyText { text: root.run.detail; horizontal-alignment: right; color: root.run.failed ? Ink.warn-text : Ink.muted; }
+        }
+        CenterIcon {}
+    }
+}
+
+component MachinePane inherits VerticalLayout {
+    in property <bool> busy;
+    in property <int> now;
+    callback visit(Destination);
+    callback open-run(string);
+    in property <StudioMachine> entry;
+    property <ActivityRow> run: root.entry.activity;
+    spacing: Ink.space-4;
+    VerticalLayout { spacing: Ink.space-2;
+        HorizontalLayout { spacing: Ink.space-2; alignment: start;
+            VerticalLayout { alignment: center; Pin { tone: root.run.online ? Ink.ok : Ink.muted; } }
+            Caption { text: root.run.online ? Locale.t("Online") : Locale.t("Offline"); color: root.run.online ? Ink.ok : Ink.muted; }
+            if (!root.run.online || root.run.experiment == "") && root.run.seen > 0: Caption { text: Locale.fill(Locale.t("Last contact {time}"), "time", ExperimentViews.age(root.now - root.run.seen)); }
+        }
+        SectionTitle { text: root.entry.title; font-size: 22px; wrap: word-wrap; }
+    }
+    if root.run.online && root.run.experiment != "": LiveRun { now: root.now; visit(to) => { root.visit(to); } run: root.run; on-machine: true; }
+    if !root.run.online && root.run.experiment != "": VerticalLayout { spacing: Ink.space-1;
+        Caption { text: Locale.t("Last reported activity"); }
+        LastRun { now: root.now; visit(to) => { root.visit(to); } run: root.run; on-machine: true; }
+    }
+    if root.entry.recent.length > 0: Card { VerticalLayout { padding: Ink.space-4; padding-bottom: Ink.space-1; spacing: Ink.space-3;
+        SectionTitle { text: Locale.t("Recent runs"); }
+        VerticalLayout {
+            for row in root.entry.recent: VerticalLayout {
+                Rule {}
+                HorizontalLayout { spacing: Ink.space-2;
+                    RecentRun { busy: root.busy; open-run(key) => { root.open-run(key); } run: row; horizontal-stretch: 1; min-width: 0px; }
+                    VerticalLayout { alignment: center;
+                        Action { kind: ActionKind.quiet; icon: "layers"; horizontal-padding: Ink.space-2; label: "#" + row.experiment;
+                            accessible-label: Locale.fill(Locale.t("View experiment {experiment}"), "experiment", row.title);
+                            activate => { root.visit({machine: false, key: row.experiment, title: row.title}); } }
+                    }
+                }
+            }
+        }
+    } }
+    if root.run.online && root.entry.eligible.length > 0: Card { VerticalLayout { padding: Ink.space-4; padding-bottom: Ink.space-1; spacing: Ink.space-3;
+        SectionTitle { text: Locale.t("Compatible experiments"); }
+        VerticalLayout {
+            for info in root.entry.eligible: VerticalLayout { Rule {} VisitRow { visit(dest) => { root.visit(dest); } to: { machine: false, key: info.label, title: info.value }; } }
+        }
+    } }
+    Card { VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
+        SectionTitle { text: Locale.t("Hardware"); }
+        Facts { items: root.entry.facts; }
+    } }
+}
+
+component Inspector inherits VerticalLayout {
+    in property <Destination> anchor;
+    in property <Destination> page;
+    in property <string> parent-title;
+    in property <bool> results-first;
+    property <int> metric;
+    property <int> sort;
+    property <int> reference;
+    property <string> key: (root.page.machine ? "m" : "e") + root.page.key;
+    property <AdminExperiment> entry: ExperimentViews.studio-pick(Dashboard.queue, root.page.key, root.metric, root.sort, root.reference);
+    property <StudioMachine> machine: ExperimentViews.machine-pick(Dashboard.machines, root.page.key);
+    changed key => { root.metric = 0; root.sort = 0; root.reference = 0; body.content-y = 0px; }
+    spacing: Ink.space-3;
+    if root.parent-title != "": Back { label: root.parent-title; activate => { ExperimentNav.back(); } }
+    body := ScrollView { content-width: self.visible-width; vertical-stretch: 1;
+        VerticalLayout { alignment: start; padding-top: Ink.space-1; padding-bottom: Ink.space-2;
+            if root.page.machine: MachinePane { entry: root.machine; now: Dashboard.now; busy: Dashboard.busy;
+                visit(to) => { ExperimentNav.visit(root.anchor, to); } open-run(key) => { ExperimentNav.open-run(key); } }
+            if !root.page.machine: ExperimentPane { entry: root.entry; now: Dashboard.now; busy: Dashboard.busy;
+                visit(to) => { ExperimentNav.visit(root.anchor, to); } open-run(key) => { ExperimentNav.open-run(key); }
+                change(kind, id, before) => { Dashboard.command(kind, id, before); }
+                metric <=> root.metric; sort <=> root.sort; reference <=> root.reference; results-first: root.results-first; }
+        }
+    }
+}
+
+export component StudioStatus inherits HorizontalLayout {
+    spacing: Ink.space-4; horizontal-stretch: 0; alignment: end;
+    if ExperimentNav.pending != "": Caption { text: Locale.t("Reading run data…"); vertical-alignment: center; }
+    if Dashboard.running > 0: HorizontalLayout { spacing: Ink.space-2; horizontal-stretch: 0;
+        VerticalLayout { alignment: center; Pin {} }
+        BodyText { text: Locale.fill(Locale.t("{count} running"), "count", Dashboard.running); vertical-alignment: center; font-size: Ink.label-size; }
+    }
+    HorizontalLayout { spacing: Ink.space-2; horizontal-stretch: 0;
+        CenterIcon { icon: "monitor"; }
+        BodyText { text: Dashboard.online == 1 ? Locale.t("1 machine online") : Locale.fill(Locale.t("{count} machines online"), "count", Dashboard.online); color: Ink.muted; vertical-alignment: center; font-size: Ink.label-size; }
+    }
+    IconButton { icon: "refresh"; quiet: true; accessible-label: Locale.t("Refresh"); enabled: !Dashboard.busy; activate => { Dashboard.command("", "", ""); } }
+}
+
+export component Studio inherits HorizontalLayout {
+    in property <bool> active;
+    Timer { interval: 1s; running: root.active; triggered => { Dashboard.now += 1; } }
+    spacing: Ink.space-5;
+    rail := StudioRail { width: clamp(root.width * 0.315, 334px, 416px); }
+    property <Destination> anchor: rail.current;
+    property <[Destination]> trail: ExperimentNav.trail;
+    property <bool> reading: root.active && ExperimentNav.detail == ExperimentDetail.result;
+    Rectangle { width: 1px; background: Ink.line-soft; }
+    Rectangle { horizontal-stretch: 1; min-width: 0px;
+        if root.anchor.key != "": Inspector { anchor: root.anchor; page: root.anchor; visible: root.trail.length == 0 && !root.reading; results-first: rail.section == 1; width: parent.width; height: parent.height; }
+        for target[i] in root.trail: Inspector { anchor: root.anchor; page: target; parent-title: i > 0 ? root.trail[i - 1].title : root.anchor.title;
+            visible: i + 1 == root.trail.length && !root.reading; width: parent.width; height: parent.height; }
+        if root.reading: RunDetails {
+            admin: true; entry: ExperimentNav.result; width: parent.width; height: parent.height;
+            origin: root.trail.length > 0 ? root.trail[root.trail.length - 1] : root.anchor;
+            back => { ExperimentNav.back(); }
+        }
+    }
+}

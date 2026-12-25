@@ -1,0 +1,1563 @@
+# Fur tab zone colours: game tint palettes (textures.rpf global dictionary), tools/furmat/tint_palettes.py --menu
+# Game-derived: local only, never shipped. Row = tint byte (record +0x20..+0x22); palette = record +0x1c.
+# columns: palette	hash	row	mid (zone-map shade, G=115)	dark (shade 8)	light (shade 56)	family	name	items using the row
+ped_tint_garment_vibrant	1a5e6fbf	00	141414	0b0b0b	575757	black	Black	7fe398da,6515cecd,408405aa,d33c31b3,23a0040f,31e1a092,07e75ff4,8c896b7a,a839d1ac,918a3c27,6df7e091,37d14207
+ped_tint_garment_vibrant	1a5e6fbf	01	3b3b3b	161616	747474	grey	Dark Grey	
+ped_tint_garment_vibrant	1a5e6fbf	02	626262	262626	909090	grey	Grey	
+ped_tint_garment_vibrant	1a5e6fbf	03	767676	2d2d2d	9f9f9f	grey	Grey	
+ped_tint_garment_vibrant	1a5e6fbf	04	898989	353435	adadad	grey	Grey	
+ped_tint_garment_vibrant	1a5e6fbf	05	b1b1b1	444444	c9c9c9	grey	Light Grey	
+ped_tint_garment_vibrant	1a5e6fbf	06	d7d7d7	535353	e3e3e3	white	White	7fe398da,408405aa,d33c31b3,23a0040f,31e1a092,07e75ff4,8c896b7a
+ped_tint_garment_vibrant	1a5e6fbf	07	dad19d	55523c	e4dec0	golden	Light Golden	
+ped_tint_garment_vibrant	1a5e6fbf	08	dac29d	554b3c	e4d5bf	copper	Light Orange	
+ped_tint_garment_vibrant	1a5e6fbf	09	dab89d	55463c	e3cfbf	copper	Light Orange	
+ped_tint_garment_vibrant	1a5e6fbf	0a	da9e9e	553c3c	e2bdbd	red	Light Red	
+ped_tint_garment_vibrant	1a5e6fbf	0b	d99ebe	553c49	e2bed1	pink	Light Pink	
+ped_tint_garment_vibrant	1a5e6fbf	0c	b79eda	463c55	cdbde1	purple	Light Purple	
+ped_tint_garment_vibrant	1a5e6fbf	0d	9999de	3b3b57	babae3	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	0e	9abdd9	3b4855	bcd1e2	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	0f	9ad7da	3b5355	bde0e3	teal	Light Teal	
+ped_tint_garment_vibrant	1a5e6fbf	10	9ada9a	3b553b	bde2bd	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	11	bfda9d	49553c	d2e4c0	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	12	c9da9d	4f553c	dae4c0	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	13	d7da9d	54553c	e2e4c0	golden	Light Golden	
+ped_tint_garment_vibrant	1a5e6fbf	14	3f3920	19160c	767162	brown	Dark Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	15	5f552f	232011	8b856f	brown	Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	16	7c703e	302c17	a0987b	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	17	9d8b4f	3c351c	b4aa85	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	18	ab9e6c	423c29	bfb99a	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	19	bbb18c	494435	cbc5af	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	1a	e4d595	595339	e5ddb6	golden	Light Golden	
+ped_tint_garment_vibrant	1a5e6fbf	1b	e2cb65	584e26	e4d599	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	1c	dfbf39	584a15	e1cf7d	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	1d	dfb60e	574703	dec663	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	1e	b3910b	463802	c2ae5d	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	1f	856e08	332902	a49559	brown	Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	20	5a4805	221b01	867b54	brown	Dark Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	21	2e2604	110e01	69634f	brown	Dark Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	22	3f3020	19140c	756c61	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	23	5e4a2f	231b11	8b7d6f	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	24	7c633e	302517	a0907b	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	25	9d7b4d	3c2f1c	b5a387	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	26	aa906c	423629	c1b19d	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	27	bba78b	494035	cec2b2	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	28	e2c396	574c3a	e8d6bc	copper	Light Orange	
+ped_tint_garment_vibrant	1a5e6fbf	29	ddae69	564428	e3c79e	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	2a	db9a3e	563c17	dfb982	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	2b	d78613	543405	d9ab68	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	2c	ad6b10	442a05	be9861	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	2d	82500c	331f03	a1855c	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	2e	573406	221402	837154	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	2f	2c1b05	100a02	655c4e	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	30	3f2a20	19110c	746961	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	31	5e402f	231811	8a796e	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	32	7c563e	302017	9f877a	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	33	9c6b4e	3c2a1c	b59986	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	34	aa846c	423229	c1a99c	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	35	ba9d8b	493c35	cdbcb1	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	36	e2b696	57463a	e8cdbb	copper	Light Orange	
+ped_tint_garment_vibrant	1a5e6fbf	37	dd9769	563b28	e2b89d	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	38	db7c3e	562f17	dda581	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	39	d66013	542505	d89165	copper	Orange	7fe398da,408405aa
+ped_tint_garment_vibrant	1a5e6fbf	3a	ac4c0f	441c05	bb8460	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	3b	823b0c	331503	9f755a	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	3c	572507	220e02	826654	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	3d	3e1f21	190c0c	736161	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	3e	2c1605	100802	65584e	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	3f	3f2520	190f0c	746761	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	40	5e382f	231511	8a746e	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	41	7c4d3e	301b17	9f817a	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	42	9c5e4e	3c241c	b59186	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	43	aa7b6c	422d29	c1a29c	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	44	ba958b	493935	cdb7b1	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	45	e2ab96	57403a	e8c5bb	copper	Light Orange	
+ped_tint_garment_vibrant	1a5e6fbf	46	dd8369	563328	e2ac9d	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	47	db623e	562417	dd9581	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	48	d64013	541805	d87f65	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	49	ac330f	441205	bb7360	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	4a	82270c	330e03	9f695a	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	4b	571907	220802	825e54	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	4c	3e1f25	190c0e	736163	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	4d	421211	1a0606	745557	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	4e	572826	210e0e	816563	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	4f	732e2d	2e1211	946b69	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	50	963b33	3b1814	a87571	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	51	b9423d	491817	be7d78	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	52	c2655f	4d2623	c5928e	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	53	c8807d	4f3230	cc9f9f	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	54	d35151	521f1f	ce8383	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	55	d12929	520e0e	ce6969	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	56	d10000	520000	cd4c4d	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	57	a50000	400000	b34e4d	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	58	7f0101	320000	994d4c	red	Red	
+ped_tint_garment_vibrant	1a5e6fbf	59	550101	200000	7d4a4a	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	5a	300000	130000	6d4646	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	5b	3f2031	190c13	75626d	pink	Dark Pink	
+ped_tint_garment_vibrant	1a5e6fbf	5c	563749	21141c	85717c	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	5d	73445d	2c1a23	967c8a	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	5e	915373	38202c	ab8699	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	5f	b3648f	462638	c192aa	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	60	c384a6	4d3241	cda8ba	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	61	d0a1bb	513e48	d5b9c9	pink	Light Pink	
+ped_tint_garment_vibrant	1a5e6fbf	62	c977a1	4f2d3f	cf9eb7	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	63	be528a	4a1f35	c786a7	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	64	b22d72	460e2c	be6d98	pink	Pink	6515cecd
+ped_tint_garment_vibrant	1a5e6fbf	65	8f235d	370d23	a76889	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	66	6d1c48	2b0a1b	92617c	pink	Pink	
+ped_tint_garment_vibrant	1a5e6fbf	67	49132e	1b0711	7a5a6c	pink	Dark Pink	
+ped_tint_garment_vibrant	1a5e6fbf	68	2d0619	100209	68505c	pink	Dark Pink	
+ped_tint_garment_vibrant	1a5e6fbf	69	321f3e	140c19	6b6173	purple	Dark Purple	
+ped_tint_garment_vibrant	1a5e6fbf	6a	4d3060	1e1226	7f6f89	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	6b	623d7d	261730	8f799d	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	6c	7c4d9c	311c3c	a185b3	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	6d	916ca9	372942	b19abf	purple	Purple	6515cecd
+ped_tint_garment_vibrant	1a5e6fbf	6e	a88bbb	413549	c1b1cd	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	6f	c0a1d3	4a3e52	d1bfdd	purple	Light Purple	
+ped_tint_garment_vibrant	1a5e6fbf	70	a875c7	402d4e	bfa2d1	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	71	914fbd	371e49	ae88c9	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	72	7c29b0	300f45	9e6dbe	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	73	62218e	260c37	8d66a7	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	74	4c1a6d	1d092a	7d6091	purple	Purple	
+ped_tint_garment_vibrant	1a5e6fbf	75	311148	13051b	6b5778	purple	Dark Purple	
+ped_tint_garment_vibrant	1a5e6fbf	76	13052b	070210	574f64	purple	Dark Purple	
+ped_tint_garment_vibrant	1a5e6fbf	77	241f3e	0e0c19	656173	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	78	3a2f5f	151224	746e89	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	79	493e7c	1b1730	7c769d	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	7a	5c4d9c	231c3c	8b81b0	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	7b	766ba9	2d2942	9c97bc	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	7c	928bb9	393549	b0acc8	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	7d	a99fd1	423d52	beb9d6	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	7e	8174c6	332c4e	a79dcd	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	7f	624eba	251e49	9084c3	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	80	3d25ae	170e44	7869ba	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	81	33218b	140c37	6f65a4	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	82	24196b	0e092a	655f90	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	83	191048	09051b	5d5979	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	84	0a0727	03020e	535263	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	85	1b2643	090e19	5d6375	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	86	2a3864	0f1426	6a728d	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	87	374c82	141c31	7482a1	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	88	455da3	19223f	7d8fb5	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	89	6479af	262e45	92a1bf	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	8a	8594bf	34384a	a6aec9	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	8b	93a8e4	394159	b0bee1	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	8c	6a8ce4	283659	96abdf	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	8d	3d6ee2	172a59	7b98de	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	8e	154de1	061c59	6182dc	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	8f	1040b4	061946	5e7abf	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	90	0e2e89	031035	596ea3	blue	Blue	d33c31b3,07e75ff4
+ped_tint_garment_vibrant	1a5e6fbf	91	091e5a	020b23	556486	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	92	000d32	000411	4c586e	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	93	1b3543	091419	5d6b75	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	94	2a4c64	0f1c26	6a7e8d	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	95	376482	142632	7491a1	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	96	457ca3	192f3f	7da1b5	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	97	6491b0	263845	92afbf	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	98	85a8bf	34404a	a6bac9	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	99	93c3e4	394b59	b0cee1	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	9a	6ab4e4	284659	96c3df	blue	Light Blue	
+ped_tint_garment_vibrant	1a5e6fbf	9b	3da6e2	173f59	7bb9de	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	9c	1591e1	063759	61abdc	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	9d	1077b4	062e46	5e99bf	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	9e	0e5688	032136	5987a3	blue	Blue	
+ped_tint_garment_vibrant	1a5e6fbf	9f	093a5a	021523	557486	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	a0	001d32	000a11	4d626e	blue	Dark Blue	
+ped_tint_garment_vibrant	1a5e6fbf	a1	213c3c	0c1617	617071	teal	Dark Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a2	34575a	132122	718587	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a3	457275	192b2d	7c9799	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a4	548d92	203639	87aaac	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a5	719fa3	2c3f3f	9ab5b7	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a6	8fb2b5	374546	adc1c3	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a7	a1d4d7	3e5254	b9d7d9	teal	Light Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a8	7ecace	314f50	a3d0d2	teal	Light Teal	
+ped_tint_garment_vibrant	1a5e6fbf	a9	5bc3c8	224b4e	8dcbcd	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	aa	37b7be	14474a	76c2c7	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	ab	2d9599	103a3b	6fabae	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	ac	226e73	0c2a2d	669497	teal	Teal	
+ped_tint_garment_vibrant	1a5e6fbf	ad	184b4e	071b1d	5e7d7e	teal	Dark Teal	
+ped_tint_garment_vibrant	1a5e6fbf	ae	223d22	0c170c	657565	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	af	345a34	132213	718771	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b0	457545	192d19	7c997c	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b1	549254	203920	87ac87	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b2	71a371	2c3f2c	9ab79a	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b3	8fb58f	374637	adc3ad	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b4	a1d5a1	3e533e	b8d8b8	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	b5	7ccd7c	305030	a1d2a1	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b6	58c558	204d20	8bcc8b	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b7	34ba34	134913	74c574	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b8	2a972a	0f3b0f	6dad6d	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	b9	217121	0c2b0c	659665	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	ba	164d16	071d07	5d7d5d	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	bb	062c06	021002	526951	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	bc	323d23	12170c	6e7565	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	bd	495a34	1b2213	7d8771	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	be	5f7545	232d19	8c997c	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	bf	739254	2d3920	9bac87	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c0	8ca372	353f2c	aab79a	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c1	a5b68f	3e4637	b9c4ad	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c2	bee197	4a583a	cadfb2	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	c3	aacd84	435033	bfd3a7	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	c4	98c662	3b4d25	b1cd91	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c5	81be40	324a17	a3c77c	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c6	699e2a	283e0f	93b36d	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c7	4f7820	1e2f0b	829a65	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	c8	335113	121f06	6f815d	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	c9	1b2b09	091002	5f6955	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	ca	353c22	14170c	6e7264	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	cb	4f5a33	1e2213	828871	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	cc	697645	282d19	959d80	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	cd	809454	323920	a7b18d	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	ce	97a472	3a3f2c	b5bda1	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	cf	adb78f	424637	c5cbb5	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	d0	cbdba6	4f553f	dce4c5	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	d1	bdd382	4a5231	d0ddae	green	Light Green	
+ped_tint_garment_vibrant	1a5e6fbf	d2	b1cd5f	445023	c9d998	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	d3	9fc43b	3d4d16	bcd181	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	d4	819f30	313d11	a6b677	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	d5	607624	262e0e	8e9c6b	green	Green	
+ped_tint_garment_vibrant	1a5e6fbf	d6	405017	191f08	788060	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	d7	212c05	0c1002	606650	green	Dark Green	
+ped_tint_garment_vibrant	1a5e6fbf	d8	3c3c22	16170c	727464	brown	Dark Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	d9	575a34	212213	868972	brown	Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	da	737644	2b2d19	9b9d80	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	db	8f9454	363920	afb18d	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	dc	a1a472	3f3f2c	bcbea0	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	dd	b4b78f	454637	c9cbb5	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	de	d9dca7	555540	e3e5c6	golden	Light Golden	
+ped_tint_garment_vibrant	1a5e6fbf	df	d0d582	505332	dddfb0	golden	Light Golden	
+ped_tint_garment_vibrant	1a5e6fbf	e0	c9cf60	4f5023	d7db9a	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	e1	c1c63e	4a4d16	d0d584	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	e2	9aa131	3b3e12	b5b979	golden	Golden	
+ped_tint_garment_vibrant	1a5e6fbf	e3	747826	2c2f0e	9a9d6d	brown	Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	e4	4d5118	1e1e09	808161	brown	Dark Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	e5	292c05	0f1002	65664f	brown	Dark Olive Brown	
+ped_tint_garment_vibrant	1a5e6fbf	e6	bba98f	3e3831	d2c2ad	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	e7	b6a389	3d362e	cebda8	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	e8	cca67f	44362b	e2c09f	copper	Orange	1a63cd8e
+ped_tint_garment_vibrant	1a5e6fbf	e9	b89e6c	3e3526	d1ba8f	copper	Orange	1a63cd8e,a839d1ac
+ped_tint_garment_vibrant	1a5e6fbf	ea	aa8c6f	382f26	c4ab93	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	eb	bd8d61	3f3021	d5aa85	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	ec	a67e57	362c1f	c09f7d	copper	Orange	
+ped_tint_garment_vibrant	1a5e6fbf	ed	9d713a	342615	b99364	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	ee	7f562d	2b1f10	9f7d59	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	ef	99673d	332416	b58c67	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f0	ad5a27	3a200e	c67f53	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f1	883e28	2e160f	a96653	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f2	6c3727	26140f	8f6053	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f3	703f2d	261610	906959	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f4	6f381e	341a0f	8f614a	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f5	2d261f	191610	64625c	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f6	3a3128	1e1913	706c68	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f7	442107	2d1606	795b43	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f8	572c0b	381e09	8e6c4e	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	f9	764816	4e2a0e	8d6c4a	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	fa	774916	351a04	977150	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	fb	a87026	724415	a07a53	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	fc	986724	2f1600	a07a53	brown	Brown	
+ped_tint_garment_vibrant	1a5e6fbf	fd	290800	0e0402	8a5a3c	red	Dark Red	
+ped_tint_garment_vibrant	1a5e6fbf	fe	2b0900	1a0a03	8a5a3d	brown	Dark Brown	
+ped_tint_garment_vibrant	1a5e6fbf	ff	321200	3c1a00	8b5a3c	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	00	181818	0a0a0a	1a1a1a	grey	Dark Grey	5424b945
+ped_tint_generic_vibrant	385e3f0d	01	414141	151515	1a1a1a	grey	Dark Grey	
+ped_tint_generic_vibrant	385e3f0d	02	6a6a6a	242424	1a1a1a	grey	Grey	
+ped_tint_generic_vibrant	385e3f0d	03	7f7f7f	2b2b2b	1a1a1a	grey	Grey	
+ped_tint_generic_vibrant	385e3f0d	04	939393	333233	1a1a1a	grey	Grey	
+ped_tint_generic_vibrant	385e3f0d	05	bdbdbd	414141	1a1a1a	grey	Light Grey	
+ped_tint_generic_vibrant	385e3f0d	06	e5e5e5	505050	1a1a1a	white	White	
+ped_tint_generic_vibrant	385e3f0d	07	e8dfa9	514e3a	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	08	e8d1a8	51483a	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	09	e8c4a8	51443a	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	0a	e7a8a8	513a3a	1a1a1a	red	Light Red	
+ped_tint_generic_vibrant	385e3f0d	0b	e7a8c9	513a46	1a1a1a	pink	Light Pink	
+ped_tint_generic_vibrant	385e3f0d	0c	c3a8e7	443a51	1a1a1a	purple	Light Purple	
+ped_tint_generic_vibrant	385e3f0d	0d	a3a3ec	383853	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	0e	a5c9e7	384551	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	0f	a5e5e8	385051	1a1a1a	teal	Light Teal	
+ped_tint_generic_vibrant	385e3f0d	10	a5e8a5	385138	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	11	cae8a9	45513a	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	12	d7e8a9	4a513a	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	13	e6e8a9	50513a	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	14	453f25	18150b	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	15	665e36	231e10	1a1a1a	brown	Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	16	857945	2e2916	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	17	a69556	3a331c	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	18	b6aa75	3f3a28	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	19	c7bd96	454132	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	1a	f1e2a0	555037	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	1b	efd76f	544a24	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	1c	edca43	544714	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	1d	eabf17	534403	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	1e	bc9a12	433601	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	1f	8f760f	312701	1a1a1a	brown	Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	20	614f0b	211901	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	21	322b0a	100e01	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	22	453624	18130b	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	23	665035	231a10	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	24	856a45	2e2416	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	25	a78456	3a2d1c	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	26	b69b75	3f3428	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	27	c7b197	453c32	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	28	efd3a3	534837	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	29	ecba73	524126	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	2a	e7a548	523916	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	2b	e2921b	503206	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	2c	b77317	412805	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	2d	8a5912	301e03	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	2e	5d3a0d	201302	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	2f	301f09	0f0a01	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	30	452f24	18100b	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	31	664735	231710	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	32	855f45	2e1e16	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	33	a67655	3a271c	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	34	b68f75	3f3028	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	35	c7a897	453932	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	36	efc3a2	534237	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	37	eba372	523826	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	38	e78547	522c16	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	39	e16a1b	502306	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	3a	b65416	401c05	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	3b	8b4012	301503	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	3c	5d2c0c	200d02	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	3d	452325	180b0b	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	3e	301909	0f0801	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	3f	452b24	180e0b	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	40	663f35	231410	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	41	855445	2e1916	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	42	a66955	3a221c	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	43	b68475	3f2b27	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	44	c7a097	453632	1a1a1a	red	Light Red	
+ped_tint_generic_vibrant	385e3f0d	45	efb7a2	533e37	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	46	eb8e72	523026	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	47	e76b47	522316	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	48	e1491b	501706	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	49	b63a16	411305	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	4a	8b2c12	300d03	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	4b	5d1e0c	200702	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	4c	45232a	180b0d	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	4d	481615	190605	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	4e	5f2c2a	210e0d	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	4f	7e3732	2b1210	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	50	9d443d	371713	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	51	c34d45	451615	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	52	ca6d69	4a2421	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	53	d18a88	4c302e	1a1a1a	red	Light Red	
+ped_tint_generic_vibrant	385e3f0d	54	da5959	501e1e	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	55	d83030	500d0d	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	56	db0707	4e0000	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	57	af0404	3e0000	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	58	880404	310000	1a1a1a	red	Red	
+ped_tint_generic_vibrant	385e3f0d	59	5a0606	1e0000	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	5a	380101	100000	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	5b	452537	180b11	1a1a1a	pink	Dark Pink	
+ped_tint_generic_vibrant	385e3f0d	5c	5e3d4f	20131b	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	5d	7b4b65	2a1921	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	5e	9b5c7b	361e2a	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	5f	bd6e98	432535	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	60	ce8fb0	49303d	1a1a1a	pink	Light Pink	
+ped_tint_generic_vibrant	385e3f0d	61	dcadc6	4d3b45	1a1a1a	pink	Light Pink	
+ped_tint_generic_vibrant	385e3f0d	62	d380ab	4b2b3c	1a1a1a	pink	Light Pink	
+ped_tint_generic_vibrant	385e3f0d	63	c65b93	471d33	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	64	bc3479	420e2b	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	65	972a64	350c21	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	66	76224e	290919	1a1a1a	pink	Pink	
+ped_tint_generic_vibrant	385e3f0d	67	4f1834	1a0610	1a1a1a	pink	Dark Pink	
+ped_tint_generic_vibrant	385e3f0d	68	310a1e	0f0108	1a1a1a	pink	Dark Pink	
+ped_tint_generic_vibrant	385e3f0d	69	372345	130b18	1a1a1a	purple	Dark Purple	
+ped_tint_generic_vibrant	385e3f0d	6a	543668	1c1223	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	6b	6b4485	24162e	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	6c	8555a6	2e1c3a	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	6d	9b74b5	35283f	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	6e	b396c7	3d3345	1a1a1a	purple	Light Purple	
+ped_tint_generic_vibrant	385e3f0d	6f	cdaae1	473b4e	1a1a1a	purple	Light Purple	
+ped_tint_generic_vibrant	385e3f0d	70	b27fd2	3e2b4a	1a1a1a	purple	Light Purple	
+ped_tint_generic_vibrant	385e3f0d	71	9a57c7	351c46	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	72	842fbb	2e0e42	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	73	6a2797	240b34	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	74	511e75	1c0829	1a1a1a	purple	Purple	
+ped_tint_generic_vibrant	385e3f0d	75	36144e	12051a	1a1a1a	purple	Dark Purple	
+ped_tint_generic_vibrant	385e3f0d	76	180930	06010f	1a1a1a	purple	Dark Purple	
+ped_tint_generic_vibrant	385e3f0d	77	292345	0d0b18	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	78	3f3667	141223	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	79	4f4484	19162e	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	7a	6455a4	211c3a	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	7b	7e74b4	2b273f	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	7c	9c96c5	363345	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	7d	b4aadd	3e3a4e	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	7e	8d7dd0	302a4a	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	7f	6956c3	221c45	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	80	472eb7	160d41	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	81	3a2893	130b34	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	82	2a1f72	0d0828	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	83	1e164e	0a0519	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	84	120d2c	03010e	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	85	1f2a48	080d18	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	86	2f3e6c	0e1325	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	87	3e538b	13192f	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	88	4d64ad	18223d	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	89	6d84bb	242d41	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	8a	909dca	313448	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	8b	9eb4ef	374154	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	8c	7395f0	263555	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	8d	4878ee	162855	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	8e	1c55ec	051b55	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	8f	1948bd	051744	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	90	143890	030e32	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	91	0e2361	020a21	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	92	02103b	000510	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	93	1f3848	081318	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	94	2f536c	0e1b25	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	95	3e6c8b	132430	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	96	4d85ad	182e3d	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	97	6d9dbb	243741	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	98	90b1ca	313c48	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	99	9eceef	374a54	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	9a	73bef0	264455	1a1a1a	blue	Light Blue	
+ped_tint_generic_vibrant	385e3f0d	9b	48b0ee	163c55	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	9c	1c9bec	053555	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	9d	197fbd	052b44	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	9e	146190	031f33	1a1a1a	blue	Blue	
+ped_tint_generic_vibrant	385e3f0d	9f	0e4061	021421	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	a0	02233b	000b10	1a1a1a	blue	Dark Blue	
+ped_tint_generic_vibrant	385e3f0d	a1	263f41	0c1616	1a1a1a	teal	Dark Teal	
+ped_tint_generic_vibrant	385e3f0d	a2	3a5f62	122021	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	a3	4c7a7e	18292b	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	a4	5d979c	1f3437	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	a5	7babae	293c3c	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	a6	9abdc0	344244	1a1a1a	teal	Light Teal	
+ped_tint_generic_vibrant	385e3f0d	a7	acdde1	3c5050	1a1a1a	teal	Light Teal	
+ped_tint_generic_vibrant	385e3f0d	a8	88d6db	2f4c4d	1a1a1a	teal	Light Teal	
+ped_tint_generic_vibrant	385e3f0d	a9	65cdd1	20484a	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	aa	40c0c8	134447	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	ab	369da1	0f3739	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	ac	29787b	0b282b	1a1a1a	teal	Teal	
+ped_tint_generic_vibrant	385e3f0d	ad	1d5154	081a1c	1a1a1a	teal	Dark Teal	
+ped_tint_generic_vibrant	385e3f0d	ae	294329	0c160c	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	af	3a623a	122112	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b0	4c7e4c	182b18	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b1	5d9c5d	1f371f	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b2	7aae7a	293c29	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b3	9ac09a	344434	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	b4	abe0ab	3b503b	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	b5	85d885	2d4c2d	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	b6	61d061	1f4920	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b7	3cc43c	124612	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b8	329f32	0e380e	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	b9	277927	0b290b	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	ba	1c531c	071c07	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	bb	0b320b	010f01	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	bc	37432a	11160c	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	bd	4f623a	1a2112	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	be	687e4c	222b18	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	bf	7c9c5d	2b371f	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	c0	95ae7b	333c29	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	c1	aec09a	3c4434	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	c2	c9eca2	465437	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	c3	b6d98f	3f4c31	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	c4	a2d26c	394a23	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	c5	8ac849	304616	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	c6	70a831	263b0e	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	c7	567f26	1d2c0b	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	c8	3a5819	121e06	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	c9	1f300e	080f02	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	ca	3b4227	14160c	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	cb	58623a	1c2112	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	cc	707f4c	262b18	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	cd	8b9d5e	30371f	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	ce	a2af7c	373c29	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	cf	b8c39b	3f4434	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	d0	dae9b2	4b523d	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	d1	c9e08d	464e2f	1a1a1a	green	Light Green	
+ped_tint_generic_vibrant	385e3f0d	d2	bdd969	414c21	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	d3	aacf46	3b4915	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	d4	8ba939	2f3b10	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	d5	697f2b	232b0d	1a1a1a	green	Green	
+ped_tint_generic_vibrant	385e3f0d	d6	46571d	181d08	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	d7	263009	0c0f01	1a1a1a	green	Dark Green	
+ped_tint_generic_vibrant	385e3f0d	d8	404227	16160c	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	d9	60633a	1f2112	1a1a1a	brown	Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	da	7c7f4c	292b18	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	db	989d5e	34371f	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	dc	adaf7c	3c3c29	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	dd	c0c39c	424434	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	de	e7eab4	51523d	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	df	dee38e	4c4f2f	1a1a1a	golden	Light Golden	
+ped_tint_generic_vibrant	385e3f0d	e0	d6db6c	4a4c22	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	e1	cbd349	464a16	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	e2	a4ab3b	393b11	1a1a1a	golden	Golden	
+ped_tint_generic_vibrant	385e3f0d	e3	7c812e	2b2c0d	1a1a1a	brown	Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	e4	54581e	1d1d08	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	e5	2e310a	0f0f01	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_vibrant	385e3f0d	e6	c8b49a	3b362e	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	e7	c3ad93	3a342c	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	e8	dcb188	403429	1a1a1a	copper	Light Orange	
+ped_tint_generic_vibrant	385e3f0d	e9	c7aa74	3b3224	1a1a1a	copper	Orange	5424b945
+ped_tint_generic_vibrant	385e3f0d	ea	b69779	352d24	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	eb	cb9668	3c2d1f	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	ec	b1885d	342a1d	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	ed	a8793e	322514	1a1a1a	copper	Orange	
+ped_tint_generic_vibrant	385e3f0d	ee	885e30	291c0f	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	ef	a37042	302215	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	f0	b96029	371f0e	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	f1	94412a	2c150e	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	f2	74392a	24130e	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	f3	754430	241510	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	f4	743a20	32190e	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	f5	2a2320	16120f	1a1a1a	grey	Dark Grey	
+ped_tint_generic_vibrant	385e3f0d	f6	342d27	1b1813	1a1a1a	grey	Dark Grey	
+ped_tint_generic_vibrant	385e3f0d	f7	451f06	2a1506	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	f8	5b2f0c	371d09	1a1a1a	brown	Dark Brown	
+ped_tint_generic_vibrant	385e3f0d	f9	794c18	4f2c0f	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	fa	815119	311806	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	fb	af7a2b	754a1a	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	fc	aa7428	2a1104	1a1a1a	brown	Brown	
+ped_tint_generic_vibrant	385e3f0d	fd	2f0901	0c0502	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	fe	2f0901	170a03	1a1a1a	red	Dark Red	
+ped_tint_generic_vibrant	385e3f0d	ff	340f01	371700	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	00	181818	0a0a0a	1a1a1a	grey	Dark Grey	ae55c064,86d1eaad,ef7eb545,e97fe5f6,54a60902,7c92e429,5e569f2f
+ped_tint_generic_clean	a7c8d8e0	01	414141	151515	1a1a1a	grey	Dark Grey	
+ped_tint_generic_clean	a7c8d8e0	02	6a6a6a	242424	1a1a1a	grey	Grey	
+ped_tint_generic_clean	a7c8d8e0	03	7f7f7f	2b2b2b	1a1a1a	grey	Grey	
+ped_tint_generic_clean	a7c8d8e0	04	939393	333233	1a1a1a	grey	Grey	
+ped_tint_generic_clean	a7c8d8e0	05	bdbdbd	414141	1a1a1a	grey	Light Grey	
+ped_tint_generic_clean	a7c8d8e0	06	e5e5e5	505050	1a1a1a	white	White	
+ped_tint_generic_clean	a7c8d8e0	07	dfd9b2	4e4b3d	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	08	dfceb1	4d473d	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	09	dfc5b1	4d443d	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	0a	deb1b1	4e3d3d	1a1a1a	red	Light Red	
+ped_tint_generic_clean	a7c8d8e0	0b	deb1c9	4e3d46	1a1a1a	pink	Light Pink	
+ped_tint_generic_clean	a7c8d8e0	0c	c4b1de	443d4e	1a1a1a	purple	Light Purple	
+ped_tint_generic_clean	a7c8d8e0	0d	aeaee2	3c3c4f	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	0e	aec8dd	3c454e	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	0f	afdcde	3c4d4e	1a1a1a	teal	Light Teal	
+ped_tint_generic_clean	a7c8d8e0	10	afdeaf	3c4e3c	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	11	cadfb2	454e3d	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	12	d3dfb2	494e3d	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	13	dedfb2	4d4d3d	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	14	403b2a	16130d	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	15	5f593d	201d13	1a1a1a	brown	Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	16	7c744e	2b2719	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	17	9b8e62	35311f	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	18	ada37e	3c392b	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	19	bfb89d	433f35	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	1a	e6dbac	504c3a	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	1b	dccb81	4e462b	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	1c	d5bc5c	4a421d	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	1d	ccad36	473d0e	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	1e	a48c2b	39310b	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	1f	7c6a22	2b2408	1a1a1a	brown	Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	20	544717	1c1705	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	21	2c2710	0e0d03	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	22	403629	16120d	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	23	5f503c	201a13	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	24	7c694e	2b2319	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	25	9b8362	352c1f	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	26	ad9a7e	3c342b	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	27	c0b09e	433c35	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	28	e4d0ae	50473c	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	29	dab684	4c3f2c	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	2a	d0a160	48371e	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	2b	c58c37	453010	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	2c	a06f2e	37260d	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	2d	795523	291d0a	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	2e	523919	1c1306	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	2f	2b1e0f	0d0903	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	30	403129	16100d	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	31	5f493c	201813	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	32	7c614e	2b1f19	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	33	9a7861	352820	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	34	ad917e	3c312b	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	35	bfaa9e	423a35	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	36	e4c5ae	50433c	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	37	daa684	4c392c	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	38	d08b5e	492e1e	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	39	c46f37	452610	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	3a	9f5a2d	371e0d	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	3b	794423	29160a	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	3c	512f18	1c0e06	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	3d	402829	160d0d	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	3e	2b1a0f	0d0803	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	3f	402e29	160e0d	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	40	5f433c	201613	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	41	7c594e	2b1c19	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	42	9a6f61	352420	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	43	ad897e	3c2e2b	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	44	bfa49e	423835	1a1a1a	red	Light Red	
+ped_tint_generic_clean	a7c8d8e0	45	e4bcae	50403c	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	46	da9884	4c342c	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	47	d0785e	49281e	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	48	c45837	451d10	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	49	9f472d	37170d	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	4a	793623	29100a	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	4b	512518	1c0a06	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	4c	40282d	160d0e	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	4d	401d1d	160808	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	4e	573332	1e100f	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	4f	73403d	271514	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	50	8f504b	321b18	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	51	b05d57	3f1d1c	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	52	bc7a78	442928	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	53	c79493	473332	1a1a1a	red	Light Red	
+ped_tint_generic_clean	a7c8d8e0	54	c76c6c	482525	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	55	bf4848	461616	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	56	bc2626	430a0a	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	57	961d1d	360808	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	58	751717	2a0606	1a1a1a	red	Red	
+ped_tint_generic_clean	a7c8d8e0	59	4e1212	1a0303	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	5a	320707	100000	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	5b	402a37	160d11	1a1a1a	pink	Dark Pink	
+ped_tint_generic_clean	a7c8d8e0	5c	59424f	1e151a	1a1a1a	grey	Grey	
+ped_tint_generic_clean	a7c8d8e0	5d	745265	271b21	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	5e	92657b	33212a	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	5f	b27a98	3f2934	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	60	c598b0	46343d	1a1a1a	pink	Light Pink	
+ped_tint_generic_clean	a7c8d8e0	61	d5b3c6	4b3e45	1a1a1a	pink	Light Pink	
+ped_tint_generic_clean	a7c8d8e0	62	c78cab	46303c	1a1a1a	pink	Light Pink	
+ped_tint_generic_clean	a7c8d8e0	63	b66a92	412333	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	64	a94879	3b162a	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	65	873a64	301221	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	66	6a2e4e	240e19	1a1a1a	pink	Pink	
+ped_tint_generic_clean	a7c8d8e0	67	472034	170810	1a1a1a	pink	Dark Pink	
+ped_tint_generic_clean	a7c8d8e0	68	2c101e	0d0308	1a1a1a	pink	Dark Pink	
+ped_tint_generic_clean	a7c8d8e0	69	362840	120d16	1a1a1a	purple	Dark Purple	
+ped_tint_generic_clean	a7c8d8e0	6a	523d60	1c1420	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	6b	694d7c	24192b	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	6c	83619a	2d2035	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	6d	997dac	342b3c	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	6e	b19dbf	3d3543	1a1a1a	purple	Light Purple	
+ped_tint_generic_clean	a7c8d8e0	6f	cbb2d9	463e4b	1a1a1a	purple	Light Purple	
+ped_tint_generic_clean	a7c8d8e0	70	af8bc6	3c3045	1a1a1a	purple	Light Purple	
+ped_tint_generic_clean	a7c8d8e0	71	9767b7	342240	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	72	8043a7	2d163b	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	73	673787	23102f	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	74	4f2b68	1a0d24	1a1a1a	purple	Purple	
+ped_tint_generic_clean	a7c8d8e0	75	351d46	110817	1a1a1a	purple	Dark Purple	
+ped_tint_generic_clean	a7c8d8e0	76	190f2a	07030d	1a1a1a	purple	Dark Purple	
+ped_tint_generic_clean	a7c8d8e0	77	2c2840	0e0d16	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	78	443d60	151420	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	79	554d7b	1c192b	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	7a	6b6199	241f35	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	7b	847dab	2e2b3c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	7c	a09dbe	383543	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	7d	b8b1d5	403d4b	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	7e	9589c4	332f45	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	7f	7466b3	26213f	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	80	5342a3	1b1539	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	81	443783	16102e	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	82	332b66	100d23	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	83	241e46	0b0816	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	84	141127	04030d	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	85	252d42	0b0e16	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	86	384364	111521	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	87	4a5880	181c2b	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	88	5b6b9f	1e2538	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	89	7988b0	292f3c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	8a	99a2c2	343744	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	8b	aab9e3	3a4250	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	8c	859dde	2d374d	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	8d	6082d5	1f2c4c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	8e	3a63cd	102049	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	8f	3153a5	0e1b3b	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	90	26407e	0a132c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	91	1a2955	060c1d	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	92	091434	00050f	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	93	253642	0b1216	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	94	385264	111a21	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	95	4a6a80	18232b	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	96	5b839f	1e2d38	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	97	799bb0	29363c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	98	99b0c2	343c44	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	99	aacce3	3b4950	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	9a	85bade	2d424d	1a1a1a	blue	Light Blue	
+ped_tint_generic_clean	a7c8d8e0	9b	60a9d5	1f3b4c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	9c	3a94cd	103249	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	9d	3179a5	0e293b	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	9e	265d7e	0a1e2c	1a1a1a	blue	Blue	
+ped_tint_generic_clean	a7c8d8e0	9f	1a3d55	06141d	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	a0	092234	000b0f	1a1a1a	blue	Dark Blue	
+ped_tint_generic_clean	a7c8d8e0	a1	2a3c3d	0d1514	1a1a1a	teal	Dark Teal	
+ped_tint_generic_clean	a7c8d8e0	a2	405b5d	141e1f	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	a3	537476	1b2728	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	a4	668f93	223233	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	a5	82a4a6	2c3939	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	a6	a0b9bb	374042	1a1a1a	teal	Light Teal	
+ped_tint_generic_clean	a7c8d8e0	a7	b4d7d9	3f4c4c	1a1a1a	teal	Light Teal	
+ped_tint_generic_clean	a7c8d8e0	a8	94cbcf	324849	1a1a1a	teal	Light Teal	
+ped_tint_generic_clean	a7c8d8e0	a9	74bec1	264344	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	aa	54afb5	1b3d40	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	ab	458e91	153232	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	ac	356d6f	102426	1a1a1a	teal	Teal	
+ped_tint_generic_clean	a7c8d8e0	ad	254a4c	0b1819	1a1a1a	teal	Dark Teal	
+ped_tint_generic_clean	a7c8d8e0	ae	2c3f2c	0d150d	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	af	405c40	151f14	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b0	537653	1b281b	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b1	669366	223322	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b2	81a681	2c392c	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b3	a0bba0	374237	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	b4	b3d8b3	3e4c3e	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	b5	91cc91	314831	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	b6	71c071	264326	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b7	50b150	193f19	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b8	428f42	143215	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	b9	336d33	0f250f	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	ba	244b24	0a180a	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	bb	112d11	030d03	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	bc	373f2d	11150d	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	bd	4f5d40	1a1f15	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	be	677653	22281b	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	bf	7c9366	2b3322	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	c0	95a682	33392c	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	c1	aebba0	3c4237	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	c2	c9e2ad	46503c	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	c3	b6cf9a	3f4935	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	c4	a1c37a	384429	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	c5	89b55b	30401d	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	c6	6f9743	263415	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	c7	557233	1c270f	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	c8	3a4f22	121a09	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	c9	1f2b13	080d04	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	ca	393e2b	13140d	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	cb	555c40	1c1f14	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	cc	6c7753	25281b	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	cd	879467	2f3322	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	ce	9ea783	36392c	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	cf	b5bda1	3f4237	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	d0	d6e1ba	4a4e40	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	d1	c4d499	444a33	1a1a1a	green	Light Green	
+ped_tint_generic_clean	a7c8d8e0	d2	b5c979	3e4627	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	d3	a1bb5a	38421d	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	d4	849949	2d3416	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	d5	647337	202711	1a1a1a	green	Green	
+ped_tint_generic_clean	a7c8d8e0	d6	434f26	16190b	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	d7	232b0f	0b0d03	1a1a1a	green	Dark Green	
+ped_tint_generic_clean	a7c8d8e0	d8	3d3e2b	15150d	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	d9	5b5d40	1e1f15	1a1a1a	brown	Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	da	757753	28281b	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	db	909467	323322	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	dc	a6a783	39392c	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	dd	bbbda2	414237	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	de	e0e2bc	4e4e40	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	df	d2d69a	494a34	1a1a1a	golden	Light Golden	
+ped_tint_generic_clean	a7c8d8e0	e0	c7cb7c	444628	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	e1	b9bf5d	40431e	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	e2	969b4b	333517	1a1a1a	golden	Golden	
+ped_tint_generic_clean	a7c8d8e0	e3	71753a	272811	1a1a1a	brown	Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	e4	4d5027	19190b	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	e5	292b10	0d0d03	1a1a1a	brown	Dark Olive Brown	
+ped_tint_generic_clean	a7c8d8e0	e6	c1b3a0	393530	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	e7	bcad9a	38342e	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	e8	d0b194	3d342d	1a1a1a	copper	Light Orange	
+ped_tint_generic_clean	a7c8d8e0	e9	bba780	373227	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	ea	ad9782	332c26	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	eb	bd9877	382e24	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	ec	a58769	312920	1a1a1a	copper	Orange	
+ped_tint_generic_clean	a7c8d8e0	ed	98774d	2e2418	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	ee	7b5e3d	261c13	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	ef	907155	2b221a	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	f0	9d6746	2f2016	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	f1	7f4d3f	261814	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	f2	664239	201513	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	f3	684a3e	201714	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	f4	644131	2b1c15	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	f5	282422	151311	1a1a1a	grey	Dark Grey	
+ped_tint_generic_clean	a7c8d8e0	f6	322e2a	1a1815	1a1a1a	grey	Dark Grey	
+ped_tint_generic_clean	a7c8d8e0	f7	392213	23160d	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	f8	4c311c	2e1e12	1a1a1a	brown	Dark Brown	
+ped_tint_generic_clean	a7c8d8e0	f9	664b2b	432e1c	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	fa	6d502e	291a0f	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	fb	957545	63492c	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	fc	917042	23140c	1a1a1a	brown	Brown	
+ped_tint_generic_clean	a7c8d8e0	fd	290d08	0a0604	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	fe	290e08	130b07	1a1a1a	red	Dark Red	
+ped_tint_generic_clean	a7c8d8e0	ff	2f1206	301807	1a1a1a	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	00	141414	0b0b0b	575757	black	Black	
+ped_tint_garment_clean	2451ecaf	01	3b3b3b	161616	747474	grey	Dark Grey	
+ped_tint_garment_clean	2451ecaf	02	626262	262626	909090	grey	Grey	
+ped_tint_garment_clean	2451ecaf	03	767676	2d2d2d	9f9f9f	grey	Grey	
+ped_tint_garment_clean	2451ecaf	04	898989	353435	adadad	grey	Grey	
+ped_tint_garment_clean	2451ecaf	05	b1b1b1	444444	c9c9c9	grey	Light Grey	
+ped_tint_garment_clean	2451ecaf	06	d7d7d7	535353	e3e3e3	white	White	a0446deb,69267fb0
+ped_tint_garment_clean	2451ecaf	07	d2cba6	524f3f	dedac5	golden	Light Golden	
+ped_tint_garment_clean	2451ecaf	08	d2c0a6	524a3f	ded4c4	copper	Light Orange	
+ped_tint_garment_clean	2451ecaf	09	d2b9a6	51483f	ddcfc4	copper	Light Orange	
+ped_tint_garment_clean	2451ecaf	0a	d1a7a7	523f3f	ddc2c2	red	Light Red	
+ped_tint_garment_clean	2451ecaf	0b	d1a7bd	523f49	ddc3d0	pink	Light Pink	
+ped_tint_garment_clean	2451ecaf	0c	b8a7d1	483f52	cdc2dc	purple	Light Purple	
+ped_tint_garment_clean	2451ecaf	0d	a3a3d4	3f3f52	c0c0dd	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	0e	a3bcd0	3f4851	c1d1dd	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	0f	a3ced1	3f5051	c2dbdd	teal	Light Teal	
+ped_tint_garment_clean	2451ecaf	10	a3d1a3	3f513f	c2ddc2	green	Light Green	
+ped_tint_garment_clean	2451ecaf	11	bed2a6	49523f	d1dec5	green	Light Green	
+ped_tint_garment_clean	2451ecaf	12	c5d2a6	4d523f	d8dec5	green	Light Green	
+ped_tint_garment_clean	2451ecaf	13	d0d2a6	51513f	dddec5	golden	Light Golden	
+ped_tint_garment_clean	2451ecaf	14	3a3624	17150e	736f65	brown	Dark Olive Brown	
+ped_tint_garment_clean	2451ecaf	15	575035	211e14	878373	brown	Olive Brown	
+ped_tint_garment_clean	2451ecaf	16	736b47	2d291a	9a9580	golden	Golden	
+ped_tint_garment_clean	2451ecaf	17	918559	373321	ada78d	golden	Golden	
+ped_tint_garment_clean	2451ecaf	18	a29875	3e3b2d	b9b59f	golden	Golden	
+ped_tint_garment_clean	2451ecaf	19	b3ad92	464337	c7c3b3	golden	Golden	
+ped_tint_garment_clean	2451ecaf	1a	d8cea1	55503d	dfd9bd	golden	Light Golden	
+ped_tint_garment_clean	2451ecaf	1b	cfbe77	514a2d	d9cfa5	golden	Golden	
+ped_tint_garment_clean	2451ecaf	1c	c8b051	4e441e	d2c68c	golden	Golden	
+ped_tint_garment_clean	2451ecaf	1d	c1a42d	4a3f0e	cdbc75	golden	Golden	
+ped_tint_garment_clean	2451ecaf	1e	9b8223	3c330c	b3a56c	golden	Golden	
+ped_tint_garment_clean	2451ecaf	1f	73621b	2d2609	998f65	brown	Olive Brown	
+ped_tint_garment_clean	2451ecaf	20	4e4111	1d1805	7f775b	brown	Dark Olive Brown	
+ped_tint_garment_clean	2451ecaf	21	28220b	0f0c03	656153	brown	Dark Olive Brown	
+ped_tint_garment_clean	2451ecaf	22	3a3023	17130e	726c64	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	23	574935	211b14	877d73	brown	Brown	
+ped_tint_garment_clean	2451ecaf	24	736147	2d241a	9a8f80	brown	Brown	
+ped_tint_garment_clean	2451ecaf	25	917958	372e21	afa28e	copper	Orange	
+ped_tint_garment_clean	2451ecaf	26	a28f75	3e372d	bcb1a1	copper	Orange	
+ped_tint_garment_clean	2451ecaf	27	b3a692	463f37	cac1b6	copper	Orange	
+ped_tint_garment_clean	2451ecaf	28	d7c2a2	534a3f	e1d5c2	copper	Light Orange	
+ped_tint_garment_clean	2451ecaf	29	ccab7a	4f432e	d9c5a8	copper	Orange	
+ped_tint_garment_clean	2451ecaf	2a	c59555	4c3a20	d1b790	copper	Orange	
+ped_tint_garment_clean	2451ecaf	2b	ba802f	483211	c9a878	copper	Orange	
+ped_tint_garment_clean	2451ecaf	2c	966726	3a280e	b1956f	brown	Brown	
+ped_tint_garment_clean	2451ecaf	2d	704e1c	2c1e0a	968265	brown	Brown	
+ped_tint_garment_clean	2451ecaf	2e	4c3313	1d1406	7d705c	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	2f	261a0b	0e0a04	625c51	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	30	3a2b23	17110e	716a65	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	31	574335	211914	867972	brown	Brown	
+ped_tint_garment_clean	2451ecaf	32	735847	2d211a	99897f	brown	Brown	
+ped_tint_garment_clean	2451ecaf	33	906e59	372a21	ae9a8d	copper	Orange	
+ped_tint_garment_clean	2451ecaf	34	a28675	3e332d	bbaaa1	copper	Orange	
+ped_tint_garment_clean	2451ecaf	35	b39f92	463c37	c9bdb5	copper	Orange	
+ped_tint_garment_clean	2451ecaf	36	d7b8a2	53463f	e1cec1	copper	Light Orange	
+ped_tint_garment_clean	2451ecaf	37	cc9b7a	4f3c2e	d8b9a7	copper	Orange	
+ped_tint_garment_clean	2451ecaf	38	c57f55	4d3120	d0a98f	copper	Orange	
+ped_tint_garment_clean	2451ecaf	39	b9662f	482811	c79575	copper	Orange	
+ped_tint_garment_clean	2451ecaf	3a	955126	3a1f0e	ae876d	brown	Brown	
+ped_tint_garment_clean	2451ecaf	3b	703e1c	2c170a	957664	brown	Brown	
+ped_tint_garment_clean	2451ecaf	3c	4c2813	1d0f06	7c685b	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	3d	392324	170e0e	716464	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	3e	26160b	0e0904	625952	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	3f	3a2723	170e0e	716965	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	40	573d35	211714	867672	brown	Brown	
+ped_tint_garment_clean	2451ecaf	41	735147	2d1e1a	99847f	brown	Brown	
+ped_tint_garment_clean	2451ecaf	42	906659	372621	ae958d	copper	Orange	
+ped_tint_garment_clean	2451ecaf	43	a27f75	3e302d	bba5a1	copper	Orange	
+ped_tint_garment_clean	2451ecaf	44	b39992	463a37	c9b9b5	copper	Orange	
+ped_tint_garment_clean	2451ecaf	45	d7b0a2	53433f	e1c9c1	copper	Light Orange	
+ped_tint_garment_clean	2451ecaf	46	cc8d7a	4f372e	d8b1a7	copper	Orange	
+ped_tint_garment_clean	2451ecaf	47	c56e55	4d2a20	d09d8f	copper	Orange	
+ped_tint_garment_clean	2451ecaf	48	b9502f	481e11	c78975	copper	Orange	
+ped_tint_garment_clean	2451ecaf	49	954026	3a180e	ae7b6d	brown	Brown	
+ped_tint_garment_clean	2451ecaf	4a	70301c	2c120a	956e64	brown	Brown	
+ped_tint_garment_clean	2451ecaf	4b	4c2013	1d0b06	7c625b	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	4c	392328	170e0f	716465	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	4d	3a1917	170909	705a5b	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	4e	4f2e2d	1e1110	7d6968	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	4f	693837	2a1615	8d7170	red	Red	
+ped_tint_garment_clean	2451ecaf	50	884741	351d19	a07b79	red	Red	
+ped_tint_garment_clean	2451ecaf	51	a7524f	421f1e	b48682	red	Red	a0446deb
+ped_tint_garment_clean	2451ecaf	52	b3716d	462b2a	bd9996	red	Red	a0446deb
+ped_tint_garment_clean	2451ecaf	53	bd8a88	4a3534	c5a5a5	red	Red	
+ped_tint_garment_clean	2451ecaf	54	c06464	4a2626	c48e8e	red	Red	
+ped_tint_garment_clean	2451ecaf	55	b94242	491717	bf7878	red	Red	
+ped_tint_garment_clean	2451ecaf	56	b31e1e	480a0a	bb6161	red	Red	
+ped_tint_garment_clean	2451ecaf	57	8e1717	390707	a45d5d	red	Red	
+ped_tint_garment_clean	2451ecaf	58	6d1414	2c0707	8e5959	red	Red	
+ped_tint_garment_clean	2451ecaf	59	490d0d	1b0404	755353	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	5a	2e0202	130101	674c4c	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	5b	3a2431	170e12	72656d	pink	Dark Pink	
+ped_tint_garment_clean	2451ecaf	5c	513c49	20161b	82747c	grey	Dark Grey	
+ped_tint_garment_clean	2451ecaf	5d	6c4b5c	2a1c23	92808a	pink	Pink	
+ped_tint_garment_clean	2451ecaf	5e	895c73	36232c	a58b98	pink	Pink	
+ped_tint_garment_clean	2451ecaf	5f	a8708e	412b37	ba99aa	pink	Pink	
+ped_tint_garment_clean	2451ecaf	60	ba8da6	493740	c7adb9	pink	Pink	
+ped_tint_garment_clean	2451ecaf	61	c9a9ba	4f4148	d1bdc9	pink	Light Pink	
+ped_tint_garment_clean	2451ecaf	62	bd82a0	49323e	c8a5b7	pink	Pink	
+ped_tint_garment_clean	2451ecaf	63	ae6289	442536	bd90a7	pink	Pink	
+ped_tint_garment_clean	2451ecaf	64	9f4171	3e172b	b27997	pink	Pink	
+ped_tint_garment_clean	2451ecaf	65	7f335c	321323	9e7189	pink	Pink	
+ped_tint_garment_clean	2451ecaf	66	622848	260f1b	8b697b	pink	Pink	
+ped_tint_garment_clean	2451ecaf	67	411a2e	170911	755f6b	pink	Dark Pink	
+ped_tint_garment_clean	2451ecaf	68	270c1a	0e0409	65545c	pink	Dark Pink	
+ped_tint_garment_clean	2451ecaf	69	312339	130e17	6b6471	purple	Dark Purple	
+ped_tint_garment_clean	2451ecaf	6a	4c3759	1d1522	7e7385	purple	Purple	
+ped_tint_garment_clean	2451ecaf	6b	614673	251a2d	8d7d98	purple	Purple	
+ped_tint_garment_clean	2451ecaf	6c	7b5890	2f2137	a08cad	purple	Purple	
+ped_tint_garment_clean	2451ecaf	6d	8f75a1	372d3e	af9fb9	purple	Purple	
+ped_tint_garment_clean	2451ecaf	6e	a692b3	403746	c0b5c9	purple	Purple	
+ped_tint_garment_clean	2451ecaf	6f	bea8cb	4a404f	d1c4d9	purple	Light Purple	
+ped_tint_garment_clean	2451ecaf	70	a581bb	3f3248	bea9cb	purple	Purple	
+ped_tint_garment_clean	2451ecaf	71	8e5fad	362343	ad91bf	purple	Purple	
+ped_tint_garment_clean	2451ecaf	72	783d9d	2e173d	9c79b2	purple	Purple	
+ped_tint_garment_clean	2451ecaf	73	5f317e	241131	8b709d	purple	Purple	
+ped_tint_garment_clean	2451ecaf	74	492561	1b0e25	7c6789	purple	Purple	
+ped_tint_garment_clean	2451ecaf	75	2f1840	120917	695c73	purple	Dark Purple	
+ped_tint_garment_clean	2451ecaf	76	140b25	08040e	575161	purple	Dark Purple	
+ped_tint_garment_clean	2451ecaf	77	262339	0f0e17	666471	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	78	3d3658	171521	767285	blue	Blue	
+ped_tint_garment_clean	2451ecaf	79	4e4773	1e1a2d	807c97	blue	Blue	
+ped_tint_garment_clean	2451ecaf	7a	635890	262137	8f89a9	blue	Blue	
+ped_tint_garment_clean	2451ecaf	7b	7c74a1	312d3e	a09cb6	blue	Blue	
+ped_tint_garment_clean	2451ecaf	7c	9791b2	3a3746	b3b0c4	blue	Blue	
+ped_tint_garment_clean	2451ecaf	7d	ada6ca	433f4f	c1bdd2	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	7e	887fba	363148	aba5c6	blue	Blue	
+ped_tint_garment_clean	2451ecaf	7f	6b5eaa	282343	958dba	blue	Blue	
+ped_tint_garment_clean	2451ecaf	80	4b399a	1c163c	8075ae	blue	Blue	
+ped_tint_garment_clean	2451ecaf	81	3e307c	171031	756e9b	blue	Blue	
+ped_tint_garment_clean	2451ecaf	82	2d2560	110e24	6b6689	blue	Blue	
+ped_tint_garment_clean	2451ecaf	83	1f1840	0c0818	605d74	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	84	0e0c22	05040d	555561	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	85	21293d	0c0f17	616571	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	86	323d5c	121623	707588	blue	Blue	
+ped_tint_garment_clean	2451ecaf	87	435077	191e2d	7a859a	blue	Blue	
+ped_tint_garment_clean	2451ecaf	88	526495	1f263b	8591ad	blue	Blue	
+ped_tint_garment_clean	2451ecaf	89	707da5	2a3040	99a3b9	blue	Blue	
+ped_tint_garment_clean	2451ecaf	8a	8d99b7	363a47	acb1c4	blue	Blue	
+ped_tint_garment_clean	2451ecaf	8b	9fadd8	3d4355	b7c1d9	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	8c	7b93d1	303951	a1afd4	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	8d	5678cb	202e4f	899ed0	blue	Blue	
+ped_tint_garment_clean	2451ecaf	8e	325ac3	11214d	738aca	blue	Blue	
+ped_tint_garment_clean	2451ecaf	8f	284a9d	0f1d3d	6c80b1	blue	Blue	
+ped_tint_garment_clean	2451ecaf	90	203576	0b132e	647399	blue	Blue	
+ped_tint_garment_clean	2451ecaf	91	15234f	070d1e	5d677f	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	92	04102e	010310	525969	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	93	21333d	0c1317	616a71	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	94	324b5c	121b23	707d88	blue	Blue	
+ped_tint_garment_clean	2451ecaf	95	436277	19252d	7a8f9a	blue	Blue	
+ped_tint_garment_clean	2451ecaf	96	527a95	1f2e3b	859ead	blue	Blue	
+ped_tint_garment_clean	2451ecaf	97	708fa5	2a3840	99adb9	blue	Blue	
+ped_tint_garment_clean	2451ecaf	98	8da7b7	363f47	acb9c4	blue	Blue	
+ped_tint_garment_clean	2451ecaf	99	9fc0d8	3d4b55	b7cdd9	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	9a	7bb0d1	304551	a1c0d4	blue	Light Blue	
+ped_tint_garment_clean	2451ecaf	9b	56a0cb	203e4f	89b5d0	blue	Blue	
+ped_tint_garment_clean	2451ecaf	9c	328ac3	11344d	73a8ca	blue	Blue	
+ped_tint_garment_clean	2451ecaf	9d	28719d	102c3d	6c96b1	blue	Blue	
+ped_tint_garment_clean	2451ecaf	9e	205176	0b202e	648599	blue	Blue	
+ped_tint_garment_clean	2451ecaf	9f	15374f	07151e	5d727f	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	a0	041d2e	010a10	536169	blue	Dark Blue	
+ped_tint_garment_clean	2451ecaf	a1	253838	0e1615	646e6f	teal	Dark Teal	
+ped_tint_garment_clean	2451ecaf	a2	3a5355	152020	748384	teal	Teal	
+ped_tint_garment_clean	2451ecaf	a3	4b6c6d	1c2a2a	809495	teal	Teal	
+ped_tint_garment_clean	2451ecaf	a4	5d8589	233435	8ca5a6	teal	Teal	
+ped_tint_garment_clean	2451ecaf	a5	78999b	2e3c3c	9eb2b3	grey	Grey	
+ped_tint_garment_clean	2451ecaf	a6	95aeaf	3a4444	b0bfc0	grey	Light Grey	
+ped_tint_garment_clean	2451ecaf	a7	a9cdcf	414f50	bdd3d4	teal	Light Teal	
+ped_tint_garment_clean	2451ecaf	a8	8ac0c3	354b4c	aacacc	teal	Light Teal	
+ped_tint_garment_clean	2451ecaf	a9	6ab3b8	284547	96c2c4	teal	Teal	
+ped_tint_garment_clean	2451ecaf	aa	4ca6aa	1c3f43	82b8bb	teal	Teal	
+ped_tint_garment_clean	2451ecaf	ab	3d8689	163434	79a3a5	teal	Teal	
+ped_tint_garment_clean	2451ecaf	ac	2e6468	112628	6d8d90	teal	Teal	
+ped_tint_garment_clean	2451ecaf	ad	204446	0b1919	637979	teal	Dark Teal	
+ped_tint_garment_clean	2451ecaf	ae	263926	0e160e	677267	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	af	3a553a	162015	748474	green	Green	
+ped_tint_garment_clean	2451ecaf	b0	4b6d4b	1c2a1c	809580	green	Green	
+ped_tint_garment_clean	2451ecaf	b1	5d895d	233523	8ca68c	green	Green	
+ped_tint_garment_clean	2451ecaf	b2	789b78	2e3c2e	9eb39e	grey	Grey	
+ped_tint_garment_clean	2451ecaf	b3	95b095	3a443a	b0c0b0	grey	Light Grey	
+ped_tint_garment_clean	2451ecaf	b4	a8cda8	415041	bdd3bd	green	Light Green	
+ped_tint_garment_clean	2451ecaf	b5	88c187	334b33	a9cba9	green	Green	
+ped_tint_garment_clean	2451ecaf	b6	68b668	274627	95c295	green	Green	
+ped_tint_garment_clean	2451ecaf	b7	48a748	1a411a	80b980	green	Green	
+ped_tint_garment_clean	2451ecaf	b8	3a873a	153416	76a476	green	Green	
+ped_tint_garment_clean	2451ecaf	b9	2c662c	102710	6d8f6d	green	Green	
+ped_tint_garment_clean	2451ecaf	ba	1e451e	0b190b	627962	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	bb	0c270c	040e04	556555	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	bc	303926	12160e	6d7267	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	bd	49553a	1b2016	7d8474	green	Green	
+ped_tint_garment_clean	2451ecaf	be	5e6d4b	232a1c	8b9580	green	Green	
+ped_tint_garment_clean	2451ecaf	bf	73895d	2d3523	9aa68c	green	Green	
+ped_tint_garment_clean	2451ecaf	c0	8b9b79	353c2e	a9b39e	grey	Grey	
+ped_tint_garment_clean	2451ecaf	c1	a4b095	3f443a	b9c1b1	grey	Light Grey	
+ped_tint_garment_clean	2451ecaf	c2	bed7a2	4a533f	c9d9b9	green	Light Green	
+ped_tint_garment_clean	2451ecaf	c3	aac38f	434c37	becdad	green	Light Green	
+ped_tint_garment_clean	2451ecaf	c4	96b770	3b472b	b1c59a	green	Green	
+ped_tint_garment_clean	2451ecaf	c5	80aa52	32431f	a3bd87	green	Green	
+ped_tint_garment_clean	2451ecaf	c6	688d3c	283716	92a977	green	Green	
+ped_tint_garment_clean	2451ecaf	c7	4e6a2c	1e2a10	81926d	green	Green	
+ped_tint_garment_clean	2451ecaf	c8	33491c	131b0a	6e7c61	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	c9	1b250e	090e04	5f6557	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	ca	333825	14150e	6d7166	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	cb	4e5439	1d2015	818575	green	Green	
+ped_tint_garment_clean	2451ecaf	cc	656e4b	262a1c	939984	green	Green	
+ped_tint_garment_clean	2451ecaf	cd	7c8a5d	313523	a4ac91	green	Green	
+ped_tint_garment_clean	2451ecaf	ce	939c79	383c2e	b4b9a5	green	Green	
+ped_tint_garment_clean	2451ecaf	cf	aab195	41443a	c4c8b8	green	Green	
+ped_tint_garment_clean	2451ecaf	d0	c8d3ad	4d5243	dae0ca	green	Light Green	
+ped_tint_garment_clean	2451ecaf	d1	b8c78d	474d35	cdd7b5	green	Light Green	
+ped_tint_garment_clean	2451ecaf	d2	aabd6f	414929	c4cfa1	green	Green	
+ped_tint_garment_clean	2451ecaf	d3	96b050	3a441e	b6c58d	green	Green	
+ped_tint_garment_clean	2451ecaf	d4	7a8f41	2f3717	a2ad81	green	Green	
+ped_tint_garment_clean	2451ecaf	d5	5b6a30	232912	8b9572	green	Green	
+ped_tint_garment_clean	2451ecaf	d6	3d4921	171b0c	757b65	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	d7	1f260b	0c0e04	5e6353	green	Dark Green	
+ped_tint_garment_clean	2451ecaf	d8	383825	16160e	717166	brown	Dark Olive Brown	
+ped_tint_garment_clean	2451ecaf	d9	52543a	202016	848575	brown	Olive Brown	
+ped_tint_garment_clean	2451ecaf	da	6c6e4b	2a2a1c	989984	golden	Golden	
+ped_tint_garment_clean	2451ecaf	db	868a5d	343523	aaac91	golden	Golden	
+ped_tint_garment_clean	2451ecaf	dc	9a9c79	3b3c2e	b9baa5	golden	Golden	
+ped_tint_garment_clean	2451ecaf	dd	afb195	44443a	c7c8b8	golden	Golden	
+ped_tint_garment_clean	2451ecaf	de	d2d5ae	525243	e0e1cb	golden	Light Golden	
+ped_tint_garment_clean	2451ecaf	df	c5c98e	4d4e37	d7d9b7	golden	Light Golden	
+ped_tint_garment_clean	2451ecaf	e0	bbbf70	484a2a	ced1a4	golden	Golden	
+ped_tint_garment_clean	2451ecaf	e1	aeb352	43451e	c5c990	golden	Golden	
+ped_tint_garment_clean	2451ecaf	e2	8c9142	353718	adb082	golden	Golden	
+ped_tint_garment_clean	2451ecaf	e3	696c32	282a12	959675	brown	Olive Brown	
+ped_tint_garment_clean	2451ecaf	e4	464a22	1a1b0c	7c7d65	brown	Dark Olive Brown	
+ped_tint_garment_clean	2451ecaf	e5	24260b	0e0e04	626352	brown	Dark Olive Brown	
+ped_tint_garment_clean	2451ecaf	e6	b4a795	3c3733	cdc1b2	copper	Orange	
+ped_tint_garment_clean	2451ecaf	e7	afa28f	3b3631	c9bdad	copper	Orange	
+ped_tint_garment_clean	2451ecaf	e8	c2a78b	403730	d9c0a9	copper	Light Orange	
+ped_tint_garment_clean	2451ecaf	e9	ae9b78	3a342a	c8b899	copper	Orange	
+ped_tint_garment_clean	2451ecaf	ea	a38c78	352f29	bdab9a	copper	Orange	
+ped_tint_garment_clean	2451ecaf	eb	af8e6f	3a3026	c9ac91	copper	Orange	
+ped_tint_garment_clean	2451ecaf	ec	9b7e63	332b22	b69e86	copper	Orange	
+ped_tint_garment_clean	2451ecaf	ed	8e6f4a	302619	ac9170	brown	Brown	
+ped_tint_garment_clean	2451ecaf	ee	735638	271e14	957d63	brown	Brown	69267fb0
+ped_tint_garment_clean	2451ecaf	ef	86694f	2d241b	a58d76	brown	Brown	
+ped_tint_garment_clean	2451ecaf	f0	936142	312117	b0856a	brown	Brown	
+ped_tint_garment_clean	2451ecaf	f1	76493c	281915	987065	brown	Brown	
+ped_tint_garment_clean	2451ecaf	f2	5f3f35	211614	846760	brown	Brown	
+ped_tint_garment_clean	2451ecaf	f3	63463b	211815	856d64	brown	Brown	
+ped_tint_garment_clean	2451ecaf	f4	5f3e2e	2c1d16	826659	brown	Brown	
+ped_tint_garment_clean	2451ecaf	f5	2a2722	171512	62615d	grey	Dark Grey	
+ped_tint_garment_clean	2451ecaf	f6	37312b	1c1916	6e6c69	grey	Dark Grey	
+ped_tint_garment_clean	2451ecaf	f7	392314	25170e	705d4f	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	f8	482e1a	2f1f13	826d5c	brown	Dark Brown	
+ped_tint_garment_clean	2451ecaf	f9	634729	422d1b	806c59	brown	Brown	
+ped_tint_garment_clean	2451ecaf	fa	644829	2c1c0e	89735f	brown	Brown	
+ped_tint_garment_clean	2451ecaf	fb	8f6d40	604428	917a62	brown	Brown	
+ped_tint_garment_clean	2451ecaf	fc	81633b	271709	917a62	brown	Brown	
+ped_tint_garment_clean	2451ecaf	fd	240b06	0c0605	7b5e4e	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	fe	260c06	160c08	7c5e4f	red	Dark Red	
+ped_tint_garment_clean	2451ecaf	ff	2a1407	321b0a	7c5e4f	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	00	141414	0b0b0b	575757	black	Black	
+ped_tint_garment_desaturated	3a8bf3f2	01	3b3b3b	161616	747474	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	02	626262	262626	909090	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	03	767676	2d2d2d	9f9f9f	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	04	898989	353435	adadad	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	05	b1b1b1	444444	c9c9c9	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	06	d7d7d7	535353	e3e3e3	white	White	
+ped_tint_garment_desaturated	3a8bf3f2	07	c7c3b1	4d4c44	d8d6cb	golden	Light Golden	
+ped_tint_garment_desaturated	3a8bf3f2	08	c7beb1	4d4944	d8d3cb	copper	Light Orange	
+ped_tint_garment_desaturated	3a8bf3f2	09	c7bbb1	4d4844	d7d0ca	copper	Light Orange	
+ped_tint_garment_desaturated	3a8bf3f2	0a	c6b0b0	4d4444	d6c9c9	red	Light Red	
+ped_tint_garment_desaturated	3a8bf3f2	0b	c6b0bc	4d4449	d6c9d0	pink	Light Pink	
+ped_tint_garment_desaturated	3a8bf3f2	0c	b9b0c6	48444d	cec9d5	purple	Light Purple	
+ped_tint_garment_desaturated	3a8bf3f2	0d	afafc8	44444e	c7c7d5	blue	Light Blue	
+ped_tint_garment_desaturated	3a8bf3f2	0e	aebbc5	44484d	c9d0d6	blue	Light Blue	
+ped_tint_garment_desaturated	3a8bf3f2	0f	afc4c5	444c4d	c9d6d7	teal	Light Teal	
+ped_tint_garment_desaturated	3a8bf3f2	10	aec5ae	444d44	c9d6c9	green	Light Green	
+ped_tint_garment_desaturated	3a8bf3f2	11	bdc7b1	494d44	d1d8cb	green	Light Green	
+ped_tint_garment_desaturated	3a8bf3f2	12	c1c7b1	4b4d44	d5d8cb	green	Light Green	
+ped_tint_garment_desaturated	3a8bf3f2	13	c6c7b1	4d4d44	d7d8cb	golden	Light Golden	
+ped_tint_garment_desaturated	3a8bf3f2	14	35332a	14130f	706e69	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	15	4f4c3e	1e1d17	818078	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	16	696553	28261f	949187	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	17	837d67	333027	a5a195	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	18	979280	3a3832	b3b1a6	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	19	aba89b	43413c	c1c0b8	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	1a	cbc6ae	4f4d43	d6d3c5	golden	Light Golden	
+ped_tint_garment_desaturated	3a8bf3f2	1b	b9b18d	484436	ccc6b1	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	1c	aa9e6f	423d2a	c1ba9d	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	1d	9c8d51	3c351e	b6ad8b	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	1e	7c7141	312c18	a19a7e	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	1f	5d5531	232012	8c8671	brown	Olive Brown	
+ped_tint_garment_desaturated	3a8bf3f2	20	3f3921	17150c	767265	brown	Dark Olive Brown	
+ped_tint_garment_desaturated	3a8bf3f2	21	201e12	0c0b06	615f59	brown	Dark Olive Brown	
+ped_tint_garment_desaturated	3a8bf3f2	22	353029	14120f	6f6c68	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	23	4f483f	1e1a17	817d78	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	24	695f53	28241f	948e87	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	25	837767	322d27	a6a096	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	26	978d80	3a3532	b5b0a9	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	27	aba59b	433f3c	c5c1bb	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	28	cabfaf	4e4943	d9d4ca	copper	Light Orange	
+ped_tint_garment_desaturated	3a8bf3f2	29	b7a78e	474137	cdc3b5	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	2a	a99171	41372b	c1b4a0	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	2b	977b51	3b301f	b5a48d	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	2c	7a6343	302619	a0927f	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	2d	5a4b32	231d13	8a8172	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	2e	3e3121	17130c	746d64	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	2f	1f1912	0c0906	5e5b56	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	30	352d29	14110f	6e6a68	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	31	4f453f	1e1a17	817b77	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	32	695b52	28221f	938b86	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	33	837167	322c27	a59c95	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	34	978980	3a3432	b5ada8	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	35	aba19b	433e3c	c4beba	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	36	cabaaf	4e4743	d9d0c9	copper	Light Orange	
+ped_tint_garment_desaturated	3a8bf3f2	37	b79f8e	473d37	ccbdb4	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	38	a98671	41332b	bfac9f	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	39	966d52	3b2a1f	b39a8a	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	3a	795742	302219	9d8a7d	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	3b	5b4332	231913	897971	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	3c	3e2c22	17100c	736963	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	3d	35292a	140f0f	6d6767	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	3e	1f1712	0c0906	5e5956	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	3f	352b29	14110f	6e6968	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	40	4f433f	1e1817	817977	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	41	695752	28211f	938986	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	42	836d67	322a27	a59995	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	43	978580	3a3232	b5aaa8	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	44	ab9f9b	433d3c	c4bcba	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	45	cab6af	4e4643	d9cdc9	copper	Light Orange	
+ped_tint_garment_desaturated	3a8bf3f2	46	b8988e	473a37	ccb9b4	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	47	a97d71	41312b	bfa69f	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	48	966252	3b261f	b3948a	copper	Orange	
+ped_tint_garment_desaturated	3a8bf3f2	49	794f42	301e19	9d857d	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	4a	5b3c32	231613	897571	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	4b	3e2722	170e0c	736763	red	Dark Red	
+ped_tint_garment_desaturated	3a8bf3f2	4c	35292b	140f10	6d6768	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	4d	312120	140d0d	6a6061	red	Dark Red	
+ped_tint_garment_desaturated	3a8bf3f2	4e	473636	1b1414	786e6d	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	4f	5d4544	241a19	867877	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	50	765553	2e2120	968583	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	51	906765	382827	a8918f	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	52	a2817f	3f3130	b4a2a1	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	53	b09695	443a3a	bdadad	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	54	a97b7b	412f2f	b69c9c	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	55	9a5f5f	3d2424	ad8a8a	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	56	8d4444	371919	a47777	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	57	703434	2c1414	926f6f	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	58	562a2a	221010	816666	red	Red	
+ped_tint_garment_desaturated	3a8bf3f2	59	3a1c1c	150a0a	6d5b5b	red	Dark Red	
+ped_tint_garment_desaturated	3a8bf3f2	5a	230d0d	0e0505	615454	red	Dark Red	
+ped_tint_garment_desaturated	3a8bf3f2	5b	352a30	140f11	6f696d	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	5c	4d4248	1d181b	7f787c	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	5d	64535c	262023	8e858a	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	5e	7e6873	30282b	9f9299	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	5f	9a7d8c	3c3137	b1a1a9	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	60	af99a5	443c40	c1b4ba	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	61	c1b0ba	4b4448	ccc2c8	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	62	ae91a0	43383f	bfadb6	pink	Pink	5255520e
+ped_tint_garment_desaturated	3a8bf3f2	63	9b7588	3d2d35	b29ba7	pink	Pink	
+ped_tint_garment_desaturated	3a8bf3f2	64	865870	34212b	a48796	pink	Pink	
+ped_tint_garment_desaturated	3a8bf3f2	65	6c465b	2a1a22	937d89	pink	Pink	
+ped_tint_garment_desaturated	3a8bf3f2	66	533747	20151a	82717a	pink	Pink	
+ped_tint_garment_desaturated	3a8bf3f2	67	37242e	150e11	70656b	pink	Dark Pink	5255520e
+ped_tint_garment_desaturated	3a8bf3f2	68	21131a	0c0609	61595d	pink	Dark Pink	
+ped_tint_garment_desaturated	3a8bf3f2	69	302935	120f14	6b676d	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	6a	4a4050	1c181f	7d7881	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	6b	5f5168	241f28	8d8591	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	6c	786782	2d2732	9d94a4	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	6d	8d8096	37323a	aea6b3	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	6e	a59bab	3f3c43	bfb9c3	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	6f	bcb0c2	49444c	d0c9d4	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	70	a28fac	3f3843	bcb1c2	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	71	897299	352c3b	aa9db4	purple	Purple	
+ped_tint_garment_desaturated	3a8bf3f2	72	725584	2c2033	9987a4	purple	Purple	
+ped_tint_garment_desaturated	3a8bf3f2	73	5b456b	231929	897b92	purple	Purple	
+ped_tint_garment_desaturated	3a8bf3f2	74	473552	1a141f	796f81	purple	Purple	
+ped_tint_garment_desaturated	3a8bf3f2	75	2e2236	110d15	69616d	purple	Dark Purple	
+ped_tint_garment_desaturated	3a8bf3f2	76	17121f	08060c	58555d	purple	Dark Purple	5255520e
+ped_tint_garment_desaturated	3a8bf3f2	77	2b2935	100f14	69676d	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	78	433f50	19181e	797781	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	79	565268	201f28	858391	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	7a	6c6682	2a2732	9491a1	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	7b	837f96	32323a	a5a3b0	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	7c	9d9aab	3d3c43	b6b5be	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	7d	b2aec0	45444b	c4c2cd	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	7e	938eab	393643	b0adbd	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	7f	787197	2d2c3a	9d99af	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	80	5a5282	221f32	8883a0	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	81	4a4469	1c1928	7d7990	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	82	383451	15141e	716e80	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	83	252236	0e0c14	65636e	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	84	13121d	07060a	58575d	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	85	272c36	0f1014	65676d	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	86	3c4251	16181e	757881	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	87	4f566a	1e2028	828792	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	88	636c83	262933	8f95a3	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	89	7c8397	31333b	a1a5b1	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	8a	979dac	3a3c43	b1b4bd	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	8b	adb4c9	43454e	bfc5d1	blue	Light Blue	
+ped_tint_garment_desaturated	3a8bf3f2	8c	919ebc	373d49	adb5c7	blue	Light Blue	
+ped_tint_garment_desaturated	3a8bf3f2	8d	7384ad	2c3343	9ba5be	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	8e	566a9f	21293e	8995b4	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	8f	46557f	1a2131	7d879f	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	90	364261	141725	71788b	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	91	232a40	0d1018	656a76	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	92	0e1423	05060d	595c64	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	93	273036	0f1214	656a6d	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	94	3c4951	161b1e	757d81	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	95	4f5f6a	1e2328	828d92	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	96	637683	262d33	8f9ca3	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	97	7c8c97	31373b	a1abb1	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	98	97a4ac	3a3f43	b1b9bd	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	99	adbdc9	43494e	bfcad1	blue	Light Blue	
+ped_tint_garment_desaturated	3a8bf3f2	9a	91abbc	374349	adbdc7	blue	Light Blue	
+ped_tint_garment_desaturated	3a8bf3f2	9b	7397ad	2c3b43	9bb1be	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	9c	56819f	21323e	89a2b4	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	9d	466a7f	1a2931	7d929f	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	9e	364f61	141e25	71818b	blue	Blue	
+ped_tint_garment_desaturated	3a8bf3f2	9f	233440	0d1418	657076	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	a0	0e1b23	05090d	596064	blue	Dark Blue	
+ped_tint_garment_desaturated	3a8bf3f2	a1	2a3333	101414	666b6c	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a2	414d4e	181d1e	787f80	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a3	546465	202627	858e8f	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a4	697d7f	283031	939fa0	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a5	809192	323939	a3adad	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a6	9ca8a9	3c4142	b4bbbc	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a7	b2c4c5	454d4d	c3cdce	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	a8	98b3b4	3c4646	b2c2c3	teal	Light Teal	
+ped_tint_garment_desaturated	3a8bf3f2	a9	7ea2a4	303e3f	a1b8b9	teal	Teal	
+ped_tint_garment_desaturated	3a8bf3f2	aa	639092	263839	90abad	teal	Teal	
+ped_tint_garment_desaturated	3a8bf3f2	ab	507576	1e2d2d	84999a	teal	Teal	
+ped_tint_garment_desaturated	3a8bf3f2	ac	3d5759	172122	758687	teal	Teal	
+ped_tint_garment_desaturated	3a8bf3f2	ad	293b3c	0f1617	697374	teal	Dark Teal	
+ped_tint_garment_desaturated	3a8bf3f2	ae	2b342b	101410	696f69	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	af	414e41	181e18	788078	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	b0	546554	202720	858f85	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	b1	697f69	283128	93a093	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	b2	809280	323932	a3ada3	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	b3	9ca99c	3c423c	b4bcb4	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	b4	b1c4b1	454d45	c2cdc2	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	b5	96b296	3a453a	b1c2b1	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	b6	7ca27c	2f3e2f	a0b7a0	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	b7	5f8e5f	243824	8daa8d	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	b8	4e744e	1d2d1d	819981	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	b9	3b573b	162116	758675	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	ba	273b27	0f160f	687368	green	Dark Green	
+ped_tint_garment_desaturated	3a8bf3f2	bb	132013	060c06	596159	green	Dark Green	
+ped_tint_garment_desaturated	3a8bf3f2	bc	30342b	121410	6d6f69	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	bd	494e41	1b1e18	7c8078	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	be	5d6554	232720	8a8f85	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	bf	747f69	2d3128	9aa093	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	c0	8a9281	363932	a9ada3	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	c1	a4a99c	3f423c	b9bdb5	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	c2	bdc9ae	494e43	c9d1c1	green	Light Green	
+ped_tint_garment_desaturated	3a8bf3f2	c3	a9b59c	42463c	bdc5b5	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	c4	95a682	393f32	b0b9a5	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	c5	7f9469	323a28	a2af95	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	c6	677950	272f1e	919d84	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	c7	4d5b3c	1d2316	818976	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	c8	323e27	12170e	6f7569	green	Dark Green	
+ped_tint_garment_desaturated	3a8bf3f2	c9	1b2014	090c06	5f625b	green	Dark Green	
+ped_tint_garment_desaturated	3a8bf3f2	ca	32342b	131410	6c6d69	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	cb	4b4e40	1c1e18	7f8179	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	cc	606554	252720	909389	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	cd	787e69	2f3128	a1a599	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	ce	8e9381	373932	b1b4a9	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	cf	a7aa9c	40423c	c2c4bc	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	d0	c4cab7	4c4f46	d8dad0	green	Light Green	
+ped_tint_garment_desaturated	3a8bf3f2	d1	b0b89c	44473c	c9cebd	green	Light Green	
+ped_tint_garment_desaturated	3a8bf3f2	d2	a0a982	3e4231	bec4ad	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	d3	8b9868	363b27	afb79a	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	d4	707b54	2b2f20	9da28c	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	d5	545c3f	202318	878c7a	green	Green	
+ped_tint_garment_desaturated	3a8bf3f2	d6	383e2a	16170f	72756a	green	Dark Green	
+ped_tint_garment_desaturated	3a8bf3f2	d7	1b1f12	0a0c06	5d5f57	green	Dark Green	
+ped_tint_garment_desaturated	3a8bf3f2	d8	34342b	141410	6d6e69	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	d9	4d4e41	1d1e18	818179	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	da	646554	262720	929389	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	db	7c7f69	303128	a5a599	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	dc	929381	393931	b4b5aa	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	dd	a9aa9c	41423c	c3c4bc	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	de	cacbb8	4f4f47	dadbd1	golden	Light Golden	
+ped_tint_garment_desaturated	3a8bf3f2	df	b8ba9d	47483d	cfd0bf	golden	Light Golden	
+ped_tint_garment_desaturated	3a8bf3f2	e0	a9ab84	414232	c5c6af	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	e1	989a6a	3a3b28	b9ba9d	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	e2	7a7c55	2f3020	a3a58d	golden	Golden	
+ped_tint_garment_desaturated	3a8bf3f2	e3	5c5e41	232318	8d8d7d	brown	Olive Brown	
+ped_tint_garment_desaturated	3a8bf3f2	e4	3e3f2b	171710	76776b	brown	Dark Olive Brown	
+ped_tint_garment_desaturated	3a8bf3f2	e5	1e1f12	0c0c06	5e5f57	brown	Dark Olive Brown	
+ped_tint_garment_desaturated	3a8bf3f2	e6	aca69d	3a3735	c6c1b9	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	e7	a8a198	383533	c2bcb5	grey	Light Grey	
+ped_tint_garment_desaturated	3a8bf3f2	e8	b4a799	3c3733	cdc1b5	copper	Light Orange	
+ped_tint_garment_desaturated	3a8bf3f2	e9	a09885	35322d	bcb4a5	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	ea	988c81	332f2b	b4aba2	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	eb	9f8e7e	36312b	bbac9f	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	ec	8c7e70	2f2b26	aa9e92	grey	Grey	
+ped_tint_garment_desaturated	3a8bf3f2	ed	7c6d5a	2a251f	9d907f	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	ee	655648	221e19	897d70	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	ef	86694f	2d241b	a58d76	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f0	936142	312117	b0856a	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f1	76493c	281915	987065	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f2	5f3f35	211614	846760	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f3	63463b	211815	856d64	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f4	5f3e2e	2c1d16	826659	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f5	2a2722	171512	62615d	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	f6	37312b	1c1916	6e6c69	grey	Dark Grey	
+ped_tint_garment_desaturated	3a8bf3f2	f7	392314	25170e	705d4f	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f8	482e1a	2f1f13	826d5c	brown	Dark Brown	
+ped_tint_garment_desaturated	3a8bf3f2	f9	634729	422d1b	806c59	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	fa	644829	2c1c0e	89735f	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	fb	8f6d40	604428	917a62	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	fc	81633b	271709	917a62	brown	Brown	
+ped_tint_garment_desaturated	3a8bf3f2	fd	240b06	0c0605	7b5e4e	red	Dark Red	
+ped_tint_garment_desaturated	3a8bf3f2	fe	260c06	160c08	7c5e4f	red	Dark Red	
+ped_tint_garment_desaturated	3a8bf3f2	ff	2a1407	321b0a	7c5e4f	brown	Dark Brown	
+ped_tint_hair	1e64f584	00	f9f9f9	9fa0a0	ffffff	white	White	
+ped_tint_hair	1e64f584	01	d3d2d3	7e7e7d	eeeeee	white	White	
+ped_tint_hair	1e64f584	02	b9b9b9	696969	e1e1e1	grey	Light Grey	
+ped_tint_hair	1e64f584	03	9b9b9b	585959	d1d2d1	grey	Light Grey	
+ped_tint_hair	1e64f584	04	767676	444344	bebebe	grey	Grey	
+ped_tint_hair	1e64f584	05	646464	393939	aeaeae	grey	Grey	
+ped_tint_hair	1e64f584	06	4c4c4c	2c2c2c	939393	grey	Dark Grey	
+ped_tint_hair	1e64f584	07	373737	202020	6d6d6d	grey	Dark Grey	
+ped_tint_hair	1e64f584	08	1d1815	1a1613	211d1a	brown	Dark Brown	
+ped_tint_hair	1e64f584	09	222222	131313	232323	grey	Dark Grey	
+ped_tint_hair	1e64f584	0a	292122	181313	2b2223	grey	Dark Grey	
+ped_tint_hair	1e64f584	0b	342724	1e1615	362825	red	Dark Red	
+ped_tint_hair	1e64f584	0c	2f2620	2f2620	2f2620	brown	Dark Brown	
+ped_tint_hair	1e64f584	0d	382d26	382d26	382d26	brown	Dark Brown	
+ped_tint_hair	1e64f584	0e	40342c	40342c	40342c	brown	Dark Brown	
+ped_tint_hair	1e64f584	0f	483b32	483b32	483b32	brown	Dark Brown	
+ped_tint_hair	1e64f584	10	514238	514238	514238	brown	Brown	
+ped_tint_hair	1e64f584	11	59493e	59493e	59493e	brown	Brown	
+ped_tint_hair	1e64f584	12	614f43	614f43	614f43	brown	Brown	
+ped_tint_hair	1e64f584	13	655245	655245	655245	brown	Brown	
+ped_tint_hair	1e64f584	14	5f4d42	5c4b40	655247	brown	Brown	
+ped_tint_hair	1e64f584	15	221813	1e1510	2b1f19	brown	Dark Brown	
+ped_tint_hair	1e64f584	16	221710	221710	221710	brown	Dark Brown	
+ped_tint_hair	1e64f584	17	2d1f15	2d1f15	2d1f15	brown	Dark Brown	
+ped_tint_hair	1e64f584	18	3b291c	3b291c	3b291c	brown	Dark Brown	
+ped_tint_hair	1e64f584	19	493223	493223	493223	brown	Dark Brown	
+ped_tint_hair	1e64f584	1a	573b29	573b29	573b29	brown	Brown	
+ped_tint_hair	1e64f584	1b	664630	664630	664630	brown	Brown	
+ped_tint_hair	1e64f584	1c	714d36	714d36	714d36	brown	Brown	
+ped_tint_hair	1e64f584	1d	6a4934	664631	735039	brown	Brown	
+ped_tint_hair	1e64f584	1e	3c2923	221814	765244	brown	Dark Brown	
+ped_tint_hair	1e64f584	1f	3d2923	231814	785244	brown	Dark Brown	
+ped_tint_hair	1e64f584	20	412c24	251a15	7f5748	brown	Dark Brown	
+ped_tint_hair	1e64f584	21	442e26	271b16	875b4a	brown	Dark Brown	
+ped_tint_hair	1e64f584	22	493127	2a1c16	90614c	brown	Dark Brown	
+ped_tint_hair	1e64f584	23	4d3328	2c1d17	97654f	brown	Dark Brown	
+ped_tint_hair	1e64f584	24	513629	2f1f18	9d6a52	brown	Dark Brown	
+ped_tint_hair	1e64f584	25	533629	301f18	9f6a52	brown	Dark Brown	
+ped_tint_hair	1e64f584	26	553729	312018	a16c52	brown	Dark Brown	
+ped_tint_hair	1e64f584	27	573729	322018	a36c52	brown	Brown	
+ped_tint_hair	1e64f584	28	5a392a	342118	a67054	brown	Brown	
+ped_tint_hair	1e64f584	29	5a3829	342018	a66e51	brown	Brown	
+ped_tint_hair	1e64f584	2a	64402e	39251b	b17d5b	brown	Brown	
+ped_tint_hair	1e64f584	2b	6a4633	3d281d	b88b65	brown	Brown	
+ped_tint_hair	1e64f584	2c	734d38	422c20	c1976e	brown	Brown	
+ped_tint_hair	1e64f584	2d	7a543c	463022	c5a075	brown	Brown	
+ped_tint_hair	1e64f584	2e	845c41	4b3526	caa981	brown	Brown	
+ped_tint_hair	1e64f584	2f	815b41	4a3426	c8a781	brown	Brown	
+ped_tint_hair	1e64f584	30	815e47	4a3629	c8aa8d	brown	Brown	
+ped_tint_hair	1e64f584	31	7d5c46	483528	c7a88b	brown	Brown	
+ped_tint_hair	1e64f584	32	896750	4e3b2e	ccb49c	brown	Brown	
+ped_tint_hair	1e64f584	33	916e57	533f32	d0bda3	copper	Orange	
+ped_tint_hair	1e64f584	34	997760	584437	d4c4ad	copper	Orange	
+ped_tint_hair	1e64f584	35	a38066	5d493b	d8c8b4	copper	Orange	
+ped_tint_hair	1e64f584	36	ad8a70	634f40	ddccbe	copper	Orange	
+ped_tint_hair	1e64f584	37	b28c6e	66503f	dfcdbc	copper	Orange	
+ped_tint_hair	1e64f584	38	b8906e	69533f	e1d0bd	copper	Orange	
+ped_tint_hair	1e64f584	39	bf966f	6d553f	e5d2be	copper	Orange	
+ped_tint_hair	1e64f584	3a	c69b73	735842	e8d5c2	copper	Orange	
+ped_tint_hair	1e64f584	3b	cb9c6d	76583f	ead5bc	copper	Orange	
+ped_tint_hair	1e64f584	3c	d3b08e	7f6451	eedece	copper	Light Orange	
+ped_tint_hair	1e64f584	3d	ddc1a5	876f5e	f2e6d9	copper	Light Orange	
+ped_tint_hair	1e64f584	3e	e6d4c1	8f7f6f	f7eee5	copper	Light Orange	
+ped_tint_hair	1e64f584	3f	eee4d9	968d83	faf5f0	copper	Light Orange	
+ped_tint_hair	1e64f584	40	c7bdb4	a69e95	d0cbc5	grey	Light Grey	
+ped_tint_hair	1e64f584	41	9a8266	816a52	baa184	copper	Orange	
+ped_tint_hair	1e64f584	42	78614a	644f3c	937a60	brown	Brown	
+ped_tint_hair	1e64f584	43	533c2a	453121	694d36	brown	Dark Brown	
+ped_tint_hair	1e64f584	44	5c4f3f	5a4e3e	5e5040	brown	Brown	
+ped_tint_hair	1e64f584	45	867660	867660	867660	copper	Orange	
+ped_tint_hair	1e64f584	46	aa9579	aa9579	aa9579	copper	Orange	
+ped_tint_hair	1e64f584	47	cfb594	cfb594	cfb594	copper	Light Orange	
+ped_tint_hair	1e64f584	48	e1c39e	e0c29e	e3c59f	copper	Light Orange	
+ped_tint_hair	1e64f584	49	f2ca97	f1c997	f4cb98	copper	Light Orange	
+ped_tint_hair	1e64f584	4a	edc085	edc085	edc085	copper	Light Orange	
+ped_tint_hair	1e64f584	4b	cba472	cba472	cba472	copper	Orange	
+ped_tint_hair	1e64f584	4c	aa8a60	aa8a60	aa8a60	copper	Orange	
+ped_tint_hair	1e64f584	4d	8a704d	8a704d	8a704d	brown	Brown	
+ped_tint_hair	1e64f584	4e	a18969	a18969	a18969	copper	Orange	
+ped_tint_hair	1e64f584	4f	c0a37d	c0a37d	c0a37d	copper	Orange	
+ped_tint_hair	1e64f584	50	e0be92	e0be92	e0be92	copper	Light Orange	
+ped_tint_hair	1e64f584	51	f7d09f	f4ce9d	f9d3a1	copper	Light Orange	
+ped_tint_hair	1e64f584	52	d4a574	d4a574	d4a574	copper	Orange	
+ped_tint_hair	1e64f584	53	d19a52	d19a52	d19a52	copper	Orange	
+ped_tint_hair	1e64f584	54	ba834b	ba834b	ba834b	copper	Orange	
+ped_tint_hair	1e64f584	55	a27240	a27240	a27240	brown	Brown	
+ped_tint_hair	1e64f584	56	8a6138	8a6138	8a6138	brown	Brown	
+ped_tint_hair	1e64f584	57	5d3b2c	4a2f24	7d503c	brown	Brown	
+ped_tint_hair	1e64f584	58	56281d	442017	713626	red	Dark Red	
+ped_tint_hair	1e64f584	59	5c2316	4a1b12	762d1b	red	Dark Red	
+ped_tint_hair	1e64f584	5a	6d2614	591f10	893019	brown	Brown	
+ped_tint_hair	1e64f584	5b	7f2e15	692711	9e3b1c	brown	Brown	
+ped_tint_hair	1e64f584	5c	843518	6c2c13	a54521	brown	Brown	
+ped_tint_hair	1e64f584	5d	7d391b	662f15	a14c27	brown	Brown	
+ped_tint_hair	1e64f584	5e	7b3f1f	643418	a0542c	brown	Brown	
+ped_tint_hair	1e64f584	5f	9e683c	9e683c	9e683c	brown	Brown	
+ped_tint_hair	1e64f584	60	a66107	a66107	a66107	brown	Brown	
+ped_tint_hair	1e64f584	61	a15110	a15110	a15110	brown	Brown	
+ped_tint_hair	1e64f584	62	964d11	964d11	964d11	brown	Brown	
+ped_tint_hair	1e64f584	63	8a4b17	8a4b17	8a4b17	brown	Brown	
+ped_tint_hair	1e64f584	64	875326	76471f	a66c3a	brown	Brown	
+ped_tint_hair	1e64f584	65	8a5523	7c4c1d	a67541	brown	Brown	
+ped_tint_hair	1e64f584	66	905d2b	825122	a8723b	brown	Brown	
+ped_tint_hair	1e64f584	67	a6733c	7e562c	cc9f6c	brown	Brown	
+ped_tint_hair	1e64f584	68	43314c	2a1d31	6c4f7d	purple	Dark Purple	
+ped_tint_hair	1e64f584	69	552746	321328	8b4f89	pink	Dark Pink	
+ped_tint_hair	1e64f584	6a	e028c3	6c0f62	ed82e3	pink	Pink	
+ped_tint_hair	1e64f584	6b	da2765	960f3b	ec5c9b	pink	Pink	
+ped_tint_hair	1e64f584	6c	ce6286	8a3d53	f1a1bc	red	Red	
+ped_tint_hair	1e64f584	6d	035f67	022f35	20aab8	teal	Dark Teal	
+ped_tint_hair	1e64f584	6e	024a63	022a36	026d97	teal	Dark Teal	
+ped_tint_hair	1e64f584	6f	022b53	031a30	024687	blue	Dark Blue	
+ped_tint_hair	1e64f584	70	2f6a3f	15381d	5ab77c	green	Green	
+ped_tint_hair	1e64f584	71	175a41	0b2d20	298f70	green	Dark Green	
+ped_tint_hair	1e64f584	72	0f3e3b	04191d	1b6964	teal	Dark Teal	
+ped_tint_hair	1e64f584	73	68881c	1e3b0b	c7ce40	green	Green	
+ped_tint_hair	1e64f584	74	4d7b09	243e06	80bb0d	green	Green	
+ped_tint_hair	1e64f584	75	2a6815	0b2a0f	4aaf16	green	Dark Green	
+ped_tint_hair	1e64f584	76	a48239	5f481c	e3c563	golden	Golden	
+ped_tint_hair	1e64f584	77	b98602	6e4a03	efbd03	golden	Golden	
+ped_tint_hair	1e64f584	78	bb6002	663203	f1a306	brown	Brown	
+ped_tint_hair	1e64f584	79	d74e04	691d03	f6973c	brown	Brown	
+ped_tint_hair	1e64f584	7a	e73e06	601403	fb8c68	copper	Orange	
+ped_tint_hair	1e64f584	7b	ea400c	6d1704	e69665	copper	Orange	
+ped_tint_hair	1e64f584	7c	c32e12	5a0e07	db6846	red	Red	
+ped_tint_hair	1e64f584	7d	b41904	5a0c03	d83829	red	Red	
+ped_tint_hair	1e64f584	7e	7a0505	420303	c91604	red	Dark Red	
+ped_tint_hair	1e64f584	7f	4f0202	220202	990202	red	Dark Red	
+ped_tint_hair	1e64f584	80	b1b1b1	717272	b6b6b6	grey	Light Grey	
+ped_tint_hair	1e64f584	81	969696	5a5a59	aaaaaa	grey	Grey	
+ped_tint_hair	1e64f584	82	848484	4b4b4b	a1a1a1	grey	Grey	
+ped_tint_hair	1e64f584	83	6e6f6f	3f4040	959695	grey	Grey	
+ped_tint_hair	1e64f584	84	545454	313031	888888	grey	Grey	
+ped_tint_hair	1e64f584	85	474747	292929	7c7c7c	grey	Dark Grey	
+ped_tint_hair	1e64f584	86	363636	1f1f1f	696969	grey	Dark Grey	
+ped_tint_hair	1e64f584	87	272727	171717	4e4e4e	grey	Dark Grey	
+ped_tint_hair	1e64f584	88	141110	12100f	171514	black	Black	
+ped_tint_hair	1e64f584	89	181818	0e0e0e	191919	grey	Dark Grey	
+ped_tint_hair	1e64f584	8a	1c1919	100e0e	1d191a	grey	Dark Grey	
+ped_tint_hair	1e64f584	8b	231d1c	141110	241e1c	grey	Dark Grey	
+ped_tint_hair	1e64f584	8c	201c19	201c19	201c19	grey	Dark Grey	
+ped_tint_hair	1e64f584	8d	25201d	25201d	25201d	grey	Dark Grey	
+ped_tint_hair	1e64f584	8e	2b2622	2b2622	2b2622	grey	Dark Grey	
+ped_tint_hair	1e64f584	8f	302b27	302b27	302b27	grey	Dark Grey	
+ped_tint_hair	1e64f584	90	362f2b	362f2b	362f2b	grey	Dark Grey	
+ped_tint_hair	1e64f584	91	3c3530	3c3530	3c3530	grey	Dark Grey	
+ped_tint_hair	1e64f584	92	413934	413934	413934	grey	Dark Grey	
+ped_tint_hair	1e64f584	93	433b35	433b35	433b35	grey	Dark Grey	
+ped_tint_hair	1e64f584	94	403833	3e3732	443c37	grey	Dark Grey	
+ped_tint_hair	1e64f584	95	161210	130f0d	1c1614	black	Black	
+ped_tint_hair	1e64f584	96	15100d	15100d	15100d	black	Black	
+ped_tint_hair	1e64f584	97	1c1612	1c1612	1c1612	brown	Dark Brown	
+ped_tint_hair	1e64f584	98	251d18	251d18	251d18	brown	Dark Brown	
+ped_tint_hair	1e64f584	99	2e241e	2e241e	2e241e	brown	Dark Brown	
+ped_tint_hair	1e64f584	9a	372b23	372b23	372b23	brown	Dark Brown	
+ped_tint_hair	1e64f584	9b	41332a	41332a	41332a	brown	Dark Brown	
+ped_tint_hair	1e64f584	9c	48382f	48382f	48382f	brown	Dark Brown	
+ped_tint_hair	1e64f584	9d	44362d	41332a	4a3b31	brown	Dark Brown	
+ped_tint_hair	1e64f584	9e	271e1c	161210	4d3e38	red	Dark Red	
+ped_tint_hair	1e64f584	9f	281f1d	171210	4e3e38	red	Dark Red	
+ped_tint_hair	1e64f584	a0	2a211e	181411	53423b	brown	Dark Brown	
+ped_tint_hair	1e64f584	a1	2c231f	191412	57443d	brown	Dark Brown	
+ped_tint_hair	1e64f584	a2	2f2521	1b1513	5d4940	brown	Dark Brown	
+ped_tint_hair	1e64f584	a3	322622	1c1613	614b42	brown	Dark Brown	
+ped_tint_hair	1e64f584	a4	342923	1e1714	654f45	brown	Dark Brown	
+ped_tint_hair	1e64f584	a5	352923	1e1714	665046	brown	Dark Brown	
+ped_tint_hair	1e64f584	a6	362923	1f1814	685146	brown	Dark Brown	
+ped_tint_hair	1e64f584	a7	372923	201815	685146	brown	Dark Brown	
+ped_tint_hair	1e64f584	a8	392b25	211915	6a5347	brown	Dark Brown	
+ped_tint_hair	1e64f584	a9	392b24	211915	6a5346	brown	Dark Brown	
+ped_tint_hair	1e64f584	aa	3f3028	241b17	725b4d	brown	Dark Brown	
+ped_tint_hair	1e64f584	ab	44342c	271e19	776454	brown	Dark Brown	
+ped_tint_hair	1e64f584	ac	493930	2a211c	7e6c5b	brown	Dark Brown	
+ped_tint_hair	1e64f584	ad	4e3e33	2d231d	81715f	brown	Brown	
+ped_tint_hair	1e64f584	ae	544237	302620	857766	brown	Brown	
+ped_tint_hair	1e64f584	af	534237	302620	857666	brown	Brown	
+ped_tint_hair	1e64f584	b0	53443b	302822	86796d	brown	Brown	
+ped_tint_hair	1e64f584	b1	51433a	2e2621	85786b	brown	Brown	
+ped_tint_hair	1e64f584	b2	594b41	332a25	8b8076	brown	Brown	
+ped_tint_hair	1e64f584	b3	5f5046	362d28	8d857a	brown	Brown	
+ped_tint_hair	1e64f584	b4	65564c	3a322c	918a80	grey	Grey	
+ped_tint_hair	1e64f584	b5	6b5c51	3d352f	958e85	grey	Grey	
+ped_tint_hair	1e64f584	b6	726358	423933	99928c	grey	Grey	
+ped_tint_hair	1e64f584	b7	756558	433932	9a928b	grey	Grey	
+ped_tint_hair	1e64f584	b8	786759	453b33	9c948c	grey	Grey	
+ped_tint_hair	1e64f584	b9	7c6b5a	473d33	9d958d	brown	Brown	
+ped_tint_hair	1e64f584	ba	816f5e	4b4036	a0978f	brown	Brown	
+ped_tint_hair	1e64f584	bb	836f5b	4c4035	a0978c	brown	Brown	
+ped_tint_hair	1e64f584	bc	8d7d6f	544840	a59e97	grey	Grey	
+ped_tint_hair	1e64f584	bd	95897d	5a5049	a9a39e	grey	Grey	
+ped_tint_hair	1e64f584	be	9f978e	615a53	ada9a5	grey	Grey	
+ped_tint_hair	1e64f584	bf	a7a29e	686560	b0aeac	grey	Light Grey	
+ped_tint_hair	1e64f584	c0	8b8783	73706c	92908e	grey	Grey	
+ped_tint_hair	1e64f584	c1	665c50	554b41	7d7266	grey	Grey	
+ped_tint_hair	1e64f584	c2	4f453b	413830	62574c	grey	Dark Grey	
+ped_tint_hair	1e64f584	c3	352c24	2c241d	44382e	brown	Dark Brown	
+ped_tint_hair	1e64f584	c4	3e3831	3c3730	3f3932	grey	Dark Grey	
+ped_tint_hair	1e64f584	c5	5a534a	5a534a	5a534a	grey	Grey	
+ped_tint_hair	1e64f584	c6	72695d	72695d	72695d	grey	Grey	
+ped_tint_hair	1e64f584	c7	8b8072	8b8072	8b8072	grey	Grey	
+ped_tint_hair	1e64f584	c8	978a7a	96897a	988c7b	grey	Grey	
+ped_tint_hair	1e64f584	c9	a08e79	9f8e79	a18f79	copper	Orange	
+ped_tint_hair	1e64f584	ca	9a866d	9a866d	9a866d	copper	Orange	
+ped_tint_hair	1e64f584	cb	84735e	84735e	84735e	brown	Brown	
+ped_tint_hair	1e64f584	cc	6e604f	6e604f	6e604f	brown	Brown	
+ped_tint_hair	1e64f584	cd	594e3f	594e3f	594e3f	brown	Brown	
+ped_tint_hair	1e64f584	ce	6b6153	6b6153	6b6153	grey	Grey	
+ped_tint_hair	1e64f584	cf	7f7262	7f7262	7f7262	grey	Grey	
+ped_tint_hair	1e64f584	d0	958673	958673	958673	grey	Grey	
+ped_tint_hair	1e64f584	d1	a3927d	a1917c	a5957f	copper	Orange	
+ped_tint_hair	1e64f584	d2	897560	897560	897560	copper	Orange	
+ped_tint_hair	1e64f584	d3	836c4d	836c4d	836c4d	brown	Brown	
+ped_tint_hair	1e64f584	d4	755d45	755d45	755d45	brown	Brown	
+ped_tint_hair	1e64f584	d5	66513c	66513c	66513c	brown	Brown	
+ped_tint_hair	1e64f584	d6	564433	564433	564433	brown	Brown	
+ped_tint_hair	1e64f584	d7	3b2d26	2f241f	503d34	brown	Dark Brown	
+ped_tint_hair	1e64f584	d8	35221d	2a1a16	462d26	brown	Dark Brown	
+ped_tint_hair	1e64f584	d9	381f1a	2d1915	472820	red	Dark Red	
+ped_tint_hair	1e64f584	da	41231b	351c15	522c22	brown	Dark Brown	
+ped_tint_hair	1e64f584	db	4c291e	3e2218	5e3326	brown	Dark Brown	
+ped_tint_hair	1e64f584	dc	4e2d20	40241a	63392a	brown	Dark Brown	
+ped_tint_hair	1e64f584	dd	4b2e21	3d251a	613c2d	brown	Dark Brown	
+ped_tint_hair	1e64f584	de	4b3123	3c281c	61402f	brown	Dark Brown	
+ped_tint_hair	1e64f584	df	634c39	634c39	634c39	brown	Brown	
+ped_tint_hair	1e64f584	e0	5f411b	5f411b	5f411b	brown	Dark Brown	
+ped_tint_hair	1e64f584	e1	5e3b1f	5e3b1f	5e3b1f	brown	Dark Brown	
+ped_tint_hair	1e64f584	e2	58391f	58391f	58391f	brown	Dark Brown	
+ped_tint_hair	1e64f584	e3	513720	513720	513720	brown	Dark Brown	
+ped_tint_hair	1e64f584	e4	523b28	473322	664d38	brown	Dark Brown	
+ped_tint_hair	1e64f584	e5	533d27	4b3622	67533c	brown	Dark Brown	
+ped_tint_hair	1e64f584	e6	58422d	4f3a25	685039	brown	Brown	
+ped_tint_hair	1e64f584	e7	67513a	4e3d2b	84705a	brown	Brown	
+ped_tint_hair	1e64f584	e8	2e2732	1d1820	4b3e52	grey	Dark Grey	
+ped_tint_hair	1e64f584	e9	36222f	1f121b	5a4059	pink	Dark Pink	
+ped_tint_hair	1e64f584	ea	863679	40183c	9a6c96	pink	Pink	
+ped_tint_hair	1e64f584	eb	823550	581e31	935671	pink	Pink	
+ped_tint_hair	1e64f584	ec	835564	573740	a07e89	red	Red	
+ped_tint_hair	1e64f584	ed	10373b	081c1e	2c676d	teal	Dark Teal	
+ped_tint_hair	1e64f584	ee	0e2d38	081a1f	164456	teal	Dark Teal	
+ped_tint_hair	1e64f584	ef	0c1e2f	08121b	14314d	blue	Dark Blue	
+ped_tint_hair	1e64f584	f0	294330	142318	4d755c	green	Dark Green	
+ped_tint_hair	1e64f584	f1	19362b	0d1b16	2b574a	green	Dark Green	
+ped_tint_hair	1e64f584	f2	112524	060f11	1e403d	teal	Dark Teal	
+ped_tint_hair	1e64f584	f3	445123	17230f	7c7f42	green	Dark Green	
+ped_tint_hair	1e64f584	f4	334816	19240c	536c21	green	Dark Green	
+ped_tint_hair	1e64f584	f5	243f1b	0c190e	3b6725	green	Dark Green	
+ped_tint_hair	1e64f584	f6	655638	3a301d	908359	brown	Olive Brown	
+ped_tint_hair	1e64f584	f7	6a541b	3f2f11	897323	brown	Olive Brown	
+ped_tint_hair	1e64f584	f8	6a431b	3b2410	8a6825	brown	Brown	
+ped_tint_hair	1e64f584	f9	7b4121	3c1b10	956c45	brown	Brown	
+ped_tint_hair	1e64f584	fa	843c24	37160f	9e6f5f	brown	Brown	
+ped_tint_hair	1e64f584	fb	873e27	3f1a12	916f5a	brown	Brown	
+ped_tint_hair	1e64f584	fc	713226	341411	875547	red	Red	
+ped_tint_hair	1e64f584	fd	67251c	33120e	813c36	red	Red	
+ped_tint_hair	1e64f584	fe	461414	260b0b	73271f	red	Dark Red	
+ped_tint_hair	1e64f584	ff	2d0c0c	130505	571616	red	Dark Red	
+@zones	07e75ff4	90	00	06
+@zones	1a63cd8e	e9	e8	e8
+@zones	23a0040f	00	06	06
+@zones	31e1a092	00	00	06
+@zones	37d14207	00	00	00
+@zones	408405aa	39	06	00
+@zones	5255520e	76	67	62
+@zones	5424b945	e9	00	00
+@zones	54a60902	00	00	00
+@zones	6515cecd	64	00	6d
+@zones	69267fb0	ee	06	ee
+@zones	6df7e091	00	00	00
+@zones	7c92e429	00	00	00
+@zones	7fe398da	39	06	00
+@zones	86d1eaad	00	00	00
+@zones	8c896b7a	00	06	06
+@zones	918a3c27	00	00	00
+@zones	a0446deb	52	06	51
+@zones	a839d1ac	e9	00	00
+@zones	ae55c064	00	00	00
+@zones	d33c31b3	90	00	06
+@zones	e97fe5f6	00	00	00
+@zones	f8d36144	90	84	06
+@zones	5e569f2f	00	00	00

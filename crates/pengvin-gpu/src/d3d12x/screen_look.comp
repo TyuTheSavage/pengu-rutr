@@ -1,0 +1,48 @@
+#version 450
+// Screens (mod ABI v1.4): lays a paint over a region of a screen copied into `work`, by the paint's
+// alpha when blending, on a frame where enough of its condition's points have their colour.
+layout(local_size_x = 64) in;
+// The paint's pixels, then each point's colour with its tolerance in the top byte.
+layout(std430, binding = 0) readonly buffer Paint { uint paint[]; };
+// The screen's pixels under the paint, then the screen's pixel at each point.
+layout(std430, binding = 1) buffer Work { uint work[]; };
+layout(push_constant) uniform Look {
+    uint pixels;
+    uint points;
+    uint needed;
+    uint blend;
+} look;
+
+bool matches(uint got, uint want) {
+    uint tolerance = want >> 24;
+    for (uint shift = 0u; shift < 24u; shift += 8u) {
+        int d = int((got >> shift) & 255u) - int((want >> shift) & 255u);
+        if (uint(abs(d)) > tolerance) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= look.pixels) {
+        return;
+    }
+    uint hits = 0u;
+    for (uint k = 0u; k < look.points; k++) {
+        if (matches(work[look.pixels + k], paint[look.pixels + k])) {
+            hits++;
+        }
+    }
+    if (hits < look.needed) {
+        return;
+    }
+    if (look.blend == 0u) {
+        work[i] = paint[i];
+        return;
+    }
+    vec4 s = unpackUnorm4x8(paint[i]);
+    vec4 d = unpackUnorm4x8(work[i]);
+    work[i] = packUnorm4x8(vec4(mix(d.rgb, s.rgb, s.a), s.a + d.a * (1.0 - s.a)));
+}

@@ -1,0 +1,144 @@
+# Villain Wear animation list: Menyoo DX12 v3.7.0 list (141, research input, not redistributed) re-categorised, plus game-verified rows, deduplicated by dict+clip+name; club dances first.
+# dict/clip are joaat32 hashes. Only 1 dict name and 4 clip names resolve from strings (see SEARCH-NOTES.md). Adult rows (group adult-tab*) show only with nsfw = on.
+category	name	dict_hash	clip_hash	looped	upper_body	group
+Dances	Hip-Hop Dance (Chill)	0x39c109c4	0xe58ba1fc	True	False	club
+Dances	Hip-Hop Dance (Medium)	0xafdfecf0	0xe58ba1fc	True	False	club
+Dances	Hip-Hop Dance (High Energy)	0x802b2e03	0xe58ba1fc	True	False	club
+Dances	Hip-Hop Dance (Cringe / Awkward)	0x0ed20e6a	0xe58ba1fc	True	False	club
+Dances	Hip-Hop Dance (Smoking)	0x6ca45e11	0xe58ba1fc	True	False	club
+Dances	Latin Dance (Low)	0x3cce9d26	0xe58ba1fc	True	False	club
+Dances	Latin Dance (Medium)	0xf00125ef	0xe58ba1fc	True	False	club
+Dances	Latin Dance (High)	0x09b93b3d	0xe58ba1fc	True	False	club
+Dances	Latin Dance (Drink in Hand)	0x26c1738c	0xe58ba1fc	True	True	club
+Dances	Techno / Rave (Hands in Air)	0x707987c8	0xe58ba1fc	True	False	club
+Dances	Techno / Rave (Max Energy)	0x9a3fb9f1	0xe58ba1fc	True	False	club
+Dances	Techno / Rave (High)	0xd4b910be	0xe58ba1fc	True	False	club
+Dances	Techno / Rave (Medium)	0xd9485fad	0xe58ba1fc	True	False	club
+Dances	Techno / Rave (Cringe)	0x707987c8	0xe58ba1fc	True	False	club
+Dances	Rock Dance (High)	0x76cd29b9	0xe58ba1fc	True	False	club
+Dances	Rock Dance (Max / Headbang)	0xfa19077d	0xe58ba1fc	True	False	club
+Dances	Drunk Dance	0x4bec2241	0xe58ba1fc	True	False	club
+Dances	DJ Booth (Hip-Hop)	0xc704d910	0xe58ba1fc	True	False	club
+Dances	DJ Booth (Latin)	0x12063c70	0xe58ba1fc	True	False	club
+Dances	Twerk Dance (Standing A)	0xffd974c1	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Twerk Dance (Standing B)	0x07497795	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Twerk Dance (Standing Base)	0x2bab5202	0x44e21c90	True	False	adult-tab-candidate
+Dances	Twerk Dance (Railing)	0xf15f9495	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Hip-Hop Dance (Sexy)	0x0ed20e6a	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Latin Dance (Sexy)	0x26c1738c	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Techno / Rave (Sexy)	0x707987c8	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Rock Dance (Sexy)	0x7bd52c6f	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Sexy Sway / Waiting	0xc1bd5fd3	0xe58ba1fc	True	False	adult-tab-candidate
+Dances	Pole Dance Loop A	0x12a9760f	0x095f918d	True	False	adult-tab
+Dances	Pole Dance Loop B	0x12a9760f	0x5006e2ad	True	False	adult-tab
+Dances	Pole Dance Loop C	0x12a9760f	0x2c9247e5	True	False	adult-tab
+Dances	Pole Dance Loop D	0x12a9760f	0xce648838	True	False	adult-tab
+Dances	Stage Pole Dance (Pose A Idle)	0xf606b268	0x63b2b7d4	True	False	adult-tab
+Dances	Stage Pole Dance (Pose A Flourish)	0xf606b268	0x606474e0	True	False	adult-tab
+Dances	Stage Pole Dance (Pose C Base)	0x3dd61ed6	0xe59b7328	True	False	adult-tab
+Dances	Small Stage Top-Off Tease	0x883ad28c	0xca149702	False	False	adult-tab
+Dances	Single Pole Top-Off	0x99dd5953	0xca149702	False	False	adult-tab
+Dances	Cage Dancer Base	0x19a0c51f	0xe65f6ef6	True	False	adult-tab
+Dances	Cage Dancer Money Pose	0x0b56a88b	0x95b298e4	True	False	adult-tab
+Dances	Big Stage Flourish	0xdd9c7f84	0x99f22bec	True	False	adult-tab
+Dances	Club Dancer Hangout	0xe22f888e	0x9bc1590c	True	False	adult-tab
+Dances	VIP Massage Pose	0x547bfa71	0x8812e3e6	True	False	adult-tab
+Idles/Poses	Zombie Attack (Heavy)	0x1bf6ff90	0x3108ebdf	False	False	
+Idles/Poses	Zombie Attack (Medium)	0x1bf6ff90	0x8e7a4a22	False	False	
+Idles/Poses	Zombie Attack (Light)	0x1bf6ff90	0x0370cb12	False	False	
+Idles/Poses	Injured / Limping Idle	0x2944e242	0x71c21326	True	False	
+Idles/Poses	Cowering Fear (High)	0x252eab0a	0xe58ba1fc	True	False	
+Idles/Poses	Male Lead Combat Stance (Left)	0xffabc04e	0x71c21326	True	False	
+Idles/Poses	Male Lead Combat Stance (Right)	0x03ba653f	0x71c21326	True	False	
+Idles/Poses	Male Lead Cocky Brawl Stance	0xe5a02569	0x71c21326	True	False	
+Idles/Poses	Male Lead Fight Escalation	0x9caba147	0x71c21326	True	False	
+Idles/Poses	Male Lead Fight Cooldown	0xdcba880c	0x71c21326	True	False	
+Idles/Poses	Male Lead Stealth Ready Stance	0x88c9361a	0x71c21326	True	False	
+Idles/Poses	Female Lead Combat Stance (Left)	0x91b94b6e	0x71c21326	True	False	
+Idles/Poses	Female Lead Combat Stance (Right)	0xdb744c1a	0x71c21326	True	False	
+Idles/Poses	Female Lead Fight Ready Stance	0x2591daf6	0x71c21326	True	False	
+Idles/Poses	Female Lead Fight Escalation	0x4818b94d	0x71c21326	True	False	
+Idles/Poses	Female Lead Fight Cooldown	0x788f5670	0x71c21326	True	False	
+Idles/Poses	Female Lead Unarmed Guard Idle	0x23f8a924	0x71c21326	True	False	
+Idles/Poses	Boxing High Guard	0x667f1fbc	0x71c21326	True	False	
+Idles/Poses	Boxing Low Guard	0x409beb31	0x71c21326	True	False	
+Idles/Poses	Armed Melee High Guard	0x203637d0	0x71c21326	True	False	
+Idles/Poses	Melee Fight Idle (Male Close)	0xa19b386b	0x71c21326	True	False	
+Idles/Poses	Melee Fight Idle (Female Close)	0x641e2f83	0x71c21326	True	False	
+Idles/Poses	Crouched Combat Ready Stance	0x9ebf9641	0x71c21326	True	False	
+Idles/Poses	Exhausted Fighter Stance	0x0e444981	0x71c21326	True	False	
+Idles/Poses	Blade / Knife Combat Stance	0x0a0b104a	0x71c21326	True	False	
+Idles/Poses	Blunt Weapon Combat Stance	0x71f894f9	0x71c21326	True	False	
+Idles/Poses	Weapon Ready Stance (Pistol)	0xaa8dbbc6	0xdfc87c96	True	False	
+Idles/Poses	Weapon Ready Stance (Rifle)	0x2f3b0de2	0xdfc87c96	True	False	
+Idles/Poses	Tactical Security Guard Stance	0x53ccd58e	0x44e21c90	True	False	
+Idles/Poses	Boxing Jab-Straight Combo	0x6d82a77c	0x4c71d6a8	False	False	
+Idles/Poses	Kickboxing Front Kick	0xd93fa6d4	0x624c4729	False	False	
+Idles/Poses	Street Fight Taunt	0x6855bab9	0xe9fddfc6	False	False	
+Idles/Poses	Heavy Brawler Taunt	0x544fa38b	0x9591b91d	False	False	
+Emotes/Gestures	Hands Up Loop (Male)	0x4e8aa0c8	0x4c633d07	True	False	
+Emotes/Gestures	Hands Up Loop (Female)	0x9b529090	0x4c633d07	True	False	
+Emotes/Gestures	Hands Up Tough (Male)	0x8774b13b	0x4c633d07	True	False	
+Emotes/Gestures	Hands Up Tough (Female)	0x61338c76	0x4c633d07	True	False	
+Emotes/Gestures	Surrender Idle	0xa1bf7c53	0x71c21326	True	False	
+Emotes/Gestures	Surrender Enter	0xd82f53fb	0x041688ff	False	False	
+Emotes/Gestures	Cheer / Celebrate (Male)	0x10a86e69	0xe58ba1fc	True	True	
+Emotes/Gestures	Cheer / Celebrate (Female)	0xfd65abb8	0xe58ba1fc	True	True	
+Emotes/Gestures	Cheer With Drink	0x11861400	0xe58ba1fc	True	True	
+Emotes/Gestures	Flirty Pose (Female A)	0xf2fe841c	0xe58ba1fc	True	False	
+Emotes/Gestures	Flirty Pose (Female B)	0x484be862	0xe58ba1fc	True	False	
+Emotes/Gestures	Arms Crossed (Male)	0xfcaac564	0xe58ba1fc	True	False	
+Emotes/Gestures	Arms Crossed (Female)	0x80dff2a1	0xe58ba1fc	True	False	
+Emotes/Gestures	Arms Crossed (Gang Vibe)	0xf00556ff	0xe58ba1fc	True	False	
+Emotes/Gestures	Exhausted / Out of Breath	0x900907e7	0xe58ba1fc	True	False	
+Emotes/Gestures	Angry Fist Gesture	0xbade5591	0x1564fdc3	False	False	
+Emotes/Gestures	Angry Point Gesture	0xbade5591	0xb49a3367	False	True	
+Emotes/Gestures	Dismissive Wave Off	0xbade5591	0x1bbe8072	False	True	
+Emotes/Gestures	Cheer Pump Gesture	0xc0f66fa8	0x15ebc6d0	False	True	
+Emotes/Gestures	Chuckle / Laugh Gesture	0xc0f66fa8	0x384a9cd5	False	False	
+Emotes/Gestures	Callout Wave Gesture	0xe29025e8	0xad4ec382	False	True	
+Emotes/Gestures	Open Arms / Shrug Defuse	0x628fcf55	0xfe5494ef	False	False	
+Emotes/Gestures	Aggressive Wave	0xab906998	0x96dbac92	False	True	
+Sitting/Lying	Sleep Face Down (Ground)	0x1037cb85	0xe58ba1fc	True	False	
+Sitting/Lying	Sleep on Bench	0xa134274f	0xe58ba1fc	True	False	
+Sitting/Lying	Sunbathe (Beach Chair Female)	0x29fc3511	0xe58ba1fc	True	False	
+Sitting/Lying	Sunbathe (Beach Chair Male)	0xb2502a48	0xe58ba1fc	True	False	
+Sitting/Lying	Apply Suntan Lotion	0xd8d07daf	0xe58ba1fc	True	False	
+Sitting/Lying	Lean on Wall (Phone)	0xd1fedc36	0xe58ba1fc	True	True	
+Sitting/Lying	Sit Ground Meditate	0xda87a369	0xe58ba1fc	True	False	
+Sitting/Lying	Sit Ground Begging	0x6ce4594a	0xe58ba1fc	True	False	
+Fitness	Pushups	0xf3e7fe50	0xe58ba1fc	True	False	
+Fitness	Situps (Male)	0x0f00bcc9	0xe58ba1fc	True	False	
+Fitness	Situps (Female)	0xe97b6e92	0xe58ba1fc	True	False	
+Fitness	Plank Hold	0x02eb6358	0xe58ba1fc	True	False	
+Fitness	Yoga Pose (Female)	0x62c251e0	0xe58ba1fc	True	False	
+Fitness	Yoga Pose (Male)	0xd9e4144a	0xe58ba1fc	True	False	
+Fitness	Squats	0xad370fbb	0xe58ba1fc	True	False	
+Fitness	Standing Stretch	0x236d8acd	0xe58ba1fc	True	False	
+Fitness	Arm Stretch	0x56ceb310	0xe58ba1fc	True	False	
+Fitness	Dumbbell Shrugs	0xa975a953	0xe58ba1fc	True	False	
+Work/Scenarios	Standing Drink (Male)	0xa44b1dd5	0xe58ba1fc	True	True	
+Work/Scenarios	Standing Drink (Female)	0xba187853	0xe58ba1fc	True	True	
+Work/Scenarios	Standing Drunk Drink	0x7377cb86	0xe58ba1fc	True	True	
+Work/Scenarios	Smoking Cigarette (Lean Male)	0x748b7d34	0xe58ba1fc	True	False	
+Work/Scenarios	Smoking Cigarette (Lean Female)	0x9ddafc6a	0xe58ba1fc	True	False	
+Work/Scenarios	Smoke Puff (Item Interaction)	0x7bf23e59	0x44e21c90	True	True	
+Work/Scenarios	Bottle Chug (Item Interaction)	0x16343c7b	0x48c33a06	True	False	
+Work/Scenarios	Roll Cigarette / Joint (Seated)	0x0d6792b0	0xe58ba1fc	True	False	
+Work/Scenarios	Eating Handheld Food	0x01333160	0xe58ba1fc	True	False	
+Work/Scenarios	BBQ Grilling Burgers	0xe686a6d7	0xe58ba1fc	True	False	
+Work/Scenarios	Standing Selfie (Female)	0x5dfa8ec9	0xe58ba1fc	True	True	
+Work/Scenarios	Standing Selfie (Male)	0xe7939944	0xe58ba1fc	True	True	
+Work/Scenarios	Kneeling Selfie	0xbacc2a52	0xe58ba1fc	True	True	
+Work/Scenarios	Texting on Phone (Male)	0xad034d09	0xe58ba1fc	True	True	
+Work/Scenarios	Texting on Phone (Female)	0xdd4fce64	0xe58ba1fc	True	True	
+Work/Scenarios	Take Photo (Camera)	0xf3730cc8	0xe58ba1fc	True	False	
+Work/Scenarios	Binoculars Lookout	0x5d2e94e4	0xe58ba1fc	True	False	
+Couples	Casual Greeting Glance (Male)	0x35a34f6b	0x041688ff	False	False	
+Couples	Casual Greeting Glance (Female)	0x60a1b3a9	0x041688ff	False	False	
+Couples	Big Hangout Greeting	0xdbc6c11a	0x7ab1aaf9	False	False	
+Couples	Elaborate Handshake	0xa37992fa	0x2a83707a	False	False	
+Couples	Goodbye Handshake	0x70156547	0x2a83707a	False	False	
+Couples	Paired Fist Bump	0xbe04bb44	0x978d0852	False	False	
+Couples	Supportive Hug	0xa623a10a	0x51207536	True	False	
+Couples	Playful Hug	0xcea37259	0x978d0852	True	False	

@@ -1,0 +1,6 @@
+name = "Cheat Menu"
+version = "0.1.0"
+author = "PengVIn"
+description = "F11, or Down and Y on a controller, opens player, vehicle, teleport, weather and world options in the title."
+library = "libcheat_menu.so"
+enabled = false

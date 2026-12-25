@@ -1,0 +1,157 @@
+use super::*;
+use std::collections::VecDeque;
+use std::time::Instant;
+
+const APPLIED_TIER: usize = 0xD;
+const GROUP_STRIDE: usize = 8;
+const GROUP_COUNT: usize = 0xC;
+const NO_USERS: u8 = 4;
+
+const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+const GIVE_BACK: usize = 20;
+const SURGE_HALVES: f64 = 60.0;
+const FLOOR: u64 = 16;
+const FEWEST: u32 = 8;
+
+#[derive(Default)]
+struct Surge {
+    used: VecDeque<u64>,
+    most: f64,
+    sampled: Option<Instant>,
+}
+
+impl Surge {
+    fn note(&mut self, now: Instant, used: u64) {
+        let since = self.sampled.map(|at| now.duration_since(at));
+        if since.is_some_and(|since| since < SAMPLE_EVERY) {
+            return;
+        }
+        self.sampled = Some(now);
+        if self.used.len() == GIVE_BACK {
+            self.used.pop_front();
+        }
+        self.used.push_back(used);
+        let low = self.used.iter().copied().min().unwrap_or(used);
+        let fade = since.map_or(1.0, |since| 0.5f64.powf(since.as_secs_f64() / SURGE_HALVES));
+        self.most = (self.most * fade).max((used - low) as f64);
+    }
+
+    fn need(&self, budget: u64) -> u64 {
+        budget / FLOOR + self.most as u64
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Group {
+    since: u32,
+    seen: u32,
+    returns: u8,
+}
+
+#[derive(Default)]
+pub(super) struct Hold {
+    groups: Vec<Group>,
+    surge: Surge,
+    tick: Option<u32>,
+    walk: u32,
+    held: u32,
+    held_before: u32,
+    oldest: u32,
+    oldest_before: u32,
+    pressure: f32,
+    quota: u32,
+}
+
+impl Hold {
+    fn step(&mut self, now: Instant, used: u64, budget: u64, card: f32) {
+        self.walk = self.walk.wrapping_add(1).max(1);
+        self.held_before = std::mem::take(&mut self.held);
+        self.oldest_before = std::mem::take(&mut self.oldest);
+        self.measure(now, used, budget, card);
+        self.quota = if self.pressure == 0.0 {
+            0
+        } else {
+            FEWEST + (self.held_before as f32 * self.pressure / 32.0) as u32
+        };
+    }
+
+    fn measure(&mut self, now: Instant, used: u64, budget: u64, card: f32) -> f32 {
+        self.surge.note(now, used);
+        let need = self.surge.need(budget).min(budget / 2).max(1);
+        let free = budget.saturating_sub(used);
+        let pool = need.saturating_mul(2).saturating_sub(free) as f32 / need as f32;
+        self.pressure = pool.max(card).clamp(0.0, 1.0);
+        self.pressure
+    }
+
+    fn keeps(&mut self, at: usize) -> bool {
+        let Some(group) = self.groups.get_mut(at) else {
+            return false;
+        };
+        if self.pressure >= 1.0 {
+            *group = Group::default();
+            return false;
+        }
+        let last = group.seen;
+        group.seen = self.walk;
+        if last == 0 || self.walk.wrapping_sub(last) > 1 {
+            group.since = self.walk;
+            group.returns = if last == 0 { 0 } else { group.returns.saturating_add(1) };
+        }
+        let age = self.walk.wrapping_sub(group.since) / (1 + u32::from(group.returns));
+        self.oldest = self.oldest.max(age);
+        let let_go_from = self.oldest_before as f32 * (1.0 - self.pressure);
+        if self.quota > 0 && age as f32 >= let_go_from {
+            self.quota -= 1;
+            *group = Group::default();
+            return false;
+        }
+        self.held += 1;
+        true
+    }
+}
+
+fn pool(t: &At) -> (u64, u64) {
+    unsafe { (get(t.addr(t.m.globals.pool_used)), get(t.addr(t.m.globals.pool_budget))) }
+}
+
+pub(super) fn pressure(t: &At) -> f32 {
+    let (used, budget) = pool(t);
+    locked(&t.state.hold).measure(Instant::now(), used, budget, t.layer.crowding())
+}
+
+extern "win64" fn group_tier(group: u64) -> u8 {
+    let t = at();
+    let wanted: extern "win64" fn(u64) -> u8 =
+        unsafe { std::mem::transmute(t.addr(t.m.group_tier.target())) };
+    let wanted = wanted(group);
+    let applied = unsafe { get::<u8>(group as usize + APPLIED_TIER) } >> 4 & 7;
+    if wanted >= applied || wanted == NO_USERS || applied >= NO_USERS {
+        return wanted;
+    }
+    if held(t, group as usize) { applied } else { wanted }
+}
+
+fn held(t: &At, group: usize) -> bool {
+    let mut hold = locked(&t.state.hold);
+    let tick = t.tick();
+    let (first, stride, count) = unsafe {
+        let pool = get::<usize>(t.addr(t.m.globals.groups));
+        (get::<usize>(pool), get::<u32>(pool + GROUP_STRIDE) as usize, get::<u32>(pool + GROUP_COUNT) as usize)
+    };
+    if hold.tick != Some(tick) {
+        hold.tick = Some(tick);
+        if hold.groups.len() != count {
+            hold.groups.clear();
+            hold.groups.resize(count, Group::default());
+        }
+        let (used, budget) = pool(t);
+        hold.step(Instant::now(), used, budget, t.layer.crowding());
+        pengvin_probe::tally!("streaming: groups kept in more detail than asked", u64::from(hold.held_before));
+    }
+    stride != 0 && hold.keeps(group.wrapping_sub(first) / stride)
+}
+
+pub(super) fn calls(m: &Mips) -> [(&'static str, &CallSite, usize); 1] {
+    [("mips.group_tier", &m.group_tier, group_tier as *const () as usize)]
+}

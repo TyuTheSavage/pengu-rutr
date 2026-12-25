@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint word[]; };
+layout(push_constant, std430) uniform Input { uint64_t src; uint64_t dst; uint count; uint pad; } pc;
+
+#ifdef PREDICATE
+layout(local_size_x = 1) in;
+void main() {
+    Words src = Words(pc.src);
+    bool empty = (src.word[0] | src.word[1]) == 0u;
+    Words(pc.dst).word[0] = uint(empty == (pc.count != 0u));
+}
+#else
+layout(local_size_x = 64) in;
+#ifdef GATHER
+struct Query { uint64_t destination; uint64_t list; uint count; uint binary; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Queries { Query entry[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Value { uint64_t result; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Query query = Queries(pc.src).entry[i];
+    uint64_t sum = 0ul;
+    for (uint j = 0; j < query.count; ++j) {
+        uint slot = Words(query.list + 4ul * j).word[0];
+        sum += Value(pc.dst + 8ul * slot).result;
+    }
+    Value(query.destination).result = query.binary == 0u ? sum : uint64_t(sum != 0ul);
+}
+#else
+uint pack4(uint texel) {
+    uvec4 c = (uvec4(texel) >> uvec4(0, 8, 16, 24)) & 255u;
+    c = (c * 15u + 127u) / 255u;
+    return (c.x << 8) | (c.y << 4) | c.z | (c.w << 12);
+}
+
+uint unpack4(uint texel) {
+    uvec4 c = ((uvec4(texel) >> uvec4(8, 4, 0, 12)) & 15u) * 17u;
+    return c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+#ifdef PACK4
+    Words src = Words(pc.src + 8ul * i);
+    Words(pc.dst + 4ul * i).word[0] = pack4(src.word[0]) | (pack4(src.word[1]) << 16);
+#else
+    uint pair = Words(pc.src + 4ul * i).word[0];
+    Words dst = Words(pc.dst + 8ul * i);
+    dst.word[0] = unpack4(pair);
+    dst.word[1] = unpack4(pair >> 16);
+#endif
+}
+#endif
+#endif

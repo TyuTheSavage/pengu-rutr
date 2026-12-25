@@ -1,0 +1,43 @@
+# PengVIn settings. Copy this file to ~/.config/PengVIn/config.toml (under $XDG_CONFIG_HOME when that is set).
+#
+# Everything here is commented out, so copying it changes nothing. Remove the leading # from the keys you
+# want, together with the [section] line above them. The values shown are suggestions, not the defaults;
+# each line's comment gives the default.
+# Every other setting has a working default. `pengvin run --dry-run` prints every key, its resolved value and
+# where it came from; the definitions are in apps/pengvin/src/settings.rs.
+
+# The folder with the title's files: it must hold game_scarlett_master.exe and shaders.rpf.
+# Also given per run with --game.
+# game = "/path/to/your/dump"
+
+# [display]
+# output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset (the monitor's size)
+# fullscreen = true              # default: false
+# frame_start = "present_timed"  # what holds a frame's beginning: "off", "present_timed" or "anti_lag" (AMD Anti-Lag 2); default: "anti_lag"
+# frame_latency = 2              # frames the card may still be drawing: 2 records the next frame while the card draws the one before, at one frame more latency, and runs with frame_start "off" or "present_timed" ("anti_lag" steps aside); default: 1
+# refresh_slots = true           # frame generation presents one frame per refresh, mid-slot, so a compositor that keeps only the newest frame (niri) shows them all; default: false
+# xefg_async = false             # XeFG holds the graphics queue instead of overlapping the next frame on the compute queue; default: true
+# frame_catch_up = false         # generated frames are paced as they were before late batches gave back part of their wait; default: true
+# upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
+# upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
+# neural_rendering = false      # DLSSNR-AMD on RDNA 4 with SDR or HDR10; needs its files: pengvin setup dlssnr
+# vignette = false               # false removes both the vignette and the screen colour gradient; default: true
+# depth_of_field = false         # blur outside the camera's focus; default: true; changes apply on the next launch
+# fast_shaders = true            # "auto" (default) uses selected replacements; true enables all compatible replacements; false disables them
+# heat_haze = true               # keep the title's atmospheric distortion from hot air (default on, changes live)
+# colour_filter = true           # remove the warm yellow-green tint (default off, changes live)
+# perf_hud = "full"              # F3 cycles off, mini, fps, frame, full and ultra (mini: one line, no panel) and saves the level here; default: off; benchmark flights start in ultra
+# perf_hud_alpha = 0.9           # Panel opacity from 0 to 1; default: 0.9 in ultra, 1 in the other visible modes
+# perf_hud_background = 0.5      # The panel's background opacity from 0 to 1, times perf_hud_alpha; its figures keep perf_hud_alpha; default: 1
+# perf_hud_scale = 1.0           # Panel scale from 0.5 to 2, limited by the output size; default: 1
+# perf_hud_corner = "top_right"  # "top_left", "top_right", "bottom_left" or "bottom_right"; default: "top_left"
+#
+# The pause menu's PengVIn page also lets you adjust window mode, output size, frame rate, VSync,
+# the upscaler, graphics effects and the performance overlay. Changes are saved to the active profile.
+
+# [run]
+# precompile = "all"             # shaders compiled before the title starts: "all", "first" (previously used shaders) or "off"; default: "all"
+# warm_objects = false           # Prepare previously used shader objects from cached binaries during startup. Default: true.
+#
+# [title]
+# mods = "/path/to/mods"                  # loads native Linux mods from this folder (see mods/mods.md); default: ~/.local/share/PengVIn/mods (under $XDG_DATA_HOME when that is set)

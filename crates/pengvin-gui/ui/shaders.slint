@@ -1,0 +1,102 @@
+// Shared shader compilation progress card (`App` and standalone `ShaderWindow`, #2460).
+import { Ink, Locale, Motion, Card, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+
+export struct ShaderTotals {
+    reused: string,
+    recovered: string,
+    compiled: string,
+    left: string,
+    // What the card's count and time put in place of their placeholders.
+    ready: string,
+    total: string,
+    failed: string,
+    clock: string,
+}
+
+component Amount inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    horizontal-stretch: 1;
+    spacing: Ink.space-1;
+    Caption { text: root.label; }
+    SectionTitle { text: root.value; }
+}
+
+export component ShaderCard inherits Card {
+    in property <string> stage;
+    in property <string> percent;
+    in property <string> count;
+    in property <ShaderTotals> totals;
+    in property <string> time;
+    in property <float> fraction;
+    in property <bool> stopping;
+    VerticalLayout {
+        padding: Ink.space-5; spacing: Ink.space-4;
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            SectionTitle { text: root.stopping ? Locale.t("Stopping…") : Locale.t(root.stage); vertical-alignment: center; horizontal-stretch: 1; }
+            if root.percent != "": PageTitle { text: root.percent; horizontal-alignment: right; }
+        }
+        Rectangle {
+            horizontal-stretch: 1; height: Ink.space-2; border-radius: self.height / 2; background: Ink.line; clip: true;
+            accessible-role: progress-indicator;
+            accessible-label: Locale.t(root.stage);
+            accessible-value: root.percent;
+            if root.percent != "": Rectangle {
+                property <float> progress: root.fraction;
+                animate progress { duration: Motion.quick; easing: linear; enabled: Ink.motion; }
+                x: 0; width: parent.width * self.progress; height: parent.height; border-radius: self.height / 2; background: Ink.accent;
+            }
+            if root.percent == "": Rectangle {
+                property <float> phase: Ink.motion && !root.stopping ? mod(animation-tick(), 2s) / 1s : 0.0;
+                x: (parent.width - self.width) * (1 - abs(1 - self.phase)); width: parent.width * 0.25; height: parent.height;
+                border-radius: self.height / 2; background: Ink.accent;
+            }
+        }
+        if root.count != "": HorizontalLayout {
+            spacing: Ink.space-2;
+            BodyText {
+                text: Locale.fill(Locale.fill(Locale.fill(Locale.t(root.count), "ready", root.totals.ready), "total", root.totals.total), "failed", root.totals.failed);
+                horizontal-stretch: 1;
+            }
+            Caption { text: Locale.fill(Locale.t(root.time), "", root.totals.clock); vertical-alignment: center; horizontal-alignment: right; }
+        }
+        if root.totals.reused != "": HorizontalLayout {
+            spacing: Ink.space-3;
+            Amount { label: Locale.t("Reused"); value: root.totals.reused; }
+            Amount { label: Locale.t("Recovered"); value: root.totals.recovered; }
+            Amount { label: Locale.t("Compiled"); value: root.totals.compiled; }
+            Amount { label: Locale.t("Remaining"); value: root.totals.left; }
+        }
+        @children
+    }
+}
+
+export component ShaderWindow inherits Window {
+    in property <string> stage: "Checking shader cache…";
+    in property <string> percent;
+    in property <string> count;
+    in property <ShaderTotals> totals;
+    in property <string> time;
+    in property <float> fraction;
+    title: Locale.t("PengVIn — Shaders");
+
+    icon: @image-url("../assets/icon-256.png");
+    preferred-width: 480px;
+    min-width: 360px;
+    min-height: 244px;
+    background: Ink.page;
+    default-font-family: "Inter";
+    VerticalLayout {
+        padding: Ink.space-5;
+        ShaderCard {
+            stage: root.stage;
+            percent: root.percent;
+            count: root.count;
+            totals: root.totals;
+            time: root.time;
+            fraction: root.fraction;
+            stopping: false;
+        }
+    }
+}

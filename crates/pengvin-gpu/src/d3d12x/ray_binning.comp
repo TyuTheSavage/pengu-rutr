@@ -1,0 +1,1309 @@
+#version 460
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+#extension GL_GOOGLE_include_directive : require
+#endif
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define TSharp spirv_type(id = 23, uint, 8)
+spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
+spirv_instruction(set = "RADV.raw_desc", id = 4) uvec4 rawImageLoadU(uint f, TSharp t, ivec4 coords, int sample_idx);
+spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 rawImageLoadF(uint f, TSharp t, ivec4 coords, int sample_idx);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void rawImageStoreU(uint f, TSharp t, ivec4 coords, int sample_idx, uvec4 data);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawBufLoad1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 rawBufLoad2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 rawBufLoad4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 8) void rawBufStore1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uint data);
+spirv_instruction(set = "RADV.raw_desc", id = 8) void rawBufStore2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uvec2 data);
+spirv_instruction(set = "RADV.raw_desc", id = 8) void rawBufStore4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uvec4 data);
+spirv_instruction(set = "RADV.raw_desc", id = 9) uint rawBufAtomicAdd(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uint data);
+spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
+spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform User {
+    uint sgpr[64];
+} user;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 {
+    uint v[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
+    uvec4 q[];
+};
+
+const uint RAW_IMG_2D = 0x1u;
+const uint RAW_SAMPLE_LOD = 0x11u;
+const uint RAW_GATHER4_LZ = 0x41u;
+const uint RAW_BUF = 0x9u;
+const uint RAW_BUF_SCALAR = 0x80009u;
+const uint RAW_BUF_FMT = 0x100009u;
+const uint RAW_BUF_FMT_D16_1 = 0x300009u;
+const uint RAW_BUF_FMT_D16_4 = 0xf00009u;
+const uint RAW_BUF_ATOMIC_ADD = 0x29u;
+
+const uint DEAD_KEY = 0xffffu;
+#ifdef RAY_BINNING_GFX12
+const uint SAMPLER_MAX_LOD = 0x01800000u;
+#else
+const uint SAMPLER_MAX_LOD = 0x00c00000u;
+#endif
+#ifdef RAY_BINNING_GFX11
+const uvec4 ALPHA_SAMPLER = uvec4(0u, SAMPLER_MAX_LOD, 0x08500000u, 0u);
+const uvec4 POINT_CLAMP_SAMPLER = uvec4(0x00000092u, SAMPLER_MAX_LOD, 0x04000000u, 0u);
+#else
+const uvec4 ALPHA_SAMPLER = uvec4(0u, SAMPLER_MAX_LOD, 0x18500000u, 0u);
+const uvec4 POINT_CLAMP_SAMPLER = uvec4(0x00000092u, SAMPLER_MAX_LOD, 0x14000000u, 0u);
+#endif
+
+// host_rt null-TLAS diagnostic counter and live Reflections part-off switch (rq_null_tlas.rs).
+const uint64_t RQ_NULL_TLAS_COUNTER = 0x1ffec00000ul;
+const uint64_t RQ_PARTS_OFF = 0x1ffec00040ul;
+const uint RQ_PART_REFLECTIONS_BIT = 1u;
+
+uvec4 loadDesc(uint base, uint off) {
+    return DescMem(uint64_t(base & ~3u) + uint64_t(off)).q[0];
+}
+
+#ifdef RAY_BINNING_GFX12
+#include "texture_gfx12.glsl"
+#endif
+
+TSharp loadTSharp(uint base, uint off) {
+    DescMem p = DescMem(uint64_t(base & ~3u) + uint64_t(off));
+    uvec4 lo = p.q[0];
+    uvec4 hi = p.q[1];
+    return makeTSharp(lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+}
+
+uvec4 globalDesc(uint off) { return loadDesc(user.sgpr[4], off); }
+uvec4 passDesc(uint off) { return loadDesc(user.sgpr[5], off); }
+uvec4 bindlessDesc(uint idx) {
+    uint64_t addr = uint64_t(user.sgpr[10]) + (uint64_t(idx) << 5);
+    return DescMem(addr & ~3ul).q[0];
+}
+
+TSharp bindlessTSharp(uint idx) {
+    uint64_t addr = uint64_t(user.sgpr[10]) + (uint64_t(idx) << 5);
+    DescMem p = DescMem(addr & ~3ul);
+    uvec4 lo = p.q[0];
+    uvec4 hi = p.q[1];
+    return makeTSharp(lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+}
+
+uvec4 rawBuffer(uvec4 d) {
+    uint stride = max(bitfieldExtract(d.y, 16, 14), 1u);
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+    return uvec4(d.x, d.y & 65535u, d.z * stride, 0x30016facu);
+#else
+    return uvec4(d.x, d.y & 0xc000ffffu, d.z * stride, (d.w & 0xcfffffffu) | 0x30000000u);
+#endif
+}
+
+uint cbvLoad1(uvec4 d, uint off) {
+    return rawBufLoad1(RAW_BUF_SCALAR, d, 0u, off, 0u, 0u);
+}
+
+uvec2 cbvLoad2(uvec4 d, uint off) {
+    return rawBufLoad2(RAW_BUF_SCALAR, d, 0u, off, 0u, 0u);
+}
+
+uvec4 cbvLoad4(uvec4 d, uint off) {
+    return rawBufLoad4(RAW_BUF_SCALAR, d, 0u, off, 0u, 0u);
+}
+
+uint rawLoad1(uvec4 d, uint off, uint base) {
+    return rawBufLoad1(RAW_BUF, d, off + base, 0u, 0u, 0u);
+}
+
+uvec2 rawLoad2(uvec4 d, uint off, uint base) {
+    return rawBufLoad2(RAW_BUF, d, off + base, 0u, 0u, 0u);
+}
+
+uvec4 rawLoad4(uvec4 d, uint off, uint base) {
+    return rawBufLoad4(RAW_BUF, d, off + base, 0u, 0u, 0u);
+}
+
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+#include "typed_buffer_gfx12.glsl"
+
+uint laneIndex(uvec4 d, uint i) {
+    return i + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+}
+
+uint fmtLoad1(uvec4 d, uint i) {
+    TypedBuf b = typedBuf(d, false);
+    uint off = recordOffset(b, laneIndex(d, i));
+    uint v = rawBufLoad1(RAW_BUF_FMT, b.desc, off, 0u, 0u, 0u);
+    return b.fillW && off == 0x80000000u ? 0u : v;
+}
+
+void fmtStore4(uvec4 d, uint i, uvec4 v) {
+    TypedBuf b = typedBuf(d, true);
+    rawBufStore4(RAW_BUF_FMT, b.desc, recordOffset(b, laneIndex(d, i)), 0u, 0u, 0u, v);
+}
+
+void fmtStoreD16_1(uvec4 d, uint i, uint v) {
+    TypedBuf b = typedBuf(d, true);
+    // The translator widens a single D16 component to four with zero padding.
+    rawBufStore2(RAW_BUF_FMT_D16_4, b.desc, recordOffset(b, laneIndex(d, i)), 0u, 0u, 0u, uvec2(v & 65535u, 0u));
+}
+
+void fmtStoreD16(uvec4 d, uint i, uvec2 v) {
+    TypedBuf b = typedBuf(d, true);
+    rawBufStore2(RAW_BUF_FMT_D16_4, b.desc, recordOffset(b, laneIndex(d, i)), 0u, 0u, 0u, v);
+}
+#else
+uint fmtLoad1(uvec4 d, uint idx) {
+    return rawBufLoad1(RAW_BUF_FMT, d, 0u, 0u, idx, 0u);
+}
+
+void fmtStore4(uvec4 d, uint idx, uvec4 v) {
+    rawBufStore4(RAW_BUF_FMT, d, 0u, 0u, idx, 0u, v);
+}
+
+void fmtStoreD16_1(uvec4 d, uint idx, uint v) {
+    rawBufStore1(RAW_BUF_FMT_D16_1, d, 0u, 0u, idx, 0u, v);
+}
+
+void fmtStoreD16(uvec4 d, uint idx, uvec2 v) {
+    rawBufStore2(RAW_BUF_FMT_D16_4, d, 0u, 0u, idx, 0u, v);
+}
+
+#endif
+
+float nmax(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : max(a, b)); }
+float nmin(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : min(a, b)); }
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+
+vec3 unitVector(vec3 v) {
+    precise float xx = v.x * v.x;
+    precise float xy = fma(v.y, v.y, xx);
+    precise float sq = fma(v.z, v.z, xy);
+    precise vec3 u = v * inversesqrt(sq);
+    return u;
+}
+
+float hitDot(vec3 a, vec3 b) {
+    precise vec3 p = a * b;
+    precise float xy = p.x + p.y;
+    precise float xyz = xy + p.z;
+    return xyz;
+}
+
+vec3 unpackOctNormal(uint packed24) {
+    uint hi12 = bitfieldExtract(packed24, 12, 12);
+    uint lo12 = packed24 & 0xfffu;
+    precise float ys = float(hi12) * uintBitsToFloat(0x3a000801u);
+    precise float xs = float(lo12) * uintBitsToFloat(0x3a000801u);
+    precise float y = -1.0 + ys;
+    precise float x = -1.0 + xs;
+    precise float z = (1.0 - abs(x)) - abs(y);
+    float t = sat(-z);
+    precise float xr = x + ((x >= 0.0) ? -t : t);
+    precise float yr = y + ((y >= 0.0) ? -t : t);
+    return unitVector(vec3(xr, yr, z));
+}
+
+// ---------------------------------------------------------------------------
+// Primary hit state & single-rayQueryEXT traversal (Walks 1-6 + Walk 7)
+// ---------------------------------------------------------------------------
+
+struct PrimaryResult {
+    bool present;
+    bool continued;
+    bool front;
+    bool region;
+    float distance;
+    uint material;
+    uint object_id;
+    uint geometry;
+    uint primitive;
+    uint instance_id;
+    uint mark;
+    uint packed_hit;
+    vec2 bary;
+    vec3 normal;
+};
+
+struct AlphaAccum {
+    uint failed;
+    uint mark;
+    float mark_t;
+    float region_t;
+    float instance_t;
+    uint instance_id;
+    float packed_t;
+    uint packed_hit;
+};
+
+uint64_t tlasAddress(uint pass_slot) {
+    uvec2 sc = passDesc(pass_slot).xy;
+    uint64_t top = packUint2x32(uvec2(sc.x, sc.y & 0xffffu));
+    return top & 0xffffffff00ul;
+}
+
+U32 u32Ref(uint64_t va) {
+    return U32(va);
+}
+
+bool tlasCanTrace(uint64_t va) {
+    bool valid = va != 0ul;
+    if (!valid) {
+        atomicAdd(u32Ref(RQ_NULL_TLAS_COUNTER).v[0], 1u);
+    }
+    bool part_on = (u32Ref(RQ_PARTS_OFF).v[0] & RQ_PART_REFLECTIONS_BIT) == 0u;
+    return valid && part_on;
+}
+
+uvec3 loadCompressedTriCorners(uvec4 indices, uint prim) {
+    uint runs = ((rawLoad1(indices, 0u, 0u) << 4) & 0x1ffff0u) | 12u;
+    uint run = rawLoad1(indices, (prim << 2) + runs, 0u);
+    uint part_off = (run >> 21) << 4;
+    uint part_x = rawLoad1(indices, part_off, 12u);
+    uint part_y = rawLoad1(indices, part_off, 16u);
+    uint start = ((((part_x << 2) & 0x10000u) | (part_y & 0xffffu)) << 1)
+               + (rawLoad1(indices, 4u, 0u) << 2) + runs;
+    uvec3 at = uvec3(start) + (uvec3(run << 1, run >> 6, run >> 13) & 0xfeu);
+    uvec3 corners;
+    [[unroll]] for (int c = 0; c < 3; c++) {
+        uint both = rawLoad1(indices, at[c] & ~3u, 0u);
+        corners[c] = (at[c] & 2u) != 0u ? (both >> 16) : (both & 0xffffu);
+    }
+    return corners;
+}
+
+bool alphaTestCandidate(
+    uint walk_id,
+    inout AlphaAccum acc,
+    uint inst_custom,
+    uint inst_sbt,
+    uint geom,
+    uint prim,
+    float t,
+    vec2 bary,
+    vec3 world_origin,
+    float spread,
+    uint limit,
+    bool tested
+) {
+    bool fixed_threshold = walk_id <= 3u;
+    uvec4 materials = rawBuffer(globalDesc(0x240u));
+    uint material = (inst_sbt & (fixed_threshold ? 0xffffffu : 0x3fffu)) + geom;
+    uint offset = ((inst_sbt & 0x3fffu) + geom) * 0x74u;
+    uint first = rawLoad1(materials, material * 0x74u, 0u);
+    bool rejected = (first & (fixed_threshold ? 0x3d800u : 0x3c800u)) != 0u;
+
+    if (fixed_threshold && rejected) {
+        if (walk_id != 1u) {
+            if ((first & 0x1000u) != 0u) {
+                acc.region_t = nmin(acc.region_t, t);
+            } else if ((first & 0x800u) != 0u) {
+                if (t < acc.instance_t) {
+                    acc.instance_t = t;
+                    acc.instance_id = 1u + (inst_custom & 0x3ffu);
+                }
+            } else if (walk_id == 2u) {
+                acc.packed_hit |= (first & 0x20000u) << 14;
+                if (t < acc.packed_t) {
+                    acc.packed_t = t;
+                    if ((first & 0x20000u) == 0u) {
+                        acc.packed_hit = (acc.packed_hit & 0x80000000u) | material | 0x4000u | ((prim & 0xffffu) << 15);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if ((first & 0x200u) != 0u) {
+        if (walk_id != 3u && walk_id != 6u && t < acc.mark_t) {
+            acc.mark_t = t;
+            acc.mark = inst_custom & 0x3ffu;
+        }
+        return false;
+    }
+    if (rejected) {
+        if (walk_id != 4u) {
+            if ((first & 0x800u) != 0u) {
+                if (t < acc.instance_t) {
+                    acc.instance_t = t;
+                    acc.instance_id = 1u + (inst_custom & 0x3ffu);
+                }
+            } else if (walk_id == 5u) {
+                acc.packed_hit |= (first & 0x20000u) << 14;
+                if (t < acc.packed_t) {
+                    acc.packed_t = t;
+                    if ((first & 0x20000u) == 0u) {
+                        acc.packed_hit = (acc.packed_hit & 0x80000000u) | material | 0x4000u | ((prim & 0xffffu) << 15);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if (!tested || acc.failed >= limit) return true;
+    if (fixed_threshold && (inst_custom & 0x800000u) == 0u) return true;
+
+    precise float third = (1.0 - bary.x) - bary.y;
+    uint idx_slot = rawLoad1(materials, offset, 12u);
+    uvec3 corners;
+    for (;;) {
+        uint k = subgroupBroadcastFirst(idx_slot);
+        if (idx_slot == k) {
+            corners = loadCompressedTriCorners(rawBuffer(bindlessDesc(k)), prim);
+            break;
+        }
+    }
+
+    uvec2 kind = rawLoad2(materials, offset, 0u);
+    if ((kind.y & 0x40u) != 0u) corners = corners.zyx;
+
+    uvec4 uv_desc = bindlessDesc(subgroupBroadcastFirst(rawLoad1(materials, offset, 16u)));
+    uvec4 uvs = rawBuffer(uv_desc);
+    uint form = rawLoad1(uvs, 12u, 0u);
+    uint stride = (form >> 3) & 60u;
+    uint base = (form >> 7) & 0x01fffffcu;
+    vec2 uv[3];
+    if ((form & 15u) == 2u) {
+        [[unroll]] for (int c = 0; c < 3; c++) {
+            uint o = stride * corners[c] + base;
+            uv[c] = uintBitsToFloat(rawLoad2(uvs, o, 0u));
+        }
+    } else {
+        float scale = uintBitsToFloat(cbvLoad1(uvs, 0x7cu));
+        uvec2 uv_select = (uvec2(uv_desc.w) >> uvec2(0u, 3u)) & 7u;
+        uvec2 uv_fill = uvec2(equal(uv_select, uvec2(7u)));
+        uvec2 uv_mapped = mix(uv_select, uv_fill, greaterThanEqual(uv_select, uvec2(6u)));
+        uint uv_select_bits = (uv_desc.w & 0xfc0u) | uv_mapped.x | (uv_mapped.y << 3u);
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+        uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, 0x30018000u | uv_select_bits);
+#else
+        uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, (uvs.w & ~0x0007ffffu) | (24u << 12) | uv_select_bits);
+#endif
+        [[unroll]] for (int c = 0; c < 3; c++) {
+            uint o = stride * corners[c] + base;
+            vec2 raw_snorm = uintBitsToFloat(rawBufLoad2(RAW_BUF_FMT, uvs_snorm, o, 0u, 0u, 0u));
+            if (uvs.z < 4u || o > uvs.z - 4u) {
+                raw_snorm = mix(raw_snorm, vec2(0.0), equal(uv_select, uvec2(7u)));
+            }
+            precise vec2 scaled = scale * raw_snorm;
+            uv[c] = scaled;
+        }
+    }
+
+    vec4 placing = uintBitsToFloat(rawLoad4(materials, offset, 68u));
+    uint img_slot = rawLoad1(materials, offset, 52u);
+    precise vec2 u0 = third * uv[0];
+    precise vec2 u1 = bary.x * uv[1];
+    precise vec2 u2 = bary.y * uv[2];
+    precise vec2 u01 = u0 + u1;
+    precise vec2 st = u01 + u2;
+    precise vec2 scaled_st = placing.xy * st;
+    precise vec2 coord = placing.zw + scaled_st;
+
+    precise float ox2 = world_origin.x * world_origin.x;
+    precise float oy2 = world_origin.y * world_origin.y;
+    precise float oz2 = world_origin.z * world_origin.z;
+    precise float oxy2 = ox2 + oy2;
+    precise float orig_sq = oz2 + oxy2;
+    precise float sp_t = spread * t;
+    precise float z_len = 0.0 * sqrt(orig_sq);
+    precise float wide = sp_t + z_len;
+    precise float twice = wide * 2.0;
+
+    uint width = 0u, height = 0u;
+    for (;;) {
+        uint k = subgroupBroadcastFirst(img_slot);
+        if (img_slot == k) {
+            uvec4 img = bindlessDesc(k);
+#ifdef RAY_BINNING_GFX12
+            uint level = baseLevelGfx12(img);
+#else
+            uint level = bitfieldExtract(img.w, 12, 4);
+#endif
+            width = max((((img.z & 0x3fffu) << 2) + bitfieldExtract(img.y, 30, 2) + 1u) >> level, 1u);
+            height = max((bitfieldExtract(img.z, 14, 16) + 1u) >> level, 1u);
+            if (img.y == 0u) { width = 0u; height = 0u; }
+            break;
+        }
+    }
+
+    precise float size6 = -5.0 + (-1.0 + log2(nmin(float(int(width)), float(int(height)))));
+    precise float lod7 = 7.0 + log2(twice);
+    float lod = nmin(nmax(0.0, lod7), nmax(0.0, size6));
+    bool fixed_lod = fixed_threshold && (kind.x & 7u) == 3u;
+    float threshold = fixed_threshold ? 0.1 : uintBitsToFloat(rawLoad1(materials, offset, 84u));
+    float sample_lod = fixed_lod ? 3.0 : lod;
+
+    float alpha = 0.0;
+    for (;;) {
+        uint k = subgroupBroadcastFirst(img_slot);
+        if (img_slot == k) {
+            TSharp ts = bindlessTSharp(k);
+            alpha = rawSample(RAW_SAMPLE_LOD, ts, ALPHA_SAMPLER, vec4(coord, 0.0, 0.0), vec4(sample_lod, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).a;
+            break;
+        }
+    }
+
+    bool kept = threshold <= alpha;
+    if (!kept) {
+        acc.failed += fixed_lod ? limit : 1u;
+    }
+    return kept;
+}
+
+bool runPrimaryWalk(
+    rayQueryEXT rq,
+    uint walk_id,
+    inout AlphaAccum acc,
+    vec3 ray_origin,
+    vec3 ray_dir,
+    float tmax,
+    vec3 world_origin,
+    float spread,
+    uint limit,
+    bool tested
+) {
+    uint slot = (walk_id == 2u || walk_id == 5u) ? 0x80u : 0x20u;
+    uint mask = (walk_id <= 3u) ? 0xc5u : 0xd5u;
+    uint64_t va = tlasAddress(slot);
+    if (!tlasCanTrace(va)) {
+        return false;
+    }
+    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT, mask, ray_origin, 0.0, ray_dir, tmax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint inst_custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint inst_sbt = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            uint geom = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+            uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            float t = rayQueryGetIntersectionTEXT(rq, false);
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (alphaTestCandidate(walk_id, acc, inst_custom, inst_sbt, geom, prim, t, bary, world_origin, spread, limit, tested)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+}
+
+vec3 extractCommittedNormal(rayQueryEXT rq, bool front) {
+    vec3 pos[3];
+    rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, pos);
+    precise vec3 edge_a = pos[1] - pos[0];
+    precise vec3 edge_c = pos[2] - pos[0];
+    vec3 first = unitVector(edge_a);
+    vec3 second = unitVector(edge_c);
+    precise vec3 exterior = first.yzx * second.zxy - first.zxy * second.yzx;
+    vec3 n = unitVector(exterior);
+    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    vec3 world = vec3(
+        hitDot(vec3(o2w[0].x, o2w[1].x, o2w[2].x), n),
+        hitDot(vec3(o2w[0].y, o2w[1].y, o2w[2].y), n),
+        hitDot(vec3(o2w[0].z, o2w[1].z, o2w[2].z), n)
+    );
+    return (front ? 1.0 : -1.0) * world;
+}
+
+float sphereAdvance(vec3 origin, vec3 dir, float radius) {
+    if (!(radius > 0.0)) return 0.0;
+    precise float ox = origin.x * dir.x;
+    precise float xx = origin.x * origin.x;
+    precise float rr = radius * radius;
+    precise float oxy = fma(origin.y, dir.y, ox);
+    precise float xy = fma(origin.y, origin.y, xx);
+    precise float proj = fma(origin.z, dir.z, oxy);
+    precise float sq = fma(origin.z, origin.z, xy);
+    precise float delta = proj * proj - (sq - rr);
+    precise float adv = sqrt(delta) - proj;
+    return adv;
+}
+
+bool finiteVec3(vec3 v) {
+    return !(any(isnan(v)) || any(isinf(v)));
+}
+
+PrimaryResult tracePrimary(
+    rayQueryEXT rq,
+    bool view_is_2,
+    bool direct_far,
+    vec3 origin,
+    vec3 dir,
+    float radius,
+    float spread,
+    uint limit,
+    bool tested,
+    float primary_tmax
+) {
+    PrimaryResult res;
+    res.present = false;
+    res.continued = false;
+    res.front = false;
+    res.region = false;
+    res.distance = -1.0;
+    res.material = 0xffffffffu;
+    res.object_id = 0xffffffffu;
+    res.geometry = 0xffffffffu;
+    res.primitive = 0xffffffffu;
+    res.instance_id = 0u;
+    res.mark = 31u;
+    res.packed_hit = 0u;
+    res.bary = vec2(0.0);
+    res.normal = vec3(0.0);
+
+    if (!finiteVec3(origin) || !finiteVec3(dir)) {
+        return res;
+    }
+
+    AlphaAccum acc;
+    acc.failed = 0u;
+    acc.mark = 31u;
+    acc.mark_t = 10000.0;
+    acc.region_t = 10000.0;
+    acc.instance_t = 10000.0;
+    acc.instance_id = 0u;
+    acc.packed_t = 10000.0;
+    acc.packed_hit = 0u;
+
+    if (direct_far) {
+        uint walk_id = view_is_2 ? 1u : 4u;
+        bool hit = runPrimaryWalk(rq, walk_id, acc, origin, dir, primary_tmax, origin, spread, limit, tested);
+        float committed_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : 10000.0;
+        res.mark = (committed_t >= acc.mark_t) ? acc.mark : 31u;
+        if (hit) {
+            res.present = true;
+            res.continued = true;
+            res.front = rayQueryGetIntersectionFrontFaceEXT(rq, true);
+            res.distance = 0.0 + committed_t;
+            uint geom = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+            uint sbt = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+            res.material = (sbt & 0xffffffu) + geom;
+            res.geometry = geom;
+            res.object_id = rayQueryGetIntersectionInstanceIdEXT(rq, true) & 0xffffu;
+            res.primitive = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+            res.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+            res.normal = extractCommittedNormal(rq, res.front);
+        }
+        return res;
+    }
+
+    // Near walk (Walk 2 or Walk 5), followed by far continuation (Walk 3 or Walk 6) on miss.
+    uint near_walk = view_is_2 ? 2u : 5u;
+    bool hit = runPrimaryWalk(rq, near_walk, acc, origin, dir, primary_tmax, origin, spread, limit, tested);
+    float near_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : 10000.0;
+    uint saved_packed = (acc.packed_t < near_t) ? acc.packed_hit : 0u;
+    uint saved_mark = (near_t >= acc.mark_t) ? acc.mark : 31u;
+
+    float advance = 0.0;
+    bool continued = false;
+    float committed_t = near_t;
+#ifndef RAY_BINNING_FAST
+    if (!hit) {
+        advance = sphereAdvance(origin, dir, radius);
+        float rem = 10000.0 - advance;
+        if (rem > 0.0) {
+            precise vec3 shift = dir * advance;
+            precise vec3 moved = origin + shift;
+            hit = runPrimaryWalk(rq, near_walk + 1u, acc, moved, dir, rem, moved, spread, limit, tested);
+            committed_t = hit ? rayQueryGetIntersectionTEXT(rq, true) : rem;
+            continued = true;
+        }
+    }
+#endif
+
+    res.mark = saved_mark;
+    res.packed_hit = saved_packed;
+    res.region = committed_t >= (view_is_2 ? acc.region_t : 10000.0);
+    if (hit) {
+        res.present = true;
+        res.continued = continued;
+        res.front = rayQueryGetIntersectionFrontFaceEXT(rq, true);
+        precise float total_t = advance + (0.0 + committed_t);
+        res.distance = total_t;
+        uint geom = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+        uint sbt = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        res.material = (sbt & 0xffffffu) + geom;
+        res.geometry = geom;
+        res.object_id = rayQueryGetIntersectionInstanceIdEXT(rq, true) & 0xffffu;
+        res.primitive = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        if (committed_t >= acc.instance_t) {
+            res.instance_id = acc.instance_id;
+        }
+        res.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        res.normal = extractCommittedNormal(rq, res.front);
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Irradiance cache cascade probe marker (shared by 0x0975c and 0x0a718)
+// ---------------------------------------------------------------------------
+
+void markIrradianceProbe(uvec4 cb320, vec3 pos, vec3 ref_dir) {
+    uvec4 sb0 = cbvLoad4(cb320, 0x634u);
+    float sz0 = uintBitsToFloat(cbvLoad1(cb320, 0x690u));
+    vec3 ndc = vec3(
+        fma(uintBitsToFloat(sb0.w), pos.x, uintBitsToFloat(sb0.x)),
+        fma(uintBitsToFloat(sb0.w), pos.y, uintBitsToFloat(sb0.y)),
+        fma(sz0, pos.z, uintBitsToFloat(sb0.z))
+    );
+    uint cascade = 0u;
+    for (;;) {
+        float m = max(abs(ndc.x), max(abs(ndc.y), abs(ndc.z)));
+        if (!(m >= 1.0)) break;
+        uint max_c = cbvLoad1(cb320, 0x730u) - 1u;
+        if (!(cascade < max_c)) break;
+        uvec4 sb = cbvLoad4(cb320, 0x644u + (cascade << 4));
+        float sz = uintBitsToFloat(cbvLoad1(cb320, 0x6a0u + (cascade << 4)));
+        cascade += 1u;
+        ndc = vec3(
+            fma(uintBitsToFloat(sb.w), pos.x, uintBitsToFloat(sb.x)),
+            fma(uintBitsToFloat(sb.w), pos.y, uintBitsToFloat(sb.y)),
+            fma(sz, pos.z, uintBitsToFloat(sb.z))
+        );
+    }
+    float m_final = max(abs(ndc.x), max(abs(ndc.y), abs(ndc.z)));
+    if (!(m_final <= 1.0)) return;
+
+    uvec2 dims = cbvLoad2(cb320, 0x58cu);
+    vec3 uvw = fma(vec3(0.5), ndc, vec3(0.5));
+    float dxy = float(dims.x);
+    float dz = float(dims.y);
+    vec3 fcell = vec3(
+        fma(dxy, uvw.x, -0.5),
+        fma(dxy, uvw.y, -0.5),
+        fma(dz, uvw.z, -0.5)
+    );
+    ivec3 base_cell = ivec3(f2iSat(fcell.x), f2iSat(fcell.y), f2iSat(fcell.z));
+    vec3 base_off = vec3(
+        fma(-dxy, uvw.x, 0.5),
+        fma(-dxy, uvw.y, 0.5),
+        fma(-dz, uvw.z, 0.5)
+    );
+
+    float best_w = 0.0;
+    int best_x = -1, best_y = -1, best_z = -1;
+    // Order matches the 8 unrolled corners: (dx, dy, dz) in (0,0,0), (0,0,1), (0,1,0), (0,1,1), (1,0,0), (1,0,1), (1,1,0), (1,1,1).
+    for (int dx = 0; dx < 2; dx++) {
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dz_i = 0; dz_i < 2; dz_i++) {
+                int cx = base_cell.x + dx;
+                int cy = base_cell.y + dy;
+                int cz = base_cell.z + dz_i;
+                bool in_bounds = (cx >= 0 && cy >= 0 && cz >= 0
+                    && uint(max(cx, cy)) < dims.x && uint(cz) < dims.y);
+                if (!in_bounds) continue;
+                vec3 cf = vec3(
+                    dx == 0 ? trunc(fcell.x) : float(cx),
+                    dy == 0 ? trunc(fcell.y) : float(cy),
+                    dz_i == 0 ? trunc(fcell.z) : float(cz)
+                );
+                vec3 d = base_off + cf;
+                precise float len2 = fma(d.x, d.x, fma(d.z, d.z, d.y * d.y));
+                float r = inversesqrt(len2);
+                vec3 dn = d * r;
+                float w = sat(fma(ref_dir.x, dn.x, fma(ref_dir.y, dn.y, ref_dir.z * dn.z)));
+                if (w > best_w) {
+                    best_w = w;
+                    best_x = cx;
+                    best_y = cy;
+                    best_z = cz;
+                }
+            }
+        }
+    }
+    if (best_x != -1) {
+        uint idx = ((cascade * dims.x + uint(best_x)) * dims.x + uint(best_y)) * dims.y + uint(best_z);
+        fmtStoreD16(passDesc(0x180u), idx, uvec2(0x00400040u, 0x00400040u));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signed RGB9E5 decode/encode & vertex-color shading (0x0b700..0x0c014)
+// ---------------------------------------------------------------------------
+
+vec3 decodeSignedRgb9e5(uint w, float scale) {
+    int exp_bias = int(w >> 27) - 24;
+    float e = ldexp(scale, exp_bias);
+    float rx = float(w & 0x1feu) * e;
+    float ry = float((w >> 9) & 0x1feu) * e;
+    float rz = float((w >> 18) & 0x1feu) * e;
+    if ((w & 1u) != 0u) rx = -rx;
+    if ((w & 0x200u) != 0u) ry = -ry;
+    if ((w & 0x40000u) != 0u) rz = -rz;
+    return vec3(rx, ry, rz);
+}
+
+uint encodeSignedRgb9e5(vec3 c) {
+    float ax = clamp(abs(c.x), 0.0, uintBitsToFloat(0x477f8000u));
+    float ay = clamp(abs(c.y), 0.0, uintBitsToFloat(0x477f8000u));
+    float az = clamp(abs(c.z), 0.0, uintBitsToFloat(0x477f8000u));
+    uint signs = (c.x < 0.0 ? 1u : 0u) | (c.y < 0.0 ? 0x200u : 0u) | (c.z < 0.0 ? 0x40000u : 0u);
+    float m = max(max(uintBitsToFloat(0x37800000u), max(ay, ax)), az);
+    uint exp_bits = (floatBitsToUint(m) + 0x07804000u) & 0x7f800000u;
+    float bias = uintBitsToFloat(exp_bits);
+    uint qx = floatBitsToUint(bias + ax);
+    uint qy = floatBitsToUint(bias + ay);
+    uint qz = floatBitsToUint(bias + az);
+    uint e_packed = (exp_bits << 4) + 0x10000000u;
+    uint packed = (qx & 0x1feu) | signs;
+    uint hi = ((qz << 18) | e_packed) | (qy << 9);
+    return (hi & 0xfffbfc00u) | packed;
+}
+
+uvec3 loadTriangleValues(uint slot, uvec3 indices) {
+    // All three corners use the same descriptor, even when lanes disagree on the slot.
+    for (;;) {
+        uint k = subgroupBroadcastFirst(slot);
+        if (slot == k) {
+            uvec4 d = bindlessDesc(k);
+            return uvec3(fmtLoad1(d, indices.x), fmtLoad1(d, indices.y), fmtLoad1(d, indices.z));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 24-bit PRNG hash helper (0x09f70..0x0a040 and 0x0a284..0x0a308)
+// ---------------------------------------------------------------------------
+
+float hash24(uint a_in, uint b_in, uint c_in) {
+    const uint M24 = 0xffffffu;
+    uint b = b_in & M24;
+    uint s = (c_in * 0x00c083c5u + 0x3c6ef35fu);
+    uint s24 = s & M24;
+    uint v0 = (s24 * b + a_in);
+    uint v0_24 = v0 & M24;
+    uint x0 = (v0 >> 12) ^ v0;
+    uint v1 = (s24 * v0_24 + b_in);
+    uint v1_24 = v1 & M24;
+    uint x1 = ((v1 >> 12) ^ v1) & M24;
+    uint v2 = (v0_24 * v1_24 + s);
+    uint x2 = ((v2 >> 12) ^ v2) & M24;
+    uint out24 = (x1 * x2 + x0) & M24;
+    return float(out24) * uintBitsToFloat(0x33800000u);
+}
+
+// ---------------------------------------------------------------------------
+// Wave-level histogram atomic add (0x0c4e0..0x0c5d8)
+// ---------------------------------------------------------------------------
+
+void histogram(uint key, uint pass_slot) {
+    uint rest = subgroupBallot(key != DEAD_KEY).x;
+    while (rest != 0u) {
+        // Each iteration retires the entire bin, so no earlier lane can share this key.
+        uint leader = uint(findLSB(rest));
+        uint first = subgroupBroadcast(key, leader);
+        uint counted = subgroupBallot(key == first).x;
+        if (gl_SubgroupInvocationID == leader) {
+            // Match native_buffer_atomic: apply ADD_TID once, using this bin's first lane.
+            uvec4 d = passDesc(pass_slot);
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+            uvec4 desc = uvec4(d.x, d.y & 0x3fffffffu, d.z, (d.w & 0x30000000u) | 0x00016facu);
+#else
+            uvec4 desc = uvec4(d.x, d.y & 0x3fffffffu, d.z, (d.w & 0x30000000u) | 0x01016facu);
+#endif
+            uint index = first + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+            rawBufAtomicAdd(RAW_BUF_ATOMIC_ADD, desc, 0u, 0u, index, 0u, bitCount(counted));
+        }
+        rest &= ~counted;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main entry point
+// ---------------------------------------------------------------------------
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint view = user.sgpr[6];
+
+    // 1. Binning head: chunk descriptor & active lane count (0x00028..0x00098)
+    uint chunk_entry = subgroupBroadcastFirst(fmtLoad1(passDesc(0x40u), gl_WorkGroupID.x));
+    bool lane_live = ((chunk_entry >> 27) - 1u) >= lane;
+    uint bin_a = DEAD_KEY;
+    uint bin_b = DEAD_KEY;
+
+    if (lane_live) {
+        uint ray_idx = (chunk_entry & 0x07ffffffu) + lane;
+        uint packed_px = fmtLoad1(passDesc(0x60u), ray_idx);
+        uvec2 pixel = uvec2(packed_px & 0xffffu, packed_px >> 16);
+
+        // 2. Load packed GBuffer ray header from pass[0x280] (0x0009c..0x000a8)
+        uint v0 = rawImageLoadU(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x280u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0).x;
+
+        // 3. Resolution / checkerboard jittered pixel (0x000b0..0x0026c)
+        uvec4 cb1020 = globalDesc(0x1020u);
+        uint view_off = view == 0u ? 0u : (view == 1u ? 0x10u : 0x20u);
+        float cur_w = uintBitsToFloat(cbvLoad1(cb1020, view_off));
+        float ref_w = uintBitsToFloat(cbvLoad1(cb1020, view_off + 0x30u));
+        uvec2 sample_px = pixel;
+        if (cur_w != ref_w) {
+            uint s11 = view << 4;
+            uvec2 r_inv = cbvLoad2(cb1020, s11 + 8u);
+            uvec2 r_ref = cbvLoad2(cb1020, s11 + 48u);
+            uvec2 j_off = cbvLoad2(cb1020, s11 + 0x200u);
+            uint sx = f2uSat(roundEven(uintBitsToFloat(r_inv.x) * uintBitsToFloat(r_ref.x)));
+            uint sy = f2uSat(roundEven(uintBitsToFloat(r_inv.y) * uintBitsToFloat(r_ref.y)));
+            uint bx = sx * pixel.x;
+            uint by = sy * pixel.y;
+            uint h5 = 0x0019660du * by + 0x3c6ef35fu;
+            uint h6 = 0x0019660du * (h5 + bx) + 0x3c6ef35fu;
+            uint h7 = 0x0019660du * h6 + h5;
+            h6 ^= (h6 >> 16);
+            h7 ^= (h7 >> 16);
+            uint h8 = 0x0019660du * h7 + h6;
+            uint h9 = 0x0019660du * h8 + h7;
+            h8 ^= (h8 >> 16);
+            h9 ^= (h9 >> 16);
+            sample_px = uvec2(bx + ((j_off.x + h8) & 1u), by + ((j_off.y + h9) & 1u));
+        }
+
+        // 4. Camera basis & octahedral normal -> reflection ray (0x0026c..0x003d4)
+        uvec4 cb_cam = passDesc(0xc0u);
+        vec2 inv_res = uintBitsToFloat(cbvLoad2(cb_cam, 0x4cu));
+        vec4 cam0 = uintBitsToFloat(cbvLoad4(cb_cam, 0x10u));
+        vec4 cam1 = uintBitsToFloat(cbvLoad4(cb_cam, 0x20u));
+        float cam_z2 = uintBitsToFloat(cbvLoad1(cb_cam, 0x30u));
+
+        precise float px_c = float(sample_px.x) + 0.5;
+        precise float py_c = float(sample_px.y) + 0.5;
+        precise float ndc_sx = (inv_res.x * px_c) * 2.0;
+        precise float ndc_sy = (inv_res.y * py_c) * 2.0;
+        precise vec2 ndc_xy = vec2(-1.0 + ndc_sx, 1.0 - ndc_sy);
+        precise float vx0 = cam0.x * ndc_xy.x;
+        precise float vy0 = cam0.w * ndc_xy.x;
+        precise float vz0 = cam1.z * ndc_xy.x;
+        precise float vx1 = fma(cam0.y, ndc_xy.y, vx0);
+        precise float vy1 = fma(cam1.x, ndc_xy.y, vy0);
+        precise float vz1 = fma(cam1.w, ndc_xy.y, vz0);
+        precise vec3 view_vec = vec3(cam0.z + vx1, cam1.y + vy1, cam_z2 + vz1);
+        vec3 view_dir = unitVector(view_vec);
+        vec3 surf_n = unpackOctNormal(v0);
+        precise float d0 = view_dir.x * surf_n.x;
+        precise float d1 = fma(view_dir.y, surf_n.y, d0);
+        precise float d2 = fma(view_dir.z, surf_n.z, d1);
+        precise float ndotv = 2.0 * d2;
+        precise vec3 scaled_n = surf_n * ndotv;
+        precise vec3 ray_dir = view_dir - scaled_n;
+
+        bool ray_valid = ((v0 & 0x20000000u) == 0u) && (int(v0) < 0) && (v0 != 0xffffffffu);
+        if (ray_valid) {
+            // 5. Depth -> ray origin, alpha-test limit & spread (0x003d8..0x005c0)
+            float depth = rawImageLoadF(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x140u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0).x;
+            uint cfg_word = cbvLoad1(cb1020, 0x2c4u + (view << 2));
+            bool top_cat = (v0 >> 30) == 3u;
+            bool cat_bit27 = (v0 & 0x08000000u) != 0u;
+            bool full_limit = (view != 0u) || top_cat || !cat_bit27;
+            uint lim_hi = cfg_word & 0xffu;
+            uint lim_lo = (cfg_word >> 8) & 0xffu;
+            float lim_hi_f = float(full_limit ? lim_hi : min(1u, lim_hi));
+            float lim_lo_f = float(full_limit ? lim_lo : min(1u, lim_lo));
+            float inv_range = 1.0 / unpackHalf2x16(cfg_word >> 16).x;
+            float t_lim = sat(depth * inv_range);
+            precise float lim_span = lim_hi_f - lim_lo_f;
+            precise float lim_scaled = lim_span * t_lim;
+            precise float lim_sum = lim_lo_f + lim_scaled;
+            uint limit = min(v0 & 0x08000000u, f2uSat(ceil(lim_sum)));
+#ifdef RAY_BINNING_FAST
+            limit = min(limit, 1u);
+#endif
+
+            bool tested = false;
+            if (limit != 0u) {
+                uint mask_word = cbvLoad1(cb1020, 0x268u);
+                tested = (((1u << view) & 0x7fffffffu) & mask_word) != 0u;
+            }
+
+            precise vec3 world_pos = view_vec * depth;
+            precise vec3 zero_dir = 0.0 * ray_dir;
+            precise vec3 base_pos = zero_dir + world_pos;
+            precise vec3 eps_pos = uintBitsToFloat(0x3a03126fu) * world_pos;
+            precise vec3 origin = base_pos - eps_pos;
+
+            float spread = uintBitsToFloat(cbvLoad1(cb1020, view == 0u ? 0xacu : (view == 1u ? 0x170u : 0x278u)));
+            uvec4 cb320 = globalDesc(0x320u);
+            float radius = uintBitsToFloat(cbvLoad1(cb320, 0x7c8u));
+            precise float orig_x2 = origin.x * origin.x;
+            precise float orig_y2 = origin.y * origin.y;
+            precise float orig_z2 = origin.z * origin.z;
+            precise float orig_xy2 = orig_x2 + orig_y2;
+            precise float orig_len2 = orig_xy2 + orig_z2;
+            float orig_len = sqrt(orig_len2);
+            bool direct_far = abs(radius) < orig_len;
+
+            // 6. Primary ray trace (Walks 1-6 via single shared rayQueryEXT)
+            rayQueryEXT rq;
+            PrimaryResult hit;
+#ifdef RAY_BINNING_FAST
+            if (depth > 75.0 && !top_cat) {
+                hit.present = false;
+                hit.continued = false;
+                hit.front = false;
+                hit.region = false;
+                hit.distance = -1.0;
+                hit.material = 0xffffffffu;
+                hit.object_id = 0xffffffffu;
+                hit.geometry = 0xffffffffu;
+                hit.primitive = 0xffffffffu;
+                hit.instance_id = 0u;
+                hit.mark = 31u;
+                hit.packed_hit = 0u;
+                hit.bary = vec2(0.0);
+                hit.normal = vec3(0.0);
+            } else {
+                float primary_tmax = (depth < 25.0) ? 24.0 : 12.0;
+                hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested, primary_tmax);
+            }
+#else
+            hit = tracePrimary(rq, view == 2u, direct_far, origin, ray_dir, radius, spread, limit, tested, 10000.0);
+#endif
+
+            // 7. Post-primary water/plane irradiance probe mark (0x096e8..0x09ea0)
+            if (view != 2u && hit.mark != 31u) {
+                uvec4 planes = rawBuffer(globalDesc(0x280u));
+                uint plane_word = rawLoad1(planes, hit.mark << 2, 0u);
+                float plane_z = unpackHalf2x16(plane_word).x;
+                float z_bias = uintBitsToFloat(cbvLoad1(passDesc(0x2a0u), 0xc8u));
+                float inv_dz = (ray_dir.z != 0.0) ? (1.0 / ray_dir.z) : 0.0;
+                float t_plane = max(uintBitsToFloat(0x38d1b717u), ((plane_z - origin.z) + z_bias) * inv_dz);
+#ifdef RAY_BINNING_FAST
+                if (t_plane < 16.0) {
+                    vec3 p_plane = fma(vec3(t_plane), ray_dir, origin);
+                    markIrradianceProbe(cb320, p_plane, vec3(0.0, 0.0, 1.0));
+                }
+#else
+                vec3 p_plane = fma(vec3(t_plane), ray_dir, origin);
+                markIrradianceProbe(cb320, p_plane, vec3(0.0, 0.0, 1.0));
+#endif
+            }
+
+            // 8. Hit vs miss + screen-space shortcut + Walk 7 visibility (0x09ea0..0x0c034)
+            bool screen_space_hit = false;
+            bool visible = false;
+            bool payload_region = false;
+            vec2 hit_uv = vec2(-1.0);
+            float out_dist = hit.distance;
+
+            if (!hit.present || hit.geometry == 0x3ffu) {
+                bin_a = DEAD_KEY;
+                bin_b = cbvLoad1(cb1020, 0x270u);
+                out_dist = -1.0;
+                payload_region = hit.region;
+            } else {
+                // Project hit point to screen space
+                uvec4 cb2a0 = passDesc(0x2a0u);
+                vec4 m0 = uintBitsToFloat(cbvLoad4(cb2a0, 0x160u));
+                vec4 m1 = uintBitsToFloat(cbvLoad4(cb2a0, 0x170u));
+                vec4 m2 = uintBitsToFloat(cbvLoad4(cb2a0, 0x180u));
+                vec4 m3 = uintBitsToFloat(cbvLoad4(cb2a0, 0x190u));
+                precise vec3 hit_step = ray_dir * hit.distance;
+                precise vec3 hit_pos = origin + hit_step;
+                precise vec4 clip_x = m0 * hit_pos.x;
+                precise vec4 clip_y = m1 * hit_pos.y;
+                precise vec4 clip_z = m2 * hit_pos.z;
+                precise vec4 clip_xy = clip_y + clip_x;
+                precise vec4 clip_xyz = clip_z + clip_xy;
+                precise vec4 clip = m3 + clip_xyz;
+                precise float inv_w = 1.0 / clip.w;
+                precise float ndc_x = clip.x * inv_w;
+                precise float ndc_y = clip.y * inv_w;
+                precise float ndc_x_half = ndc_x * 0.5;
+                precise float ndc_y_half = ndc_y * 0.5;
+                precise float hit_u = 0.5 + ndc_x_half;
+                precise float hit_v = 0.5 - ndc_y_half;
+                hit_uv = vec2(hit_u, hit_v);
+                precise float ndc_z = clip.z * inv_w;
+
+                uint frame_seed = cbvLoad1(cb1020, 0x180u);
+                float h1 = hash24(sample_px.x * 0x00c083c5u + 0x3c6ef35fu, sample_px.y * 0x00c083c5u + 0x3c6ef35fu, frame_seed & 8u);
+#ifdef RAY_BINNING_FAST
+                bool ss_rand_ok = true;
+#else
+                bool ss_rand_ok = (view != 0u) || (uintBitsToFloat(cbvLoad1(cb1020, 0x2fcu)) > h1);
+#endif
+                bool in_screen = (ndc_z > 0.0) && (sat(hit_uv.x) == hit_uv.x) && (sat(hit_uv.y) == hit_uv.y);
+
+                if (user.sgpr[9] != 0u && ss_rand_ok && in_screen) {
+                    vec4 d4 = rawSample(RAW_GATHER4_LZ, loadTSharp(user.sgpr[4], 0xbc0u), POINT_CLAMP_SAMPLER, vec4(hit_uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+                    vec2 zparams = uintBitsToFloat(cbvLoad2(cb_cam, 0x08u));
+                    float min_d = min(min(d4.x, min(d4.y, d4.z)), d4.w);
+                    float lin_d = zparams.x * (1.0 / ((zparams.y + 1.0) - min_d));
+#ifdef RAY_BINNING_FAST
+                    bool ss_ok = abs(clip.w - lin_d) < (0.15 * lin_d);
+#else
+                    bool ss_ok = abs(clip.w - lin_d) < (0.1 * lin_d);
+#endif
+
+                    float neg_vdotr = fma(ray_dir.z, -view_dir.z, fma(ray_dir.y, -view_dir.y, -(view_dir.x * ray_dir.x)));
+                    if (neg_vdotr > 0.01 * h1) {
+                        vec2 gbuf_res = uintBitsToFloat(cbvLoad2(cb_cam, 0x44u));
+                        ivec2 g_px = ivec2(f2iSat(gbuf_res.x * hit_uv.x), f2iSat(gbuf_res.y * hit_uv.y));
+                        vec3 gn_raw = rawImageLoadF(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x120u), ivec4(g_px, 0, 0), 0).xyz;
+                        uint g_packed = f2uSat(gn_raw.x * 255.0) | (f2uSat(gn_raw.y * 255.0) << 8) | (f2uSat(gn_raw.z * 255.0) << 16);
+                        vec3 g_norm = unpackOctNormal(g_packed);
+                        float gdot = fma(g_norm.z, -ray_dir.z, fma(g_norm.y, -ray_dir.y, -(ray_dir.x * g_norm.x)));
+                        ss_ok = ss_ok && (gdot > 0.0);
+                    }
+
+                    float border = uintBitsToFloat(cbvLoad1(cb1020, 56u + (view << 4)));
+                    float h2 = hash24(sample_px.x * 0x00c083c5u + 0x3c6ef35fu, sample_px.y * 0x00c083c5u + 0x3c6ef35fu, frame_seed & 7u);
+                    float edge_dist = max(abs(fma(2.0, hit_uv.x, -1.0)), abs(fma(2.0, hit_uv.y, -1.0)));
+                    float border_span = fma(border, -2.0, 1.0);
+                    precise float h2_scale = 0.1 * h2;
+                    precise float edge_limit = border_span - h2_scale;
+                    ss_ok = ss_ok && (edge_dist < edge_limit);
+
+                    if (ss_ok) {
+                        bool disocc_ok = true;
+                        if (view == 0u && cbvLoad1(cb1020, 0x2a8u) == 0u) {
+                            vec2 mv = rawSample(RAW_SAMPLE_LOD, loadTSharp(user.sgpr[4], 0x840u), POINT_CLAMP_SAMPLER, vec4(hit_uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xy;
+                            precise vec2 mv_step = inv_res * mv;
+                            precise vec2 prev_uv = hit_uv + mv_step;
+                            if (sat(prev_uv.x) == prev_uv.x && sat(prev_uv.y) == prev_uv.y) {
+                                vec4 pd4 = rawSample(RAW_GATHER4_LZ, loadTSharp(user.sgpr[5], 0x100u), POINT_CLAMP_SAMPLER, vec4(prev_uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+                                float bias_d = uintBitsToFloat(cbvLoad1(cb1020, 0x304u));
+                                vec4 pd = abs(pd4) + vec4(bias_d);
+                                vec4 rel = abs(pd - vec4(lin_d)) * (vec4(1.0) / max(vec4(uintBitsToFloat(0x3727c5acu)), pd));
+                                float min_rel = min(min(rel.x, min(rel.y, rel.z)), rel.w);
+#ifdef RAY_BINNING_FAST
+                                disocc_ok = (min_rel <= 0.2);
+#else
+                                disocc_ok = (min_rel <= 0.125);
+#endif
+                            } else {
+                                disocc_ok = false;
+                            }
+                        }
+                        float ndotv_hit = fma(hit.normal.z, -view_dir.z, fma(hit.normal.y, -view_dir.y, -(view_dir.x * hit.normal.x)));
+#ifdef RAY_BINNING_FAST
+                        screen_space_hit = disocc_ok && (ndotv_hit >= 0.0);
+#else
+                        screen_space_hit = disocc_ok && (ndotv_hit >= 0.1);
+#endif
+                    }
+                }
+
+                if (!screen_space_hit) {
+                    // Material binning & feedback store (0x0a4bc..0x0a710)
+                    uvec4 materials = rawBuffer(globalDesc(0x240u));
+                    uint mat_idx = hit.material & 0x3fffu;
+                    uvec2 mat01 = rawLoad2(materials, mat_idx * 0x74u, 0u);
+                    if (mat01.x < 0xffc00000u) {
+                        if (user.sgpr[8] != 0u) {
+                            if (top_cat) {
+                                uint mask_c0 = cbvLoad1(cb1020, 0x2c0u);
+                                bool bit_clear = ((mask_c0 >> (view & 31u)) & 1u) == 0u;
+                                bin_a = bit_clear ? mat_idx : DEAD_KEY;
+                                bin_b = bit_clear ? DEAD_KEY : mat_idx;
+                            } else {
+                                bin_a = mat_idx;
+                                bin_b = DEAD_KEY;
+                            }
+                        } else {
+                            bin_a = DEAD_KEY;
+                            bin_b = mat_idx;
+                        }
+                        bool wants_fb = (((mat01.y & 0x200u) | (v0 & 0x08000000u)) != 0u) && ((mat01.y & 0x110u) == 0u);
+                        if (wants_fb) {
+                            uint obj_idx = hit.object_id & 0x7fffu;
+                            uint inst_flags;
+                            if (hit.continued) {
+                                inst_flags = rawLoad1(rawBuffer(passDesc(0x00u)), obj_idx << 6, 48u);
+                            } else {
+                                inst_flags = rawLoad1(rawBuffer(passDesc(0xa0u)), obj_idx << 6, 48u);
+                            }
+                            if (((inst_flags & 0x40000000u) | (mat01.x & 1u)) != 0u) {
+                                uint fb_idx = bitfieldExtract(inst_flags, 10, 13);
+                                uvec4 obj_buf = rawBuffer(globalDesc(0x20u));
+                                uint fb_w0 = rawLoad1(obj_buf, fb_idx * 0x44u, 24u);
+                                uint fb_w1 = cbvLoad1(cb1020, 0x308u);
+                                rawBufStore2(RAW_BUF, rawBuffer(passDesc(0x1a0u)), fb_idx << 3, 0u, 0u, 0u, uvec2(fb_w0, fb_w1));
+                            }
+                        }
+                    } else {
+                        bin_a = DEAD_KEY;
+                        bin_b = DEAD_KEY;
+                    }
+
+                    // Second irradiance probe mark at hit_pos - 0.25 * ray_dir (0x0a714..0x0ae58)
+#ifdef RAY_BINNING_FAST
+                    if (out_dist < 16.0) {
+                        vec3 probe_pos = fma(ray_dir, vec3(-0.25), hit_pos);
+                        markIrradianceProbe(cb320, probe_pos, -ray_dir);
+                    }
+#else
+                    vec3 probe_pos = fma(ray_dir, vec3(-0.25), hit_pos);
+                    markIrradianceProbe(cb320, probe_pos, -ray_dir);
+#endif
+
+                    // Walk 7 visibility ray (0x0ae58..0x0b6e4) — reuses the SAME single rayQueryEXT!
+#ifdef RAY_BINNING_FAST
+                    bool run_vis = (out_dist < 12.0) && (depth < 24.0) && ((view != 2u) || (depth < 500.0)) && ((v0 & 0x10000000u) == 0u) && !hit.continued;
+                    float vis_tmax = min(10000.0, out_dist + 8.0);
+#else
+                    bool run_vis = ((view != 2u) || (depth < 500.0)) && ((v0 & 0x10000000u) == 0u) && !hit.continued;
+                    float vis_tmax = 10000.0;
+#endif
+                    if (run_vis) {
+                        uint64_t vis_va = tlasAddress(0xe0u);
+                        if (tlasCanTrace(vis_va)) {
+                            float near_nonopaque = 10000.0;
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT, 0xffu, origin, 0.0, ray_dir, vis_tmax);
+                            while (rayQueryProceedEXT(rq)) {
+                                if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                                    float ct = rayQueryGetIntersectionTEXT(rq, false);
+                                    bool cfront = rayQueryGetIntersectionFrontFaceEXT(rq, false);
+                                    if (cfront) {
+                                        near_nonopaque = nmin(near_nonopaque, ct);
+                                    } else {
+                                        rayQueryConfirmIntersectionEXT(rq);
+                                    }
+                                }
+                            }
+                            bool vis_hit = rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+                            if (vis_hit) {
+                                float vis_t = rayQueryGetIntersectionTEXT(rq, true);
+                                vec2 vis_tol = uintBitsToFloat(cbvLoad2(cb1020, 0x2d0u));
+                                bool c1 = (near_nonopaque < out_dist + vis_tol.x) && (vis_t > out_dist - vis_tol.x);
+                                bool c2 = (vis_t < near_nonopaque) && (vis_t >= out_dist - vis_tol.y);
+                                visible = c1 || c2;
+                            }
+                        }
+                    }
+                    // 0x0b6e0 clears hit.region on non-screen-space hits.
+                    payload_region = false;
+                } else {
+                    bin_a = DEAD_KEY;
+                    bin_b = DEAD_KEY;
+                }
+
+                // 9. Vertex-color / signed RGB9E5 image store to pass[0x220] when view == 0 (0x0b700..0x0c014)
+#ifdef RAY_BINNING_FAST
+                if (view == 0u && !screen_space_hit) {
+#else
+                if (view == 0u) {
+#endif
+                    uvec4 materials = rawBuffer(globalDesc(0x240u));
+                    uint mat_off = (hit.material & 0x3fffu) * 0x74u;
+                    uint mat_w1 = rawLoad1(materials, mat_off, 4u);
+                    vec3 color = vec3(0.0);
+                    if ((mat_w1 & 0x130u) == 0u) {
+                        uvec4 vc_desc = rawLoad4(materials, mat_off, 20u);
+                        uint fallback_c = rawLoad1(materials, mat_off, 88u);
+                        if (vc_desc.x != 0u && (mat_w1 & 0x8u) == 0u) {
+                            uint idx_slot = rawLoad1(materials, mat_off, 12u);
+                            uvec3 corners;
+                            if (int(vc_desc.y) < 0) {
+                                for (;;) {
+                                    uint k = subgroupBroadcastFirst(idx_slot);
+                                    if (idx_slot == k) {
+                                        corners = loadCompressedTriCorners(rawBuffer(bindlessDesc(k)), hit.primitive);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                uint base_i = (vc_desc.y & 0x7fffffffu) + hit.primitive * 3u;
+                                corners = loadTriangleValues(idx_slot, base_i + uvec3(0u, 1u, 2u));
+                            }
+                            float b0 = (1.0 - hit.bary.x) - hit.bary.y;
+                            uvec3 colors = loadTriangleValues(vc_desc.x, (corners + vc_desc.z) * vc_desc.w + 1u);
+                            color = (decodeSignedRgb9e5(colors.x, b0) + decodeSignedRgb9e5(colors.y, hit.bary.x))
+                                  + decodeSignedRgb9e5(colors.z, hit.bary.y);
+                        } else {
+                            color = decodeSignedRgb9e5(fallback_c, 1.0);
+                        }
+                    }
+                    uint packed_c = encodeSignedRgb9e5(color);
+                    rawImageStoreU(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x220u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0, uvec4(packed_c));
+                }
+            }
+
+            // 10. Read-modify-write pass[0x240].r = out_dist (0x0c034..0x0c054)
+            TSharp img240 = loadTSharp(user.sgpr[5], 0x240u);
+            uvec4 cur240 = rawImageLoadU(RAW_IMG_2D, img240, ivec4(int(pixel.x), int(pixel.y), 0, 0), 0);
+            rawImageStoreU(RAW_IMG_2D, img240, ivec4(int(pixel.x), int(pixel.y), 0, 0), 0, uvec4(floatBitsToUint(out_dist), cur240.y, cur240.z, cur240.w));
+
+            // 11. Write hit payload or alternate screen-space depth to pass[0x200] & pass[0x1c0] (0x0c05c..0x0c41c)
+            precise float linear = fma(float(pixel.y), cur_w, float(pixel.x));
+            uint first_idx = f2uSat(3.0 * linear);
+            uvec4 main_words = passDesc(0x200u);
+
+            if (!screen_space_hit) {
+                uint d16 = uint(float16BitsToUint16(float16_t(out_dist)));
+                if ((d16 & 0x7fffu) < 0x400u) d16 = 0u;
+                d16 &= 0x7fffu;
+                uint bx = f2uSat(2047.0 * hit.bary.x);
+                uint by = f2uSat(2047.0 * hit.bary.y);
+                uint w0 = d16 | (payload_region ? 0x8000u : 0u) | (by << 16) | (hit.mark << 27);
+                uint w1 = (hit.geometry & 0x3ffu) | ((hit.instance_id & 0x7fu) << 10) | (hit.object_id << 17);
+                uint w2 = bx | ((hit.primitive & 0x1ffffu) << 11)
+                        | (visible ? 0x10000000u : 0u)
+                        | (hit.continued ? 0x20000000u : 0u)
+                        | (hit.front ? 0x40000000u : 0u)
+                        | (hit.present ? 0x80000000u : 0u);
+                fmtStore4(main_words, first_idx, uvec4(w0));
+                fmtStore4(main_words, first_idx + 1u, uvec4(w1));
+                fmtStore4(main_words, first_idx + 2u, uvec4(w2));
+                fmtStore4(passDesc(0x1c0u), f2uSat(linear), uvec4(hit.packed_hit));
+            } else {
+                float alt_depth = -1000.0;
+                if (int(hit.packed_hit) >= 0) {
+                    if (hit.mark == 31u) {
+                        if (hit_uv.x != -1.0 && hit_uv.y != -1.0 && ((v0 & 0x04000000u) != 0u)) {
+                            vec2 gbuf_res = uintBitsToFloat(cbvLoad2(cb_cam, 0x44u));
+                            uvec4 cb1080 = globalDesc(0x1080u);
+                            float sky_d = (uintBitsToFloat(cbvLoad1(cb1080, 0xb14u)) != -1.0)
+                                ? uintBitsToFloat(cbvLoad1(cb1080, 0x930u))
+                                : -1000.0;
+                            ivec2 d_px = ivec2(f2uSat(gbuf_res.x * hit_uv.x), f2uSat(gbuf_res.y * hit_uv.y));
+                            float d_a = rawImageLoadF(RAW_IMG_2D, loadTSharp(user.sgpr[4], 0xfa0u), ivec4(d_px, 0, 0), 0).x;
+                            float d_b = rawImageLoadF(RAW_IMG_2D, loadTSharp(user.sgpr[4], 0x980u), ivec4(d_px, 0, 0), 0).x;
+                            if (max(d_a, d_b) > 0.0) {
+                                if (d_a < d_b) {
+                                    alt_depth = uintBitsToFloat(cbvLoad1(globalDesc(0x380u), 0x370u));
+                                } else {
+                                    vec2 zp = uintBitsToFloat(cbvLoad2(cb_cam, 0x08u));
+                                    float z_bias = uintBitsToFloat(cbvLoad1(passDesc(0x2a0u), 0xc8u));
+                                    float vz = fma(cam1.z, fma(2.0, hit_uv.x, -1.0), fma(cam1.w, fma(-2.0, hit_uv.y, 1.0), cam_z2));
+                                    float lin = zp.x * (1.0 / ((zp.y + 1.0) - d_a));
+                                    alt_depth = fma(lin, vz, -z_bias);
+                                }
+                            } else {
+                                alt_depth = sky_d;
+                            }
+                        }
+                    } else {
+                        uvec4 planes = rawBuffer(globalDesc(0x280u));
+                        alt_depth = unpackHalf2x16(rawLoad1(planes, hit.mark << 2, 0u)).x;
+                    }
+                }
+                fmtStore4(main_words, first_idx, uvec4(floatBitsToUint(alt_depth)));
+                fmtStoreD16_1(main_words, first_idx + 1u, 0u);
+                bin_a = DEAD_KEY;
+                bin_b = cbvLoad1(cb1020, 0x2f0u);
+            }
+
+            // 12. Write bin ID to pass[0x260] (0x0c420..0x0c4b0)
+            if (bin_a == DEAD_KEY) {
+                if (bin_b != DEAD_KEY) {
+                    rawImageStoreU(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x260u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0, uvec4(bin_b));
+                }
+            } else {
+                rawImageStoreU(RAW_IMG_2D, loadTSharp(user.sgpr[5], 0x260u), ivec4(int(pixel.x), int(pixel.y), 0, 0), 0, uvec4(bin_a | 0x8000u));
+            }
+        }
+    }
+
+    // 13. Wave histograms into pass[0x160] (bin_a) and pass[0x1e0] (bin_b) (0x0c4e0..0x0c5d8)
+    histogram(bin_a, 0x160u);
+    histogram(bin_b, 0x1e0u);
+}

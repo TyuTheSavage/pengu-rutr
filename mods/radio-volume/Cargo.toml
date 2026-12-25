@@ -1,0 +1,19 @@
+# Native Linux ABI v1 mod for PengVIn: the volume line on the car's and the headphones' radio wheel.
+# Build from the workspace:
+#   cargo build -p radio-volume
+[package]
+name = "radio-volume"
+version = "0.1.1"
+edition.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "radio_volume"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[lints]
+workspace = true

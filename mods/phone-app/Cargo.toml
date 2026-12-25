@@ -1,0 +1,18 @@
+# Apps on the in-game phone (ABI v1.7): one that opens, and that adds, locks, marks and removes others
+# while the title runs.
+# Not a workspace member; build standalone:
+#   cargo build --release --manifest-path mods/phone-app/Cargo.toml
+[package]
+name = "phone-app"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[workspace]

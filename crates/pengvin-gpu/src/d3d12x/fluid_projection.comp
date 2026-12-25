@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
+
+#define View spirv_type(id = 23, uint, 8)
+spirv_instruction(id = 80) View viewOf(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
+spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 readVolume(uint flags, View view, ivec4 coord, int lod);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void writeVolume(uint flags, View view, ivec4 coord, int lod, vec4 value);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint wordAt(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base);
+
+View volume(Table table, int index) {
+    uvec4 a = table.data[index];
+    uvec4 b = table.data[index + 1];
+    return viewOf(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+}
+
+shared float pressure[216];
+
+int cell(ivec3 p) {
+    return p.x + 6 * p.y + 36 * p.z;
+}
+
+float neighbor(int index, float center) {
+    float value = pressure[index];
+    return isnan(value) ? center : value;
+}
+
+void main() {
+    Table table = Table(uint64_t(root.word[5] & ~3u));
+    View source = volume(table, 4);
+    ivec3 base = ivec3(gl_WorkGroupID) * 4;
+    ivec3 local = ivec3(gl_LocalInvocationID) + 1;
+    ivec4 pos = ivec4(base + local, 0);
+    vec2 center = readVolume(2u, source, pos, 0).xy;
+    int i = cell(local);
+
+    int side = ((local.y - 1) & 1) * 5;
+    ivec3 face = local.y <= 2 ? ivec3(local.x, side, local.z) : ivec3(side, local.x, local.z);
+    float halo = readVolume(2u, source, ivec4(base + face, 0), 0).x;
+    ivec3 end = ivec3(local.xy, 5 * (local.z - 1));
+    float cap = 0.0;
+    if (local.z <= 2) cap = readVolume(2u, source, ivec4(base + end, 0), 0).x;
+    pressure[i] = center.x;
+    pressure[cell(face)] = halo;
+    if (local.z <= 2) pressure[cell(end)] = cap;
+    barrier();
+    if (isnan(center.x)) return;
+
+    View destination = volume(table, 2);
+    float keep = readVolume(2u, destination, pos, 0).y;
+    float spacing = uintBitsToFloat(wordAt(0x80009u, table.data[0], 0, 168, 0, 0));
+    precise float sum = neighbor(i + 1, center.x) + neighbor(i - 1, center.x);
+    sum += neighbor(i + 6, center.x);
+    sum += neighbor(i - 6, center.x);
+    sum += neighbor(i + 36, center.x);
+    sum += neighbor(i - 36, center.x);
+    precise float value = fma(-(spacing * spacing), center.y, sum) * uintBitsToFloat(0x3e2aaaabu);
+    writeVolume(2u, destination, pos, 0, vec4(value, keep, value, value));
+}

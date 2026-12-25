@@ -1,0 +1,146 @@
+import { Ink, Locale, Action, Card, SectionTitle, BodyText, Caption, Select, Pill, PillVariant, TextLink } from "kit.slint";
+
+// A value and the placeholder it goes in place of.
+export struct ReplayArg { name: string, value: string }
+// `value`, `detail` and `frames` are English, with their `-args` in place of the placeholders they name.
+export struct ReplayFigure { label: string, value: string, value-args: [ReplayArg], detail: string, detail-args: [ReplayArg], warning: bool, fraction: float }
+export struct ReplayMetric { label: string, value: string, reference: string, change: string, warning: bool }
+export struct ReplayScene { name: string, frames: string, frames-args: [ReplayArg], draws: string, calls: string, coverage: string, packets: string, changed: bool }
+
+export global Replay {
+    in property <string> folder;
+    in-out property <bool> shown;
+    in property <bool> busy;
+    // The job under way, and how far it is when it counts frames.
+    in property <string> progress;
+    in property <int> progress-done;
+    in property <int> progress-total;
+    in property <string> error;
+    // English, with their `-args` in place of the placeholders they name.
+    in property <string> difference;
+    in property <[ReplayArg]> difference-args;
+    in property <string> comparison;
+    in property <[ReplayArg]> comparison-args;
+    in property <[string]> choices;
+    in property <int> selection;
+    in property <[ReplayFigure]> figures;
+    in property <[ReplayMetric]> observed;
+    in property <[ReplayMetric]> translated;
+    in property <[ReplayScene]> scenes;
+    in property <bool> images;
+    in property <string> checked-images;
+    in property <bool> cpu;
+    out property <bool> available: self.folder != "";
+    out property <bool> ready: !self.busy && self.choices.length > 0;
+    callback open();
+    callback select(int);
+    callback profile();
+    callback verify-images();
+    callback save();
+    callback compare();
+    callback clear-comparison();
+    callback cancel();
+    callback retry();
+    // English `text` in the window's language, with up to two `values` in place of the placeholders they name.
+    public pure function put(text: string, values: [ReplayArg]) -> string {
+        return Locale.fill(Locale.fill(Locale.t(text), values[0].name, values[0].value), values[1].name, values[1].value);
+    }
+}
+
+component Figure inherits Card {
+    in property <ReplayFigure> item;
+    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+    height: 122px;
+    VerticalLayout {
+        padding: Ink.space-5; spacing: Ink.space-1;
+        Caption { text: Locale.t(root.item.label); wrap: no-wrap; overflow: elide; }
+        Text { text: Replay.put(root.item.value, root.item.value-args); color: root.item.warning ? Ink.warn-text : Ink.text; font-size: 27px; font-weight: Ink.semibold; overflow: elide; }
+        Caption { text: Replay.put(root.item.detail, root.item.detail-args); wrap: no-wrap; overflow: elide; }
+    }
+    if root.item.fraction >= 0: Rectangle {
+        x: Ink.space-5; width: parent.width - Ink.space-5 * 2; y: parent.height - 12px;
+        height: 3px; background: Ink.control; border-radius: 2px;
+        Rectangle { height: 100%; width: parent.width * root.item.fraction; background: root.item.warning ? Ink.warn : Ink.accent; border-radius: 2px; }
+    }
+}
+
+component MetricList inherits Card {
+    in property <string> title;
+    in property <[ReplayMetric]> rows;
+    in property <bool> compare;
+    horizontal-stretch: root.compare ? 3 : 2; min-width: 0px; preferred-width: 0px;
+    VerticalLayout {
+        padding: Ink.space-5; alignment: start;
+        HorizontalLayout { spacing: Ink.space-2; padding-bottom: Ink.space-2;
+            SectionTitle { text: root.title; horizontal-stretch: 1; }
+            if root.compare: Caption { text: Locale.t("Saved"); width: 104px; horizontal-alignment: right; vertical-alignment: center; }
+            if root.compare: Caption { text: Locale.t("Current"); width: 104px; horizontal-alignment: right; vertical-alignment: center; }
+            if root.compare: Caption { text: Locale.t("Change"); width: 86px; horizontal-alignment: right; vertical-alignment: center; }
+        }
+        for row[i] in root.rows: VerticalLayout {
+            if i > 0: Rectangle { height: 1px; background: Ink.line-soft; }
+            HorizontalLayout { height: 37px; spacing: Ink.space-2;
+                Caption { text: Locale.t(row.label); horizontal-stretch: 1; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
+                if root.compare: Caption { text: row.reference; width: 104px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                Text { text: Locale.t(row.value); color: row.warning ? Ink.warn-text : Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; min-width: root.compare ? 104px : 0px; vertical-alignment: center; horizontal-alignment: right; }
+                if root.compare: Caption { text: Locale.t(row.change); color: row.change == "—" || row.change == "0%" ? Ink.muted : Ink.text; font-weight: row.change == "—" || row.change == "0%" ? Ink.regular : Ink.semibold; width: 86px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+            }
+        }
+    }
+}
+
+component SceneLine inherits HorizontalLayout {
+    in property <ReplayScene> scene;
+    in property <bool> heading;
+    spacing: Ink.space-2; height: 38px;
+    Caption { text: root.scene.name; color: root.heading ? Ink.muted : Ink.text; vertical-alignment: center; horizontal-stretch: 1; }
+    for cell[i] in [Replay.put(root.scene.frames, root.scene.frames-args), root.scene.draws, root.scene.calls, root.scene.coverage, Locale.t(root.scene.packets)]: Caption {
+        text: cell; width: 145px; horizontal-alignment: right; vertical-alignment: center;
+        color: root.heading ? Ink.muted : root.scene.changed && i == 0 ? Ink.warn-text : Ink.text;
+    }
+}
+
+export component ReplayPanel inherits VerticalLayout {
+    in property <bool> enabled;
+    spacing: Ink.space-4;
+    if Replay.choices.length > 0: HorizontalLayout { spacing: Ink.space-3; height: Ink.control-height;
+        Select { width: 248px; model: Replay.choices; current-index: Replay.selection; enabled: !Replay.busy; accessible-label: Locale.t("Replay selection"); picked(i) => { Replay.select(i); } }
+        Rectangle { horizontal-stretch: 1; }
+        if Replay.checked-images != "": VerticalLayout { alignment: center; Pill { label: Locale.t(Replay.checked-images); variant: PillVariant.ok; } }
+        if !Replay.busy && Replay.images && Replay.checked-images == "": Action { label: Locale.t("Check composition"); enabled: root.enabled; activate => { Replay.verify-images(); } }
+        if !Replay.busy && !Replay.cpu: Action { label: Locale.t("Count CPU instructions"); enabled: root.enabled; activate => { Replay.profile(); } }
+    }
+    if Replay.busy: HorizontalLayout { spacing: Ink.space-4;
+        BodyText {
+            text: Replay.progress-total > 0
+                ? Locale.fill(Locale.fill(Locale.fill(Locale.t("{job}…   {done} of {total}"), "job", Locale.t(Replay.progress)), "done", Replay.progress-done), "total", Replay.progress-total)
+                : Locale.fill(Locale.t("{job}…"), "job", Locale.t(Replay.progress));
+            vertical-alignment: center; horizontal-stretch: 1;
+        }
+        Action { label: Locale.t("Cancel"); activate => { Replay.cancel(); } }
+    }
+    if Replay.error != "": HorizontalLayout { spacing: Ink.space-4;
+        BodyText { text: Locale.t(Replay.error); color: Ink.warn-text; horizontal-stretch: 1; vertical-alignment: center; }
+        if Replay.choices.length == 0 && !Replay.busy: Action { label: Locale.t("Retry"); enabled: root.enabled; activate => { Replay.retry(); } }
+    }
+    if Replay.comparison != "": HorizontalLayout { spacing: Ink.space-4; alignment: start;
+        Caption { text: Replay.put(Replay.comparison, Replay.comparison-args); vertical-alignment: center; overflow: elide; }
+        TextLink { label: Locale.t("End comparison"); activate => { Replay.clear-comparison(); } }
+    }
+    if Replay.difference != "": BodyText { text: Replay.put(Replay.difference, Replay.difference-args); color: Ink.warn-text; }
+    if Replay.figures.length > 0: HorizontalLayout { spacing: Ink.space-4;
+        for figure in Replay.figures: Figure { item: figure; }
+    }
+    if Replay.observed.length > 0: HorizontalLayout { spacing: Ink.space-4;
+        MetricList { title: Locale.t("Recorded commands"); rows: Replay.observed; }
+        MetricList { title: Locale.t("CPU replay"); rows: Replay.translated; compare: Replay.comparison != ""; }
+    }
+    if Replay.scenes.length > 0 && Replay.selection == 0: Card { VerticalLayout { padding: Ink.space-5;
+        SceneLine { heading: true; scene: { name: Locale.t("Scene"), frames: Locale.t("Frames matched"), draws: Locale.t("Draw calls"), calls: Locale.t("Vulkan calls"), coverage: Locale.t("Replay coverage"), packets: Locale.t("RADV packets"), changed: false }; }
+
+        for scene in Replay.scenes: VerticalLayout {
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            SceneLine { scene: scene; }
+        }
+    } }
+}

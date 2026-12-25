@@ -1,0 +1,149 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "surface.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 11, r16f) writeonly uniform image2D noisy;
+layout(binding = 13) uniform texture2D before;
+layout(binding = 14, rgba16f) writeonly uniform image2D held;
+
+// The title traces some tiles only every few frames, so one that goes this long without a ray is no longer traced.
+const float STALE = 8.0;
+const int REACH = 6;
+
+ivec2 shownPixel(ivec2 p, bool nearest, vec2 invSize) {
+    ivec2 corner = p * 2;
+    float first = texelFetch(depth, corner, 0).x;
+    float empty = nearest ? -1.0 : 2.0;
+    float best = first > 0.0 ? first : empty;
+    ivec2 chosen = corner;
+    for (int i = 1; i < 4; ++i) {
+        ivec2 q = corner + ivec2(i & 1, i >> 1);
+        float d = texelFetch(depth, q, 0).x;
+        if (d <= 0.0 || (nearest ? d <= best : d >= best)) continue;
+        best = d;
+        chosen = q;
+    }
+    if (chosen == corner) return corner;
+    Point own = surfaceAt(corner, invSize);
+    float grazing = 1.0 - abs(dot(own.normal, normalize(own.ray)));
+    return abs(1.0 - first / best) >= 0.025 + 0.01 * grazing * grazing ? chosen : corner;
+}
+
+// The title traces one pixel in four of most tiles. The others hold the ray around them that is nearest in depth, which
+// need not have hit their surface.
+ivec2 rayPixel(ivec2 p) {
+    return (p & ~1) + ivec2(~pattern & 1u, pattern >> 1);
+}
+
+// The title shows the near and the far surface of a pixel in turn, but the pixels it traces in even rows always show the
+// near one when their turn comes and those in odd rows the far one.
+bool nearestNow(ivec2 p) {
+    return ((p.x ^ p.y ^ int(pattern)) & 1) != 0;
+}
+
+bool nearestTraced(ivec2 p) {
+    return (p.y & 1) == 0;
+}
+
+// The bits above the light count the rays behind it. Without any, the title leaves white in a tile it did not trace and
+// black where it found no ray for the surface.
+bool sampled(ivec2 p) {
+    return texelFetch(signal, p, 0).r > 0xffu;
+}
+
+float lightAt(ivec2 p) {
+    float visible = float(texelFetch(signal, p, 0).r & 255u) / 255.0;
+    return visible * visible;
+}
+
+// The light this pixel's surface had a frame ago and the frames since its last ray, which is negative where nothing is
+// known. A pixel knows nothing unless the one it was then did, or the shadows would grow into the tiles without rays.
+vec2 remembered(ivec2 p, vec4 travel) {
+    const vec2 UNKNOWN = vec2(1.0, -1.0);
+    if (restarted != 0u || travel.w <= 0.0) return UNKNOWN;
+    ivec2 size = textureSize(before, 0);
+    vec2 at = vec2(p) + travel.xy * vec2(size), part = fract(at);
+    ivec2 corner = ivec2(floor(at)), nearest = ivec2(round(at));
+    float expected = travel.w + travel.z, age = -1.0, sum = 0.0, weights = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = corner + ivec2(i & 1, i >> 1);
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+        vec2 there = texelFetch(before, q, 0).xy;
+        if (there.y < 0.0 || there.y >= STALE || abs(texelFetch(previousDepth, q, 0).x - expected) > 0.02 * expected) continue;
+        vec2 near = mix(1.0 - part, part, vec2(i & 1, i >> 1));
+        sum += near.x * near.y * there.x;
+        weights += near.x * near.y;
+        if (q == nearest) age = there.y + 1.0;
+    }
+    return age < 0.0 ? UNKNOWN : vec2(sum / weights, age);
+}
+
+// The nearest of this frame's rays that hit the surface of a pixel, negative without one.
+float beside(ivec2 p, float inverseDepth, vec2 invSize) {
+    float light = -1.0, best = 0.02 * inverseDepth;
+    for (int i = 0; i < 9; ++i) {
+        ivec2 q = p + ivec2((i + 4) % 9 % 3, (i + 4) % 9 / 3) - 1;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, textureSize(signal, 0))) || rayPixel(q) != q || !sampled(q)) continue;
+        float apart = abs(surfaceAt(shownPixel(q, nearestNow(q), invSize), invSize).inverseDepth - inverseDepth);
+        if (apart > best) continue;
+        light = lightAt(q);
+        if (i == 0) break;
+        best = apart;
+    }
+    return light;
+}
+
+shared uint near;
+
+// Whether any pixel of the group has rays around it.
+void look(ivec2 corner) {
+    const int SIDE = 8 + 2 * REACH;
+    if (gl_LocalInvocationIndex == 0u) near = 0u;
+    barrier();
+    bool found = false;
+    for (int i = int(gl_LocalInvocationIndex); i < SIDE * SIDE; i += 64) {
+        ivec2 at = corner + ivec2(i % SIDE, i / SIDE) - REACH;
+        if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, textureSize(signal, 0)))) found = found || sampled(at);
+    }
+    if (found) atomicOr(near, 1u);
+    barrier();
+}
+
+// The light of the rays around a pixel without any.
+float around(ivec2 p, ivec2 q, vec2 invSize) {
+    Point own = surfaceAt(q, invSize);
+    float sum = 0.0, count = 0.0;
+    for (int y = -REACH; y <= REACH; y += 2)
+        for (int x = -REACH; x <= REACH; x += 2) {
+            ivec2 at = p + ivec2(x, y);
+            if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, textureSize(signal, 0))) || !sampled(at)) continue;
+            float d = texelFetch(depth, at * 2, 0).x;
+            if (d <= 0.0 || !sameSurface(own, inverseZ(d), viewRay((vec2(at * 2) + 0.5) * invSize))) continue;
+            sum += lightAt(at);
+            count += 1.0;
+        }
+    return count > 0.0 ? sum / count : 1.0;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    look(ivec2(gl_WorkGroupID.xy) * 8);
+    if (any(greaterThanEqual(p, imageSize(noisy)))) return;
+    vec2 invSize = 1.0 / vec2(textureSize(depth, 0));
+    // The filter needs a pixel to stay on one surface: visibility.comp hands the light to the pixels that show it now.
+    ivec2 q = shownPixel(p, nearestTraced(p), invSize), now = shownPixel(p, nearestNow(p), invSize);
+    vec4 travel = storeSurface(p, q, invSize);
+    float here = surfaceAt(q, invSize).inverseDepth, shown = surfaceAt(now, invSize).inverseDepth;
+    vec2 known = remembered(p, travel);
+    ivec2 ray = rayPixel(p);
+    float light = -1.0;
+    if (ray == p && sampled(p) && abs(shown - here) <= 0.02 * here) light = lightAt(p);
+    // A pixel's own ray comes every fourth frame.
+    else if (sampled(ray) && (known.y < 0.0 || known.y >= 4.0)) light = beside(p, here, invSize);
+    // One ray at the edge of a shadow or on a leaf is either lit or dark, two in a row are closer to its share of light.
+    if (light >= 0.0) known = vec2(known.y < 0.0 ? light : mix(known.x, light, 0.5), 0.0);
+    imageStore(held, p, vec4(known, shown, 0.0));
+    // The filter would spread the white of a tile without rays over the shadows beside it.
+    imageStore(noisy, p, vec4(known.y >= 0.0 ? known.x : near != 0u ? around(p, q, invSize) : 1.0));
+}

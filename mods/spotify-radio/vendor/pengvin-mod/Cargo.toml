@@ -1,0 +1,10 @@
+[package]
+name = "spotify-radio-legacy-sdk"
+version = "0.2.3"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Preserve the published SDK source without applying current workspace lints.
+[lints]

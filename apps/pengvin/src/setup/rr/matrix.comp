@@ -1,0 +1,121 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 32) in;
+layout(constant_id = 1) const uint INPUTS = 16;
+layout(constant_id = 3) const uint ROWS = 8;
+layout(constant_id = 6) const uint BASE = 0;
+layout(constant_id = 7) const uint SOURCE = 0;
+layout(constant_id = 8) const uint MIXED = 16;
+layout(constant_id = 9) const uint SKIP = 0;
+layout(constant_id = 10) const bool RESIDUAL = true;
+
+const uint COLUMNS = 16, PARTS = INPUTS / 16, MIXED_PARTS = MIXED / 16;
+const uint MIXED_BIAS = BASE + MIXED * MIXED * 9, EXPAND = MIXED_BIAS + MIXED * 64;
+const uint EXPAND_BIAS = EXPAND + INPUTS * INPUTS * 2, CONTRACT = EXPAND_BIAS + INPUTS * 128;
+const uint CONTRACT_BIAS = CONTRACT + INPUTS * INPUTS * 2;
+
+layout(binding = 0) readonly buffer Biases { float biases[]; };
+layout(binding = 0) readonly buffer Weights { uint weights[]; };
+layout(binding = 1) buffer Maps { uvec4 maps[]; };
+layout(binding = 2) uniform Shapes { uvec4 shapes[256]; };
+
+// 16 pixels of a row by 16 channels.
+// In this order the card's registers hold one matrix after another as they are multiplied, without moving any of it.
+#define FEATURES coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define WEIGHTS coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+const int PIXELS = gl_CooperativeMatrixLayoutColumnMajor, OUTPUTS = gl_CooperativeMatrixLayoutRowMajor;
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+uint at(uvec4 shape, uvec2 pixel) {
+    return shape.z / 16 + ((pixel.y + 1) * (shape.x + 34) + pixel.x + 1) * PARTS;
+}
+FEATURES read(uint index) {
+    FEATURES values;
+    coopMatLoad(values, maps, index, PARTS, PIXELS);
+    return values;
+}
+WEIGHTS weight(uint first, uint stride) {
+    WEIGHTS values;
+    coopMatLoad(values, weights, first / 4, stride / 4, OUTPUTS);
+    return values;
+}
+SUMS bias(uint first) {
+    SUMS values;
+    coopMatLoad(values, biases, first / 4, 0, PIXELS);
+    return values;
+}
+SUMS wide(uint index) {
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> values;
+    coopMatLoad(values, maps, index, PARTS, PIXELS);
+    return SUMS(values);
+}
+// The driver has an instruction that saturates on its own, and picks it for a sum that turns infinity into no number.
+FEATURES narrow(SUMS values) {
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> small;
+    FEATURES result;
+    [[unroll]] for (uint i = 0; i < values.length(); ++i) values[i] = isinf(values[i]) ? uintBitsToFloat(0x7fc00000) : values[i];
+    saturatedConvertEXT(small, values);
+    [[unroll]] for (uint i = 0; i < small.length(); ++i) result[i] = small[i];
+    return result;
+}
+
+FEATURES near[ROWS + 2][3][MIXED_PARTS], features[ROWS][PARTS], hidden[ROWS][PARTS * 2];
+SUMS sums[ROWS];
+
+void main() {
+    uvec4 source = shapes[SOURCE], target = shapes[SOURCE + 1];
+    uvec2 origin = gl_WorkGroupID.xy * uvec2(COLUMNS, ROWS);
+    [[unroll]] for (uint y = 0; y < ROWS + 2; ++y)
+        [[unroll]] for (uint x = 0; x < 3; ++x)
+            [[unroll]] for (uint part = 0; part < MIXED_PARTS; ++part)
+                near[y][x][part] = read(at(source, origin + uvec2(x, y) - 1) + part);
+    [[unroll]] for (uint row = 0; row < ROWS; ++row)
+        [[unroll]] for (uint part = MIXED_PARTS; part < PARTS; ++part)
+            features[row][part] = read(at(source, origin + uvec2(0, row)) + part);
+
+    [[unroll]] for (uint to = 0; to < MIXED_PARTS; ++to) {
+        SUMS first = bias(MIXED_BIAS + to * 64);
+        [[unroll]] for (uint row = 0; row < ROWS; ++row) sums[row] = first;
+        [[unroll]] for (uint p = 0; p < 9; ++p)
+            [[unroll]] for (uint part = 0; part < MIXED_PARTS; ++part) {
+                WEIGHTS by = weight(BASE + (p * MIXED + to * 16) * MIXED + part * 16, MIXED);
+                [[unroll]] for (uint row = 0; row < ROWS; ++row)
+                    sums[row] = coopMatMulAdd(by, near[row + p / 3][p % 3][part], sums[row]);
+            }
+        [[unroll]] for (uint row = 0; row < ROWS; ++row) features[row][to] = narrow(sums[row]);
+    }
+
+    [[unroll]] for (uint to = 0; to < PARTS * 2; ++to) {
+        SUMS first = bias(EXPAND_BIAS + to * 64);
+        [[unroll]] for (uint row = 0; row < ROWS; ++row) sums[row] = first;
+        [[unroll]] for (uint part = 0; part < PARTS; ++part) {
+            WEIGHTS by = weight(EXPAND + to * 16 * INPUTS + part * 16, INPUTS);
+            [[unroll]] for (uint row = 0; row < ROWS; ++row) sums[row] = coopMatMulAdd(by, features[row][part], sums[row]);
+        }
+        [[unroll]] for (uint row = 0; row < ROWS; ++row) {
+            [[unroll]] for (uint i = 0; i < sums[row].length(); ++i) sums[row][i] = max(sums[row][i], 0.0);
+            hidden[row][to] = narrow(sums[row]);
+        }
+    }
+
+    [[unroll]] for (uint to = 0; to < PARTS; ++to) {
+        SUMS first = bias(CONTRACT_BIAS + to * 64);
+        [[unroll]] for (uint row = 0; row < ROWS; ++row) {
+            sums[row] = first;
+            if (RESIDUAL) sums[row] += wide(at(source, origin + uvec2(0, row)) + to);
+            if (SKIP != 0) sums[row] += wide(at(shapes[SKIP], origin + uvec2(0, row)) + to);
+        }
+        [[unroll]] for (uint part = 0; part < PARTS * 2; ++part) {
+            WEIGHTS by = weight(CONTRACT + to * 16 * INPUTS * 2 + part * 16, INPUTS * 2);
+            [[unroll]] for (uint row = 0; row < ROWS; ++row) sums[row] = coopMatMulAdd(by, hidden[row][part], sums[row]);
+        }
+        [[unroll]] for (uint row = 0; row < ROWS; ++row)
+            if (origin.y + row < target.y) coopMatStore(narrow(sums[row]), maps, at(target, origin + uvec2(0, row)) + to, PARTS, PIXELS);
+    }
+}

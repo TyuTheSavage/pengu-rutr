@@ -1,0 +1,128 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef SHORT_INDEX
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer Shorts { uint16_t value[]; };
+#endif
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint value[]; };
+
+struct Job {
+    uint64_t src;
+    uint64_t dst;
+    uint count;
+#ifdef MESHLET
+    uint vertices;
+    uint flip;
+    uint pad;
+#else
+    uint stride;
+#endif
+};
+
+#ifdef BATCH
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs { Job row[]; };
+layout(push_constant, std430) uniform Args { Jobs jobs; } pc;
+#else
+layout(push_constant, std430) uniform Args { Job job; } pc;
+#endif
+
+#ifdef QUANT24
+void decode(Job job, uint i) {
+    Words header = Words(job.src - 32ul);
+    vec3 bias = uintBitsToFloat(uvec3(header.value[0], header.value[1], header.value[2]));
+    vec3 scale = uintBitsToFloat(uvec3(header.value[4], header.value[5], header.value[6]));
+    uint order = header.value[3];
+    Words pos = Words(job.src + uint64_t(i) * job.stride);
+    uint lo = pos.value[0], hi = pos.value[1];
+    vec3 q = vec3(lo >> 8, ((hi & 65535u) << 8) | (lo & 255u), hi >> 16);
+    vec3 p = q * scale + bias;
+    uvec3 bits = floatBitsToUint(order == 0u ? p.zyx : order == 1u ? p.yzx : p);
+    Words dst = Words(job.dst + 12ul * i);
+    dst.value[0] = bits.x;
+    dst.value[1] = bits.y;
+    dst.value[2] = bits.z;
+}
+#elif defined(MESHLET)
+uint vertex(uint64_t base, uint index) {
+#ifdef SHORT_INDEX
+    return uint(Shorts(base).value[index]);
+#else
+    uint pair = Words(base).value[index >> 1];
+    return (pair >> ((index & 1u) * 16u)) & 65535u;
+#endif
+}
+
+uvec3 triangle(Job job, uint i) {
+    uint64_t base = job.src & ~3ul;
+    uint count = Words(base).value[0] & 0x1ffffu;
+    uint tris = Words(base).value[1];
+    if (count == 0u || i >= tris) return uvec3(0);
+    uint64_t data = base + 12ul + 16ul * count;
+    uint tri = Words(data + 4ul * i).value[0];
+    uint meshlet = tri >> 21;
+    if (meshlet >= count) return uvec3(0);
+    Words header = Words(base + 12ul + 16ul * meshlet);
+    uint first = ((header.value[0] << 2) & 0x10000u) | (header.value[1] & 65535u);
+    uint64_t indices = data + 4ul * tris;
+    uvec3 ids = uvec3(vertex(indices, first + (tri & 127u)),
+                      vertex(indices, first + ((tri >> 7) & 127u)),
+                      vertex(indices, first + ((tri >> 14) & 127u)));
+    if (any(greaterThanEqual(ids, uvec3(job.vertices)))) return uvec3(0);
+    return job.flip != 0u ? ids.zyx : ids;
+}
+
+void decode(Job job, uint i) {
+    uvec3 ids = triangle(job, i);
+#ifdef SHORT_INDEX
+    Shorts dst = Shorts(job.dst + 6ul * i);
+    dst.value[0] = uint16_t(ids.x);
+    dst.value[1] = uint16_t(ids.y);
+    dst.value[2] = uint16_t(ids.z);
+#else
+    Words dst = Words(job.dst + 12ul * i);
+    dst.value[0] = ids.x;
+    dst.value[1] = ids.y;
+    dst.value[2] = ids.z;
+#endif
+}
+#elif defined(EXTREMES)
+uvec3 ordered(uvec3 bits) {
+    return bits ^ mix(uvec3(0x80000000u), uvec3(~0u), greaterThanEqual(bits, uvec3(0x80000000u)));
+}
+
+void decode(Job job, uint i) {
+    uvec3 high = uvec3(0), low = uvec3(0);
+    for (; i < job.count; i += EXTREMES_THREADS) {
+        Words pos = Words(job.src + uint64_t(i) * job.stride);
+        uvec3 bits = uvec3(pos.value[0], pos.value[1], pos.value[2]);
+        high = max(high, ordered(bits));
+        low = max(low, ordered(bits ^ 0x80000000u));
+    }
+    Words dst = Words(job.dst);
+    for (int axis = 0; axis < 3; ++axis) {
+        atomicMax(dst.value[axis], high[axis]);
+        atomicMax(dst.value[axis + 3], low[axis]);
+    }
+}
+#elif defined(COPY_WORDS)
+void decode(Job job, uint i) {
+    Words(job.dst + 4ul * i).value[0] = Words(job.src + 4ul * i).value[0];
+}
+#endif
+
+void main() {
+#ifdef BATCH
+    Job job = pc.jobs.row[gl_GlobalInvocationID.y];
+#else
+    Job job = pc.job;
+#endif
+    uint i = gl_GlobalInvocationID.x;
+#ifndef EXTREMES
+    if (i >= job.count) return;
+#endif
+    decode(job, i);
+}

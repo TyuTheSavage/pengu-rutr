@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The first step after the network: the pixels right around one, shaped by the finest map.
+layout(binding = 0) uniform texture2D depths;
+layout(binding = 1) uniform texture2D normals;
+layout(binding = 2) uniform texture2D trusts;
+layout(binding = 3) uniform texture2D shares;
+layout(binding = 4) uniform texture2D known;
+layout(binding = 5, rgba16f) uniform image2D colors[8];
+layout(binding = 6, std430) readonly buffer Tiles { uvec2 tiles[]; };
+layout(binding = 7, std430) readonly buffer Maps { uint maps[]; };
+layout(binding = 8, std140) uniform Frame { vec4 frame[87]; };
+layout(binding = 9) uniform sampler smoothed;
+const int STEP = 1;
+#include "blur.glsl"
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (skipped(p)) return;
+    ivec2 here = ivec2(p);
+    Surface own = surfaceAt(here);
+    vec4 color = imageLoad(colors[current()], here), others[8];
+    if (own.gloss < SOME) return;
+    vec3 facings[8];
+    float distances[8];
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        others[i] = imageLoad(colors[current()], here + AROUND[i]);
+        facings[i] = texelFetch(normals, here + AROUND[i], 0).xyz;
+        distances[i] = texelFetch(depths, here + AROUND[i], 0).x;
+    }
+    uvec3 shape = floatBitsToUint(frame[86].xyz);
+    vec3 wish = vec3(0.0);
+    if (all(lessThan(p, shape.xy))) wish = vec3(decode(maps[(shape.z + 16u * (p.x + 1u + (shape.x + 34u) * (p.y + 1u))) >> 2]).xyz);
+    wish *= inversesqrt(wish * wish + 1.0);
+    float reach = texelFetch(known, here, 0).x * 2.0;
+    vec2 stretch = reach * (wish.xy + 1.0);
+    float share = textureLod(sampler2D(shares, smoothed), (vec2(p) + 0.5) * frame[52].xy * frame[51].xy * frame[54].zw, 0.0).x;
+    vec3 bend = vec3(stretch * stretch, wish.z * reach * stretch.x * stretch.y) * share;
+    vec4 along = PER_BIT * min(abs(vec4(bend.y, bend.x + bend.y + bend.z, bend.x, bend.x + bend.y - bend.z)), 16.0);
+
+    float centre = dot(color.rgb, LUMINANCE), mass = max(0.00999999977648258209228515625, texelFetch(trusts, here, 0).x);
+    vec4 sum = vec4(color.rgb, color.a * mass) * mass;
+    vec2 squares = vec2(centre * centre, mass) * mass;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        vec4 other = others[i];
+        float light = dot(other.rgb, LUMINANCE), weight = exp2(likeness(own, facings[i], distances[i], vec2(AROUND[i])) + along[OPPOSITE[i]]);
+        sum += vec4(other.rgb, other.a * weight) * weight;
+        squares += vec2(light * light, weight) * weight;
+        mass += weight;
+    }
+    color.rgb = sum.rgb / mass;
+    float mean = dot(color.rgb, LUMINANCE);
+    color.a = sum.a / squares.y + abs(squares.x / mass - mean * mean);
+    if (any(isnan(color.rgb)) || any(isinf(color.rgb))) color.rgb = vec3(0.0);
+    if (isnan(color.a) || isinf(color.a)) color.a = 0.0;
+    imageStore(colors[current()], here, nearest(color));
+}

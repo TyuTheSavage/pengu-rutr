@@ -1,0 +1,86 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "glare.glsl"
+#define MORE_CONSTANTS Exposure exposure;
+#include "surface.glsl"
+#define MASK 13
+#include "mask.glsl"
+#include "coat.glsl"
+#include "squares.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1) uniform texture2D specular;
+layout(binding = 5) uniform texture2D hit;
+layout(binding = 6) uniform texture2D light;
+layout(binding = 10, r11f_g11f_b10f) writeonly uniform image2D albedo;
+layout(binding = 11, r11f_g11f_b10f) writeonly uniform image2D noisy;
+layout(binding = 14) uniform texture2D reflecting;
+layout(binding = 15) uniform texture2D adapted;
+
+const uint UNTRACED = 1u << 29;
+const uint NONE = 0xffffffffu;
+const float FAR = 65504.0;
+
+// The title's own light has no distance: it takes that of the rays around it.
+float distanceAround(ivec2 p, ivec2 size) {
+    float sum = 0.0, count = 0.0;
+    for (int i = 0; i < 25; ++i) {
+        ivec2 q = clamp(p + 3 * ivec2(i % 5 - 2, i / 5 - 2), ivec2(0), size - 1);
+        uint other = texelFetch(signal, q, 0).x;
+        float there = texelFetch(hit, q, 0).x;
+        if (other == NONE || (other & UNTRACED) != 0u || !(there > 0.0 && there < FAR)) continue;
+        sum += there;
+        count += 1.0;
+    }
+    return count > 0.0 ? sum / count : FAR;
+}
+
+Seen store(ivec2 p, ivec2 size) {
+    uint ray = texelFetch(signal, p, 0).x;
+    vec3 color = texelFetch(light, p, 0).rgb;
+    bool own = ray == NONE;
+    if (!own && (ray & UNTRACED) != 0u || texelFetch(depth, p, 0).x <= 0.0 || any(isnan(color)) || any(isinf(color))) {
+        imageStore(linearDepth, p, vec4(0.0));
+        imageStore(motionVectors, p, vec4(0.0));
+        imageStore(normals, p, vec4(0.5, 0.5, 1.0, 0.0));
+        imageStore(albedo, p, vec4(0.0));
+        imageStore(noisy, p, vec4(0.0));
+        return NOTHING;
+    }
+    vec2 invSize = 1.0 / vec2(size);
+    vec4 top = texelFetch(reflecting, p, 0);
+    vec2 octahedral = octahedron(top.argb);
+    float z = storeSurface(p, p, invSize, octahedral, top.a).w;
+    vec3 share = reflectedShare(top, texelFetch(normalGloss, p, 0).r, texelFetch(specular, p, 0).rgb, (vec2(p) + 0.5) * invSize);
+    imageStore(albedo, p, vec4(share, 1.0));
+    if (own) {
+        // It is already exposed, and rays are not.
+        float scale = exposure.read * exposure.write;
+        if (scale > 0.0 && scale < 1e30) color /= scale;
+    }
+    float distance = own ? closed(size, 1u) ? FAR : distanceAround(p, size) : texelFetch(hit, p, 0).x;
+    distance = distance > 0.0 && distance < FAR ? distance : FAR;
+    Weight weight = Weight(floatBitsToUint(vec2(right.w, up.w)));
+    color = holdDown(max(color, vec3(0.0)), glareWeight(exposure, weight, texelFetch(adapted, ivec2(0), 0).x));
+    imageStore(noisy, p, vec4(packable(color), 1.0));
+    return Seen(z, direction(octahedral), top.a, distance, color * share);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(noisy);
+    Seen seen = NOTHING;
+    if (closed(size, 0u)) {
+        imageStore(linearDepth, p, vec4(0.0));
+        // The filter's last passes look at squares further away than those it works on.
+        if (closed(size, 2u)) {
+            skip(size);
+            return;
+        }
+    } else {
+        seen = store(p, size);
+    }
+    square(size, seen);
+}

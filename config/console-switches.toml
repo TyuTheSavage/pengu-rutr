@@ -1,0 +1,190 @@
+# python3 tools/console_switches.py config/console-switches.toml --only detail
+# Without --launch this prints the plan. --replay samples.jsonl rescores it offline.
+# Each window waits settle_seconds after its change, for streaming and
+# rebuilt targets to come to rest, then measures for seconds.
+seconds = 15
+settle_seconds = 30
+# The first window of a launch also waits for streaming to come to rest.
+launch_settle_seconds = 60
+# Clean launches of each state. They sit through the same windows as the
+# switches, and a switch is compared with them at its own window.
+references = 2
+# A switch fails when its mean FPS is this far below the median of the clean
+# launches at that window, or its VRAM this far from theirs on either side.
+fps_margin_pct = 2
+vram_margin_mib = 64
+
+# Every sequence starts from this state, so their clean launches are shared.
+[defaults]
+"display.frame_interval" = 0.0
+"display.vsync" = false
+"display.output" = "3840x2160"
+"display.upscaler" = "fsr4"
+"display.upscaler_quality" = "quality"
+"display.ray_tracing" = "on"
+"display.frame_generation" = "off"
+"display.anti_aliasing" = "taa"
+"display.texture_detail" = "full"
+"display.small_objects" = "default"
+"graphics.lod_scale" = 1.0
+"graphics.grass_lod" = 1.0
+
+# States list values in key order. Default order is A -> B -> A -> B.
+[[sequence]]
+name = "detail"
+keys = ["graphics.lod_scale"]
+states = [[1.0], [1.25]]
+
+[[sequence]]
+name = "grass"
+keys = ["graphics.grass_lod"]
+states = [[1.0], [0.75]]
+
+[[sequence]]
+name = "ray-tracing"
+keys = ["display.ray_tracing"]
+states = [["on"], ["off"]]
+
+[[sequence]]
+name = "reflections"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.ray_traced_reflections"]
+states = [[true], [false]]
+
+[[sequence]]
+name = "lighting"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.ray_traced_lighting"]
+states = [[true], [false]]
+
+[[sequence]]
+name = "shadows"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.ray_traced_shadows"]
+states = [[true], [false]]
+
+[[sequence]]
+name = "upscaler"
+keys = ["display.upscaler"]
+states = [["fsr4"], ["fsr3"]]
+
+[[sequence]]
+name = "quality"
+keys = ["display.upscaler_quality"]
+states = [["quality"], ["balanced"]]
+
+[[sequence]]
+name = "output"
+keys = ["display.output"]
+states = [["3840x2160"], ["2560x1440"]]
+
+[[sequence]]
+name = "generation"
+keys = ["display.frame_generation"]
+states = [["off"], ["fsr"]]
+
+# Requires a generator with multi-frame support.
+[[sequence]]
+name = "multiplier"
+fixed = { "display.frame_generation" = "apex_nr" }
+keys = ["display.frame_generation_frames"]
+states = [[2], [3]]
+
+[[sequence]]
+name = "preset"
+keys = ["graphics.preset"]
+states = [["series_x"], ["ps5_pro"]]
+
+[[sequence]]
+name = "texture-detail"
+keys = ["display.texture_detail"]
+states = [["full"], ["half"]]
+
+[[sequence]]
+name = "small-objects"
+keys = ["display.small_objects"]
+states = [["default"], ["fewest"]]
+
+[[sequence]]
+# The title offers this row only without an upscaler.
+name = "anti-aliasing"
+fixed = { "display.upscaler" = "title" }
+keys = ["display.anti_aliasing"]
+states = [["taa"], ["off"]]
+
+# Pair in one apply, then the same changes as individual steps.
+# Keep both within the stock pools. The single 125% detail test above
+# also exercises the boundary that needs larger pools at launch.
+[[sequence]]
+name = "detail-pair"
+keys = ["graphics.lod_scale", "graphics.grass_lod"]
+states = [[1.0, 1.0], [0.75, 0.75]]
+
+[[sequence]]
+name = "detail-chain"
+keys = ["graphics.lod_scale", "graphics.grass_lod"]
+states = [[1.0, 1.0], [0.75, 1.0], [0.75, 0.75]]
+order = [0, 1, 2, 1, 0, 1, 2]
+
+# Settings of different kinds in one apply: a cost that only shows together.
+[[sequence]]
+name = "mix-upscaler-rays-detail"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.upscaler", "display.ray_traced_reflections", "graphics.grass_lod"]
+states = [["fsr4", true, 1.0], ["fsr3", false, 0.75]]
+
+[[sequence]]
+name = "mix-generation-shadows-objects"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.frame_generation", "display.ray_traced_shadows", "display.small_objects", "graphics.lod_scale"]
+states = [["off", true, "default", 1.0], ["fsr", false, "fewest", 0.75]]
+
+[[sequence]]
+name = "mix-resize"
+keys = ["display.output", "display.upscaler_quality", "display.upscaler", "display.texture_detail"]
+states = [["3840x2160", "quality", "fsr4", "full"], ["2560x1440", "balanced", "fsr3", "half"]]
+
+# One kind after another, each on top of the last, and back to the launch state.
+[[sequence]]
+name = "mix-chain"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.upscaler", "display.frame_generation", "display.ray_traced_reflections", "graphics.grass_lod"]
+states = [
+    ["fsr4", "off", true, 1.0],
+    ["fsr3", "off", true, 1.0],
+    ["fsr3", "fsr", true, 1.0],
+    ["fsr3", "fsr", false, 1.0],
+    ["fsr3", "fsr", false, 0.75],
+]
+order = [0, 1, 2, 3, 4, 0]
+
+# The same switch many times: memory that is kept at each one adds up here.
+[[sequence]]
+name = "soak-upscaler"
+keys = ["display.upscaler"]
+states = [["fsr4"], ["fsr3"]]
+order = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]
+
+[[sequence]]
+name = "soak-quality"
+keys = ["display.upscaler_quality"]
+states = [["quality"], ["balanced"]]
+order = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]
+
+[[sequence]]
+name = "soak-reflections"
+fixed = { "display.ray_tracing" = "custom" }
+keys = ["display.ray_traced_reflections"]
+states = [[true], [false]]
+order = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]
+
+# Independent launches only. Select the window systems available on this host.
+[[sequence]]
+name = "hdr"
+keys = ["display.hdr"]
+states = [[false], [true]]
+
+[[sequence]]
+name = "window-system"
+keys = ["display.window_system"]
+states = [["wayland"], ["x11"]]

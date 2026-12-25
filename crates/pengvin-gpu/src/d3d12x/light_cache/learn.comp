@@ -1,0 +1,118 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+uint claim(uint first, uint key, uint mark) {
+    uint spare = ~0u;
+    uint oldest = 3u;
+    for (uint way = 0u; way < WAYS; ++way) {
+        uvec2 held = frame.slots.at[first + way];
+        if (held.x == key) return first + way;
+        uint idle = held.x == 0u ? 0x10000u : (frame.now - held.y) & 0xffffu;
+        if (idle > oldest) {
+            oldest = idle;
+            spare = first + way;
+        }
+    }
+    if (spare == ~0u) return spare;
+    if ((atomicOr(frame.sums.at[spare].w, NEW) & NEW) != 0u) {
+        for (uint tries = 0u; tries < 16u; ++tries) {
+            if (atomicOr(frame.slots.at[spare].x, 0u) == key) return spare;
+        }
+        return ~0u;
+    }
+    atomicExchange(frame.slots.at[spare].x, key);
+    memoryBarrierBuffer();
+    atomicExchange(frame.slots.at[spare].y, mark);
+    return spare;
+}
+
+uint learn(uvec2 spot, uint region, vec3 light, bool live) {
+    uint slot = ~0u;
+    uint mark = region << 16u | (frame.now & 0xffffu);
+    bool bright = false;
+    uvec3 bits = uvec3(0u);
+    uint sideDelta = 0u;
+
+    if (live) {
+        slot = claim(spot.x, spot.y, mark);
+        if (slot != ~0u) {
+            if ((frame.sums.at[slot].w & COUNT) >= FULL) {
+                slot = ~0u;
+            } else if (max(light.r, max(light.g, light.b)) > BRIGHTEST) {
+                bright = true;
+            } else {
+                if ((frame.sums.at[slot].w & NEW) == 0u) {
+                    Cell cell = frame.cells.at[slot];
+                    if ((cell.state & SAMPLES) >= TRUSTED) {
+                        float dark = darkness();
+                        float ratio = (luma(light) * frame.exposure.at[0] + dark) / (luma(cell.light) + dark);
+                        if (ratio < 0.5) sideDelta = 1u;
+                        else if (ratio > 2.0) sideDelta = 0x10000u;
+                    }
+                }
+                bits = uvec3(light * UNIT + 0.5);
+            }
+        }
+    }
+
+    uint settled = ~0u;
+    if (slot != ~0u) {
+        for (;;) {
+            uint first = subgroupBroadcastFirst(slot);
+            if (first == slot) {
+                uint many = subgroupBallotBitCount(subgroupBallot(true));
+                bool anyBright = subgroupAny(bright);
+                uvec3 sumBits = subgroupAdd(bits);
+                uint sumSides = subgroupAdd(sideDelta);
+                if (subgroupElect()) {
+                    frame.slots.at[slot].y = mark;
+                    uint had = atomicAdd(frame.sums.at[slot].w, many) & COUNT;
+                    if (had + many <= FULL) {
+                        if (anyBright) atomicOr(frame.sums.at[slot].w, BRIGHT);
+                        if (sumSides != 0u) atomicAdd(frame.sides.at[slot], sumSides);
+                        if (sumBits.r != 0u) atomicAdd(frame.sums.at[slot].x, sumBits.r);
+                        if (sumBits.g != 0u) atomicAdd(frame.sums.at[slot].y, sumBits.g);
+                        if (sumBits.b != 0u) atomicAdd(frame.sums.at[slot].z, sumBits.b);
+                        if (had == 0u) settled = slot;
+                    } else {
+                        atomicAdd(frame.sums.at[slot].w, uint(-int(many)));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return settled;
+}
+
+void settle(uint slot) {
+    uint at = append(slot != ~0u, true);
+    if (slot != ~0u && at < frame.touchedLength) frame.touched.at[at] = slot;
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    bool valid = false;
+    Learnt found;
+    vec3 light = vec3(0.0);
+    if (n < min(frame.counters.learnt, frame.queueLength)) {
+        found = frame.queue.at[n];
+        uint packed = frame.radiance.at[found.ray];
+        bool shaded = packed != UNLIT;
+        if (frame.kind != REFLECTED) shaded = uint(frame.distances.at[found.ray]) != 0u;
+        if (shaded) {
+            light = unpackLight(packed);
+            valid = true;
+        }
+    }
+    uint sFine = learn(valid ? found.fine : uvec2(0u), valid ? found.region : 0u, light, valid);
+    bool doCoarse = valid && found.coarse.y != 0u;
+    uint sCoarse = learn(doCoarse ? found.coarse : uvec2(0u), doCoarse ? found.region : 0u, light, doCoarse);
+    settle(sFine);
+    settle(sCoarse);
+}

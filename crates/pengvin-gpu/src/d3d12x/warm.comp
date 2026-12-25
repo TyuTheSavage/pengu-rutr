@@ -1,0 +1,265 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+struct Entry { uvec4 item[4]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Entries { Entry entry[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile readonly buffer One { uint word; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile readonly buffer Two { uint word[2]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile readonly buffer Four { uint word[4]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) volatile readonly buffer Quad { uvec4 four; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Never { uint word; };
+
+layout(push_constant, std430) uniform Input {
+    Entries entries;
+    uint64_t end;
+#ifdef TRACE
+    uint64_t sink;
+#endif
+} pc;
+
+const uint64_t LINE = 256ul;
+const uint64_t LEAST = 0x400000ul;
+const uint64_t MATERIALS = 0xac0ul;
+const uint64_t ENTITIES = 0xb20ul;
+const uint64_t PLACES = 0x920ul;
+const uint64_t FACTS = 0x640ul;
+const uint TITLE = 0u;
+const uint TABLE = 1u;
+const uint RANGE = 2u;
+const uint MESH = 3u;
+const uint ROW = 1u;
+const uint ENTITY = 2u;
+const uint MATERIAL = 4u;
+const uint LISTS = 1u << 28;
+const uint RUNS = 1u << 27;
+
+uint seen = 0u;
+shared uint won;
+shared uint lots[5];
+
+struct Bytes { uint64_t at; uint64_t size; uint step; bool raw; };
+
+#ifdef TRACE
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Trace { uint count; uint pad; uvec2 at[]; };
+void note(uint64_t at, bool wanted) {
+    if (wanted && at >= LEAST && at < pc.end) {
+        Trace trace = Trace(pc.sink);
+        trace.at[atomicAdd(trace.count, 1u)] = unpackUint2x32(at);
+    }
+}
+#else
+#define note(at, wanted)
+#endif
+
+bool fits(uint64_t at, uint64_t bytes) {
+    return at >= LEAST && at <= pc.end - bytes;
+}
+
+uint64_t safe(uint64_t at, bool wanted) {
+    bool take = wanted && fits(at, 16ul);
+    note(at, take);
+    return take ? at & ~3ul : uint64_t(pc.entries);
+}
+
+uint touch(uint64_t at, bool wanted) {
+    if (!wanted || at < LEAST || at >= pc.end) return 0u;
+    note(at, true);
+    uint word = One(at & ~3ul).word;
+    seen ^= word;
+    return word;
+}
+
+uint nth(uvec2 mask, uint n) {
+    for (uint i = 0u; i < n; ++i) {
+        if (mask.x != 0u) mask.x &= mask.x - 1u;
+        else mask.y &= mask.y - 1u;
+    }
+    return mask.x != 0u ? findLSB(mask.x) : 32u + findLSB(mask.y);
+}
+
+Bytes named(uint w[4], bool wanted) {
+    uint stride = w[1] >> 16 & 0x3fffu;
+    bool raw = (w[3] >> 28 & 3u) == 3u;
+    uint64_t at = packUint2x32(uvec2(w[0], w[1] & 0xffffu));
+    uint64_t size = uint64_t(w[2]) * uint64_t(raw ? 1u : max(stride, 1u));
+    bool held = wanted && w[3] != 0u && w[3] >> 30 == 0u && at >= LEAST && at < pc.end;
+    return Bytes(held ? at : 0ul, held ? size : 0ul, stride, held && raw && stride == 0u);
+}
+
+void head(Bytes b) {
+    uint64_t first = b.at & ~(LINE - 1ul);
+    uint64_t last = b.at + b.size;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint64_t at = first + uint64_t(i) * LINE;
+        touch(at, at < last);
+    }
+}
+
+void mesh(Entry e, uint how) {
+    uint lane = gl_LocalInvocationID.x;
+    uvec4 low = e.item[1];
+    uvec4 high = e.item[2];
+    uint64_t arguments = packUint2x32(e.item[3].xy);
+    uint groups = e.item[3].z;
+    if ((how & ROW) != 0u) {
+        uint64_t row = packUint2x32(e.item[1].xy);
+        uint64_t pair = packUint2x32(e.item[1].zw);
+        if (((row | pair) & 15ul) != 0ul || !fits(row, 32ul) || !fits(pair, 16ul)) return;
+        low = Quad(row).four;
+        high = Quad(row + 16ul).four;
+        uvec4 asks = Quad(pair).four;
+        bool given = asks.zw == uvec2(1u, 0u);
+        arguments = given ? 0ul : packUint2x32(asks.xy);
+        groups = given ? asks.x : 0u;
+    }
+    uint scene = low.x;
+    uint64_t stream = packUint2x32(uvec2(low.w, high.x));
+    uint draw = high.y;
+    uint material = high.z & ~3u;
+    uint heap = high.w;
+    bool direct = arguments == 0ul;
+    bool picks = (draw & LISTS) != 0u;
+    bool runs = picks && (draw & RUNS) != 0u;
+
+    uint own = bitCount(e.item[0].x) + bitCount(e.item[0].y);
+    bool mine = lane < own;
+    bool side = !mine && lane - own < uint(bitCount(e.item[0].z));
+    uint place = nth(mine ? e.item[0].xy : uvec2(e.item[0].z, 0u), mine ? lane : side ? lane - own : 0u);
+    uint slot[4] = Four(safe(uint64_t(mine ? low.y : low.z) + uint64_t(place * 32u), mine || side)).word;
+    uint format[4] = Four(safe(stream, true)).word;
+    touch(stream + 0x60ul, stream >= LEAST && stream < pc.end);
+    uint asked = touch(arguments, !direct);
+    uint chosen[4] = Four(safe(uint64_t(heap) + uint64_t((draw & 0x3ffu) * 32u), picks && !runs)).word;
+    uint materials[4] = Four(safe(uint64_t(scene) + MATERIALS, runs || (how & MATERIAL) != 0u)).word;
+    uint facts[4] = Four(safe(uint64_t(scene) + FACTS, runs)).word;
+    uint entities[4] = Four(safe(uint64_t(scene) + ENTITIES, (how & ENTITY) != 0u)).word;
+    uint places[4] = Four(safe(uint64_t(scene) + PLACES, (how & ENTITY) != 0u)).word;
+
+    Bytes b = named(slot, mine || side);
+    head(b);
+    bool tried = mine && b.raw && b.size >= 28ul;
+    uint header[4] = Four(safe(b.at, tried)).word;
+    uint second = touch(b.at + 16ul, tried);
+    bool named_ = mine && (how & ENTITY) != 0u && (place == 1u || place == 2u) && b.size >= 24ul;
+    uint who = touch(b.at + 20ul, named_);
+    Bytes made = named(materials, true);
+    uint64_t record = uint64_t(material + 4u * (lane & 15u));
+    bool sampled = (how & MATERIAL) != 0u && lane < 16u && record + 4ul <= made.size;
+    uint texture_ = touch(made.at + record, sampled);
+    uint first = draw >> 6 & 0x1ffff0u;
+    uint most = ~0u;
+    if (runs) {
+        Bytes known = named(facts, true);
+        uint64_t from = uint64_t(draw & 0x7ffffffu) * 4ul;
+        uint word = touch(made.at + from, from + 4ul <= made.size);
+        uint list = touch(known.at + 0x7f8ul, known.size >= 0x7fcul);
+        picks = (word & 0x7fffu) != 0x7fffu && word >> 15 != 0u && list < 0x100000u;
+        first = (word & 0x7fffu) * 16u;
+        most = (word >> 15) - 1u;
+        chosen = Four(safe(uint64_t(heap) + uint64_t(list) * 32ul, picks)).word;
+    }
+    touch(uint64_t(heap) + uint64_t(texture_ & 0xfffffu) * 32ul, sampled && texture_ != 0u && texture_ < 0x100000u);
+
+    uint count = header[0] & 0x1ffffu;
+    uint rows = 12u + 16u * count;
+    bool candidate = tried && count != 0u && count < 0x2000u && second == 0u
+        && uint64_t(rows) + 4ul * uint64_t(header[1]) < b.size;
+    if (lane == 0u) won = 64u;
+    barrier();
+    if (candidate) atomicMin(won, lane);
+    barrier();
+    if (won == lane) {
+        uvec2 base = unpackUint2x32(b.at);
+        lots[0] = base.x;
+        lots[1] = base.y;
+        lots[2] = uint(min(b.size, 0xfffffffful));
+        lots[3] = count;
+        lots[4] = header[1];
+    }
+    barrier();
+    Bytes entity = named(entities, true);
+    uint64_t line = uint64_t(who) * 48ul;
+    bool there = named_ && line + 48ul <= entity.size;
+    uint kept = touch(entity.at + line, there);
+    touch(entity.at + line + 44ul, there);
+    Bytes spot = named(places, true);
+    uint64_t at8 = uint64_t(kept & 0xffffu) * 8ul;
+    touch(spot.at + at8, there && at8 + 8ul <= spot.size);
+
+    if (won == 64u) return;
+    uint64_t meshlets = packUint2x32(uvec2(lots[0], lots[1]));
+    uint bytes = lots[2];
+    count = lots[3];
+    rows = 12u + 16u * count;
+    uint indices = rows + 4u * lots[4];
+    uint total = min(direct ? groups : asked, 64u) << min(draw >> 29, 3u);
+    uint spread = total <= 4u ? 4u : total <= 8u ? 3u : total <= 16u ? 2u : total <= 32u ? 1u : 0u;
+    uint at = lane >> spread;
+    bool live = at < total;
+    Bytes list = named(chosen, picks);
+    uint width = list.step == 0u ? 4u : list.step;
+    uint64_t pick = uint64_t(first + min(at, most)) * uint64_t(width);
+    bool listed = picks && pick + uint64_t(width) <= list.size;
+    uint one = touch(list.at + pick, live && listed);
+    uint meshlet = picks ? one >> (width == 2u ? uint(list.at + pick & 2ul) * 8u : 0u) & 0xffffu : at < count ? at : 0u;
+    live = live && (listed || !picks) && meshlet < count;
+    uint row2[2] = Two(safe(meshlets + uint64_t(12u + 16u * meshlet), live)).word;
+    uint vertices = (row2[0] & 0x7fu) + 1u;
+    uint triangles = (row2[0] >> 7 & 0x7fu) + 1u;
+    uint vertex = row2[0] << 2 & 0x10000u | row2[1] & 0xffffu;
+    uint triangle = row2[0] << 1 & 0x10000u | row2[1] >> 16;
+    uint part = 2u * (lane & (1u << spread) - 1u);
+    uint pair[2];
+    bool known[2];
+    uint odd[2];
+    for (uint k = 0u; k < 2u; ++k) {
+        uint s = part + k;
+        uint ofTriangle = rows + 4u * (triangle + (s * triangles >> spread + 1u));
+        uint ofIndex = indices + 2u * (vertex + (s * vertices >> spread + 1u));
+        touch(meshlets + uint64_t(ofTriangle), live && ofTriangle < bytes);
+        known[k] = live && ofIndex < bytes;
+        odd[k] = ofIndex >> 1 & 1u;
+        pair[k] = touch(meshlets + uint64_t(ofIndex), known[k]);
+    }
+    for (uint k = 0u; k < 2u; ++k) {
+        uint index = odd[k] != 0u ? pair[k] >> 16 : pair[k] & 0xffffu;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint offset = (format[i] >> 7 & 0x1fffffcu) + (format[i] >> 3 & 60u) * index;
+            touch(stream + uint64_t(offset), known[k] && stream >= LEAST && format[i] != 0u);
+        }
+    }
+}
+
+void pieces(Entry e) {
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uvec4 item = e.item[gl_LocalInvocationID.x >> 4];
+    uint kind = item.w >> 30;
+    if (kind != TABLE) {
+        uint64_t base = packUint2x32(item.xy);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint64_t off = uint64_t(256u * (lane + 16u * i));
+            if (off >= uint64_t(item.z)) break;
+            if (kind == RANGE) {
+                seen ^= One(base + off).word;
+            } else {
+                touch(base + off, kind == TITLE);
+            }
+        }
+        return;
+    }
+    bool held = lane < uint(bitCount(item.y) + bitCount(item.z));
+    uint slot[4] = Four(safe(uint64_t(item.x) + uint64_t(nth(item.yz, held ? lane : 0u) * 32u), held)).word;
+    head(named(slot, held));
+}
+
+void main() {
+    Entry e = pc.entries.entry[gl_WorkGroupID.x];
+    uint how = e.item[3].w;
+    if (how >> 30 == MESH) mesh(e, how);
+    else pieces(e);
+    if (pc.end == 0ul) Never(uint64_t(pc.entries)).word = seen;
+}

@@ -1,0 +1,1318 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#ifdef REBASED
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#endif
+
+// Final gather shares the spatial search, SH evaluation and outputs.
+// The transmission program reads the second tile list and gathers t387.
+// Logical workgroup 8x4x1 (wave32). Offsets are in bytes.
+#include "buffer_format.glsl"
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+#ifdef REBASED
+#include "indexed_buffers.glsl"
+#include "indexed_math.glsl"
+
+layout(set = 0, binding = 1) uniform sampler gSamplers[];
+layout(set = 0, binding = 3) uniform texture2D gTex2dF[];
+layout(set = 0, binding = 12) uniform utexture2D gTex2dU[];
+layout(set = 0, binding = 30) uniform image2D gImg2dF[];
+layout(set = 0, binding = 37) uniform uimage2D gImg2dU[];
+
+const uint RAW_IMG_2D = 0x1u;
+const uint RAW_IMG_2D_D16 = 0x200001u;
+const uint RAW_SAMPLE_LOD = 0x11u;
+const uint RAW_BUF = 0x9u;
+const uint RAW_BUF_SCALAR = 0x80009u;
+const uint RAW_BUF_FMT = 0x100009u;
+
+layout(constant_id = 0) const uint SAMPLER_LINEAR_CLAMP = 0u;
+layout(constant_id = 1) const uint SAMPLER_LINEAR_WRAP = 0u;
+
+uvec4 slot0Desc(uint off) { return loadDesc(root.p[4], off); }
+uvec4 slot1Desc(uint off) { return loadDesc(root.p[5], off); }
+TSharp slot0Img(uint off) { return loadTSharp(root.p[4], off); }
+TSharp slot1Img(uint off) { return loadTSharp(root.p[5], off); }
+
+vec4 rawImageLoadF(uint f, TSharp h, ivec4 coord, int s) {
+    if ((h.x >> 16u) != 0x4E56u) return vec4(0.0);
+    if ((h.x & 0x40u) != 0u) {
+        if (h.z == 0u) return vec4(0.0);
+        return imageLoad(gImg2dF[h.z], coord.xy);
+    }
+    if (h.y == 0u) return vec4(0.0);
+    return texelFetch(gTex2dF[h.y], coord.xy, 0);
+}
+
+uvec4 rawImageLoadU(uint f, TSharp h, ivec4 coord, int s) {
+    if ((h.x >> 16u) != 0x4E56u) return uvec4(0u);
+    if ((h.x & 0x40u) != 0u) {
+        if (h.z == 0u) return uvec4(0u);
+        return imageLoad(gImg2dU[h.z], coord.xy);
+    }
+    if (h.y == 0u) return uvec4(0u);
+    return texelFetch(gTex2dU[h.y], coord.xy, 0);
+}
+
+vec4 rawSample(uint f, TSharp h, uint sampSlot, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off) {
+    if ((h.x >> 16u) != 0x4E56u || h.y == 0u) return vec4(0.0);
+    return textureLod(sampler2D(gTex2dF[h.y], gSamplers[sampSlot]), coords.xy, aux.x);
+}
+
+void rawImageStoreF(uint f, TSharp h, ivec4 coord, int s, vec4 data) {
+    if ((h.x >> 16u) != 0x4E56u || h.z == 0u) return;
+    imageStore(gImg2dF[h.z], coord.xy, data);
+}
+
+void rawImageStoreU(uint f, TSharp h, ivec4 coord, int s, uvec4 data) {
+    if ((h.x >> 16u) != 0x4E56u || h.z == 0u) return;
+    imageStore(gImg2dU[h.z], coord.xy, data);
+}
+
+void rawImageStoreD16(uint f, TSharp h, ivec4 coord, int s, uvec2 data) {
+    if ((h.x >> 16u) != 0x4E56u || h.z == 0u) return;
+    uint nc = (h.x >> 4u) & 3u;
+    if (nc == 1u) {
+        imageStore(gImg2dU[h.z], coord.xy, uvec4(0u));
+    } else {
+        imageStore(gImg2dF[h.z], coord.xy, vec4(0.0));
+    }
+}
+
+#else
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
+    uvec4 q[];
+};
+
+#define TSharp spirv_type(id = 23, uint, 8)
+spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
+spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 rawImageLoadF(uint f, TSharp t, ivec4 coords, int sample_idx);
+spirv_instruction(set = "RADV.raw_desc", id = 4) uvec4 rawImageLoadU(uint f, TSharp t, ivec4 coords, int sample_idx);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void rawImageStoreF(uint f, TSharp t, ivec4 coords, int sample_idx, vec4 data);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void rawImageStoreU(uint f, TSharp t, ivec4 coords, int sample_idx, uvec4 data);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void rawImageStoreD16(uint f, TSharp t, ivec4 coords, int sample_idx, uvec2 data);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawBufLoad1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 rawBufLoad2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 rawBufLoad3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 rawBufLoad4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float x);
+spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float x);
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
+
+const uint RAW_IMG_2D = 0x1u;
+const uint RAW_IMG_2D_D16 = 0x200001u;
+const uint RAW_SAMPLE_LOD = 0x11u;
+const uint RAW_BUF = 0x9u;
+const uint RAW_BUF_SCALAR = 0x80009u;
+const uint RAW_BUF_FMT = 0x100009u;
+
+#ifdef PENGVIN_GFX12
+const uvec4 SAMPLER_LINEAR_CLAMP = uvec4(0x00000092u, 0x01800000u, 0x14500000u, 0u);
+const uvec4 SAMPLER_LINEAR_WRAP = uvec4(0x000001b6u, 0x01800000u, 0x18500000u, 0u);
+
+#elif defined(PENGVIN_GFX11)
+const uvec4 SAMPLER_LINEAR_CLAMP = uvec4(0x00000092u, 0x00c00000u, 0x04500000u, 0u);
+const uvec4 SAMPLER_LINEAR_WRAP = uvec4(0x000001b6u, 0x00c00000u, 0x08500000u, 0u);
+#else
+const uvec4 SAMPLER_LINEAR_CLAMP = uvec4(0x00000092u, 0x00c00000u, 0x14500000u, 0u);
+const uvec4 SAMPLER_LINEAR_WRAP = uvec4(0x000001b6u, 0x00c00000u, 0x18500000u, 0u);
+
+#endif
+uvec4 loadDesc(uint base, uint off) {
+    return DescMem(uint64_t(base & ~3u) + uint64_t(off)).q[0];
+}
+
+TSharp loadTSharp(uint base, uint off) {
+    DescMem p = DescMem(uint64_t(base & ~3u) + uint64_t(off));
+    uvec4 a = p.q[0];
+    uvec4 b = p.q[1];
+    return makeTSharp(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+}
+
+uvec4 slot0Desc(uint off) { return loadDesc(root.p[4], off); }
+uvec4 slot1Desc(uint off) { return loadDesc(root.p[5], off); }
+TSharp slot0Img(uint off) { return loadTSharp(root.p[4], off); }
+TSharp slot1Img(uint off) { return loadTSharp(root.p[5], off); }
+
+uvec4 rawBuffer(uvec4 d) {
+    uint stride = max(bitfieldExtract(d.y, 16, 14), 1u);
+#ifdef PENGVIN_GFX11
+    return uvec4(d.x, d.y & 65535u, d.z * stride, 0x30016facu);
+#else
+    return uvec4(d.x, d.y & 0xc000ffffu, d.z * stride, (d.w & 0xcfffffffu) | 0x30000000u);
+#endif
+}
+
+uint cbvLoad1(uvec4 d, uint off) {
+    return rawBufLoad1(RAW_BUF_SCALAR, d, 0u, off, 0u, 0u);
+}
+
+uvec2 cbvLoad2(uvec4 d, uint off) {
+    return rawBufLoad2(RAW_BUF_SCALAR, d, 0u, off, 0u, 0u);
+}
+
+uvec4 cbvLoad4(uvec4 d, uint off) {
+    return rawBufLoad4(RAW_BUF_SCALAR, d, 0u, off, 0u, 0u);
+}
+
+#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
+#include "typed_buffer_gfx12.glsl"
+
+uint fmtLoad1(uvec4 d, uint idx) {
+    TypedBuf b = typedBuf(d, false);
+#ifdef PENGVIN_GFX11
+    uint off = recordOffset(b, idx + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID);
+#else
+    uint off = recordOffset(b, idx);
+#endif
+    uint value = rawBufLoad1(RAW_BUF_FMT, b.desc, off, 0u, 0u, 0u);
+    return b.fillW && off == 0x80000000u ? 0u : value;
+}
+
+uvec2 fmtLoad2(uvec4 d, uint idx) {
+    TypedBuf b = typedBuf(d, false);
+    // typedBuf handles X. The metadata read also needs the Y selector.
+    uint info = formatInfo(bufferFormat(d.w));
+    uint channels = (info >> 5) & 7u;
+    uint selY = (d.w >> 3) & 7u;
+    if (selY >= channels + 4u) selY = selY == 7u ? 1u : 0u;
+    b.desc.w = bitfieldInsert(b.desc.w, channels != 0u ? selY : 0u, 3, 3);
+#ifdef PENGVIN_GFX11
+    uint off = recordOffset(b, idx + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID);
+#else
+    uint off = recordOffset(b, idx);
+#endif
+    uvec2 v = rawBufLoad2(RAW_BUF_FMT, b.desc, off, 0u, 0u, 0u);
+    if (off == 0x80000000u) {
+        if (b.fillW) v.x = 0u;
+        if (channels < 4u && ((d.w >> 3) & 7u) == 7u) v.y = 0u;
+    }
+    return v;
+}
+#else
+uint gfx10FmtBytes(uint fmt) {
+    if (fmt == 0u || fmt > 77u) return 0u;
+    if (fmt <= 6u) return 1u;
+    if (fmt <= 19u) return 2u;
+    if (fmt <= 61u) return 4u;
+    if (fmt <= 71u) return 8u;
+    if (fmt <= 74u) return 12u;
+    return 16u;
+}
+
+uint gfx10FmtChannels(uint fmt) {
+    if (fmt == 0u || fmt > 77u) return 0u;
+    if (fmt <= 13u || (fmt >= 20u && fmt <= 22u)) return 1u;
+    if (fmt <= 29u || (fmt >= 62u && fmt <= 64u)) return 2u;
+    if (fmt <= 43u || (fmt >= 72u && fmt <= 74u)) return 3u;
+    return 4u;
+}
+
+bool fastTyped(uvec4 d) {
+    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint bytes = gfx10FmtBytes(fmt);
+    uint alignMask = min(bytes, 4u) - 1u;
+    return bytes != 0u
+        && stride >= bytes
+        && ((d.x | stride) & alignMask) == 0u
+        && bitfieldExtract(d.w, 28, 2) == 0u
+        && bitfieldExtract(d.w, 23, 1) == 0u;
+}
+
+void checkedTypedDesc(uvec4 d, uint idx, out uvec4 rawDesc, out uint off, out bool fillW) {
+    uint fmt = bitfieldExtract(d.w, 12, 7);
+    uint bytes = gfx10FmtBytes(fmt);
+    uint channels = gfx10FmtChannels(fmt);
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint mode = bitfieldExtract(d.w, 28, 2);
+    uint effIdx = idx + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+    uint alignMask = (bytes != 0u) ? (min(bytes, 4u) - 1u) : 3u;
+    uint needed = (mode == 1u || mode == 2u) ? 1u : bytes;
+    bool enabled = (channels != 0u) && ((mode == 0u ? stride : d.z) >= needed);
+    bool inside = enabled && (mode >= 2u || effIdx < d.z);
+    uint bias = d.x & 15u;
+    uint hi, lo;
+    umulExtended(effIdx, stride, hi, lo);
+    uint disp = lo + bias;
+    uint last = 0x7ffffff0u - bytes - bias;
+    bool fits = inside && (hi == 0u) && (lo <= last) && ((disp & alignMask) == 0u);
+    off = fits ? disp : 0x80000000u;
+
+    uint sel = d.w & 7u;
+    fillW = (channels < 4u) && (sel == 7u);
+    if (sel >= channels + 4u) sel = fillW ? 1u : 0u;
+    uint w3 = (d.w & 0xc067fff8u) | 0x30000000u | (channels != 0u ? sel : 0u);
+    if (channels == 0u) w3 = (w3 & ~0x0007f000u) | (20u << 12u);
+    rawDesc = uvec4(d.x & ~15u, d.y & 0xffffu, 0x7ffffff0u, w3);
+}
+
+uint fmtLoad1(uvec4 d, uint idx) {
+    if (fastTyped(d)) {
+        return rawBufLoad1(RAW_BUF_FMT, d, 0u, 0u, idx, 0u);
+    }
+    uvec4 rawDesc;
+    uint off;
+    bool fillW;
+    checkedTypedDesc(d, idx, rawDesc, off, fillW);
+    uint v = rawBufLoad1(RAW_BUF_FMT, rawDesc, off, 0u, 0u, 0u);
+    return (fillW && off == 0x80000000u) ? 0u : v;
+}
+
+uvec2 fmtLoad2(uvec4 d, uint idx) {
+    if (fastTyped(d)) {
+        return rawBufLoad2(RAW_BUF_FMT, d, 0u, 0u, idx, 0u);
+    }
+    uvec4 rawDesc;
+    uint off;
+    bool fillW;
+    checkedTypedDesc(d, idx, rawDesc, off, fillW);
+    uvec2 v = rawBufLoad2(RAW_BUF_FMT, rawDesc, off, 0u, 0u, 0u);
+    if (off == 0x80000000u) {
+        if (fillW) v.x = 0u;
+        uint channels = gfx10FmtChannels(bitfieldExtract(d.w, 12, 7));
+        if (channels < 4u && bitfieldExtract(d.w, 3, 3) == 7u) v.y = 0u;
+    }
+    return v;
+}
+
+#endif
+#define LOG2(x) log2(x)
+#endif
+
+float sat(float x) {
+    return nclamp(x, 0.0, 1.0);
+}
+
+float fractGcn(float x) {
+    precise float r = fract(x);
+    return r > uintBitsToFloat(0x3f7fffffu) ? uintBitsToFloat(0x3f7fffffu) : r;
+}
+
+float med3(float x, float lo, float hi) {
+    precise float a = min(x, hi);
+    precise float b = max(lo, a);
+    return isnan(x) ? lo : b;
+}
+
+vec3 unpackOct12(vec3 raw) {
+    uint bx = f2uSat(uintBitsToFloat(0x437f0000u) * raw.x);
+    uint by = f2uSat(uintBitsToFloat(0x437f0000u) * raw.y);
+    uint bz = f2uSat(uintBitsToFloat(0x437f0000u) * raw.z);
+    uint p0 = (by << 8u) | bx;
+    uint p1 = p0 | ((bz & 0xffffu) << 16u);
+    precise float ox = fma(uintBitsToFloat(0x3a000801u), float(p0 & 0xfffu), -1.0);
+    precise float oy = fma(uintBitsToFloat(0x3a000801u), float(bitfieldExtract(p1, 12, 12)), -1.0);
+    precise float nz = (1.0 - abs(ox)) - abs(oy);
+    precise float t = sat(-nz);
+    precise float nx = (0.0 <= ox ? -t : t) + ox;
+    precise float ny = (0.0 <= oy ? -t : t) + oy;
+    precise float sq = ny * ny;
+    sq = fma(nz, nz, sq);
+    sq = fma(nx, nx, sq);
+    precise float inv = inversesqrt(sq);
+    return vec3(nx * inv, ny * inv, nz * inv);
+}
+
+struct Projection {
+    vec2 gridSize;
+    vec2 invGridSize;
+    vec3 dx;
+    vec3 dy;
+    vec3 origin;
+    float depthScale;
+    float depthBias;
+};
+
+Projection loadProjection(uvec4 t16) {
+    vec4 g = uintBitsToFloat(cbvLoad4(t16, 0x44u));
+    vec4 m0 = uintBitsToFloat(cbvLoad4(t16, 0x10u));
+    vec4 m1 = uintBitsToFloat(cbvLoad4(t16, 0x20u));
+    float m2 = uintBitsToFloat(cbvLoad1(t16, 0x30u));
+    vec2 zp = uintBitsToFloat(cbvLoad2(t16, 0x08u));
+    Projection pr;
+    pr.gridSize = g.xy;
+    pr.invGridSize = g.zw;
+    pr.dx = vec3(m0.x, m0.w, m1.z);
+    pr.dy = vec3(m0.y, m1.x, m1.w);
+    pr.origin = vec3(m0.z, m1.y, m2);
+    pr.depthScale = zp.x;
+    pr.depthBias = zp.y;
+    return pr;
+}
+
+float loadRawDepth(bool useT59, TSharp t59, ivec2 p) {
+    if (useT59) {
+        return rawImageLoadF(RAW_IMG_2D, t59, ivec4(p, 0, 0), 0).x;
+    }
+    TSharp t60 = slot0Img(0xbc0u);
+    precise float d = rawImageLoadF(RAW_IMG_2D, t60, ivec4(p, 0, 0), 0).x;
+    return 1.0 * abs(d);
+}
+
+float probeRandom(uint seed) {
+    const uint m = 0xc083c5u;
+    uint h = m * (seed & 0xffffffu) + 0x3c6ef35fu;
+    h = m * ((h ^ (h >> 12u)) & 0xffffffu) + 0x4cdf5a75u;
+    h = m * ((h ^ (h >> 12u)) & 0xffffffu) + 0x61c88639u;
+    return float((h ^ (h >> 12u)) & 0xffffffu) * uintBitsToFloat(0x33800000u);
+}
+
+struct Basis {
+    float b0;
+    float x1, y1, z1;
+    float xz, z2, yz, d, xy;
+};
+
+Basis shBasis(vec3 n, float c) {
+    precise float c2 = c * c;
+    precise float xK = uintBitsToFloat(0x3f5bab7eu) * n.x;
+    precise float x1 = uintBitsToFloat(0x40060a92u) * n.x;
+    precise float y2 = n.y * n.y;
+    precise float y1 = uintBitsToFloat(0x40060a92u) * n.y;
+    precise float z1 = uintBitsToFloat(0x40060a92u) * n.z;
+    precise float yK = uintBitsToFloat(0x3f5bab7eu) * n.y;
+    precise float xz = xK * n.z;
+    precise float xy = xK * n.y;
+    precise float a0 = 1.0 - c2;
+    precise float a2 = fma(-c2, c2, 1.0);
+    precise float a1 = fma(-c2, c, 1.0);
+    precise float zK = uintBitsToFloat(0x3f3e3d5eu) * n.z;
+    precise float d = fma(n.x, n.x, -y2);
+    precise float yz = yK * n.z;
+    precise float two = 2.0 * a0;
+    precise float b0 = uintBitsToFloat(0x3f62dfc6u) * a0;
+    a1 = uintBitsToFloat(0x3efa2a1cu) * a1;
+    precise float z2 = fma(zK, n.z, uintBitsToFloat(0xbe7da728u));
+    d = uintBitsToFloat(0x3edbab7eu) * d;
+    a2 = fma(3.0, a2, -two);
+    return Basis(b0, x1 * a1, y1 * a1, z1 * a1, xz * a2, z2 * a2, yz * a2, d * a2, xy * a2);
+}
+
+vec3 evalSH(uvec4 t152, Basis b, uint id, bool applySqrt) {
+    uint base = id * 56u;
+    uvec4 q0 = rawBufLoad4(RAW_BUF, t152, base, 0u, 0u, 0u);
+    uvec4 q1 = rawBufLoad4(RAW_BUF, t152, base + 16u, 0u, 0u, 0u);
+
+    vec2 c0 = unpackHalf2x16(q0.x);
+    vec2 c1 = unpackHalf2x16(q0.y);
+    vec2 c2 = unpackHalf2x16(q0.z);
+    vec2 c3 = unpackHalf2x16(q0.w);
+    precise float r = c0.x * b.b0;
+    precise float g = c0.y * b.b0;
+    precise float bl = c1.x * b.b0;
+    r = fma(c1.y, b.x1, r);
+    r = fma(c2.x, b.y1, r);
+    g = fma(c2.y, b.y1, g);
+    bl = fma(c3.x, b.y1, bl);
+    g = fma(c3.y, b.x1, g);
+
+    uvec4 q2 = rawBufLoad4(RAW_BUF, t152, base + 32u, 0u, 0u, 0u);
+    vec2 c4 = unpackHalf2x16(q1.x);
+    vec2 c5 = unpackHalf2x16(q1.y);
+    vec2 c6 = unpackHalf2x16(q1.z);
+    vec2 c7 = unpackHalf2x16(q1.w);
+    r = fma(c4.x, b.z1, r);
+    g = fma(c4.y, b.z1, g);
+    bl = fma(c5.x, b.z1, bl);
+    bl = fma(c5.y, b.x1, bl);
+    r = fma(c6.x, b.xz, r);
+    g = fma(c6.y, b.xz, g);
+    bl = fma(c7.x, b.xz, bl);
+    r = fma(c7.y, b.d, r);
+
+    uvec2 q3 = rawBufLoad2(RAW_BUF, t152, base + 48u, 0u, 0u, 0u);
+    vec2 c8 = unpackHalf2x16(q2.x);
+    vec2 c9 = unpackHalf2x16(q2.y);
+    vec2 c10 = unpackHalf2x16(q2.z);
+    vec2 c11 = unpackHalf2x16(q2.w);
+    r = fma(c8.x, b.yz, r);
+    g = fma(c8.y, b.yz, g);
+    bl = fma(c9.x, b.yz, bl);
+    g = fma(c9.y, b.d, g);
+    r = fma(c10.x, b.xy, r);
+    g = fma(c10.y, b.xy, g);
+    bl = fma(c11.x, b.xy, bl);
+    bl = fma(c11.y, b.d, bl);
+
+    vec2 c12 = unpackHalf2x16(q3.x);
+    vec2 c13 = unpackHalf2x16(q3.y);
+    r = fma(c12.x, b.z2, r);
+    g = fma(c12.y, b.z2, g);
+    bl = fma(c13.x, b.z2, bl);
+
+    r = max(0.0, r);
+    g = max(0.0, g);
+    bl = max(0.0, bl);
+    if (applySqrt) {
+        if (1.0 < r) r = sqrt(r);
+        if (1.0 < g) g = sqrt(g);
+        if (1.0 < bl) bl = sqrt(bl);
+    }
+    return vec3(r, g, bl);
+}
+
+uint packGather(vec3 rgb) {
+    vec3 nonNan = mix(rgb, vec3(0.0), isnan(rgb));
+    vec3 c = clamp(nonNan, 0.0, 65408.0);
+    float peak = max(max(c.y, c.x), max(c.z, uintBitsToFloat(0x37800000u)));
+    uint bias = (floatBitsToUint(peak) + 0x07804000u) & 0x7f800000u;
+    precise vec3 shifted = c + vec3(uintBitsToFloat(bias));
+    uvec3 bits = floatBitsToUint(shifted);
+    uint exponent = (bias << 4u) + 0x10000000u;
+    return exponent | (bits.z << 18u) | (bits.y << 9u) | (bits.x & 511u);
+}
+
+#ifdef FINAL_GATHER_TRANSMISSION
+// Keep scalar constant-buffer offsets uniform. Class 19 chooses its profile
+// per pixel, and u38 attenuation can vary between lanes of the same wave.
+struct Transmission {
+    bool enabled;
+    bool attenuate;
+    float blend;
+    vec3 gain;
+};
+
+Transmission transmission(ivec2 cell, uint surface) {
+    const Transmission disabled = Transmission(false, false, 0.0, vec3(0));
+    if ((surface & 7u) == 4u || (surface & 3u) == 1u) return disabled;
+
+    ivec4 p = ivec4(cell, 0, 0);
+    uint id = f2uSat(255.0 * rawImageLoadF(RAW_IMG_2D, slot0Img(0x8c0u), p, 0).w) & 31u;
+    // The title rejects classes 21, 22 and 29 regardless of the t217
+    // bit. Only the following classes can enable any of the three outputs.
+    const uint eligible = 0x181c18bcu; // 2-5, 7, 11-12, 18-20, 27-28
+    const uint unconditional = 0x181c00a0u; // 5, 7, 18-20, 27-28
+    uint material = 1u << id;
+    if ((eligible & material) == 0u) return disabled;
+    precise float opacity = rawImageLoadF(RAW_IMG_2D, slot0Img(0x9c0u), p, 0).w;
+    if ((unconditional & material) == 0u && !(0.0 < opacity)) return disabled;
+
+    precise vec3 gain = vec3(0);
+    if (id == 19u) {
+        vec4 profile = rawImageLoadF(RAW_IMG_2D, slot0Img(0xe20u), p, 0);
+        uint tag = (f2uSat(255.0 * profile.w) << 8) + f2uSat(255.0 * profile.z);
+        uvec2 choices = cbvLoad2(slot0Desc(0x3e0u), 0x5e0u);
+        uint index = tag > 32767u ? choices.x : choices.y;
+        uvec4 desc = rawBuffer(slot0Desc(0x660u));
+#ifdef REBASED
+        // The rebased loads take no immediate offset; pass it as the scalar one.
+        precise vec3 radii = 0.001 * uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 16u, 0u, 0u));
+#else
+        precise vec3 radii = 0.001 * uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 0u, 0u, 16u));
+#endif
+        if (0.0 < max(radii.x, max(radii.y, radii.z))) {
+#ifdef REBASED
+            vec3 curve = uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 36u, 0u, 0u));
+#else
+            vec3 curve = uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 0u, 0u, 36u));
+#endif
+            precise float t = exp2(curve.x * LOG2(1.0 - opacity));
+            precise float n = uintBitsToFloat(0xbef6384fu) * fma(curve.z - curve.y, t, curve.y);
+            precise vec3 e = exp2(vec3(n) * (1.0 / max(vec3(0.0001), radii)));
+            gain = (0.25 * e) * fma(e, e, vec3(3.0));
+        }
+    } else {
+        if (id == 27u) {
+            uint nibble = bitfieldExtract(f2uSat(255.0 * opacity), 4, 4);
+            opacity = float(nibble) * uintBitsToFloat(0x3d888889u);
+        } else if (id != 5u && !(0.0 < opacity)) {
+            opacity = 0.0;
+        }
+        precise float mask = 1.0 - rawImageLoadF(RAW_IMG_2D, slot0Img(0xbe0u), p, 0).y;
+        opacity = sat(mask * opacity);
+        precise float width = 0.2 * opacity;
+        if (0.0 < width) {
+            precise float u = sat(2.0 * opacity);
+            precise float n = fma(uintBitsToFloat(0x3dbb208eu) * u, u, uintBitsToFloat(0xbdc4f9d9u));
+            precise float e = exp2((1.0 / max(0.0001, width)) * n);
+            gain = vec3((0.25 * e) * fma(e, e, 3.0));
+        }
+    }
+    return Transmission(true, (surface & 7u) == 3u, sat(2.0 * opacity), gain);
+}
+
+// Apply the probe weights before expanding RGB9E5. The nearest probe is
+// used only if none of the four selected weights contributes.
+vec3 gatherTransmission(uvec4 ids, vec4 weights, uint fallback) {
+    uvec4 desc = slot1Desc(0x80u);
+    precise float total = 0.0;
+    precise vec3 color = vec3(0);
+    [[dont_unroll]]
+#ifdef FINAL_GATHER_FAST
+    for (int k = 0; k < 3; k++) {
+        bool last = k == 2;
+#else
+    for (int k = 0; k < 5; k++) {
+        bool last = k == 4;
+#endif
+        if (last && total > 0.0) return color * (1.0 / total);
+        uint id = last ? fallback : ids[k];
+        float w = last ? 1.0 : weights[k];
+        if (!last && (id == ~0u || !(w > 0.0))) continue;
+        uint packedValue = fmtLoad1(desc, id);
+        vec3 mant = vec3(float(packedValue & 511u),
+                         float(bitfieldExtract(packedValue, 9, 9)),
+                         float(bitfieldExtract(packedValue, 18, 9)));
+        precise float factor = ldexp(w, int(packedValue >> 27) - 24);
+        if (last) return mant * factor;
+        color = fma(vec3(factor), mant, color);
+        total = w + total;
+    }
+    return color;
+}
+
+#endif
+void main() {
+    uvec4 b3 = slot1Desc(0x240u);
+    uvec4 t391 = slot1Desc(0x020u);
+    uvec4 b3_1f0 = cbvLoad4(b3, 0x1f0u);
+    uint mode = b3_1f0.z;
+    int layers = int(b3_1f0.y);
+    float b3_1fc = uintBitsToFloat(b3_1f0.w);
+
+    uint gx = gl_WorkGroupID.x;
+    uint tileIdx = gx >> (mode != 0u ? 2u : 3u);
+#ifdef FINAL_GATHER_TRANSMISSION
+    // t391 starts with one entry per projection tile. The transmission
+    // dispatch indexes the list immediately following that range.
+    uvec2 dims = cbvLoad2(slot1Desc(0x60u), 0x44u);
+    uvec2 tiles = (uvec2(f2uSat(uintBitsToFloat(dims.x)), f2uSat(uintBitsToFloat(dims.y))) + 15u) >> 4;
+    uint origin = fmtLoad1(t391, tiles.x * tiles.y + tileIdx);
+#else
+    uint origin = fmtLoad1(t391, tileIdx);
+#endif
+
+    uint lx = ((gx & 1u) << 3u) + gl_LocalInvocationID.x;
+    uint row = ((gx & (mode != 0u ? 2u : 6u)) << 1u) + gl_LocalInvocationID.y;
+    uint originX = origin & 0xffffu;
+    uint originY = origin >> 16u;
+    uint px = originX + lx;
+    uint sumX = origin + lx;
+    uint py = (mode == 0u) ? (originY + row) : ((row << 1u) + (originY + (sumX & 1u)));
+    uint pxy = (py << 16u) | (px & 0xffffu);
+
+    vec4 b3_10 = uintBitsToFloat(cbvLoad4(b3, 0x010u));
+    float fx = float(px);
+    float fy = float(py);
+    if (b3_10.y - 1.0 < fy || b3_10.x - 1.0 < fx) {
+        return;
+    }
+
+    ivec2 pixel = ivec2(int(pxy & 0xffffu), int(pxy >> 16u));
+    TSharp t59 = slot0Img(0xac0u);
+    float depth0 = rawImageLoadF(RAW_IMG_2D, t59, ivec4(pixel, 0, 0), 0).x;
+
+    precise float uvX = sat(b3_10.z * (fx + 0.5));
+    precise float uvY = sat(b3_10.w * (fy + 0.5));
+
+    uvec4 b11 = uvec4(0u);
+    bool activeShade = (depth0 != 0.0);
+    if (activeShade) {
+        b11 = slot0Desc(0xf60u);
+        uvec2 b11_9d8 = cbvLoad2(b11, 0x9d8u);
+        if (min(b11_9d8.x, b11_9d8.y) != 0u) {
+            TSharp t146 = slot0Img(0x700u);
+            uint tileMask = rawImageLoadU(RAW_IMG_2D, t146, ivec4(int(px >> 4u), int(py >> 4u), 0, 0), 0).x;
+            if (tileMask != 0u) {
+                activeShade = false;
+            }
+        }
+    }
+
+    if (!activeShade) {
+        uint fmtSel = cbvLoad1(b3, 0x2cu);
+        TSharp clearDst = (fmtSel == 0u) ? slot1Img(0x1c0u) : slot1Img(0x1e0u);
+        rawImageStoreD16(RAW_IMG_2D_D16, clearDst, ivec4(pixel, 0, 0), 0, uvec2(0u));
+        return;
+    }
+
+    // Wave-uniform projection loads from t16 (slot 1 @ 0x60) and depth-source flag from b3+0x144.
+    uvec4 t16 = slot1Desc(0x060u);
+    Projection proj = loadProjection(t16);
+    bool useT59 = (cbvLoad1(b3, 0x144u) & 1u) == 0u;
+
+    precise float gxF = proj.gridSize.x * uvX;
+    precise float gyF = proj.gridSize.y * uvY;
+    precise float inv2x = proj.invGridSize.x * 2.0;
+    precise float inv2y = proj.invGridSize.y * 2.0;
+    uint ix = f2uSat(gxF);
+    uint iy = f2uSat(gyF);
+    precise float ndcX = fma(inv2x, float(ix) + 0.5, -1.0);
+    precise float ndcY = fma(-inv2y, float(iy) + 0.5, 1.0);
+    precise vec3 ray = fma(proj.dy, vec3(ndcY), proj.origin);
+    ray = fma(proj.dx, vec3(ndcX), ray);
+
+    float rawD = loadRawDepth(useT59, t59, ivec2(int(ix), int(iy)));
+    uint t213G = rawImageLoadU(RAW_IMG_2D, slot0Img(0x740u), ivec4(int(ix), int(iy), 0, 0), 0).y;
+#ifdef FINAL_GATHER_TRANSMISSION
+    Transmission tx = transmission(ivec2(ix, iy), t213G);
+#endif
+    vec4 gbufN = rawImageLoadF(RAW_IMG_2D, slot1Img(0x0a0u), ivec4(pixel, 0, 0), 0);
+
+    precise float depthDenomBase = proj.depthBias + 1.0;
+    precise float linD = proj.depthScale * (1.0 / (depthDenomBase - rawD));
+    precise float posX = linD * ray.x;
+    precise float posY = linD * ray.y;
+    precise float posZ = linD * ray.z;
+
+    uvec4 t12 = slot0Desc(0x380u);
+    uvec2 b3_28 = cbvLoad2(b3, 0x28u);
+    float b3_68 = uintBitsToFloat(cbvLoad1(b3, 0x68u));
+    uvec4 t12_700 = cbvLoad4(t12, 0x700u);
+
+    uint noiseIdx = ((b3_28.x << 14u) & 0x1c000u) | ((py << 7u) & 0x3f80u) | (sumX & 0x7fu);
+    uint noiseWord = fmtLoad1(slot0Desc(0x600u), noiseIdx);
+
+    // Pack flagT213Bit3 (bit 8) and 7-bit gbufN.w roughness (bits 0..6) into 1 VGPR.
+    uint r7 = f2uSat(uintBitsToFloat(0x437f0000u) * gbufN.w) & 0x7fu;
+    uint flagsPack = r7 | (((t213G & 8u) != 0u) ? 0x100u : 0u);
+
+    vec3 surfN = unpackOct12(gbufN.xyz);
+
+    float jScale = float(t12_700.w);
+    precise float jx = b3_68 * ((((float(noiseWord & 255u) + 0.5) * uintBitsToFloat(0x3b800000u)) * 2.0) - 1.0);
+    precise float jy = b3_68 * ((((float((noiseWord >> 8u) & 255u) + 0.5) * uintBitsToFloat(0x3b800000u)) * 2.0) - 1.0);
+    precise float seedF = (float((noiseWord >> 16u) & 255u) + 0.5) * uintBitsToFloat(0x3b800000u);
+    uint seedBits = floatBitsToUint(seedF);
+
+    uint jix = f2uSat(gxF + jx * jScale);
+    uint jiy = f2uSat(gyF + jy * jScale);
+    precise float jndcX = fma(inv2x, float(jix) + 0.5, -1.0);
+    precise float jndcY = fma(-inv2y, float(jiy) + 0.5, 1.0);
+    precise vec3 jray = fma(proj.dy, vec3(jndcY), proj.origin);
+    jray = fma(proj.dx, vec3(jndcX), jray);
+    float jrawD = loadRawDepth(useT59, t59, ivec2(int(jix), int(jiy)));
+
+    precise float planeD = posZ * surfN.z;
+    planeD = fma(posY, surfN.y, planeD);
+    planeD = fma(posX, surfN.x, planeD);
+    precise float invDepth = 1.0 / linD;
+    precise float invJScale = 1.0 / jScale;
+    precise float linJD = proj.depthScale * (1.0 / (depthDenomBase - jrawD));
+    precise vec3 jpos = jray * linJD;
+    precise float jdev = fma(jpos.z, surfN.z, -planeD);
+    jdev = fma(jpos.y, surfN.y, jdev);
+    jdev = fma(jpos.x, surfN.x, jdev);
+    jdev = abs(jdev) * invDepth;
+    precise float jw = fma(0.75, exp2((uintBitsToFloat(0xc61c4000u) * jdev) * jdev), 0.25);
+    precise vec2 searchCenter = vec2(fma(gxF, invJScale, jw * jx), fma(gyF, invJScale, jw * jy));
+
+    // Spatial probe gather: single non-unrolled loop over 4 primary + 2 fallback cells.
+    uvec4 t149 = rawBuffer(slot0Desc(0x460u));
+    ivec2 gridSizeI = ivec2(int(t12_700.y), int(t12_700.z));
+    vec2 gridSizeF = vec2(float(t12_700.y), float(t12_700.z));
+    uint layerStride = t12_700.y * t12_700.z;
+    precise float invDepthSafe = 1.0 / max(uintBitsToFloat(0x3727c5acu), linD);
+
+    float selTotal = 0.0;
+    float selBest = 0.0;
+    uint selNearest = ~0u;
+    uint selSampleID = ~0u;
+    uvec4 selIds = uvec4(~0u);
+    vec4 selWeights = vec4(0.0);
+
+    if (layers > 0) {
+        ivec2 baseCell = ivec2(f2iSat(searchCenter.x - 0.5), f2iSat(searchCenter.y - 0.5));
+        [[dont_unroll]]
+        for (int walk = 0; walk < 6; ++walk) {
+            ivec2 cell;
+            if (walk < 4) {
+                cell = baseCell + ivec2(walk >> 1, walk & 1);
+            } else {
+                if (selTotal != 0.0) {
+                    break;
+                }
+                ivec2 ctr = ivec2(f2iSat(searchCenter.x), f2iSat(searchCenter.y));
+                if (walk == 4) {
+                    precise float remX = (0.5 - searchCenter.x) + floor(searchCenter.x);
+                    int stepX = (0.0 < remX ? 1 : 0) - (0.0 > remX ? 1 : 0);
+                    cell = ivec2(ctr.x + stepX, ctr.y);
+                } else {
+                    precise float remY = (0.5 - searchCenter.y) + floor(searchCenter.y);
+                    int stepY = (0.0 < remY ? 1 : 0) - (0.0 > remY ? 1 : 0);
+                    cell = ivec2(ctr.x, ctr.y + stepY);
+                }
+            }
+            ivec2 c = clamp(cell, ivec2(0), gridSizeI - 1);
+            uint id = uint(c.y * gridSizeI.x + c.x);
+
+#ifdef FINAL_GATHER_FAST
+            int maxLayers = min(layers, 2);
+#else
+            int maxLayers = layers;
+#endif
+            [[dont_unroll]]
+            for (int layer = 0; layer < maxLayers; ++layer) {
+                uvec3 record = rawBufLoad3(RAW_BUF, t149, id * 12u, 0u, 0u, 0u);
+                float pDepth = uintBitsToFloat(record.y);
+                if (!(0.0 <= pDepth)) {
+                    break;
+                }
+
+                vec2 puv = proj.invGridSize * (vec2(float(record.x & 8191u), float(bitfieldExtract(record.x, 13, 13))) + 0.5);
+                vec3 nBytes = vec3(
+                    float(record.z & 255u),
+                    float((record.z >> 8u) & 255u),
+                    float((record.z >> 16u) & 255u)
+                );
+                precise vec3 pn = fma(vec3(uintBitsToFloat(0x3c008081u)), nBytes, vec3(-1.0));
+                precise float nSq = pn.y * pn.y;
+                nSq = fma(pn.z, pn.z, nSq);
+                nSq = fma(pn.x, pn.x, nSq);
+                precise vec3 unit = pn * inversesqrt(nSq);
+
+                precise vec2 pxy = fma(puv, vec2(2.0, -2.0), vec2(-1.0, 1.0));
+                precise vec3 pray = fma(proj.dy, vec3(pxy.y), proj.origin);
+                pray = fma(proj.dx, vec3(pxy.x), pray);
+                precise vec3 ppos = pray * pDepth;
+
+                precise vec2 offset = abs(fma(gridSizeF, puv, -searchCenter));
+                precise float dist2 = fma(offset.y, offset.y, offset.x * offset.x);
+                precise float alignment = unit.z * surfN.z;
+                alignment = fma(unit.y, surfN.y, alignment);
+                alignment = max(0.0, fma(unit.x, surfN.x, alignment));
+                precise float dz = abs(pDepth - linD);
+                precise float score = max(0.5, alignment) * (1.0 / (1.0 + dz));
+                if (selBest < score) {
+                    selBest = score;
+                    selNearest = id;
+                }
+
+                precise float projected = fma(ppos.z, surfN.z, -planeD);
+                projected = fma(ppos.y, surfN.y, projected);
+                projected = fma(ppos.x, surfN.x, projected);
+                precise float deviation = abs(projected) * invDepth;
+                precise float falloff = (uintBitsToFloat(0xc8f42400u) * deviation) * deviation;
+                precise float depthRatio = (uintBitsToFloat(0x3faaaaabu) * dz) * invDepthSafe;
+                precise float weight = alignment * alignment;
+                weight *= exp2(fma(uintBitsToFloat(0xc038aa3bu), dist2, falloff));
+                weight *= 1.0 - sat(depthRatio);
+
+                if (0.0 < weight) {
+                    precise float total = selTotal + weight;
+                    selTotal = total;
+                    float r = probeRandom(id + seedBits);
+                    precise float ratio = weight * (1.0 / total);
+                    if (r < ratio) {
+                        selSampleID = id;
+                    }
+
+#ifdef FINAL_GATHER_FAST
+                    int slot = (selWeights.y < selWeights.x) ? 1 : 0;
+                    float minW = (slot == 0) ? selWeights.x : selWeights.y;
+
+                    if (minW < weight) {
+                        if (slot == 0) { selIds.x = id; selWeights.x = weight; }
+                        else { selIds.y = id; selWeights.y = weight; }
+                    }
+#else
+                    int slot = 0;
+                    float minW = selWeights.x;
+                    if (selWeights.y < minW) { slot = 1; minW = selWeights.y; }
+                    if (selWeights.z < minW) { slot = 2; minW = selWeights.z; }
+                    if (selWeights.w < minW) { slot = 3; minW = selWeights.w; }
+
+                    precise float key = exp2(LOG2(r) * (1.0 / weight));
+                    if (minW < key) {
+                        if (slot == 0) { selIds.x = id; selWeights.x = weight; }
+                        else if (slot == 1) { selIds.y = id; selWeights.y = weight; }
+                        else if (slot == 2) { selIds.z = id; selWeights.z = weight; }
+                        else { selIds.w = id; selWeights.w = weight; }
+                    }
+#endif
+                }
+
+                if ((record.x & 0x80000000u) == 0u) {
+                    break;
+                }
+                id += layerStride;
+            }
+        }
+    }
+
+    uint probeId = (selSampleID != ~0u) ? selSampleID : selNearest;
+
+    // Bent-normal filter (t43 @ slot 0 + 0xc80): 1-tap under FINAL_GATHER_FAST, 5-tap otherwise.
+    uint bpx = pxy & 0xffffu;
+    uint bpy = pxy >> 16u;
+    TSharp t43 = slot0Img(0xc80u);
+    vec3 bn0 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
+#ifdef FINAL_GATHER_FAST
+    precise vec3 bent = bn0;
+    precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
+    precise float bentLen = sqrt(bentLen2);
+#else
+    vec3 bn1 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx + 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
+    vec3 bn2 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx - 1u), int(bpy), 0, 0), 0).xyz, vec3(-1.0));
+    vec3 bn3 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy + 1u), 0, 0), 0).xyz, vec3(-1.0));
+    vec3 bn4 = fma(vec3(2.0), rawImageLoadF(RAW_IMG_2D, t43, ivec4(int(bpx), int(bpy - 1u), 0, 0), 0).xyz, vec3(-1.0));
+
+    precise float l0 = sqrt(fma(bn0.z, bn0.z, fma(bn0.x, bn0.x, bn0.y * bn0.y)));
+    precise float l1 = sqrt(fma(bn1.z, bn1.z, fma(bn1.x, bn1.x, bn1.y * bn1.y)));
+    precise float l2 = sqrt(fma(bn2.z, bn2.z, fma(bn2.x, bn2.x, bn2.y * bn2.y)));
+    precise float l3 = sqrt(fma(bn3.z, bn3.z, fma(bn3.x, bn3.x, bn3.y * bn3.y)));
+    precise float l4 = sqrt(fma(bn4.z, bn4.z, fma(bn4.x, bn4.x, bn4.y * bn4.y)));
+
+    const float tapW = uintBitsToFloat(0x3f4ccccdu);
+    bool ok1 = -(surfN.x * bn1.x) < fma(surfN.y, bn1.y, surfN.z * bn1.z);
+    float w1 = ok1 ? tapW : 0.0;
+    float wSum = ok1 ? uintBitsToFloat(0x3fe66666u) : 1.0;
+    precise vec3 sumBn = vec3(fma(w1, bn1.x, bn0.x), fma(w1, bn1.y, bn0.y), fma(w1, bn1.z, bn0.z));
+    precise float sumLen = fma(w1, l1, l0);
+
+    bool ok2 = -(surfN.x * bn2.x) < fma(surfN.y, bn2.y, surfN.z * bn2.z);
+    float w2 = ok2 ? tapW : 0.0;
+    sumBn = vec3(fma(w2, bn2.x, sumBn.x), fma(w2, bn2.y, sumBn.y), fma(w2, bn2.z, sumBn.z));
+    sumLen = fma(w2, l2, sumLen);
+    wSum = w2 + wSum;
+
+    bool ok3 = -(surfN.x * bn3.x) < fma(surfN.y, bn3.y, surfN.z * bn3.z);
+    float w3 = ok3 ? tapW : 0.0;
+    sumBn = vec3(fma(w3, bn3.x, sumBn.x), fma(w3, bn3.y, sumBn.y), fma(w3, bn3.z, sumBn.z));
+    sumLen = fma(w3, l3, sumLen);
+    wSum = w3 + wSum;
+
+    bool ok4 = -(surfN.x * bn4.x) < fma(surfN.y, bn4.y, surfN.z * bn4.z);
+    float w4 = ok4 ? tapW : 0.0;
+    sumBn = vec3(fma(w4, bn4.x, sumBn.x), fma(w4, bn4.y, sumBn.y), fma(w4, bn4.z, sumBn.z));
+    sumLen = fma(w4, l4, sumLen);
+    wSum = w4 + wSum;
+
+    precise float invWSum = 1.0 / wSum;
+    precise vec3 avgBn = sumBn * invWSum;
+    precise float avgLen = sumLen * invWSum;
+    precise float avgRlen = inversesqrt(fma(avgBn.x, avgBn.x, fma(avgBn.z, avgBn.z, avgBn.y * avgBn.y)));
+    precise vec3 bent = (avgBn * avgLen) * avgRlen;
+    precise float bentLen2 = fma(bent.z, bent.z, fma(bent.x, bent.x, bent.y * bent.y));
+    precise float bentLen = sqrt(bentLen2);
+#endif
+
+    uvec4 b0 = slot1Desc(0x220u);
+    bool flagT213Bit3 = (flagsPack & 0x100u) != 0u;
+    float coneCos;
+    float coneFactor;
+    if (bentLen < 1.0) {
+        float b0_54 = uintBitsToFloat(cbvLoad1(b0, 0x54u));
+        float b3_e4 = uintBitsToFloat(cbvLoad1(b3, 0xe4u));
+        vec2 b3_dc = uintBitsToFloat(cbvLoad2(b3, 0xdcu));
+        precise float halfLog = LOG2(bentLen2) * 0.5;
+        precise float distF = sat((proj.gridSize.y * (b0_54 * uintBitsToFloat(0x3d4ccccdu))) * (1.0 / linD));
+        float targetExp = flagT213Bit3 ? b3_e4 : b3_1fc;
+        precise float pExp = fma(targetExp - b3_dc.y, distF, b3_dc.y) * halfLog;
+        coneFactor = exp2(pExp);
+#ifdef FINAL_GATHER_TRANSMISSION
+        precise float blendWeight = tx.enabled ? fma(uintBitsToFloat(cbvLoad1(b3, 0xf8u))-b3_dc.x, tx.blend, b3_dc.x) : b3_dc.x;
+        precise float blend = fma(blendWeight, coneFactor, 1.0 - blendWeight);
+#else
+        precise float blend = fma(b3_dc.x, coneFactor, 1.0 - b3_dc.x);
+#endif
+        if (0.0 < blend) {
+            precise float invExp = exp2(-pExp);
+            bent *= invExp;
+            bent = fma(surfN - bent, vec3(blend), bent);
+            precise float bRlen = inversesqrt(fma(bent.x, bent.x, fma(bent.z, bent.z, bent.y * bent.y)));
+            bent *= bRlen;
+        } else {
+            bent = surfN;
+        }
+        coneCos = 1.0 - sat(blend);
+    } else {
+        coneCos = -1.0;
+        coneFactor = bentLen;
+        bent = surfN;
+    }
+
+    // L2 SH basis + precompute bentOcc so bent (3 VGPRs) and bentLen (1 VGPR) die before SH.
+    Basis basis = shBasis(bent, coneCos);
+    precise vec3 sBent = bent * bentLen;
+    precise float bnDot = sBent.z * surfN.z;
+    bnDot = fma(sBent.y, surfN.y, bnDot);
+    bnDot = fma(sBent.x, surfN.x, bnDot);
+    precise float bentOcc = sat(uintBitsToFloat(0x3f969696u) * bnDot);
+    uvec4 t152 = rawBuffer(slot0Desc(0x420u));
+    uvec4 t92 = slot0Desc(0x2e0u);
+
+    precise vec3 accRgb = vec3(0.0);
+    precise float accW = 0.0;
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX103)
+    [[unroll]]
+#else
+    [[dont_unroll]]
+#endif
+#ifdef FINAL_GATHER_FAST
+    for (int k = 0; k < 3; ++k) {
+        bool fallback = (k == 2);
+#else
+    for (int k = 0; k < 5; ++k) {
+        bool fallback = (k == 4);
+#endif
+        uint sid = fallback ? probeId : selIds[k];
+        float sw = fallback ? 1.0 : selWeights[k];
+        bool doEval = fallback ? !(0.0 < accW) : (0.0 < sw && sid != ~0u);
+        if (doEval) {
+            vec3 ch = evalSH(t152, basis, sid, !fallback);
+            if (fallback) {
+                accRgb = ch;
+            } else {
+                accRgb = vec3(fma(ch.x, sw, accRgb.x), fma(ch.y, sw, accRgb.y), fma(ch.z, sw, accRgb.z));
+                accW = sw + accW;
+            }
+        }
+    }
+
+    float t92_0 = uintBitsToFloat(cbvLoad1(t92, 0x00u));
+    precise vec3 irr;
+    if (0.0 < accW) {
+        precise float rcpW = 1.0 / accW;
+        precise vec3 norm = accRgb * rcpW;
+        precise vec3 sq = norm * norm;
+        norm = mix(norm, sq, greaterThan(norm, vec3(1.0)));
+        irr = t92_0 * (uintBitsToFloat(0x3ea2f983u) * norm);
+    } else {
+        irr = t92_0 * (uintBitsToFloat(0x3ea2f983u) * accRgb);
+    }
+
+#ifdef FINAL_GATHER_TRANSMISSION
+    if (tx.enabled) {
+        precise vec3 radiance = gatherTransmission(selIds, selWeights, probeId);
+        precise vec3 transmitted = radiance * (uintBitsToFloat(0x3f747643u) * tx.gain);
+        irr = fma(vec3(t92_0), transmitted, irr);
+    }
+
+#endif
+    // Reconstruct ray / relPos / posZ / viewDir here to keep 7 VGPRs off the gather + bent-normal + SH live set.
+    uint postPx = pxy & 0xffffu;
+    uint postPy = pxy >> 16u;
+    ivec2 postPixel = ivec2(int(postPx), int(postPy));
+    precise float rUvX = sat(b3_10.z * (float(postPx) + 0.5));
+    precise float rUvY = sat(b3_10.w * (float(postPy) + 0.5));
+    uint rIx = f2uSat(proj.gridSize.x * rUvX);
+    uint rIy = f2uSat(proj.gridSize.y * rUvY);
+    precise float rNdcX = fma(inv2x, float(rIx) + 0.5, -1.0);
+    precise float rNdcY = fma(-inv2y, float(rIy) + 0.5, 1.0);
+    precise vec3 postRay = fma(proj.dy, vec3(rNdcY), proj.origin);
+    postRay = fma(proj.dx, vec3(rNdcX), postRay);
+    vec4 b0_c0 = uintBitsToFloat(cbvLoad4(b0, 0xc0u));
+    precise float relX = linD * postRay.x - b0_c0.x;
+    precise float relY = linD * postRay.y - b0_c0.y;
+    precise float postPosZ = linD * postRay.z;
+    precise float relZ = postPosZ - b0_c0.z;
+    precise float raySq = postRay.y * postRay.y;
+    raySq = fma(postRay.z, postRay.z, raySq);
+    raySq = fma(postRay.x, postRay.x, raySq);
+    precise float rayRlen = inversesqrt(raySq);
+    vec3 viewDir = vec3(rayRlen * postRay.x, rayRlen * postRay.y, rayRlen * postRay.z);
+
+    // Sky / distant-reflection filtering (0x2ba4..0x2d9c).
+    vec4 b3_1a0 = uintBitsToFloat(cbvLoad4(b3, 0x1a0u));
+    float b3_1d8 = uintBitsToFloat(cbvLoad1(b3, 0x1d8u));
+    vec4 t12_7e0 = uintBitsToFloat(cbvLoad4(t12, 0x7e0u));
+    float t12_744 = uintBitsToFloat(cbvLoad1(t12, 0x744u));
+
+    precise float dA = sat(fma(b3_1a0.x, linD, b3_1a0.y));
+    precise float dB = sat(fma(b3_1a0.z, linD, b3_1a0.w));
+    precise float dMix = fma(b3_1d8, dB - dA, dA);
+    precise float ambW = dMix * (flagT213Bit3 ? 1.0 : 0.0);
+    irr = vec3(
+        fma(t12_7e0.x, ambW, irr.x),
+        fma(t12_7e0.y, ambW, irr.y),
+        fma(t12_7e0.z, ambW, irr.z)
+    );
+
+    uvec4 t13 = slot0Desc(0x3e0u);
+
+    // Late sky/cloud height occlusion samples (t153/t154): keeps 4 VGPRs off the gather/SH live set.
+    vec4 t13_6d8 = uintBitsToFloat(cbvLoad4(t13, 0x6d8u));
+    vec2 t13_6ec = uintBitsToFloat(cbvLoad2(t13, 0x6ecu));
+    precise vec2 mapUV = vec2(fma(t13_6d8.z, relX, t13_6ec.x), fma(t13_6d8.w, relY, t13_6ec.y));
+    float sT153 = rawSample(RAW_SAMPLE_LOD, slot0Img(0x680u), SAMPLER_LINEAR_CLAMP, vec4(mapUV, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).x;
+    float sT154 = rawSample(RAW_SAMPLE_LOD, slot0Img(0xd60u), SAMPLER_LINEAR_CLAMP, vec4(mapUV, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).x;
+
+    if (0.0 < t12_744) {
+        TSharp t286 = slot0Img(0xb80u);
+        vec2 b3_1b0 = uintBitsToFloat(cbvLoad2(b3, 0x1b0u));
+        float t12_74c = uintBitsToFloat(cbvLoad1(t12, 0x74cu));
+        float b11_8ac = uintBitsToFloat(cbvLoad1(b11, 0x8acu));
+        vec4 b11_8b0 = uintBitsToFloat(cbvLoad4(b11, 0x8b0u));
+
+        precise float hFade = sat(fma(b3_1b0.x, relZ, b3_1b0.y));
+        precise vec2 skyUV = vec2(fma(b11_8b0.z, relX, b11_8b0.x), fma(b11_8b0.w, relY, b11_8b0.y));
+        precise float hPow = exp2(t12_74c * LOG2(hFade));
+        precise float skyLod = b11_8ac * sat(1.0 - hPow);
+        vec3 skyRgb = rawSample(RAW_SAMPLE_LOD, t286, SAMPLER_LINEAR_WRAP, vec4(skyUV, 0.0, 0.0), vec4(skyLod, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+
+        vec4 b11_b40 = uintBitsToFloat(cbvLoad4(b11, 0xb40u));
+        vec4 t13_4f8 = uintBitsToFloat(cbvLoad4(t13, 0x4f8u));
+        vec4 b11_8d0 = uintBitsToFloat(cbvLoad4(b11, 0x8d0u));
+
+        precise float skyGain = t12_744 * (dMix * coneFactor);
+        precise float nzF = sat(uintBitsToFloat(0x3dcccccd) - surfN.z);
+        precise float skyW = fma(1.0 - nzF, hPow, nzF);
+
+        skyRgb = vec3(
+            fma(skyRgb.x, skyGain, b11_b40.y),
+            fma(skyRgb.y, skyGain, b11_b40.z),
+            fma(skyRgb.z, skyGain, b11_b40.w)
+        );
+        skyRgb = (t13_4f8.yzw * skyRgb) * skyW;
+
+        float radial = 1.0;
+        if (b11_8d0.z != -1.0) {
+            precise float rdx = relX - b11_8d0.x;
+            precise float rdy = relY - b11_8d0.y;
+            precise float invSpan = 1.0 / (1.0 - b11_8d0.w);
+            precise float radD = sqrt(fma(rdx, rdx, rdy * rdy));
+            precise float u = sat(fma(b11_8d0.z, radD, -b11_8d0.w) * invSpan);
+            radial = fma(u * u, fma(-2.0, u, 3.0), uintBitsToFloat(0x38d1b717u));
+        }
+        irr = vec3(
+            fma(skyRgb.x, radial, irr.x),
+            fma(skyRgb.y, radial, irr.y),
+            fma(skyRgb.z, radial, irr.z)
+        );
+    }
+
+    vec4 t12_798 = uintBitsToFloat(cbvLoad4(t12, 0x798u));
+    vec4 t12_7a8 = uintBitsToFloat(cbvLoad4(t12, 0x7a8u));
+    vec4 t12_7b8 = uintBitsToFloat(cbvLoad4(t12, 0x7b8u));
+    float t13_6d0 = uintBitsToFloat(cbvLoad1(t13, 0x6d0u));
+    float invFlag = flagT213Bit3 ? 0.0 : 1.0;
+    precise float tDist = sat(fma(t12_798.x, linD, t12_798.y));
+    precise float w27 = sat(invFlag - tDist);
+    precise float cR = fma(t12_7a8.w - t12_7a8.x, w27, t12_7a8.x);
+    precise float cG = fma(t12_7b8.x - t12_7a8.y, w27, t12_7a8.y);
+    precise float cB = fma(t12_7b8.y - t12_7a8.z, w27, t12_7a8.z);
+    precise float invS90 = 1.0 / t12_798.z;
+    if (abs(invS90) == uintBitsToFloat(0x7f800000u)) {
+        invS90 = abs(invS90);
+    }
+    precise float hDiff = fma(-(t13_6d8.y - t13_6d0), sT153, relZ - t13_6d0) - t12_7b8.w;
+    hDiff = fma(-t12_798.z, sT154, hDiff);
+    precise float corrW = sat(t12_798.w * sT154);
+    precise float hBlend = sat(invS90 * hDiff);
+    vec3 corr = vec3(
+        fma(1.0 - cR, hBlend, cR - 1.0),
+        fma(1.0 - cG, hBlend, cG - 1.0),
+        fma(1.0 - cB, hBlend, cB - 1.0)
+    );
+
+    // Prefetch u31/u38/u40 metadata so latency hides behind packGather and u36/u32 store.
+    uint t151Y = fmtLoad2(slot0Desc(0x5c0u), probeId).y;
+    uint t246G = rawImageLoadU(RAW_IMG_2D, slot1Img(0x100u), ivec4(postPixel, 0, 0), 0).y;
+
+    float t92_04 = uintBitsToFloat(cbvLoad1(t92, 0x04u));
+    precise vec3 corrFactor = fma(corr, vec3(corrW), vec3(1.0));
+    precise vec3 filtered = t92_04 * (irr * corrFactor);
+
+    // Output 1/2: u36 (RGB) or u32 (packed).
+    if (b3_28.y == 0u) {
+        rawImageStoreF(RAW_IMG_2D, slot1Img(0x1c0u), ivec4(postPixel, 0, 0), 0, vec4(filtered, 0.0));
+    } else {
+        uint packed = packGather(filtered);
+        rawImageStoreU(RAW_IMG_2D, slot1Img(0x1e0u), ivec4(postPixel, 0, 0), 0, uvec4(packed));
+    }
+
+    // Output 3: u31 metadata.
+    float b3_80 = uintBitsToFloat(cbvLoad1(b3, 0x80u));
+
+    uint upper = f2uSat(7.0 * bentOcc);
+    precise float logW = LOG2(fma(uintBitsToFloat(0xbb808081u), float(t151Y), 1.0));
+    uint lower = f2uSat(15.0 * exp2(b3_80 * logW));
+    uint u31Val = (upper << 4u) | lower | (selTotal == 0.0 ? 0x80u : 0u);
+    rawImageStoreU(RAW_IMG_2D, slot1Img(0x160u), ivec4(postPixel, 0, 0), 0, uvec4(u31Val, 0u, 0u, 0u));
+
+    // Output 4/5: u38 (clear or octahedral reflection + attenuation) and u40 (octahedral reflection).
+    bool wantU38 = (t246G & 4u) != 0u;
+    bool wantU40 = (t246G & 8u) != 0u;
+
+    if (!wantU38) {
+        rawImageStoreD16(RAW_IMG_2D_D16, slot1Img(0x180u), ivec4(postPixel, 0, 0), 0, uvec2(0u));
+    }
+
+    if (wantU38 || wantU40) {
+        TSharp t147 = slot0Img(0x9e0u);
+        float b3_104 = uintBitsToFloat(cbvLoad1(b3, 0x104u));
+        vec2 atlasInv = uintBitsToFloat(cbvLoad2(t12, 0x714u));
+
+        uint probeEnc = rawBufLoad1(RAW_BUF, t149, probeId * 12u + 8u, 0u, 0u, 0u);
+        vec3 pBytes = vec3(
+            float(probeEnc & 255u),
+            float((probeEnc >> 8u) & 255u),
+            float((probeEnc >> 16u) & 255u)
+        );
+        precise vec3 pn = fma(vec3(uintBitsToFloat(0x3c008081u)), pBytes, vec3(-1.0));
+        precise float pnSq = pn.y * pn.y;
+        pnSq = fma(pn.z, pn.z, pnSq);
+        pnSq = fma(pn.x, pn.x, pnSq);
+        precise float pnRlen = inversesqrt(pnSq);
+        vec3 probeN = pn * pnRlen;
+
+        // Precompute probe ONB once and share across u38 and u40 passes.
+        float sgn = (0.0 <= probeN.z) ? 1.0 : -1.0;
+        precise float invDen = 1.0 / (sgn + probeN.z);
+        precise float nyInv = probeN.y * invDen;
+        precise float nxInv = probeN.x * invDen;
+        precise float nxSgn = sgn * probeN.x;
+        precise float txy = nyInv * probeN.x;
+        precise float tyy = fma(nyInv, probeN.y, -sgn);
+        precise float txx = fma(nxInv, nxSgn, -1.0);
+        precise float txySgn = sgn * txy;
+
+        float tileX = float((probeId << 3u) & 0x7f8u);
+        float tileY = float((probeId >> 8u) << 3u);
+
+        [[dont_unroll]]
+        for (int pass = 0; pass < 2; ++pass) {
+            if ((pass == 0 && !wantU38) || (pass == 1 && !wantU40)) {
+                continue;
+            }
+            vec3 nRef;
+            float rough;
+            if (pass == 0) {
+                vec4 t375 = rawImageLoadF(RAW_IMG_2D, slot1Img(0x140u), ivec4(postPixel, 0, 0), 0);
+                nRef = unpackOct12(t375.xyz);
+                rough = max(uintBitsToFloat(0x3a83126fu), t375.w * t375.w);
+            } else {
+                nRef = surfN;
+                precise float r7f = uintBitsToFloat(0x3c010204u) * float(flagsPack & 0x7fu);
+                rough = max(uintBitsToFloat(0x3a83126fu), r7f * r7f);
+            }
+
+            precise float vn = viewDir.z * nRef.z;
+            vn = fma(viewDir.y, nRef.y, vn);
+            vn = fma(viewDir.x, nRef.x, vn);
+            precise float vn2 = 2.0 * vn;
+            precise vec3 refl = fma(vec3(-vn2), nRef, viewDir);
+
+            precise float lod = min(2.0, LOG2(fma(8.0, max(0.0, fma(b3_104, rough, uintBitsToFloat(0xbe000000u))), 1.0)));
+
+            precise float lz = fma(probeN.z, refl.z, fma(probeN.y, refl.y, probeN.x * refl.x));
+            precise float ly = fma(probeN.y, refl.z, fma(tyy, refl.y, txy * refl.x));
+            precise float lx = fma(nxSgn, refl.z, fma(txySgn, refl.y, txx * refl.x));
+
+            precise float rad = sqrt(1.0 - abs(lz));
+            float ax = abs(lx);
+            float ay = abs(ly);
+            bool swap = ax < ay;
+            precise float hi = max(ax, ay);
+            precise float lo = min(ax, ay);
+            precise float t = lo * (1.0 / (hi + uintBitsToFloat(0x1f800000u)));
+
+            precise float poly = fma(uintBitsToFloat(0xbccdf082u), t, uintBitsToFloat(0x3d2ba368u));
+            poly = fma(poly, t, uintBitsToFloat(0x3db4962eu));
+            poly = fma(poly, t, uintBitsToFloat(0xbe7d450eu));
+            poly = fma(poly, t, uintBitsToFloat(0x3bc9c25au));
+            poly = fma(poly, t, uintBitsToFloat(0x3f22dfbeu));
+            precise float alt = fma(-poly, t, uintBitsToFloat(0x3f7fffbcu));
+            poly = fma(poly, t, uintBitsToFloat(0x36887c4bu));
+            float phi = swap ? alt : poly;
+
+            precise float v = phi * rad;
+            precise float u = (0.0 > lz ? 1.0 : rad) - v;
+            precise float vOut = 0.0 > lz ? (1.0 - (rad - v)) : v;
+
+            u = uintBitsToFloat(floatBitsToUint(u) ^ (floatBitsToUint(lx) & 0x80000000u));
+            vOut = uintBitsToFloat(floatBitsToUint(vOut) ^ (floatBitsToUint(ly) & 0x80000000u));
+
+            precise float octU = fma(vOut + u, 0.5, 0.5);
+            precise float octV = fma(u - vOut, 0.5, 0.5);
+
+#ifdef FINAL_GATHER_FAST
+            precise float mip0 = min(3.0, floor(lod + 0.5));
+            float sz0 = float(8u >> (f2uSat(mip0) & 31u));
+            precise float hi0 = sz0 - 0.5;
+            precise float rcp0 = 1.0 / sz0;
+            precise float u0 = med3(octU * sz0, 0.5, hi0) * 8.0;
+            precise float v0 = med3(octV * sz0, 0.5, hi0) * 8.0;
+            precise vec2 uv0 = atlasInv * vec2(fma(u0, rcp0, tileX), fma(v0, rcp0, tileY));
+            vec3 col = rawSample(RAW_SAMPLE_LOD, t147, SAMPLER_LINEAR_CLAMP, vec4(uv0, 0.0, 0.0), vec4(mip0, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+#else
+            precise float mip0 = min(3.0, floor(lod));
+            float sz0 = float(8u >> (f2uSat(mip0) & 31u));
+            precise float hi0 = sz0 - 0.5;
+            precise float rcp0 = 1.0 / sz0;
+            precise float u0 = med3(octU * sz0, 0.5, hi0) * 8.0;
+            precise float v0 = med3(octV * sz0, 0.5, hi0) * 8.0;
+            precise vec2 uv0 = atlasInv * vec2(fma(u0, rcp0, tileX), fma(v0, rcp0, tileY));
+
+            precise float mip1 = min(3.0, mip0 + 1.0);
+            float sz1 = float(8u >> (f2uSat(mip1) & 31u));
+            precise float hi1 = sz1 - 0.5;
+            precise float rcp1 = 1.0 / sz1;
+            precise float u1 = med3(octU * sz1, 0.5, hi1) * 8.0;
+            precise float v1 = med3(octV * sz1, 0.5, hi1) * 8.0;
+            precise vec2 uv1 = atlasInv * vec2(fma(u1, rcp1, tileX), fma(v1, rcp1, tileY));
+
+            vec3 c0 = rawSample(RAW_SAMPLE_LOD, t147, SAMPLER_LINEAR_CLAMP, vec4(uv0, 0.0, 0.0), vec4(mip0, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+            vec3 c1 = rawSample(RAW_SAMPLE_LOD, t147, SAMPLER_LINEAR_CLAMP, vec4(uv1, 0.0, 0.0), vec4(mip1, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+            precise float frac = fractGcn(lod);
+            vec3 col = vec3(
+                fma(c1.x - c0.x, frac, c0.x),
+                fma(c1.y - c0.y, frac, c0.y),
+                fma(c1.z - c0.z, frac, c0.z)
+            );
+#endif
+
+            if (pass == 0) {
+#ifdef FINAL_GATHER_TRANSMISSION
+                vec2 b3_e8 = uintBitsToFloat(tx.attenuate ? cbvLoad2(b3, 0xf0u) : cbvLoad2(b3, 0xe8u));
+#else
+                vec2 b3_e8 = uintBitsToFloat(cbvLoad2(b3, 0xe8u));
+#endif
+                precise float dScaled = min(10.0, uintBitsToFloat(0x3ca3d70au) * linD);
+                precise float th = dScaled;
+                if (dScaled != 0.0) {
+                    precise float c = med3(dScaled, -10.0, 10.0) * uintBitsToFloat(0x3fb8aa3bu);
+                    precise float ep = exp2(c);
+                    precise float em = exp2(-c);
+                    th = (ep - em) * (1.0 / (ep + em));
+                }
+                th = sat(th);
+                precise float attenExp = max(b3_e8.x, b3_e8.y * (th * th));
+                precise float atten = exp2(LOG2(bentOcc) * attenExp);
+                rawImageStoreF(RAW_IMG_2D, slot1Img(0x180u), ivec4(postPixel, 0, 0), 0, vec4(col * atten, 0.0));
+            } else {
+                rawImageStoreF(RAW_IMG_2D, slot1Img(0x1a0u), ivec4(postPixel, 0, 0), 0, vec4(col, 0.0));
+            }
+        }
+    }
+
+    // Output 6: u34 half-resolution metadata on even (x, y) pixels.
+    if (((postPx | postPy) & 1u) == 0u) {
+        uint src389 = fmtLoad1(slot1Desc(0x000u), probeId);
+        uvec2 p01 = rawBufLoad2(RAW_BUF, t149, probeId * 12u, 0u, 0u, 0u);
+        float b11_acc = uintBitsToFloat(cbvLoad1(b11, 0xaccu));
+
+        vec2 sc = vec2(float(p01.x & 8191u), float(bitfieldExtract(p01.x, 13, 13))) + 0.5;
+        precise vec2 pxy = fma(vec2(inv2x, -inv2y), sc, vec2(-1.0, 1.0));
+        precise float projZ = fma(proj.dy.z, pxy.y, proj.origin.z);
+        projZ = fma(proj.dx.z, pxy.x, projZ);
+        precise float diff = fma(-projZ, uintBitsToFloat(p01.y), postPosZ);
+        precise float prev = sat(float(src389 & 63u) * uintBitsToFloat(0x3c820821u));
+        precise float updated = fma(b11_acc, prev, diff);
+        precise float frac = sat(updated * (1.0 / b11_acc));
+        uint low = f2uSat(63.0 * frac);
+        precise float f1 = sat(float(bitfieldExtract(src389, 6, 5)) * uintBitsToFloat(0x3d042108u));
+        precise float f2 = sat(float(bitfieldExtract(src389, 11, 5)) * uintBitsToFloat(0x3d042108u));
+        uint h1 = f2uSat(31.0 * f1);
+        uint h2 = f2uSat(31.0 * f2);
+        uint u34Val = low | (h1 << 6u) | (h2 << 11u);
+
+        ivec2 halfPixel = ivec2(int((postPx + 1u) >> 1u), int((postPy + 1u) >> 1u));
+        rawImageStoreU(RAW_IMG_2D, slot1Img(0x200u), ivec4(halfPixel, 0, 0), 0, uvec4(u34Val));
+    }
+}

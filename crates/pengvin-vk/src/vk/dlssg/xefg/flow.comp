@@ -1,0 +1,32 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Source { uvec2 src[]; };
+layout(std430, binding = 1) writeonly buffer Output { uvec2 dst[]; };
+layout(push_constant) uniform Params { ivec2 size; int stride; float time; } pc;
+
+int index_of(ivec2 at) {
+    return at.y * pc.stride + at.x;
+}
+
+vec4 read_flow(ivec2 at) {
+    uvec2 raw = src[index_of(clamp(at, ivec2(0), pc.size - 1))];
+    return vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, pc.size))) return;
+    vec4 flow = read_flow(at);
+    [[unroll]] for (int i = 0; i < 2; ++i) {
+        vec2 point = vec2(at) + (flow.zw - flow.xy) * (0.5 - pc.time);
+        ivec2 base = ivec2(floor(point));
+        vec2 weight = point - floor(point);
+        vec4 top = mix(read_flow(base), read_flow(base + ivec2(1, 0)), weight.x);
+        vec4 bottom = mix(read_flow(base + ivec2(0, 1)), read_flow(base + 1), weight.x);
+        flow = mix(top, bottom, weight.y);
+    }
+    float from_start = 2.0 * pc.time;
+    dst[index_of(at)] = uvec2(packHalf2x16(flow.xy * from_start), packHalf2x16(flow.zw * (2.0 - from_start)));
+}

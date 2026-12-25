@@ -1,0 +1,710 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef REBASED
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#endif
+
+// Screen probe temporal resolve with reflective caustics (845c3237).
+// Each invocation owns one pixel. Even rows and columns also update
+// the corresponding half-resolution sample. Offsets below are in bytes.
+layout(local_size_x = 8, local_size_y = 4) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint word[64];
+} root;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table {
+    uvec4 data[];
+};
+
+#ifdef REBASED
+// Indexed descriptors and rebased addresses: the same operations on the
+// translator's set 0 layout, with its handle class switch and slot clamps.
+layout(set = 0, binding = 0, std140) uniform Globals {
+    uint64_t arena;
+    uint64_t size;
+} globals;
+
+layout(set = 0, binding = 1) uniform sampler samplers[];
+layout(set = 0, binding = 3) uniform texture2D sampledF[];
+layout(set = 0, binding = 12) uniform utexture2D sampledU[];
+layout(set = 0, binding = 21) uniform itexture2D sampledI[];
+layout(set = 0, binding = 30) uniform image2D storageF[];
+layout(set = 0, binding = 37) uniform uimage2D storageU[];
+layout(set = 0, binding = 44) uniform iimage2D storageI[];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Pair {
+    uvec2 v;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Row {
+    uvec4 v;
+};
+
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
+
+#define TSharp uvec4
+#define Sampler uint
+
+uint64_t arenaAddress(uint64_t addr, uint64_t bytes) {
+    return globals.arena + (globals.size >= bytes && addr <= globals.size - bytes ? addr : 0ul);
+}
+
+bool handleValid(TSharp h) { return (h.x >> 16) == 0x4E56u; }
+uint handleClass(TSharp h) { return handleValid(h) ? (h.x >> 4) & 3u : 0u; }
+
+uint bufferBytes(uvec4 d) {
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    return stride > 1u ? d.z * stride : d.z;
+}
+
+uint64_t bufferBase(uvec4 d) {
+    return uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
+}
+
+uint rawWord(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
+    uint size = bufferBytes(d), off = vo + so;
+    if (size < 4u || off > size - 4u) return 0u;
+    return Words(arenaAddress((bufferBase(d) + uint64_t(off)) & ~3ul, 4ul)).w[0];
+}
+
+uvec2 rawPair(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
+    uint size = bufferBytes(d), off = vo + so;
+    uint64_t addr = (bufferBase(d) + uint64_t(off)) & ~3ul;
+    if (size >= 8u && off <= size - 8u) return Pair(arenaAddress(addr, 8ul)).v;
+    uint w0 = (size >= 4u && off <= size - 4u) ? Words(arenaAddress(addr, 4ul)).w[0] : 0u;
+    uint w1 = (size >= 4u && off <= 0xfffffffbu && off + 4u <= size - 4u) ? Words(arenaAddress(addr + 4ul, 4ul)).w[0] : 0u;
+    return uvec2(w0, w1);
+}
+
+uvec4 rawRow(uint flags, uvec4 d, uint vo, uint so, uint ix, uint base) {
+    uint size = bufferBytes(d), off = vo + so;
+    uint64_t addr = (bufferBase(d) + uint64_t(off)) & ~3ul;
+    if (size >= 16u && off <= size - 16u) return Row(arenaAddress(addr, 16ul)).v;
+    uvec2 lo = rawPair(flags, d, vo, so, ix, base);
+    uvec2 hi = off <= 0xfffffff7u ? rawPair(flags, d, vo, so + 8u, ix, base) : uvec2(0u);
+    return uvec4(lo, hi);
+}
+
+vec4 read2D(uint flags, TSharp h, ivec4 pixel, int lod) {
+    uint kind = handleClass(h);
+    if (handleValid(h) && (h.x & 0x40u) != 0u) {
+        uint slot = h.z;
+        if (kind == 1u) return uintBitsToFloat(imageLoad(storageU[slot], pixel.xy));
+        if (kind == 2u) return intBitsToFloat(imageLoad(storageI[slot], pixel.xy));
+        return imageLoad(storageF[slot], pixel.xy);
+    }
+    uint slot = handleValid(h) ? h.y : 0u;
+    if (kind == 1u) return uintBitsToFloat(texelFetch(sampledU[min(slot, 32767u)], pixel.xy, 0));
+    if (kind == 2u) return intBitsToFloat(texelFetch(sampledI[min(slot, 32767u)], pixel.xy, 0));
+    return texelFetch(sampledF[min(slot, 262143u)], pixel.xy, 0);
+}
+
+void write2D(uint flags, TSharp h, ivec4 pixel, int lod, vec4 value) {
+    uint slot = handleValid(h) ? h.z : 0u;
+    if (slot == 0u) return;
+    uint kind = handleClass(h);
+    if (kind == 1u) imageStore(storageU[slot], pixel.xy, floatBitsToUint(value));
+    else if (kind == 2u) imageStore(storageI[slot], pixel.xy, floatBitsToInt(value));
+    else imageStore(storageF[slot], pixel.xy, value);
+}
+
+// Only zero is stored through the 16-bit path.
+void write16(uint flags, TSharp h, ivec4 pixel, int lod, uvec2 value) {
+    write2D(flags, h, pixel, lod, vec4(0));
+}
+
+// Flags 0x11 sample at level 0; 0x41 gathers the component in bits 12-13.
+vec4 sample2D(uint flags, TSharp h, Sampler s, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint off) {
+    uint slot = handleValid(h) ? h.y : 0u;
+    if ((flags & 0x70u) != 0x40u)
+        return textureLod(sampler2D(sampledF[min(slot, 262143u)], samplers[s]), uv.xy, 0.0);
+    uint kind = handleClass(h), comp = (flags >> 12) & 3u;
+#define GATHER(T) (comp == 0u ? textureGather(T, uv.xy, 0) : comp == 1u ? textureGather(T, uv.xy, 1) : textureGather(T, uv.xy, 2))
+    if (kind == 1u)
+        return uintBitsToFloat(GATHER(usampler2D(sampledU[min(slot, 32767u)], samplers[s])));
+    if (kind == 2u)
+        return intBitsToFloat(GATHER(isampler2D(sampledI[min(slot, 32767u)], samplers[s])));
+    return GATHER(sampler2D(sampledF[min(slot, 262143u)], samplers[s]));
+#undef GATHER
+}
+
+uint toUint(float a) {
+    if (isnan(a)) return 0u;
+    float hi = uintBitsToFloat(0x4f800000u);
+    float prev = uintBitsToFloat(0x4f7fffffu);
+    float safe = nclamp(a, 0.0, prev);
+    return (a >= hi) ? 0xffffffffu : uint(safe);
+}
+
+uint toSignedBits(float a) {
+    if (isnan(a)) return 0u;
+    float lo = uintBitsToFloat(0xcf000000u);
+    float hi = uintBitsToFloat(0x4f000000u);
+    float prev = uintBitsToFloat(0x4effffffu);
+    float safe = nclamp(a, lo, prev);
+    return (a >= hi) ? 0x7fffffffu : uint(int(safe));
+}
+#else
+#define TSharp spirv_type(id = 23, uint, 8)
+spirv_instruction(id = 80) TSharp makeImage(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h);
+spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 sample2D(uint flags, TSharp desc, uvec4 s, vec4 uv, vec4 aux, vec4 dx, vec4 dy, uint off);
+spirv_instruction(set = "RADV.raw_desc", id = 4) vec4 read2D(uint flags, TSharp desc, ivec4 pixel, int lod);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void write2D(uint flags, TSharp desc, ivec4 pixel, int lod, vec4 value);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void write16(uint flags, TSharp desc, ivec4 pixel, int lod, uvec2 value);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawWord(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 rawPair(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 rawRow(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+spirv_instruction(set = "RADV.alu", id = 8) uint toUint(float x);
+spirv_instruction(set = "RADV.alu", id = 7) uint toSignedBits(float x);
+
+#define Sampler uvec4
+#endif
+
+const uint scene = 4, pass = 5;
+
+Table table(uint slot, uint off) {
+#ifdef REBASED
+    return Table(arenaAddress(uint64_t(root.word[slot] & ~3u) + off, 16ul));
+#else
+    return Table(uint64_t(root.word[slot] & ~3u) + off);
+#endif
+}
+
+uvec4 constants(uint slot, uint off) {
+    uvec4 d = table(slot, off).data[0];
+#ifdef PENGVIN_GFX103
+    return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x31016facu);
+#else
+    return uvec4(d.x, d.y & 0x3fffffffu, d.z, 0x30016facu);
+#endif
+}
+
+uint word(uvec4 d, uint off) {
+    return rawWord(0x80009u, d, 0, off, 0, 0);
+}
+
+float scalar(uvec4 d, uint off) {
+    return uintBitsToFloat(word(d, off));
+}
+
+vec2 pair(uvec4 d, uint off) {
+    return uintBitsToFloat(rawPair(0x80009u, d, 0, off, 0, 0));
+}
+
+vec4 row(uvec4 d, uint off) {
+    return uintBitsToFloat(rawRow(0x80009u, d, 0, off, 0, 0));
+}
+
+TSharp imageView(uint slot, uint off) {
+#ifdef REBASED
+    uvec4 h = table(slot, off).data[0];
+    if ((h.x & 0x40u) != 0u) return uvec4(h.x, 0u, h.y & 0x3fffu, 0u);
+    return uvec4(h.x, h.y & 0x3fffffffu, 0u, 0u);
+#else
+    Table t = table(slot, off);
+    uvec4 a = t.data[0], b = t.data[1];
+    return makeImage(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+#endif
+}
+
+vec4 texel(uint slot, uint off, ivec2 pixel) {
+    return read2D(1u, imageView(slot, off), ivec4(pixel, 0, 0), 0);
+}
+
+void put(uint off, ivec2 pixel, vec4 value) {
+    write2D(1u, imageView(pass, off), ivec4(pixel, 0, 0), 0, value);
+}
+
+void zero(uint off, ivec2 pixel) {
+    write16(0x200001u, imageView(pass, off), ivec4(pixel, 0, 0), 0, uvec2(0));
+}
+
+#ifdef REBASED
+layout(constant_id = 0) const uint nearestClamp = 0u;
+layout(constant_id = 1) const uint linearClamp = 0u;
+#elif defined(PENGVIN_GFX11)
+const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x04000000u, 0);
+const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x04500000u, 0);
+#elif defined(PENGVIN_GFX103)
+const uvec4 nearestClamp = uvec4(0x92u, 0x00c00000u, 0x14000000u, 0);
+const uvec4 linearClamp = uvec4(0x92u, 0x00c00000u, 0x14500000u, 0);
+#else
+const uvec4 nearestClamp = uvec4(0x92u, 0x01800000u, 0x14000000u, 0);
+const uvec4 linearClamp = uvec4(0x92u, 0x01800000u, 0x14500000u, 0);
+#endif
+
+vec2 motion(vec2 uv) {
+    return sample2D(0x11u, imageView(scene, 0x820), nearestClamp, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0).xy;
+}
+
+// Keep the raw sample flags constant. Gather returns BL, BR, TR, TL.
+// The temporal filter visits TL, TR, BL, BR.
+vec4 red(uint off, vec2 uv, Sampler filterMode) {
+    return sample2D(0x41u, imageView(pass, off), filterMode, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0).wzxy;
+}
+
+vec4 green(uint off, vec2 uv, Sampler filterMode) {
+    return sample2D(0x1041u, imageView(pass, off), filterMode, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0).wzxy;
+}
+
+vec4 blue(uint off, vec2 uv) {
+    return sample2D(0x2041u, imageView(pass, off), linearClamp, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0).wzxy;
+}
+
+int toInt(float x) {
+    return int(toSignedBits(x));
+}
+
+float sat(float v) {
+    return clamp(v, 0.0, 1.0);
+}
+
+#ifdef REBASED
+// The card's fract stays below one; NVIDIA's rounds a tiny negative input up to it.
+vec2 frc(vec2 x) {
+    vec2 f = fract(x);
+    const float below = uintBitsToFloat(0x3f7fffffu);
+    return mix(f, vec2(below), greaterThan(f, vec2(below)));
+}
+#else
+#define frc fract
+#endif
+
+// Normalize in the order used for both reconstructed normals and view rays.
+precise vec3 unitVector(vec3 v) {
+    float norm = fma(v.x, v.x, fma(v.z, v.z, v.y * v.y));
+    return v * inversesqrt(norm);
+}
+
+precise vec3 octNormal(vec2 xy) {
+    float z = (1.0 - abs(xy.x)) - abs(xy.y);
+    float fold = sat(-z);
+    xy += mix(vec2(fold), vec2(-fold), greaterThanEqual(xy, vec2(0)));
+    return unitVector(vec3(xy, z));
+}
+
+precise vec3 surfaceNormal(ivec2 pixel) {
+    vec3 n = texel(pass, 0x40, pixel).xyz * 255.0;
+    uint bits = toUint(n.x) | (toUint(n.y) << 8) | (toUint(n.z) << 16);
+    vec2 coord = vec2(bits & 4095u, bitfieldExtract(bits, 12, 12));
+    return octNormal(fma(coord, vec2(0.000488400517), vec2(-1)));
+}
+
+precise vec2 encodeNormal(vec3 n) {
+    float inv = 1.0 / ((abs(n.y) + abs(n.x)) + abs(n.z));
+    vec2 xy = n.xy * inv;
+    float fold = sat(-n.z * inv);
+    vec2 extra = mix(vec2(-fold), vec2(fold), greaterThanEqual(xy, vec2(0)));
+    return (xy + extra) * 0.5 + 0.5;
+}
+
+// RGB9E5 uses a shared rounding bias. Preserve the integer carries
+// from mantissas at exponent boundaries.
+uint packLight(vec3 rgb) {
+    precise vec3 c = clamp(rgb, 0.0, 65408.0);
+    float peak = max(max(max(1.0 / 65536.0, c.y), c.x), c.z);
+    uint bias = (floatBitsToUint(peak) + 0x07804000u) & 0x7f800000u;
+    precise vec3 biased = c + uintBitsToFloat(bias);
+    uvec3 rounded = floatBitsToUint(biased);
+    uint exponent = (bias << 4) + 0x10000000u;
+    return exponent | (rounded.z << 18) | (rounded.y << 9) | (rounded.x & 511u);
+}
+
+void writeLight(ivec2 pixel, vec3 color, bool compressed, uint direct, uint encoded) {
+    if (compressed)
+        put(encoded, pixel, vec4(uintBitsToFloat(packLight(color))));
+    else
+        put(direct, pixel, vec4(color, 0));
+}
+
+uint material(uint stencil) {
+    if ((stencil & 3u) == 1u)
+        return 1;
+    if ((stencil & 7u) == 2u)
+        return 2;
+    return (stencil & 7u) == 3u || (stencil & 64u) != 0 ? 3u : 0u;
+}
+
+precise vec3 interpolate(vec3 from, vec3 to, float weight) {
+    return fma(to - from, vec3(weight), from);
+}
+
+precise vec3 diffuseBlend(vec3 now, vec3 old, float blend) {
+    now = mix(now, sqrt(now), greaterThan(now, vec3(1)));
+    old = mix(old, sqrt(old), greaterThan(old, vec3(1)));
+    vec3 value = interpolate(now, old, blend);
+    return mix(value, value * value, greaterThan(value, vec3(1)));
+}
+
+precise float weighted(vec4 samples, vec4 weights) {
+    samples = mix(vec4(0), samples, greaterThan(weights, vec4(0)));
+    float value = samples.w * weights.w;
+    value = fma(samples.z, weights.z, value);
+    value = fma(samples.y, weights.y, value);
+    return fma(samples.x, weights.x, value);
+}
+
+struct LightTaps {
+    vec4 r, g, b;
+};
+
+LightTaps gatherLight(uint off, vec2 uv) {
+    return LightTaps(red(off, uv, linearClamp), green(off, uv, linearClamp), blue(off, uv));
+}
+
+precise vec3 previousLight(LightTaps taps, vec4 weights, bool skipBlack) {
+    if (skipBlack)
+        weights *= mix(vec4(0), vec4(1), lessThan(-(taps.g + taps.r), taps.b));
+    vec3 rgb = vec3(weighted(taps.r, weights), weighted(taps.g, weights),
+                    weighted(taps.b, weights));
+    if (skipBlack)
+        rgb *= 1.0 / (weights.x + (weights.y + (weights.z + weights.w)));
+    return rgb;
+}
+
+struct Filter {
+    vec4 weights;
+    float blend;
+    float strength;
+    int age;
+    float farDepth;
+    float previousExposure;
+};
+
+#ifndef TEMPORAL_FAST
+// This second bilinear filter is at one eighth resolution. Keep the
+// horizontal sum intact on the top row when normalizing its weights.
+precise float localConfidence(vec2 uv, vec2 extent, float depth) {
+    vec4 value = red(0xe0, uv, linearClamp);
+    vec4 prior = green(0xe0, uv, linearClamp);
+    vec4 delta = abs(prior - depth) * (1.0 / max(0.001, depth));
+    vec4 valid = mix(vec4(0), vec4(1), lessThan(delta, vec4(0.05)));
+    vec2 f = frc(fma(extent, uv, vec2(-0.5)));
+    vec2 inv = 1.0 - f;
+    vec2 top = valid.xy * vec2(inv.x, f.x);
+    vec4 w = vec4(top * inv.y, valid.z * f.y * inv.x, valid.w * f.x * f.y);
+    float sum = fma(inv.y, top.y + top.x, w.w) + w.z;
+    float v = value.x * w.x;
+    v = fma(value.y, w.y, v);
+    v = fma(value.w, w.w, v);
+    v = fma(value.z, w.z, v);
+    return any(greaterThan(w, vec4(0))) ? sat(v * (1.0 / sum)) : 1.0;
+}
+#endif
+
+Filter history(uvec4 settings, vec2 uv, vec2 oldUV, vec2 oldPixel, vec2 center,
+               vec2 limit, vec3 position, vec3 normal, float depth, uint surface,
+               uint stencil, uint attributes, inout vec3 light) {
+    precise Filter result = Filter(vec4(0), 0.0, 1.0, 1, -0.0, 0.0);
+    precise vec2 clip = fma(vec2(2, -2), oldUV, vec2(-1, 1));
+    if (word(settings, 0x20) == 0 || !all(lessThan(abs(clip), vec2(1))))
+        return result;
+
+    vec4 nx = red(0x1c0, center, nearestClamp);
+    vec4 ny = green(0x1c0, center, nearestClamp);
+    vec4 z = red(0x20, center, nearestClamp);
+    uvec4 previous = floatBitsToUint(red(0x80, center, nearestClamp));
+    result.farDepth = -max(max(abs(z.x), abs(z.y)), max(abs(z.z), abs(z.w)));
+
+#ifndef PENGVIN_GFX103
+    // Start the diffuse reads before computing their weights.
+    LightTaps diffuse = gatherLight(0x120, center);
+#endif
+    uvec4 camera = constants(pass, 0x360);
+    precise vec3 projected = fma(row(camera, 0x1a0).xyw, vec3(position.x), row(camera, 0x1d0).xyw);
+    projected = fma(row(camera, 0x1b0).xyw, vec3(position.y), projected);
+    projected = fma(row(camera, 0x1c0).xyw, vec3(position.z), projected);
+    precise float invW = 1.0 / projected.z;
+    precise float dx = fma(-0.5 * projected.x, invW, oldUV.x - 0.5);
+    precise float dy = oldUV.y - fma(-0.5 * projected.y, invW, 0.5);
+    precise float distance = sqrt(fma(dx, dx, dy * dy));
+    precise float motionFactor = sat(999.999939 * distance);
+    precise float turn = sat(250.0 * distance);
+
+    // The raw buffer offset is uniform across the wave. Motion can
+    // differ between lanes, so select between values after both loads.
+    vec2 motionParams = pair(settings, 0x108);
+    float still = scalar(settings, 0x7c);
+    float reject = motionFactor > 0.5 ? motionParams.x : still;
+    float bias = motionParams.y;
+    uvec4 limits = rawRow(0x80009u, settings, 0, 0x80, 0, 0);
+    float threshold = uintBitsToFloat(limits.w);
+    precise float invDepth = 1.0 / max(0.00001, depth);
+    ivec2 start = ivec2(toInt(oldPixel.x), toInt(oldPixel.y));
+    ivec2 end = ivec2(toInt(limit.x), toInt(limit.y));
+    vec2 f = frc(oldPixel);
+    precise vec4 bilinear = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x)
+                         * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+
+    // A clamped gather returns edge texels for taps outside the history
+    // rectangle. The unsigned bounds check also rejects negative taps.
+    bvec4 valid;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 tap = start + ivec2(i & 1, i >> 1);
+        valid[i] = z[i] != 0.0 && all(lessThan(uvec2(tap), uvec2(end)));
+    }
+    precise vec4 deltaZ = abs(z) - depth;
+    precise vec4 error = min(abs(deltaZ) * invDepth, abs(bias + deltaZ) * invDepth);
+    precise vec4 drop = clamp(error * reject, 0.0, 1.0);
+    drop = mix(vec4(1), drop, equal(previous >> 6, uvec4(surface)));
+    // Low GI skips the normal test. Keep the depth and material weights in that case.
+    precise float similarity = limits.w == 0u ? 1.0 : 0.0;
+    if (threshold > 0.0) {
+        precise float slope = fma(-threshold, turn, 0.01);
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            vec3 other = octNormal(fma(vec2(nx[i], ny[i]), vec2(2), vec2(-1)));
+            precise float cosine = fma(other.x, normal.x, fma(other.y, normal.y, other.z * normal.z));
+            precise float score = surface == 1 || surface == 2 ? sat((slope + cosine) * 100.0) : 1.0;
+            similarity = max(similarity, valid[i] ? score : 0.0);
+            if (cosine < 0.75)
+                drop[i] = 1.0;
+        }
+    }
+    result.weights = mix(vec4(0), bilinear * (1.0 - drop), valid);
+    precise vec4 penalty = clamp(64.0 * error, 0.0, 1.0) * motionFactor * 0.5;
+    precise vec4 roughness = vec4(bitfieldExtract(previous, 4, 2)) * (1.0 / 3.0);
+    // Keep the fused additions in top-left to bottom-right order.
+    precise float age = 0.0, stability = 0.0;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        age = fma(result.weights[i], float(previous[i] & 15u), age);
+        stability = fma(1.0 - penalty[i], result.weights[i], stability);
+    }
+
+    precise float mass = ((result.weights.x + result.weights.y) + result.weights.z) + result.weights.w;
+    precise float quality = 1.0;
+    int maxAge = 1;
+    if (mass > 0.0) {
+        float inv = 1.0 / mass;
+        result.weights *= inv;
+        quality = (stability * inv) * similarity;
+        maxAge = 1 + toInt(fma(age, inv, 0.5));
+    }
+
+#ifndef TEMPORAL_FAST
+    // The confidence texture only participates for eligible materials.
+    if (mass > 0.0 && (attributes & 128u) == 0u && (stencil & 7u) != 5u
+            && (stencil & 23u) != 3u && scalar(settings, 0xdc) > 0.0) {
+        vec4 params = row(settings, 0x200);
+        vec2 range = pair(settings, 0xb8);
+        precise float inv = 1.0 / (range.x - range.y);
+        if (isinf(inv))
+            inv = abs(inv);
+        precise float current = float(bitfieldExtract(attributes, 4, 3)) * (1.0 / 7.0);
+        precise float delta = abs(current - weighted(roughness, result.weights)) - range.y;
+        precise float confidence = localConfidence(uv, params.xy, depth);
+        confidence *= confidence;
+        quality = ((confidence * confidence) * quality) * sat(inv * delta)
+                * fma(params.z, current, 1.0 - params.z);
+    }
+#endif
+
+    bool special = surface == 1 || surface == 2;
+    precise float retention = float(attributes & 15u) * (1.0 / 15.0);
+    if (special) {
+        vec2 scale = pair(settings, 0x190);
+        if (scale.x > 0.0)
+            retention = fma(scale.y, 1.0 - retention, retention);
+    }
+    float strength = scalar(settings, 0x1e8);
+    result.strength = strength * retention;
+    int cap = toInt(max(1.0, strength * ((16.0 * quality) * retention)));
+    result.age = mass > 0.0 ? min(cap, maxAge) : 1;
+    int samples = min(result.age, int(special ? limits.z : limits.y));
+    result.blend = 1.0 - 1.0 / float(samples);
+
+    // Diffuse, caustic and auxiliary history all use the same exposure.
+    result.previousExposure = scalar(constants(scene, 0x4c0), 0);
+#ifdef PENGVIN_GFX103
+    LightTaps diffuse = gatherLight(0x120, center);
+#endif
+    vec3 old = previousLight(diffuse, result.weights, false);
+    precise vec3 exposed = old * result.previousExposure;
+    light = diffuseBlend(light, exposed, result.blend);
+    return result;
+}
+
+precise vec3 ray(vec2 clip, vec3 a, vec3 b, vec3 c) {
+    return fma(vec3(clip.x), vec3(a.x, b.x, c.x),
+           fma(vec3(clip.y), vec3(a.y, b.y, c.y), vec3(a.z, b.z, c.z)));
+}
+
+precise vec3 worldPosition(uvec4 view, vec2 uv, float depth) {
+    vec4 a = row(view, 0x10), b = row(view, 0x20), c = row(view, 0x30);
+    vec2 clip = fma(uv, vec2(2, -2), vec2(-1, 1));
+    return depth * ray(clip, a.xyz, vec3(a.w, b.xy), vec3(b.zw, c.x));
+}
+
+precise float directionWeight(uvec4 settings, vec2 oldUV, vec3 position, float farDepth) {
+    vec2 clip = fma(oldUV, vec2(2, -2), vec2(-1, 1));
+    vec3 other = ray(clip, row(settings, 0x150).xyz, row(settings, 0x160).xyz,
+                     row(settings, 0x170).xyz);
+    vec3 a = unitVector(position), b = unitVector(farDepth * other);
+    float d = fma(-a.y, b.y, -0.995);
+    d = fma(-a.z, b.z, d);
+    return sat(200.000198 * fma(-a.x, b.x, d));
+}
+
+precise float luminance(vec3 color) {
+    return fma(color.x, 0.2125, fma(color.z, 0.0721, color.y * 0.7154));
+}
+
+// Caustics always take the tone-map round trip. Auxiliary light
+// without history bypasses it and omits black taps when filtering.
+precise vec3 resolveLight(vec3 value, uint prior, vec2 center, Filter h, float weight,
+                          float exposure, bool auxiliary) {
+    value *= 1.0 / fma(exposure, luminance(value), 1.0);
+    if (h.blend > 0.0) {
+        vec3 old = previousLight(gatherLight(prior, center), h.weights, auxiliary);
+        if (!auxiliary || any(greaterThan(old, vec3(0)))) {
+            old *= h.previousExposure;
+            float inv = 1.0 / fma(luminance(old), exposure, 1.0);
+            vec3 delta = fma(old, vec3(inv), -value);
+            value = fma(delta, vec3(weight), value);
+        }
+    }
+    return value * (1.0 / fma(-luminance(value), exposure, 1.0));
+}
+
+void indirectLight(ivec2 pixel, vec2 oldUV, vec2 center, vec3 position, Filter h,
+                   vec2 scale, uvec4 settings, uint mask) {
+    bool caustics = (mask & 4u) != 0;
+    bool auxiliary = (mask & 8u) != 0;
+    vec3 incident = vec3(0);
+    if (caustics)
+        incident = texel(pass, 0x160, pixel).xyz;
+    uvec4 frame = constants(scene, 0xf00);
+    bool compressed = word(frame, 0x2a0) != 0;
+    precise float weight = 0.0, exposure = 0.0;
+    if (caustics || (auxiliary && h.blend > 0.0)) {
+        exposure = scalar(frame, 0x90) * texel(scene, 0xa00, ivec2(0)).x;
+        if (h.blend > 0.0)
+            weight = h.blend * h.strength * directionWeight(settings, oldUV, position, h.farDepth);
+    }
+    if (caustics) {
+        precise vec3 radiance = incident * scale.x;
+        radiance = resolveLight(radiance, 0xa0, center, h, weight, exposure, false) * scale.y;
+        writeLight(pixel, radiance, compressed, 0x320, 0x260);
+        put(0x300, pixel, vec4(radiance, 0));
+    }
+    if (auxiliary) {
+        precise vec3 radiance = texel(pass, 0x60, pixel).xyz * scale.x;
+        if (h.blend > 0.0)
+            radiance = resolveLight(radiance, 0x1a0, center, h, weight, exposure, true);
+        radiance *= scale.y;
+        writeLight(pixel, radiance, compressed, 0x2a0, 0x280);
+    } else {
+        zero(compressed ? 0x280 : 0x2a0, pixel);
+    }
+}
+
+precise vec3 unpackHalfRes(uint off, ivec2 pixel) {
+    uint bits = floatBitsToUint(texel(pass, off, pixel).x);
+    vec3 fields = vec3(bits & 63u, bitfieldExtract(bits, 6, 5), bitfieldExtract(bits, 11, 5));
+    return clamp(fields * vec3(1.0 / 63.0, 1.0 / 31.0, 1.0 / 31.0), 0.0, 1.0);
+}
+
+void halfRes(ivec2 pixel, vec2 oldUV, vec2 oldPixel, float blend) {
+    if (((pixel.x | pixel.y) & 1) != 0)
+        return;
+    pixel >>= 1;
+    precise vec3 value = unpackHalfRes(0x180, pixel);
+    if (all(equal(oldUV, clamp(oldUV, 0.0, 1.0)))) {
+        vec2 p = roundEven(oldPixel * 0.5);
+        ivec2 prev = ivec2(toUint(p.x), toUint(p.y));
+        value = interpolate(value, unpackHalfRes(0x140, prev), blend);
+    }
+    value = clamp(value, 0.0, 1.0) * vec3(63, 31, 31);
+    uint bits = toUint(value.x) | (toUint(value.y) << 6) | (toUint(value.z) << 11);
+    put(0x340, pixel, vec4(uintBitsToFloat(bits)));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    uvec4 settings = constants(pass, 0x380);
+    precise vec4 size = row(settings, 0x10);
+    precise vec2 limit = size.xy - 1.0;
+    if (any(lessThan(limit, vec2(pixel))))
+        return;
+
+    float deviceDepth = texel(scene, 0xac0, pixel).x;
+    uvec4 view = constants(pass, 0);
+    bool compressed = word(settings, 0x2c) != 0;
+    bool empty = deviceDepth == 0.0;
+    // Keep both the mask settings and the tile read behind the depth test.
+    if (!empty) {
+        uvec4 maskSettings = constants(scene, 0xf60);
+        uvec2 enabled = rawPair(0x80009u, maskSettings, 0, 0x9d8, 0, 0);
+        if (min(enabled.x, enabled.y) != 0)
+            empty = floatBitsToUint(texel(scene, 0x700, pixel >> 4).x) != 0;
+    }
+
+    if (!empty) {
+        precise vec2 uv = clamp((vec2(pixel) + 0.5) * size.zw, 0.0, 1.0);
+        uint attributes = floatBitsToUint(texel(pass, 0xc0, pixel).x);
+        vec3 incident = texel(pass, 0x1e0, pixel).xyz;
+        precise vec2 oldUV = fma(pair(view, 0x4c), motion(uv), uv);
+        precise vec2 oldPixel = fma(size.xy, oldUV, vec2(-0.5));
+        precise vec2 center = (floor(oldPixel) + 1.0) * size.zw;
+        precise vec2 scale = pair(constants(scene, 0x2e0), 0);
+        precise vec3 light = incident * scale.x;
+        vec3 normal = surfaceNormal(pixel);
+        uint stencil = floatBitsToUint(texel(scene, 0x740, pixel).y);
+        uint mask = floatBitsToUint(texel(pass, 0x100, pixel).y);
+        uint surface = material(stencil);
+        vec2 z = pair(view, 8);
+        precise float depth = z.x * (1.0 / ((z.y + 1.0) - deviceDepth));
+        vec3 position = worldPosition(view, uv, depth);
+        Filter h = history(settings, uv, oldUV, oldPixel, center, limit, position,
+                           normal, depth, surface, stencil, attributes, light);
+
+        precise vec3 diffuse = light * scale.y;
+        writeLight(pixel, diffuse, compressed, 0x2c0, 0x2e0);
+        put(0x200, pixel, vec4((mask & 4u) != 0 ? -depth : depth));
+        put(0x240, pixel, vec4(encodeNormal(normal), 0, 0));
+        precise float gloss = float(bitfieldExtract(attributes, 4, 3)) * 0.428571463;
+        uint metadata = (surface << 6) | (toUint(gloss) << 4) | uint(min(h.age, 15));
+        put(0x220, pixel, vec4(uintBitsToFloat(metadata)));
+
+        indirectLight(pixel, oldUV, center, position, h, scale, settings, mask);
+        halfRes(pixel, oldUV, oldPixel, h.blend);
+    } else {
+        // The empty path writes only these four outputs. Preserve metadata,
+        // both caustic images and the half-resolution image.
+        float farPlane = scalar(view, 0x38);
+#ifdef PENGVIN_GFX103
+        TSharp depthOut = imageView(pass, 0x200);
+        TSharp normalOut = imageView(pass, 0x240);
+        if (compressed) {
+            TSharp diffOut = imageView(pass, 0x2e0);
+            TSharp auxOut = imageView(pass, 0x280);
+            write16(0x200001u, diffOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+            write16(0x200001u, auxOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+        } else {
+            TSharp diffOut = imageView(pass, 0x2c0);
+            TSharp auxOut = imageView(pass, 0x2a0);
+            write16(0x200001u, diffOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+            write16(0x200001u, auxOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+        }
+        write2D(1u, depthOut, ivec4(pixel, 0, 0), 0, vec4(farPlane));
+        write16(0x200001u, normalOut, ivec4(pixel, 0, 0), 0, uvec2(0));
+#else
+        if (compressed) {
+            zero(0x2e0, pixel);
+            zero(0x280, pixel);
+        } else {
+            zero(0x2c0, pixel);
+            zero(0x2a0, pixel);
+        }
+        put(0x200, pixel, vec4(farPlane));
+        zero(0x240, pixel);
+#endif
+    }
+}

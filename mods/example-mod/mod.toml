@@ -1,0 +1,6 @@
+name = "Example Mod"
+version = "0.1.0"
+author = "PengVIn"
+description = "Draws a corner status badge controlled by live settings and a hotkey."
+library = "libexample_mod.so"
+enabled = false

@@ -1,0 +1,1644 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_spirv_intrinsics : require
+
+#define TSharp spirv_type(id = 23, uint, 8)
+spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint load1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 load2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 load3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 load4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.alu", id = 1) float sine(float turns);
+spirv_instruction(set = "RADV.alu", id = 2) float cosine(float turns);
+spirv_instruction(set = "RADV.alu", id = 3) float16_t mulAddHalf(float a, float b, float c);
+spirv_instruction(set = "RADV.alu", id = 4) float16_t mulAddHalfRtz(float a, float b, float c);
+spirv_instruction(set = "RADV.alu", id = 7) uint toSignedBits(float x);
+
+layout(local_size_x = 128) in;
+layout(triangles, max_vertices = 128, max_primitives = 128) out;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vectors {
+    uvec4 q[];
+};
+
+out gl_MeshPerVertexEXT {
+    vec4 gl_Position;
+    float gl_ClipDistance[1];
+} gl_MeshVerticesEXT[];
+
+layout(location = 0) out vec4 attr0[];
+layout(location = 1) out vec4 attr1[];
+layout(location = 2) out vec4 attr2[];
+layout(location = 4) out f16vec4 attr3Lo[];
+layout(location = 5) out f16vec4 attr3Hi[];
+
+#define Span uvec4
+const uint sceneTable = 8u, modelTable = 9u, uniformTable = 10u, streamsLow = 11u, streamsHigh = 12u,
+           drawMode = 13u, resHeapSlot = 15u, sampHeapSlot = 16u;
+const uint raw32 = 0x31016facu, unorm8x4 = 0x31038facu, snorm16x2 = 0x31018facu;
+const uint raw = 9u, scalar = 0x80009u, typed = 0x100009u;
+const uint sample1DLod = 0x10u, sample2DLod = 0x11u, sample3DLod = 0x12u, gather2DLod = 0x10041u;
+const uvec4 gatherSamp = uvec4(0x92u, 0x00c00000u, 0x14000000u, 0u);
+
+struct TSharpPair { uvec4 lo; uvec4 hi; };
+
+uvec4 descriptor(uint slot, uint offset) {
+    return Vectors(uint64_t(root.p[slot] & ~3u) + offset).q[0];
+}
+
+uvec4 samplerDesc(uint offset) {
+    return Vectors(uint64_t(root.p[sampHeapSlot] & ~3u) + offset).q[0];
+}
+
+TSharpPair loadTSharp(uint slot, uint offset) {
+    Vectors v = Vectors(uint64_t(root.p[slot] & ~3u) + offset);
+    return TSharpPair(v.q[0], v.q[1]);
+}
+
+TSharp toTSharp(TSharpPair p) {
+    return makeTSharp(p.lo.x, p.lo.y, p.lo.z, p.lo.w, p.hi.x, p.hi.y, p.hi.z, p.hi.w);
+}
+
+Span table(uint slot, uint offset) {
+    uvec4 d = descriptor(slot, offset);
+    return uvec4(d.x, d.y & 65535u, d.z * max(1u, bitfieldExtract(d.y, 16, 14)), raw32);
+}
+
+uint word(Span b, uint off) {
+    return load1(raw, b, off, 0u, 0u, 0u);
+}
+
+uvec2 word2(Span b, uint off) {
+    return load2(raw, b, off, 0u, 0u, 0u);
+}
+
+vec3 row3(Span b, uint off) {
+    return uintBitsToFloat(load3(raw, b, off, 0u, 0u, 0u));
+}
+
+uvec4 word4(Span b, uint off) {
+    return load4(raw, b, off, 0u, 0u, 0u);
+}
+
+uint uniformWord(Span b, uint off) {
+    return load1(scalar, b, 0u, off, 0u, 0u);
+}
+
+uvec2 uniformWord2(Span b, uint off) {
+    return load2(scalar, b, 0u, off, 0u, 0u);
+}
+
+uvec4 uniformWord4(Span b, uint off) {
+    return load4(scalar, b, 0u, off, 0u, 0u);
+}
+
+vec4 uniformRow(Span b, uint off) {
+    return uintBitsToFloat(uniformWord4(b, off));
+}
+
+float uniformFloat(Span b, uint off) {
+    return uintBitsToFloat(uniformWord(b, off));
+}
+
+vec2 uniformVec2(Span b, uint off) {
+    return uintBitsToFloat(uniformWord2(b, off));
+}
+
+float fAdd(float a, float b) { precise float r = a + b; return r; }
+float fSub(float a, float b) { precise float r = a - b; return r; }
+float fMul(float a, float b) { precise float r = a * b; return r; }
+float fFma(float a, float b, float c) { precise float r = fma(a, b, c); return r; }
+float clamp01(float a) { return clamp(a, 0.0, 1.0); }
+
+uint mad24(uint a, uint b, uint c) {
+    return (a & 0xffffffu) * (b & 0xffffffu) + c;
+}
+
+vec2 hash3Dir24(uint a, uint b, uint c) {
+    const uint m = 0xffffffu;
+    const uint kMul = 0xc083c5u;
+    const uint kAdd = 0x3c6ef35fu;
+    uint h0 = mad24(kMul, a & m, kAdd);
+    uint h1 = mad24(kMul, b & m, kAdd);
+    uint h2 = mad24(kMul, c & m, kAdd);
+    uint p0 = h0 & m;
+    uint p1 = mad24(h1 & m, p0, h2);
+    uint q0 = p1 & m;
+    uint x0 = (p1 >> 12u) ^ p1;
+    uint p2 = mad24(q0, p0, h1);
+    uint x1 = (p2 >> 12u) ^ p2;
+    uint p3 = mad24(q0, p2 & m, h0);
+    uint x2 = ((p3 >> 12u) ^ p3) & m;
+    uint r0 = mad24(x1 & m, x2, x0) & m;
+    uint r1 = mad24(r0, x2, x1) & m;
+    float fx = fAdd(-1.0, fMul(uintBitsToFloat(0x34000000u), float(r0)));
+    float fy = fAdd(-1.0, fMul(uintBitsToFloat(0x34000000u), float(r1)));
+    float invL = inversesqrt(fFma(fy, fy, fMul(fx, fx)));
+    return vec2(fMul(fx, invL), fMul(fy, invL));
+}
+
+void hash4UvDir24(uint a, uint b, uint c, uint d, out vec2 uv0, out vec2 dir) {
+    const uint m = 0xffffffu;
+    const uint kMul = 0xc083c5u;
+    const uint kAdd = 0x3c6ef35fu;
+    uint h0 = mad24(kMul, a & m, kAdd);
+    uint h1 = mad24(kMul, b & m, kAdd);
+    uint h2 = mad24(kMul, c & m, kAdd);
+    uint h3 = mad24(kMul, d & m, kAdd);
+    uint t0 = mad24(h2 & m, h1 & m, h0);
+    uint x0 = (t0 >> 12u) ^ t0;
+    uint t1 = mad24(t0 & m, h3 & m, h2);
+    uint x1 = (t1 >> 12u) ^ t1;
+    uint t2 = mad24(t0 & m, t1 & m, h3);
+    uint x2 = (t2 >> 12u) ^ t2;
+    uint t3 = mad24(t1 & m, t2 & m, h1);
+    uint x3 = (t3 >> 12u) ^ t3;
+    uint u0 = mad24(x1 & m, x3 & m, x0) & m;
+    uint u1 = mad24(u0, x2 & m, x1) & m;
+    uint u2 = mad24(u0, u1, x2) & m;
+    uint u3 = mad24(u1, u2, x3) & m;
+    uv0 = vec2(fMul(uintBitsToFloat(0x33800000u), float(u0)),
+               fMul(uintBitsToFloat(0x33800000u), float(u1)));
+
+    uint g0 = mad24(kMul, u0, kAdd);
+    uint g1 = mad24(kMul, u1, kAdd);
+    uint g2 = mad24(kMul, u2, kAdd);
+    uint g3 = mad24(kMul, u3, kAdd);
+    uint s0 = mad24(g1 & m, g3 & m, g0);
+    uint y0 = (s0 >> 12u) ^ s0;
+    uint s1 = mad24(s0 & m, g2 & m, g1);
+    uint y1 = (s1 >> 12u) ^ s1;
+    uint s2 = mad24(s0 & m, s1 & m, g2);
+    uint y2 = (s2 >> 12u) ^ s2;
+    uint s3 = mad24(s1 & m, s2 & m, g3);
+    uint y3 = (s3 >> 12u) ^ s3;
+    uint d0 = mad24(y1 & m, y3 & m, y0) & m;
+    uint d1 = mad24(d0, y2 & m, y1) & m;
+    float dx = fAdd(-1.0, fMul(uintBitsToFloat(0x34000000u), float(d0)));
+    float dy = fAdd(-1.0, fMul(uintBitsToFloat(0x34000000u), float(d1)));
+    float invL = inversesqrt(fFma(dy, dy, fMul(dx, dx)));
+    dir = vec2(fMul(dx, invL), fMul(dy, invL));
+}
+
+void decodeFrame(uint code, out vec3 normal, out vec3 tangent) {
+    if (int(code) < 0) {
+        float x = fAdd(-1.0, fMul(uintBitsToFloat(0x3b002008u), float(code & 0x3ffu)));
+        float y = fAdd(-1.0, fMul(uintBitsToFloat(0x3b002008u), float(bitfieldExtract(code, 10, 10))));
+        float z = fSub(fSub(1.0, abs(x)), abs(y));
+        float fold = clamp01(fAdd(-z, 0.0));
+        float nx = fAdd((0.0 <= x) ? -fold : fold, x);
+        float ny = fAdd((0.0 <= y) ? -fold : fold, y);
+        float rsq = inversesqrt(fFma(z, z, fFma(ny, ny, fMul(nx, nx))));
+        ny = fMul(ny, rsq);
+        nx = fMul(nx, rsq);
+        float nz = fMul(rsq, z);
+        normal = vec3(nx, ny, nz);
+
+        float ang = fFma(uintBitsToFloat(0x3bc9422cu), float(bitfieldExtract(code, 20, 10)), uintBitsToFloat(0xc0490fdbu));
+        float turns = fMul(uintBitsToFloat(0x3e22f983u), ang);
+        float s = sine(turns);
+        float c = cosine(turns);
+        float signZ = (0.0 <= nz) ? 1.0 : -1.0;
+        float inv = 1.0 / fAdd(signZ, nz);
+        float v21 = fMul(signZ, nx);
+        float v19 = fMul(ny, inv);
+        float v18 = fMul(inv, nx);
+        float v20 = fMul(v19, nx);
+        v19 = fFma(v19, ny, -signZ);
+        v18 = fFma(v18, v21, -1.0);
+        float v22 = fMul(signZ, v20);
+        tangent = vec3(
+            fFma(v18, c, -fMul(s, v20)),
+            fFma(v22, c, -fMul(s, v19)),
+            fFma(v21, c, -fMul(s, ny))
+        );
+    } else {
+        float x = fAdd(-1.0, fMul(uintBitsToFloat(0x3c008081u), float(code & 0xffu)));
+        float y = fAdd(-1.0, fMul(uintBitsToFloat(0x3c008081u), float((code >> 8u) & 0xffu)));
+        float z = fSub(fSub(1.0, abs(x)), abs(y));
+        float fold = clamp01(fAdd(-z, 0.0));
+        float nx = fAdd((0.0 <= x) ? -fold : fold, x);
+        float ny = fAdd((0.0 <= y) ? -fold : fold, y);
+        float rsq = inversesqrt(fFma(z, z, fFma(ny, ny, fMul(nx, nx))));
+        normal = vec3(fMul(nx, rsq), fMul(ny, rsq), fMul(rsq, z));
+
+        float tx0 = fFma(uintBitsToFloat(0x3c810204u), float(bitfieldExtract(code, 16, 7)), -1.0);
+        float ty0 = fFma(uintBitsToFloat(0x3c810204u), float(bitfieldExtract(code, 23, 7)), -1.0);
+        float tz0 = fSub(fSub(1.0, abs(tx0)), abs(ty0));
+        float tfold = clamp01(fAdd(-tz0, 0.0));
+        float tx = fAdd((0.0 <= tx0) ? -tfold : tfold, tx0);
+        float ty = fAdd((0.0 <= ty0) ? -tfold : tfold, ty0);
+        float trsq = inversesqrt(fFma(tx, tx, fFma(tz0, tz0, fMul(ty, ty))));
+        tangent = vec3(fMul(tx, trsq), fMul(ty, trsq), fMul(trsq, tz0));
+    }
+}
+
+vec3 evalWindField(
+    Span d_s8_380,
+    uint wb,
+    uint texHiOff,
+    uint texAltOff,
+    uint texIntOff,
+    uint texLoOff,
+    uint gustBufOff,
+    vec3 basePos,
+    float windMult,
+    bool isPrev
+) {
+    float wScale = uniformFloat(d_s8_380, wb + 0x5cu);
+    uint wFlags = uniformWord(d_s8_380, wb + 0x8cu);
+    float shelterScale = fMul(wScale, windMult);
+    bool useShelter = ((wFlags & 2u) != 0u) && (0.0 < shelterScale);
+
+    vec3 wVec = vec3(0.0);
+    float fade = 0.0;
+    float shelterW = 0.0;
+
+    if ((wFlags & 4u) == 0u) {
+        vec4 gOrig = uniformRow(d_s8_380, wb + 0x128u);
+        vec4 gInv = uniformRow(d_s8_380, wb + 0x148u);
+        float gMul = uniformFloat(d_s8_380, wb + 0x15cu);
+        vec3 uvw = vec3(
+            fMul(gMul, fMul(gInv.y, fSub(basePos.x, gOrig.x))),
+            fMul(gMul, fMul(gInv.z, fSub(basePos.y, gOrig.y))),
+            fMul(gMul, fMul(gInv.w, fSub(basePos.z, gOrig.z)))
+        );
+        vec3 d0 = vec3(fAdd(-0.5, uvw.x), fAdd(-0.5, uvw.y), fAdd(-0.5, uvw.z));
+        if (abs(d0.x) <= 0.5 && abs(d0.y) <= 0.5 && abs(d0.z) <= 0.5) {
+            float mDist = max(max(abs(d0.y), abs(d0.z)), abs(d0.x));
+            uvec4 s400 = samplerDesc(0x400u);
+            if (useShelter) {
+                TSharp tSh = toTSharp(loadTSharp(sceneTable, 0xd80u));
+                TSharp tHi = toTSharp(loadTSharp(sceneTable, texHiOff));
+                float shRaw = rawSample(sample3DLod, tSh, s400, vec4(uvw, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).x;
+                wVec = rawSample(sample3DLod, tHi, s400, vec4(uvw, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+                float s174 = uniformFloat(d_s8_380, wb + 0x174u);
+                float s60 = uniformFloat(d_s8_380, wb + 0x60u);
+                float inv174 = 1.0 / s174;
+                float spd = sqrt(fAdd(fAdd(fMul(wVec.x, wVec.x), fMul(wVec.y, wVec.y)), fMul(wVec.z, wVec.z)));
+                float denom = clamp(fSub(fSub(2.0, s60), fMul(spd, inv174)), uintBitsToFloat(0x3a83126fu), 1.0);
+                float p = exp2(fMul(log2(fSub(1.0, shRaw)), 1.0 / denom));
+                shelterW = clamp01(fMul(fSub(1.0, p), shelterScale));
+            } else {
+                TSharp tHi = toTSharp(loadTSharp(sceneTable, texHiOff));
+                wVec = rawSample(sample3DLod, tHi, s400, vec4(uvw, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+                shelterW = 0.0;
+            }
+            fade = clamp01(fMul(uintBitsToFloat(0xc0a00000u), fAdd(-0.5, mDist)));
+        }
+    } else {
+        vec4 gOrig = uniformRow(d_s8_380, wb + 0x1e8u);
+        vec4 gInv = uniformRow(d_s8_380, wb + 0x208u);
+        float gMul = uniformFloat(d_s8_380, wb + 0x21cu);
+        vec3 uvw = vec3(
+            fMul(gMul, fMul(gInv.y, fSub(basePos.x, gOrig.x))),
+            fMul(gMul, fMul(gInv.z, fSub(basePos.y, gOrig.y))),
+            fMul(gMul, fMul(gInv.w, fSub(basePos.z, gOrig.z)))
+        );
+        vec3 d0 = vec3(fAdd(-0.5, uvw.x), fAdd(-0.5, uvw.y), fAdd(-0.5, uvw.z));
+        if (abs(d0.x) <= 0.5 && abs(d0.y) <= 0.5 && abs(d0.z) <= 0.5) {
+            uvec4 s400 = samplerDesc(0x400u);
+            TSharp tAlt = toTSharp(loadTSharp(sceneTable, texAltOff));
+            vec4 smp = rawSample(sample3DLod, tAlt, s400, vec4(uvw, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+            float mDist = max(max(abs(d0.y), abs(d0.z)), abs(d0.x));
+            fade = clamp01(fMul(uintBitsToFloat(0xc1200000u), fAdd(-0.5, mDist)));
+            wVec = smp.xyz;
+            shelterW = clamp01(fMul(smp.w, shelterScale));
+        }
+    }
+
+    if (0.0 < shelterW) {
+        uvec4 s400 = samplerDesc(0x400u);
+        TSharp tInt = toTSharp(loadTSharp(sceneTable, texIntOff));
+        vec4 iOrig = uniformRow(d_s8_380, wb + 0x248u);
+        vec4 iInv = uniformRow(d_s8_380, wb + 0x268u);
+        float iMul = uniformFloat(d_s8_380, wb + 0x27cu);
+        vec3 uvw = vec3(
+            fMul(iMul, fMul(iInv.y, fSub(basePos.x, iOrig.x))),
+            fMul(iMul, fMul(iInv.z, fSub(basePos.y, iOrig.y))),
+            fMul(iMul, fMul(iInv.w, fSub(basePos.z, iOrig.z)))
+        );
+        vec3 smp = rawSample(sample3DLod, tInt, s400, vec4(uvw, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+        float intScale = uniformFloat(d_s8_380, wb + 0x124u);
+        fade = 1.0;
+        if (isPrev) {
+            wVec = vec3(
+                fFma(fFma(intScale, smp.x, -wVec.x), shelterW, wVec.x),
+                fFma(fFma(intScale, smp.y, -wVec.y), shelterW, wVec.y),
+                fFma(fFma(intScale, smp.z, -wVec.z), shelterW, wVec.z)
+            );
+        } else {
+            vec3 sInt = vec3(fMul(intScale, smp.x), fMul(intScale, smp.y), fMul(intScale, smp.z));
+            wVec = vec3(
+                fAdd(fMul(fSub(sInt.x, wVec.x), shelterW), wVec.x),
+                fAdd(fMul(fSub(sInt.y, wVec.y), shelterW), wVec.y),
+                fAdd(fMul(fSub(sInt.z, wVec.z), shelterW), wVec.z)
+            );
+        }
+    }
+
+    if (fade < 1.0) {
+        vec4 oOrig = uniformRow(d_s8_380, wb + 0x188u);
+        float oMul = uniformFloat(d_s8_380, wb + 0x1bcu);
+        vec4 oInv = uniformRow(d_s8_380, wb + 0x1a8u);
+        vec3 uvw = vec3(
+            fMul(oInv.y, fMul(oMul, fSub(basePos.x, oOrig.x))),
+            fMul(oInv.z, fMul(oMul, fSub(basePos.y, oOrig.y))),
+            fMul(oInv.w, fMul(oMul, fSub(basePos.z, oOrig.z)))
+        );
+        vec3 d0 = vec3(fAdd(-0.5, uvw.x), fAdd(-0.5, uvw.y), fAdd(-0.5, uvw.z));
+        if (abs(d0.x) <= 0.5 && abs(d0.y) <= 0.5 && abs(d0.z) <= 0.5) {
+            uvec4 s400 = samplerDesc(0x400u);
+            TSharp tLo = toTSharp(loadTSharp(sceneTable, texLoOff));
+            vec3 smp = rawSample(sample3DLod, tLo, s400, vec4(uvw, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+            float blendLo = uniformFloat(d_s8_380, wb + 0x120u);
+            vec4 ambDir = uniformRow(d_s8_380, wb + 0xa0u);
+            vec2 ambSpd = uniformVec2(d_s8_380, wb + 0xb0u);
+            float mDist = max(max(abs(d0.y), abs(d0.z)), abs(d0.x));
+            float newFade = clamp01(fMul(uintBitsToFloat(0xc1200000u), fAdd(-0.5, mDist)));
+            float hFrac = clamp01(fMul(ambDir.w, basePos.z));
+            float spd = fAdd(ambSpd.x, fMul(fSub(ambSpd.y, ambSpd.x), hFrac));
+            vec3 amb = vec3(fMul(ambDir.x, spd), fMul(ambDir.y, spd), fMul(ambDir.z, spd));
+            if (isPrev) {
+                vec3 loW = vec3(
+                    fFma(blendLo, fSub(smp.x, amb.x), amb.x),
+                    fFma(blendLo, fSub(smp.y, amb.y), amb.y),
+                    fFma(blendLo, fSub(smp.z, amb.z), amb.z)
+                );
+                wVec = vec3(
+                    fFma(fSub(wVec.x, loW.x), fade, loW.x),
+                    fFma(fSub(wVec.y, loW.y), fade, loW.y),
+                    fFma(fSub(wVec.z, loW.z), fade, loW.z)
+                );
+            } else {
+                vec3 loW = vec3(
+                    fAdd(fMul(blendLo, fSub(smp.x, amb.x)), amb.x),
+                    fAdd(fMul(blendLo, fSub(smp.y, amb.y)), amb.y),
+                    fAdd(fMul(blendLo, fSub(smp.z, amb.z)), amb.z)
+                );
+                wVec = vec3(
+                    fAdd(fMul(fSub(wVec.x, loW.x), fade), loW.x),
+                    fAdd(fMul(fSub(wVec.y, loW.y), fade), loW.y),
+                    fAdd(fMul(fSub(wVec.z, loW.z), fade), loW.z)
+                );
+            }
+            fade = newFade;
+        }
+    }
+
+    if (shelterW == 0.0) {
+        uvec4 s420 = samplerDesc(0x420u);
+        TSharp t1320 = toTSharp(loadTSharp(sceneTable, 0x1320u));
+        TSharp t16e0 = toTSharp(loadTSharp(sceneTable, 0x16e0u));
+        vec4 g0 = uniformRow(d_s8_380, wb + 0xb8u);
+        vec4 g1 = uniformRow(d_s8_380, wb + 0xc8u);
+        vec2 uvA = vec2(fMul(g0.z, fSub(basePos.x, g0.x)), fMul(g0.z, fSub(basePos.y, g0.y)));
+        vec3 nA = rawSample(sample2DLod, t1320, s420, vec4(uvA, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+        vec2 uvB = vec2(fMul(g1.z, fSub(basePos.x, g1.x)), fMul(g1.z, fSub(basePos.y, g1.y)));
+        vec3 nB = rawSample(sample2DLod, t16e0, s420, vec4(uvB, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+        vec2 gScale = uniformVec2(d_s8_380, wb + 0xd8u);
+        uint gustCount = uniformWord(d_s8_380, wb + 0x11cu);
+        vec3 gB = vec3(fMul(g1.w, nB.x), fMul(gScale.x, nB.y), fMul(gScale.y, nB.z));
+
+        vec3 gustAcc = vec3(0.0);
+        vec3 maxDir = vec3(0.0);
+        if (gustCount != 0u) {
+            Span d_gust = table(sceneTable, gustBufOff);
+            TSharp t16a0 = toTSharp(loadTSharp(sceneTable, 0x16a0u));
+            float offScale = uniformFloat(d_s8_380, wb + 0xc4u);
+            vec2 jOff = vec2(fMul(offScale, fFma(2.0, nA.x, -1.0)), fMul(offScale, fFma(2.0, nA.y, -1.0)));
+            float nLen2 = fFma(nA.z, nA.z, fFma(nA.y, nA.y, fMul(nA.x, nA.x)));
+            float nRsq = inversesqrt(nLen2);
+            bool nOk = (uintBitsToFloat(0x3a83126fu) < nLen2);
+            vec3 nDir = nOk ? vec3(fMul(nRsq, nA.x), fMul(nRsq, nA.y), fMul(nRsq, nA.z)) : vec3(0.0);
+            for (uint gi = 0u; gi < gustCount; gi++) {
+                uint go = gi * 60u;
+                vec4 q0 = uniformRow(d_gust, go);
+                vec4 q1 = uniformRow(d_gust, go + 16u);
+                vec4 q2 = uniformRow(d_gust, go + 32u);
+                vec2 q3 = uniformVec2(d_gust, go + 52u);
+                vec3 dp = vec3(fAdd(fSub(basePos.x, q0.x), jOff.x),
+                               fAdd(fSub(basePos.y, q0.y), jOff.y),
+                               fSub(basePos.z, q0.z));
+                float u = fMul(q3.x, fFma(q2.w, dp.z, fFma(q2.z, dp.y, fMul(q2.y, dp.x))));
+                float v = fMul(-q3.x, fFma(q1.y, dp.z, fFma(q1.x, dp.y, fMul(q0.w, dp.x))));
+                vec3 smp = rawSample(sample2DLod, t16a0, s420, vec4(u, v, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+                if (abs(maxDir.x) < abs(q1.z)) maxDir.x = q1.z;
+                if (abs(maxDir.y) < abs(q1.w)) maxDir.y = q1.w;
+                if (abs(maxDir.z) < abs(q2.x)) maxDir.z = q2.x;
+                vec3 contrib = vec3(
+                    fMul(fMul(fMul(q3.y, gB.x), smp.x), nDir.x),
+                    fMul(fMul(fMul(q3.y, gB.y), smp.y), nDir.y),
+                    fMul(fMul(fMul(q3.y, gB.z), smp.z), nDir.z)
+                );
+                gustAcc = max(gustAcc, contrib);
+            }
+        }
+        float gSum = fAdd(fAdd(gustAcc.y, gustAcc.x), gustAcc.z);
+        vec3 curW = vec3(fAdd(fMul(maxDir.x, gSum), wVec.x),
+                         fAdd(fMul(maxDir.y, gSum), wVec.y),
+                         fAdd(fMul(maxDir.z, gSum), wVec.z));
+
+        if (fade < 1.0) {
+            TSharpPair tH = loadTSharp(sceneTable, 0x1260u);
+            vec4 ambDir = uniformRow(d_s8_380, wb + 0xa0u);
+            vec2 ambSpd = uniformVec2(d_s8_380, wb + 0xb0u);
+            vec4 hOrig = uniformRow(d_s8_380, wb + 0xe8u);
+            vec4 hScale = uniformRow(d_s8_380, wb + 0x100u);
+
+            uint wLo = bitfieldExtract(tH.lo.y, 30, 2) + 1u;
+            uint wHi = tH.lo.z & 0x3fffu;
+            uint mip = bitfieldExtract(tH.lo.w, 12, 4);
+            uint tW = (tH.lo.y == 0u) ? 0u : max(((wHi << 2u) + wLo) >> mip, 1u);
+            uint tHgt = (tH.lo.y == 0u) ? 0u : max((bitfieldExtract(tH.lo.z, 14, 16) + 1u) >> mip, 1u);
+
+            float hu = fMul(hScale.y, fSub(basePos.x, hOrig.y));
+            float hv = fSub(1.0, fMul(hScale.z, fSub(basePos.y, hOrig.z)));
+            vec4 g4 = rawSample(gather2DLod, toTSharp(tH), gatherSamp, vec4(hu, hv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+            vec2 hNormSc = uniformVec2(d_s8_380, wb + 0x110u);
+            uint zoneCount = uniformWord(d_s8_380, wb + 0x00u);
+
+            float fx = fract(fAdd(-0.5, fMul(float(int(tW)), hu)));
+            float fy = fract(fAdd(-0.5, fMul(float(int(tHgt)), hv)));
+            float hFrac = clamp01(fMul(ambDir.w, basePos.z));
+            float spd = fAdd(ambSpd.x, fMul(fSub(ambSpd.y, ambSpd.x), hFrac));
+            vec3 amb = vec3(fMul(ambDir.x, spd), fMul(ambDir.y, spd), fMul(ambDir.z, spd));
+
+            float nScaleX = fMul(hNormSc.x, 2.0);
+            float g_x_w = fSub(g4.x, g4.w);
+            float g_z_w = fSub(g4.z, g4.w);
+            float g_y_z = fSub(g4.y, g4.z);
+            float s_y = fMul(hNormSc.y, g4.y);
+            float s_x = fMul(hNormSc.y, g4.x);
+            float s_xw = fMul(hNormSc.y, g_x_w);
+            float s_zw = fMul(hNormSc.y, g_z_w);
+            float dxy = fMul(hNormSc.y, fSub(g_y_z, g_x_w));
+            float gradY = fAdd(fMul(fAdd(fAdd(-s_x, -s_zw), s_y), fy), s_zw);
+            float gradX = fAdd(fMul(dxy, fx), s_xw);
+            float hTop = fAdd(fMul(g_z_w, fx), g4.w);
+            float hBot = fAdd(fMul(fSub(g4.y, g4.x), fx), g4.x);
+            float hVal = fAdd(hOrig.w, fMul(hScale.x, fAdd(fMul(fSub(hBot, hTop), fy), hTop)));
+
+            float nx = fMul(fMul(hScale.w, -2.0), gradX);
+            float ny = fMul(nScaleX, gradY);
+            float nz = fMul(nScaleX, fMul(hScale.w, 2.0));
+            float invN = inversesqrt(fFma(nz, nz, fFma(nx, nx, fMul(ny, ny))));
+            vec3 sN = vec3(fMul(ny, invN), fMul(nx, invN), fMul(nz, invN));
+
+            vec3 zoneAcc = vec3(0.0);
+            if (zoneCount != 0u) {
+                uvec4 s400 = samplerDesc(0x400u);
+                Span d_zone = table(sceneTable, 0xa60u);
+                float dzAbove = fSub(basePos.z, hVal);
+                float dzBelow = fSub(hVal, basePos.z);
+                for (uint zi = 0u; zi < zoneCount; zi++) {
+                    uint zo = zi * 0x90u;
+                    vec4 z0 = uniformRow(d_zone, zo);
+                    vec4 z1 = uniformRow(d_zone, zo + 0x18u);
+                    vec4 z2 = uniformRow(d_zone, zo + 0x28u);
+                    vec4 z3 = uniformRow(d_zone, zo + 0x38u);
+                    float z48 = uniformFloat(d_zone, zo + 0x48u);
+                    vec4 z50 = uniformRow(d_zone, zo + 0x50u);
+                    vec4 z60 = uniformRow(d_zone, zo + 0x60u);
+                    vec4 z70 = uniformRow(d_zone, zo + 0x70u);
+                    uvec4 z80 = uniformWord4(d_zone, zo + 0x80u);
+
+                    float zu = fMul(z1.x, fSub(basePos.x, z0.x));
+                    float zv = fSub(1.0, fMul(z1.y, fSub(basePos.y, z0.y)));
+                    float zlod = fMul(uintBitsToFloat(z80.y), fSub(basePos.z, z0.z));
+                    TSharp tZ = toTSharp(loadTSharp(resHeapSlot, z80.w << 5u));
+                    vec3 smp = rawSample(sample2DLod, tZ, s400, vec4(zu, zv, 0.0, 0.0), vec4(zlod, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+
+                    float wBelow = clamp01(fMul(z2.w, fAdd(z2.z, dzBelow)));
+                    float rAbove = fMul(z3.y, fSub(dzAbove, z3.x));
+                    float cAbove = clamp01(rAbove);
+                    float wHoriz = (0.0 < cAbove) ? fMul(z2.x, cAbove) : fMul(z1.w, wBelow);
+                    float wVert = fSub(1.0, max(cAbove, wBelow));
+                    float wMask = fMul(uintBitsToFloat(z80.x), (max(0.0, rAbove) < 1.0) ? 1.0 : 0.0);
+
+                    vec3 v = vec3(
+                        fAdd(z60.x, fMul(z70.x, clamp01(fMul(z50.x, fSub(smp.x, z3.z))))),
+                        fAdd(z60.y, fMul(z70.y, clamp01(fMul(z50.y, fSub(smp.y, z3.w))))),
+                        fAdd(z60.z, fMul(z70.z, clamp01(fMul(z50.z, fSub(smp.z, z48)))))
+                    );
+                    float len2XY = fFma(v.y, v.y, fMul(v.x, v.x));
+                    float rsqXY = (uintBitsToFloat(0x38d1b717u) < len2XY) ? inversesqrt(len2XY) : 0.0;
+                    float len2XYZ = fFma(v.z, v.z, len2XY);
+                    float rsqXYZ = (uintBitsToFloat(0x38d1b717u) < len2XYZ) ? inversesqrt(len2XYZ) : 0.0;
+                    vec3 outV = v;
+                    if (z80.z == 1u) {
+                        outV.x = fMul(rsqXY, v.x);
+                        outV.y = fMul(rsqXY, v.y);
+                    }
+                    if (z80.z == 2u) {
+                        outV = vec3(fMul(rsqXYZ, v.x), fMul(rsqXYZ, v.y), fMul(rsqXYZ, v.z));
+                    }
+                    zoneAcc.x = fAdd(fMul(fMul(wHoriz, outV.x), wMask), zoneAcc.x);
+                    zoneAcc.y = fAdd(fMul(fMul(wHoriz, outV.y), wMask), zoneAcc.y);
+                    zoneAcc.z = fAdd(fMul(fMul(fMul(z2.y, outV.z), wVert), wMask), zoneAcc.z);
+                }
+            }
+
+            vec3 tot = vec3(fAdd(zoneAcc.x, amb.x), fAdd(zoneAcc.y, amb.y), fAdd(zoneAcc.z, amb.z));
+            float dotN = fFma(-sN.z, tot.z, fFma(sN.y, tot.y, fMul(sN.x, tot.x)));
+            vec3 proj = vec3(fSub(tot.x, fMul(dotN, sN.x)),
+                             fSub(tot.y, fMul(dotN, sN.y)),
+                             fAdd(tot.z, fMul(sN.z, dotN)));
+            float pLen2 = fFma(proj.z, proj.z, fFma(proj.y, proj.y, fMul(proj.x, proj.x)));
+            vec3 slopeW = vec3(0.0);
+            if (uintBitsToFloat(0x3a83126fu) < pLen2) {
+                float pRsq = inversesqrt(pLen2);
+                float tLen = sqrt(fAdd(fAdd(fMul(tot.y, tot.y), fMul(tot.x, tot.x)), fMul(tot.z, tot.z)));
+                slopeW = vec3(fMul(fMul(pRsq, proj.x), tLen),
+                              fMul(fMul(pRsq, proj.y), tLen),
+                              fMul(fMul(pRsq, proj.z), tLen));
+            }
+            vec4 slopeP = uniformRow(d_s8_380, wb + 0xe0u);
+            float hBlend = fMul(slopeP.z, clamp01(fMul(slopeP.y, fAdd(slopeP.x, fSub(hVal, basePos.z)))));
+            vec3 blendW = vec3(
+                fAdd(fMul(hBlend, fSub(slopeW.x, tot.x)), tot.x),
+                fAdd(fMul(hBlend, fSub(slopeW.y, tot.y)), tot.y),
+                fAdd(fMul(hBlend, fSub(slopeW.z, tot.z)), tot.z)
+            );
+            curW = vec3(
+                fAdd(fMul(fSub(curW.x, blendW.x), fade), blendW.x),
+                fAdd(fMul(fSub(curW.y, blendW.y), fade), blendW.y),
+                fAdd(fMul(fSub(curW.z, blendW.z), fade), blendW.z)
+            );
+        }
+        wVec = curW;
+    }
+
+    float gScale = uniformFloat(d_s8_380, wb + 0x118u);
+    return vec3(fMul(gScale, wVec.x), fMul(gScale, wVec.y), fMul(gScale, wVec.z));
+}
+
+void evalWindFlutterAndSway(
+    Span d_matCbv,
+    Span d_s8_380,
+    Span d_s8_9e0,
+    Span d_s8_6e0,
+    uint wb,
+    uint timeOff,
+    uint featFlags,
+    vec3 windVec,
+    vec3 instPos,
+    vec3 c0,
+    vec3 c1,
+    vec3 c2,
+    float localZ,
+    float hMin,
+    float hMax,
+    float colR,
+    float colG,
+    float colB,
+    bool isPrev,
+    out vec3 flutter,
+    out vec3 windDir,
+    out float swayAmt
+) {
+    float wx2 = fMul(windVec.x, windVec.x);
+    float wLen2 = fFma(windVec.z, windVec.z, fFma(windVec.y, windVec.y, wx2));
+    float wRsq = (uintBitsToFloat(0x3a83126fu) < wLen2) ? inversesqrt(wLen2) : 0.0;
+    windDir = vec3(fMul(wRsq, windVec.x), fMul(wRsq, windVec.y), fMul(wRsq, windVec.z));
+
+    uint flEn = uniformWord(d_matCbv, 0x44u);
+    flutter = vec3(0.0);
+    if (flEn != 0u) {
+        uvec4 s430 = samplerDesc(0x430u);
+        uvec4 s410 = samplerDesc(0x410u);
+        TSharp tF00 = toTSharp(loadTSharp(sceneTable, 0xf00u));
+        TSharp t120 = toTSharp(loadTSharp(modelTable, 0x120u));
+        float tSec = uniformFloat(d_s8_6e0, timeOff);
+        vec4 m50 = uniformRow(d_matCbv, 0x50u);
+        vec4 m60 = uniformRow(d_matCbv, 0x60u);
+        vec4 m70 = uniformRow(d_matCbv, 0x70u);
+
+        vec2 uv0, dir;
+        hash4UvDir24(floatBitsToUint(instPos.x), floatBitsToUint(colG), floatBitsToUint(instPos.y), floatBitsToUint(instPos.z), uv0, dir);
+        float tTurns = fMul(tSec, uintBitsToFloat(0x3e22f983u));
+        float f0 = fMul(m50.z, uintBitsToFloat(0x3c23d70au));
+        float ph0 = fAdd(fMul(m70.z, fMul(f0, colR)), fMul(f0, tTurns));
+        vec2 uvA = vec2(fAdd(fMul(ph0, dir.x), uv0.x), fAdd(fMul(ph0, dir.y), uv0.y));
+        vec3 nA = rawSample(sample2DLod, tF00, s430, vec4(uvA, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+
+        float f1 = fMul(m50.w, uintBitsToFloat(0x3c23d70au));
+        float ph1 = fAdd(fMul(m70.z, fMul(f1, colR)), fMul(f1, tTurns));
+        vec2 uvB = vec2(fAdd(fMul(ph1, dir.x), uv0.x), fAdd(fMul(ph1, dir.y), uv0.y));
+        vec3 nB = rawSample(sample2DLod, tF00, s430, vec4(uvB, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+
+        float spd = sqrt(fAdd(fAdd(wx2, fMul(windVec.y, windVec.y)), fMul(windVec.z, windVec.z)));
+        float uCurve = clamp01(fMul(fSub(spd, m50.x), 1.0 / fSub(m50.y, m50.x)));
+        float curve = rawSample(sample1DLod, t120, s410, vec4(uCurve, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).y;
+
+        vec3 dN = vec3(
+            fAdd(fMul(curve, fMul(2.0, fSub(nB.x, nA.x))), fFma(2.0, nA.x, -1.0)),
+            fAdd(fMul(curve, fMul(2.0, fSub(nB.y, nA.y))), fFma(2.0, nA.y, -1.0)),
+            fAdd(fMul(curve, fMul(2.0, fSub(nB.z, nA.z))), fFma(2.0, nA.z, -1.0))
+        );
+        float cR = fMul(uintBitsToFloat(0x3c23d70au), colR);
+        float ampX = fMul(fMul(cR, fAdd(m60.z, fMul(curve, fSub(m60.w, m60.z)))), dN.x);
+        float ampY = fMul(fMul(cR, fAdd(m70.x, fMul(curve, fSub(m70.y, m70.x)))), dN.y);
+        float ampZ = fMul(fMul(cR, fAdd(m60.x, fMul(curve, fSub(m60.y, m60.x)))), dN.z);
+        flutter = vec3(
+            fAdd(fAdd(fMul(ampX, c0.x), fMul(ampY, c1.x)), fMul(ampZ, c2.x)),
+            fAdd(fAdd(fMul(ampX, c0.y), fMul(ampY, c1.y)), fMul(ampZ, c2.y)),
+            fAdd(fAdd(fMul(ampX, c0.z), fMul(ampY, c1.z)), fMul(ampZ, c2.z))
+        );
+    }
+
+    uint swEn = uniformWord(d_matCbv, 0x7cu);
+    swayAmt = 0.0;
+    if (swEn != 0u) {
+        uvec4 s430 = samplerDesc(0x430u);
+        uvec4 s410 = samplerDesc(0x410u);
+        TSharp tF00 = toTSharp(loadTSharp(sceneTable, 0xf00u));
+        TSharp t120 = toTSharp(loadTSharp(modelTable, 0x120u));
+        float tSec = uniformFloat(d_s8_6e0, timeOff);
+        vec4 m80 = uniformRow(d_matCbv, 0x80u);
+        vec4 m90 = uniformRow(d_matCbv, 0x90u);
+
+        vec3 topPos = vec3(fAdd(c2.x, instPos.x), fAdd(c2.y, instPos.y), fAdd(c2.z, instPos.z));
+        vec2 uv0, dir;
+        hash4UvDir24(floatBitsToUint(topPos.x), floatBitsToUint(colG), floatBitsToUint(topPos.y), floatBitsToUint(topPos.z), uv0, dir);
+        float invB = fSub(1.0, colB);
+        float tTurns = fMul(tSec, uintBitsToFloat(0x3e22f983u));
+        float f0 = fMul(m80.z, uintBitsToFloat(0x3c23d70au));
+        float ph0 = fAdd(fMul(m90.z, fMul(f0, invB)), fMul(f0, tTurns));
+        vec2 uvA = vec2(fAdd(fMul(ph0, dir.x), uv0.x), fAdd(fMul(ph0, dir.y), uv0.y));
+        float sA = rawSample(sample2DLod, tF00, s430, vec4(uvA, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).z;
+
+        float f1 = fMul(m80.w, uintBitsToFloat(0x3c23d70au));
+        float ph1 = fAdd(fMul(m90.z, fMul(f1, invB)), fMul(f1, tTurns));
+        vec2 uvB = vec2(fAdd(fMul(ph1, dir.x), uv0.x), fAdd(fMul(ph1, dir.y), uv0.y));
+        float sB = rawSample(sample2DLod, tF00, s430, vec4(uvB, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).z;
+
+        float spd = sqrt(fAdd(fAdd(wx2, fMul(windVec.y, windVec.y)), fMul(windVec.z, windVec.z)));
+        float uSpan = fSub(m80.y, m80.x);
+        float uCurve = clamp01(fMul(fSub(spd, m80.x), 1.0 / uSpan));
+        float curve = rawSample(sample1DLod, t120, s410, vec4(uCurve, 0.0, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).x;
+
+        float vA = fMul(m90.x, sA);
+        float vB = fMul(m90.y, sB);
+        float baseSway = fAdd(fMul(curve, fSub(vB, vA)), vA);
+        swayAmt = fMul(fMul(fAdd(m90.w, 1.0), colB), baseSway);
+        swayAmt = fMul(swayAmt, 1.0 / fAdd(m90.w, colB));
+
+        if ((featFlags & 4u) == 0u) {
+            uvec4 s420 = samplerDesc(0x420u);
+            TSharp tFe0 = toTSharp(loadTSharp(sceneTable, 0xfe0u));
+            vec4 g0 = uniformRow(d_s8_9e0, 0xdcu);
+            vec4 g1 = uniformRow(d_s8_9e0, 0xecu);
+            vec4 ambDir = uniformRow(d_s8_380, wb + 0xa0u);
+            float tAdv = fMul(g0.z, tTurns);
+            vec2 gUv = vec2(fSub(fMul(g0.y, instPos.x), fMul(ambDir.x, tAdv)),
+                            fSub(fMul(g0.y, instPos.y), fMul(ambDir.y, tAdv)));
+            vec3 gSmp = rawSample(sample2DLod, tFe0, s420, vec4(gUv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xyz;
+            float waveT = isPrev ? fMul(uintBitsToFloat(0x3ccf817au), tSec) : fMul(uintBitsToFloat(0x3e22f983u), tTurns);
+            float swS = fAdd(0.5, fMul(0.5, sine(waveT)));
+            float swC = fAdd(0.5, fMul(0.5, cosine(waveT)));
+
+            float gThresh = fAdd(m80.x, fMul(g0.x, uSpan));
+            float gSpdW = clamp01(fMul(fSub(spd, gThresh), 1.0 / fSub(m80.y, gThresh)));
+            float hNorm = clamp01(fMul(fSub(localZ, hMin), 1.0 / fSub(hMax, hMin)));
+            float logH = log2(hNorm);
+
+            vec3 bDir = vec3(
+                fAdd(ambDir.x, fMul(g1.y, fSub(windDir.x, ambDir.x))),
+                fAdd(ambDir.y, fMul(g1.y, fSub(windDir.y, ambDir.y))),
+                fAdd(ambDir.z, fMul(g1.y, fSub(windDir.z, ambDir.z)))
+            );
+            float bRsq = inversesqrt(fFma(bDir.z, bDir.z, fFma(bDir.y, bDir.y, fMul(bDir.x, bDir.x))));
+            windDir = vec3(fMul(bDir.x, bRsq), fMul(bDir.y, bRsq), fMul(bDir.z, bRsq));
+
+            if (isPrev) {
+                float gMix = fFma(fFma(swS, fSub(gSmp.z, gSmp.y), fSub(gSmp.y, gSmp.x)), swC, gSmp.x);
+                float gPow = exp2(fMul(fFma(g1.x, gMix, 1.0), logH));
+                float gAmt = fMul(g0.w, fMul(fMul(gMix, gSpdW), gPow));
+                swayAmt = fFma(g1.z, fSub(swayAmt, gAmt), gAmt);
+            } else {
+                float gMix = fAdd(fMul(fAdd(fSub(gSmp.y, gSmp.x), fMul(swS, fSub(gSmp.z, gSmp.y))), swC), gSmp.x);
+                float gPow = exp2(fMul(fAdd(1.0, fMul(g1.x, gMix)), logH));
+                float gAmt = fMul(g0.w, fMul(fMul(gMix, gSpdW), gPow));
+                swayAmt = fAdd(fMul(g1.z, fSub(swayAmt, gAmt)), gAmt);
+            }
+        }
+    }
+}
+
+void applyCollisions(
+    Span d_s8_780,
+    Span d_matCbv,
+    Span d_s8_9e0,
+    uint archByteOff,
+    uint archWordOff,
+    uint flatCountOff,
+    uint flatIdxBase,
+    uint pushCountOff,
+    uint pushIdxBase,
+    uint collTableOff,
+    bool hasPivot,
+    bool isPrev,
+    vec3 pivotPos,
+    vec3 instPos,
+    vec3 baseNoUp,
+    vec3 tiltN,
+    vec3 rawN,
+    float localZScaled,
+    float collStiff,
+    float heightWeight,
+    float collMask,
+    float invCollMask,
+    float extY,
+    float extZ,
+    inout vec3 pos
+) {
+    int flatCount = int(uniformWord(d_s8_780, archByteOff + flatCountOff));
+    float bestDist = uintBitsToFloat(0x3e19999au);
+    float bestAmt = 0.0;
+    vec2 bestDir = vec2(1.0, 1.0);
+    bool anyFlatHit = false;
+    if (flatCount > 0) {
+        Span d_coll = table(sceneTable, collTableOff);
+        for (int i = 0; i < flatCount; i++) {
+            uint idxWord = uniformWord(d_s8_780, ((archWordOff + (uint(i) >> 2u)) << 2u) + flatIdxBase);
+            uint ci = bitfieldExtract(idxWord, int((uint(i) & 3u) << 3u), 8);
+            uint co = ci * 60u;
+            vec4 cA = uniformRow(d_coll, co);
+            vec4 cB = uniformRow(d_coll, co + 16u);
+            vec4 cC = uniformRow(d_coll, co + 0x2cu);
+            uint cFlags = floatBitsToUint(cC.w);
+
+            if ((cFlags & 2u) != 0u) {
+                if (uniformFloat(d_matCbv, 0xfcu) == 0.0) {
+                    continue;
+                }
+                float planeD;
+                if (isPrev) {
+                    float bDot = fFma(baseNoUp.x, tiltN.x, fFma(baseNoUp.y, tiltN.y, fMul(baseNoUp.z, tiltN.z)));
+                    planeD = fFma(cA.x, tiltN.x, fFma(cA.y, tiltN.y, fFma(cA.z, tiltN.z, -bDot)));
+                } else {
+                    planeD = fSub(
+                        fFma(cA.z, tiltN.z, fFma(cA.y, tiltN.y, fMul(cA.x, tiltN.x))),
+                        fFma(baseNoUp.z, tiltN.z, fFma(baseNoUp.y, tiltN.y, fMul(baseNoUp.x, tiltN.x)))
+                    );
+                }
+                if (planeD < uintBitsToFloat(0xbe4ccccdu)) {
+                    continue;
+                }
+            }
+
+            vec2 dXY = vec2(fSub(cA.x, pivotPos.x), fSub(cA.y, pivotPos.y));
+            bool above = (cA.z <= pivotPos.z);
+            float dZ = above ? 0.0 : fSub(cA.z, pivotPos.z);
+            float zMask = above ? 0.0 : 1.0;
+            float dist2XY = isPrev ? fAdd(fMul(dXY.x, dXY.x), fMul(dXY.y, dXY.y))
+                                   : fFma(dXY.y, dXY.y, fMul(dXY.x, dXY.x));
+            float invDXY = inversesqrt(dist2XY);
+            float dist3 = sqrt(isPrev ? fAdd(fMul(dXY.x, dXY.x), fFma(dZ, dZ, fMul(dXY.y, dXY.y)))
+                                      : fFma(dZ, dZ, dist2XY));
+            vec2 dirXY = vec2(fMul(invDXY, dXY.x), fMul(invDXY, dXY.y));
+
+            float rad = cB.z;
+            float halfLen = cB.y;
+            if ((cFlags & 8u) == 0u) {
+                halfLen = fSub(halfLen, fMul(uintBitsToFloat(0x3dcccccdu), fSub(1.0, heightWeight)));
+            }
+            float dotAxis;
+            if (isPrev) {
+                float cDot = fFma(cA.x, cA.w, fFma(0.0, cA.z, fMul(cA.y, cB.x)));
+                dotAxis = fFma(cA.w, pivotPos.x, fFma(cB.x, pivotPos.y, fFma(0.0, pivotPos.z, -cDot)));
+            } else {
+                dotAxis = fSub(
+                    fFma(0.0, fMul(zMask, pivotPos.z), fFma(cB.x, pivotPos.y, fMul(cA.w, pivotPos.x))),
+                    fFma(0.0, fMul(cA.z, zMask), fFma(cA.y, cB.x, fMul(cA.x, cA.w)))
+                );
+            }
+            float sgnA = (dotAxis == 0.0) ? 0.0 : ((dotAxis < 0.0) ? -1.0 : 1.0);
+            float ratio = isPrev ? clamp01(fFma(halfLen, 1.0 / rad, -1.0))
+                                 : clamp01(fAdd(-1.0, fMul(halfLen, 1.0 / rad)));
+            float segLim = isPrev ? fFma(-rad, fFma(-0.5, ratio, uintBitsToFloat(0x3f400000u)), halfLen)
+                                  : fSub(halfLen, fMul(rad, fAdd(uintBitsToFloat(0x3f400000u), fMul(-0.5, ratio))));
+            float clampedProj = (abs(segLim) < abs(dotAxis)) ? fMul(sgnA, abs(segLim)) : dotAxis;
+            vec3 off = isPrev
+                ? vec3(fFma(-cA.w, clampedProj, fSub(pivotPos.x, cA.x)),
+                       fFma(-cB.x, clampedProj, fSub(pivotPos.y, cA.y)),
+                       fMul(zMask, fSub(pivotPos.z, cA.z)))
+                : vec3(fSub(fSub(pivotPos.x, cA.x), fMul(cA.w, clampedProj)),
+                       fSub(fSub(pivotPos.y, cA.y), fMul(cB.x, clampedProj)),
+                       fMul(zMask, fSub(pivotPos.z, cA.z)));
+            float oDist2 = isPrev ? fFma(off.x, off.x, fFma(off.y, off.y, fMul(off.z, off.z)))
+                                  : fAdd(fAdd(fMul(off.y, off.y), fMul(off.z, off.z)), fMul(off.x, off.x));
+            float oDist = sqrt(oDist2);
+            float amt = 1.0;
+            if (0.0 < oDist) {
+                float invO = isPrev ? inversesqrt(oDist2) : (1.0 / oDist);
+                vec3 oN = vec3(fMul(off.x, invO), fMul(off.y, invO), fMul(off.z, invO));
+                float fadeLen = hasPivot ? cC.y : cC.x;
+                if (isPrev) {
+                    float aDot = fFma(cA.w, oN.x, fFma(cB.x, oN.y, fMul(0.0, off.z * invO)));
+                    float k2 = fFma(-0.5, ratio, uintBitsToFloat(0xbe800000u));
+                    float effDiff = fFma(-rad, fFma(abs(aDot), k2, 1.0), oDist);
+                    amt = fSub(1.0, clamp01(fMul(effDiff, 1.0 / fadeLen)));
+                } else {
+                    float aDot = fFma(0.0, oN.z, fFma(cB.x, oN.y, fMul(cA.w, oN.x)));
+                    float effR = fMul(rad, fAdd(1.0, fMul(abs(aDot), fAdd(uintBitsToFloat(0xbe800000u), fMul(-0.5, ratio)))));
+                    amt = fSub(1.0, clamp01(fMul(fSub(oDist, effR), 1.0 / fadeLen)));
+                }
+            }
+            amt = fMul(cB.w, amt);
+            if ((cFlags & 4u) != 0u) {
+                float stiff = clamp(fSub(1.0, collStiff), uintBitsToFloat(0x3e4ccccdu), 1.0);
+                amt = fMul(fMul(cB.w, amt), stiff);
+            }
+            if (!(amt < bestAmt)) {
+                bestDist = dist3;
+                bestAmt = amt;
+                bestDir = dirXY;
+                anyFlatHit = ((cFlags & 1u) != 0u);
+            }
+        }
+    }
+
+    vec2 flatDir;
+    if (hasPivot) {
+        float a1 = fFma(extY, uintBitsToFloat(0x429c774cu), -fMul(uintBitsToFloat(0x414fd639u), extY));
+        float s1 = sine(fMul(uintBitsToFloat(0x3e22f983u), a1));
+        float s2;
+        if (isPrev) {
+            s2 = sine(fMul(uintBitsToFloat(0xc481cc17u), extY));
+        } else {
+            float a2 = fFma(fMul(uintBitsToFloat(0xc2c80000u), extY), uintBitsToFloat(0x429c774cu),
+                            fMul(uintBitsToFloat(0x414fd639u), fMul(uintBitsToFloat(0x42c80000u), extY)));
+            s2 = sine(fMul(uintBitsToFloat(0x3e22f983u), a2));
+        }
+        flatDir = vec2(
+            fSub(0.5, fract(fMul(uintBitsToFloat(0x472aee8cu), s2))),
+            fSub(0.5, fract(fMul(uintBitsToFloat(0x472aee8cu), s1)))
+        );
+    } else {
+        flatDir = vec2(rawN.x, rawN.y);
+    }
+    if (anyFlatHit && !hasPivot) {
+        flatDir = vec2(-bestDir.x, -bestDir.y);
+    }
+
+    int pushCount = int(uniformWord(d_s8_780, archByteOff + pushCountOff));
+    if (pushCount > 0) {
+        Span d_coll = table(sceneTable, collTableOff);
+        for (int i = 0; i < pushCount; i++) {
+            uint idxWord = uniformWord(d_s8_780, ((archWordOff + (uint(i) >> 2u)) << 2u) + pushIdxBase);
+            uint ci = bitfieldExtract(idxWord, int((uint(i) & 3u) << 3u), 8);
+            uint co = ci * 60u;
+            uvec2 c34 = uniformWord2(d_coll, co + 0x34u);
+            uint cFlags = c34.y;
+            if ((cFlags & 2u) != 0u && uniformFloat(d_matCbv, 0xfcu) == 0.0) {
+                continue;
+            }
+            vec4 cA = uniformRow(d_coll, co);
+            vec4 cB = uniformRow(d_coll, co + 16u);
+            vec2 c20 = uniformVec2(d_coll, co + 0x20u);
+            float pScale = uniformFloat(d_s8_9e0, 0x94u);
+            float rScale = isPrev ? fFma(0.5, heightWeight, 1.0) : fAdd(1.0, fMul(0.5, heightWeight));
+            float r0 = ((cFlags & 8u) != 0u) ? fMul(cB.y, rScale) : cB.y;
+            float r1 = ((cFlags & 8u) != 0u) ? fMul(cB.z, rScale) : cB.z;
+            vec2 dXY = vec2(fSub(cA.x, pivotPos.x), fSub(cA.y, pivotPos.y));
+            float zW = fSub(1.0, clamp01(fMul(fSub(cA.z, pivotPos.z), 1.0 / uintBitsToFloat(c34.x))));
+            float d2 = fFma(dXY.y, dXY.y, fMul(dXY.x, dXY.x));
+            float invD = inversesqrt(d2);
+            float d = sqrt(d2);
+            vec2 nXY = vec2(fMul(invD, dXY.x), fMul(invD, dXY.y));
+            float axDot = isPrev ? fFma(cA.w, nXY.x, fMul(cB.x, nXY.y))
+                                 : fFma(cB.x, nXY.y, fMul(cA.w, nXY.x));
+            float effR = isPrev ? fFma(fMul(axDot, axDot), fSub(r0, r1), r1)
+                                : fAdd(fMul(fMul(axDot, axDot), fSub(r0, r1)), r1);
+            vec2 pDir = isPrev
+                ? vec2(fFma(-pScale, nXY.x, c20.x), fFma(-pScale, nXY.y, c20.y))
+                : vec2(fSub(c20.x, fMul(pScale, nXY.x)), fSub(c20.y, fMul(pScale, nXY.y)));
+            float pRsq = inversesqrt(fFma(pDir.y, pDir.y, fMul(pDir.x, pDir.x)));
+            pDir = vec2(fMul(pDir.x, pRsq), fMul(pDir.y, pRsq));
+            if (cB.w < 0.0) {
+                pDir = -pDir;
+            }
+            float pFall = isPrev ? clamp01(fFma(-d, 1.0 / effR, 1.0))
+                                 : clamp01(fSub(1.0, fMul(d, 1.0 / effR)));
+            float pAmt = fMul(fMul(fMul(pFall, extZ), abs(cB.w)), zW);
+            if (0.0 < pAmt) {
+                float pDot = isPrev ? fFma(tiltN.x, pDir.x, fFma(0.0, tiltN.z, fMul(tiltN.y, pDir.y)))
+                                    : fFma(0.0, tiltN.z, fFma(tiltN.y, pDir.y, fMul(tiltN.x, pDir.x)));
+                vec3 tDir = isPrev
+                    ? vec3(fFma(-pDot, tiltN.x, pDir.x), fFma(-pDot, tiltN.y, pDir.y), fMul(tiltN.z, pDot))
+                    : vec3(fSub(pDir.x, fMul(pDot, tiltN.x)), fSub(pDir.y, fMul(pDot, tiltN.y)), fMul(tiltN.z, pDot));
+                float tRsq = inversesqrt(isPrev
+                    ? fFma(tDir.x, tDir.x, fFma(tDir.z, tDir.z, fMul(tDir.y, tDir.y)))
+                    : fFma(tDir.z, tDir.z, fFma(tDir.y, tDir.y, fMul(tDir.x, tDir.x))));
+                float pShrink = isPrev
+                    ? fFma(-0.5, clamp01(fMul(uintBitsToFloat(0x3faaaaabu), pAmt)), 1.0)
+                    : fSub(1.0, fMul(0.5, clamp01(fMul(uintBitsToFloat(0x3faaaaabu), pAmt))));
+                float w = pAmt;
+                if ((cFlags & 4u) != 0u) {
+                    float stiff = clamp(fSub(1.0, collStiff), uintBitsToFloat(0x3e4ccccdu), 1.0);
+                    w = fMul(fMul(cB.w, pAmt), stiff);
+                }
+                w = clamp01(w);
+                float tScale = fMul(tRsq, localZScaled);
+                if (isPrev) {
+                    vec3 delta = vec3(
+                        fFma(fMul(tScale, tDir.x), pShrink, fSub(baseNoUp.x, pos.x)),
+                        fFma(fMul(tScale, tDir.y), pShrink, fSub(baseNoUp.y, pos.y)),
+                        fFma(-fMul(tDir.z, localZScaled), tRsq, fSub(fAdd(uintBitsToFloat(0x3d4ccccdu), baseNoUp.z), pos.z))
+                    );
+                    pos = vec3(fFma(w, delta.x, pos.x), fFma(w, delta.y, pos.y), fFma(w, delta.z, pos.z));
+                } else {
+                    vec3 delta = vec3(
+                        fAdd(fSub(baseNoUp.x, pos.x), fMul(fMul(tScale, tDir.x), pShrink)),
+                        fAdd(fSub(baseNoUp.y, pos.y), fMul(fMul(tScale, tDir.y), pShrink)),
+                        fSub(fSub(fAdd(uintBitsToFloat(0x3d4ccccdu), baseNoUp.z), pos.z), fMul(fMul(tDir.z, localZScaled), tRsq))
+                    );
+                    pos = vec3(fAdd(fMul(w, delta.x), pos.x),
+                               fAdd(fMul(w, delta.y), pos.y),
+                               fAdd(fMul(w, delta.z), pos.z));
+                }
+            }
+        }
+    }
+
+    float fAmt = fMul(fMul(uintBitsToFloat(0x3f7d70a4u), collMask), bestAmt);
+    if (0.0 < fAmt) {
+        if (isPrev) {
+            float dDot = fFma(tiltN.x, flatDir.x, fMul(tiltN.y, flatDir.y));
+            vec3 pD = vec3(fFma(-dDot, tiltN.x, flatDir.x), fFma(-dDot, tiltN.y, flatDir.y), fMul(tiltN.z, dDot));
+            vec3 rel = vec3(fSub(pos.x, instPos.x), fSub(pos.y, instPos.y), fSub(pos.z, instPos.z));
+            float rDot = fFma(rel.x, tiltN.x, fFma(rel.y, tiltN.y, fMul(rel.z, tiltN.z)));
+            vec3 proj = vec3(fMul(rDot, tiltN.x), fMul(rDot, tiltN.y), fFma(-rDot, tiltN.z, pos.z));
+            float pShrink = fFma(-0.5, clamp01(fMul(uintBitsToFloat(0x3faaaaabu), fAmt)), 1.0);
+            float pRsq = inversesqrt(fFma(pD.x, pD.x, fFma(pD.z, pD.z, fMul(pD.y, pD.y))));
+            float zFloor = (instPos.z < proj.z) ? instPos.z : proj.z;
+            float zOff = fSub(fFma(uintBitsToFloat(0xbc23d70au), invCollMask, uintBitsToFloat(0x3cf5c28fu)), pos.z);
+            float zTgt = fFma(fSub(proj.z, zFloor), invCollMask,
+                              fFma(-fMul(pD.z, localZScaled), pRsq, fAdd(zOff, zFloor)));
+            float zBase = fAdd(fAdd(-1.0, pos.z), clamp01(fMul(uintBitsToFloat(0x40d55555u), bestDist)));
+            pos.x = fFma(fFma(fMul(fMul(pD.x, localZScaled), pRsq), pShrink, -proj.x), fAmt, pos.x);
+            pos.y = fFma(fFma(fMul(fMul(pD.y, localZScaled), pRsq), pShrink, -proj.y), fAmt, pos.y);
+            pos.z = fFma(zTgt, fAmt, zBase);
+        } else {
+            float dDot = fFma(0.0, tiltN.z, fFma(tiltN.y, flatDir.y, fMul(tiltN.x, flatDir.x)));
+            vec3 pD = vec3(fSub(flatDir.x, fMul(dDot, tiltN.x)),
+                           fSub(flatDir.y, fMul(dDot, tiltN.y)),
+                           fMul(tiltN.z, dDot));
+            vec3 rel = vec3(fSub(pos.x, instPos.x), fSub(pos.y, instPos.y), fSub(pos.z, instPos.z));
+            float rDot = fFma(rel.z, tiltN.z, fFma(rel.y, tiltN.y, fMul(rel.x, tiltN.x)));
+            vec3 proj = vec3(fMul(rDot, tiltN.x), fMul(rDot, tiltN.y), fSub(pos.z, fMul(rDot, tiltN.z)));
+            float pShrink = fSub(1.0, fMul(0.5, clamp01(fMul(uintBitsToFloat(0x3faaaaabu), fAmt))));
+            float pRsq = inversesqrt(fFma(pD.z, pD.z, fFma(pD.y, pD.y, fMul(pD.x, pD.x))));
+            float zFloor = (instPos.z < proj.z) ? instPos.z : proj.z;
+            float zOff = fSub(fSub(uintBitsToFloat(0x3cf5c28fu), fMul(uintBitsToFloat(0x3c23d70au), invCollMask)), pos.z);
+            float zTgt = fAdd(fSub(fAdd(zOff, zFloor), fMul(fMul(pD.z, localZScaled), pRsq)), fMul(fSub(proj.z, zFloor), invCollMask));
+            float zBase = fAdd(fAdd(-1.0, pos.z), clamp01(fMul(uintBitsToFloat(0x40d55555u), bestDist)));
+            pos.x = fAdd(fMul(fSub(fMul(fMul(fMul(pD.x, localZScaled), pRsq), pShrink), proj.x), fAmt), pos.x);
+            pos.y = fAdd(fMul(fSub(fMul(fMul(fMul(pD.y, localZScaled), pRsq), pShrink), proj.y), fAmt), pos.y);
+            pos.z = fAdd(zBase, fMul(zTgt, fAmt));
+        }
+    }
+}
+
+float packHalfPair(float16_t lo, float16_t hi) {
+    return uintBitsToFloat(uint(float16BitsToUint16(lo)) | (uint(float16BitsToUint16(hi)) << 16u));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint group = (gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z)) & 0x01ffffffu;
+
+    Span d_m20 = table(modelTable, 0x0020u);
+    Span d_m60 = table(modelTable, 0x0060u);
+    Span d_s8_b20 = table(sceneTable, 0x0b20u);
+
+    uint mode = root.p[drawMode];
+    uint shift = mode >> 29u;
+    uint v2_inst = 0u;
+    uint v6_pinst = 0u;
+    uint flatIdx = group;
+    uint groupShifted = group << shift;
+    if (shift != 0u) {
+        uint maxPacked = uniformWord(d_m60, 0x000cu);
+        uint maxV = (maxPacked & 0x7fu) + 1u;
+        uint maxP = bitfieldExtract(maxPacked, 7, 7) + 1u;
+        v2_inst = lane / maxV;
+        flatIdx = groupShifted + v2_inst;
+        v6_pinst = lane / maxP;
+    }
+
+    uvec2 meshHdr = uniformWord2(d_m60, 0x0000u);
+    uint meshCount = meshHdr.x & 0x1ffffu;
+    uint instSlot, meshlet;
+    if (meshCount == 0u) {
+        instSlot = 0u;
+        meshlet = 0u;
+    } else {
+        instSlot = flatIdx / meshCount;
+        meshlet = flatIdx - instSlot * meshCount;
+    }
+
+    uint totalInst = 0u;
+    if (min(mode & 0x08000000u, shift) != 0u) {
+        Span d_s8_ac0 = table(sceneTable, 0x0ac0u);
+        uint s21_idx = (mode & 0x07ffffffu) << 2u;
+        totalInst = uniformWord(d_s8_ac0, s21_idx) >> 15u;
+    }
+
+    uint instSlot0 = (meshCount == 0u) ? 0u : (groupShifted / meshCount);
+    uint meshlet0 = (meshCount == 0u) ? 0u : (groupShifted - instSlot0 * meshCount);
+    uvec2 mInfo0 = uniformWord2(d_m60, (meshlet0 << 4u) + 12u);
+    uint verts0 = (mInfo0.x & 0x7fu) + 1u;
+    uint prims0 = bitfieldExtract(mInfo0.x, 7, 7) + 1u;
+
+    uvec2 mInfo = (shift != 0u) ? word2(d_m60, (meshlet << 4u) + 12u) : mInfo0;
+    uint info = mInfo.x;
+    uint starts = mInfo.y;
+    uint verts = (info & 0x7fu) + 1u;
+    uint prims = bitfieldExtract(info, 7, 7) + 1u;
+    uint primStart = ((info << 1u) & 0x10000u) | (starts >> 16u);
+    uint vertStart = ((info << 2u) & 0x10000u) | (starts & 0xffffu);
+
+    uint primBase = ((meshHdr.x << 4u) & 0x1ffff0u) | 12u;
+    uint vertBase = (meshHdr.y << 2u) + primBase;
+    uint vertOffBase = (vertStart << 1u) + vertBase;
+
+    uint v5_voff = 0u;
+    uint v2_local = lane;
+    uint v6_local = lane;
+    uint outVerts = verts0;
+    uint outPrims = prims0;
+    if (shift != 0u) {
+        uint instRem = (totalInst > groupShifted) ? (totalInst - groupShifted) : 0u;
+        uint instInWg = min(instRem, 1u << shift);
+        v5_voff = verts * v6_pinst;
+        v2_local = lane - verts * v2_inst;
+        v6_local = lane - prims * v6_pinst;
+        outVerts = instInWg * verts0;
+        outPrims = instInWg * prims0;
+    }
+
+    if (min(outVerts, outPrims) == 0u) {
+        outVerts = 0u;
+        outPrims = 0u;
+    } else {
+        outVerts = min(outVerts, 128u);
+        outPrims = min(outPrims, 128u);
+    }
+    SetMeshOutputsEXT(outVerts, outPrims);
+
+    if (lane < outPrims) {
+        uint packed = word(d_m60, primBase + ((v6_local + primStart) << 2u));
+        uvec3 idx = uvec3(packed & 0x7fu, bitfieldExtract(packed, 7, 7), bitfieldExtract(packed, 14, 7)) + v5_voff;
+        gl_PrimitiveTriangleIndicesEXT[lane] = min(idx, uvec3(outVerts - 1u));
+    }
+
+    if (lane >= outVerts) {
+        return;
+    }
+
+    // Vertex index (16-bit)
+    uint idxByteOff = (v2_local << 1u) + vertOffBase;
+    uint idxWord = word(d_m60, idxByteOff & 0x7ffffffcu);
+    uint vIdx = ((idxByteOff & 2u) != 0u) ? (idxWord >> 16u) : (idxWord & 0xffffu);
+
+    // Vertex streams
+    Span streams = uvec4(root.p[streamsLow], root.p[streamsHigh], 0xffffffffu, raw32);
+    vec4 qBias = uniformRow(streams, 0x0060u);
+    vec4 qScale = uniformRow(streams, 0x0070u);
+    uint streamPos = uniformWord(streams, 0x0000u);
+    uint streamN = uniformWord(streams, 0x0008u);
+
+    uint posOff = ((streamPos >> 7u) & 0x01fffffcu) + vIdx * ((streamPos >> 3u) & 60u);
+    uvec2 posRaw = word2(streams, posOff);
+    uint nOff = ((streamN >> 7u) & 0x01fffffcu) + vIdx * ((streamN >> 3u) & 60u);
+    uint nCode = word(streams, nOff);
+
+    float px = fAdd(qBias.x, fMul(qScale.x, float(posRaw.x >> 8u)));
+    float py = fAdd(qBias.y, fMul(qScale.y, float(((posRaw.y << 8u) & 0x00ffff00u) | (posRaw.x & 0xffu))));
+    float pz = fAdd(qBias.z, fMul(qScale.z, float(posRaw.y >> 16u)));
+    uint axis = floatBitsToUint(qBias.w);
+    vec3 localPos = (axis == 0u) ? vec3(pz, py, px) : (axis == 1u) ? vec3(py, pz, px) : vec3(px, py, pz);
+
+    vec3 rawN, rawT;
+    decodeFrame(nCode, rawN, rawT);
+    float handWord = ((nCode & 0x40000000u) != 0u) ? -uintBitsToFloat(0x3c000000u) : uintBitsToFloat(0x3c000000u);
+
+    uint streamCol = uniformWord(streams, 0x0004u);
+    uint colOff = ((streamCol >> 7u) & 0x01fffffcu) + vIdx * ((streamCol >> 3u) & 60u);
+    vec4 vCol;
+    if ((streamCol & 15u) == 6u) {
+        if ((streams.x & 3u) != 0u) {
+            vCol = unpackUnorm4x8(word(streams, colOff));
+        } else {
+            Span sCol = uvec4(streams.x, streams.y, streams.z, unorm8x4);
+            vCol = uintBitsToFloat(load4(typed, sCol, colOff, 0u, 0u, 0u));
+        }
+    } else {
+        vCol = uintBitsToFloat(word4(streams, colOff));
+    }
+
+    uint streamExt = uniformWord(streams, 0x0030u);
+    uint extOff = ((streamExt >> 7u) & 0x01fffffcu) + vIdx * ((streamExt >> 3u) & 60u);
+    vec3 vExt;
+    if ((streams.x & 3u) != 0u) {
+        vExt = unpackUnorm4x8(word(streams, extOff)).xyz;
+    } else {
+        Span sExt = uvec4(streams.x, streams.y, streams.z, unorm8x4);
+        vExt = uintBitsToFloat(load3(typed, sExt, extOff, 0u, 0u, 0u));
+    }
+
+    // Instance & archetype tables
+    Span d_m_c0 = table(modelTable, 0x00c0u);
+    Span d_m_40 = table(modelTable, 0x0040u);
+    Span d_s8_100 = table(sceneTable, 0x0100u);
+    Span d_s8_3a0 = table(sceneTable, 0x03a0u);
+    Span d_s8_780 = table(sceneTable, 0x0780u);
+    Span d_matCbv = table(uniformTable, 0x0000u);
+
+    uint instIdWord = word(d_m_c0, instSlot << 2u);
+    uvec4 inst = word4(d_m_40, (instIdWord & 0xffffu) << 4u);
+    uint rotRaw = bitfieldExtract(inst.w, 8, 8);
+    uint rotHi, rotLo;
+    umulExtended(rotRaw, 0x38e38e39u, rotHi, rotLo);
+    uint rotSlot = rotRaw - 72u * (rotHi >> 4u);
+    uint rotOff = rotSlot * 48u;
+    vec3 r0 = row3(d_s8_100, rotOff);
+    vec3 r1 = row3(d_s8_100, rotOff + 16u);
+    vec3 r2 = row3(d_s8_100, rotOff + 32u);
+
+    uint objIdx = uniformWord(d_m20, 0x0014u);
+    uint objOff = objIdx * 48u;
+    uint boundsIdx = (uniformWord(d_s8_b20, objOff + 8u) >> 16u) << 6u;
+    uint archIdx = uniformWord(d_s8_b20, objOff + 24u) >> 16u;
+    uint archByteOff = archIdx * 0x390u;
+    uint archWordOff = archIdx * 0xe4u;
+
+    vec4 bMinMax0 = uniformRow(d_s8_3a0, boundsIdx);
+    vec4 bMinMax1 = uniformRow(d_s8_3a0, boundsIdx + 16u);
+    float scaleMax = uniformFloat(d_s8_3a0, boundsIdx + 32u);
+    uvec4 arch78 = uniformWord4(d_s8_780, archByteOff + 0x78u);
+    uvec2 matC0 = uniformWord2(d_matCbv, 0x00c0u);
+    bool noXyScale = (arch78.y != 0u);
+    float hMin = uintBitsToFloat(arch78.z);
+    float hMax = uintBitsToFloat(arch78.w);
+    bool hasPivot = (matC0.x != 0u);
+    float collStiff = uintBitsToFloat(matC0.y);
+
+    // Instance position, tilt, scale
+    vec3 instPos = vec3(
+        fAdd(bMinMax0.x, fMul(bMinMax0.w, fMul(uintBitsToFloat(0x37800080u), float(inst.x & 0xffffu)))),
+        fAdd(bMinMax0.y, fMul(bMinMax1.x, fMul(uintBitsToFloat(0x37800080u), float(inst.x >> 16u)))),
+        fAdd(bMinMax0.z, fMul(bMinMax1.y, fMul(uintBitsToFloat(0x37800080u), float(inst.y & 0xffffu))))
+    );
+    float tiltX = fAdd(-1.0, fMul(uintBitsToFloat(0x3c008081u), float((inst.y >> 16u) & 0xffu)));
+    float tiltY = fAdd(-1.0, fMul(uintBitsToFloat(0x3c008081u), float(inst.y >> 24u)));
+    float instScale = max(0.0, fAdd(bMinMax1.w, fMul(fMul(uintBitsToFloat(0x3b808081u), float(inst.z >> 24u)), fSub(scaleMax, bMinMax1.w))));
+
+    // Pack tint & fade early to free inst.z, instIdWord, and vExt.x across wind/collisions
+    float invExtX = fSub(1.0, vExt.x);
+    float trR = fMul(uintBitsToFloat(0x3b808081u), float(inst.z & 0xffu));
+    float trG = fMul(uintBitsToFloat(0x3b808081u), float((inst.z >> 8u) & 0xffu));
+    float trB = fMul(uintBitsToFloat(0x3b808081u), float((inst.z >> 16u) & 0xffu));
+    float packedTintRG = packHalfPair(
+        mulAddHalfRtz(fMul(trR, trR), vExt.x, invExtX),
+        mulAddHalfRtz(fMul(trG, trG), vExt.x, invExtX)
+    );
+    float packedTintBFade = packHalfPair(
+        mulAddHalfRtz(fMul(trB, trB), vExt.x, invExtX),
+        mulAddHalfRtz(uintBitsToFloat(0x3b808081u), float((instIdWord >> 16u) & 0xffu), -0.0)
+    );
+
+    float tLen2 = fFma(tiltY, tiltY, fMul(tiltX, tiltX));
+    float tLen = sqrt(fAdd(fMul(tiltX, tiltX), fMul(tiltY, tiltY)));
+    float tiltZ = sqrt(max(uintBitsToFloat(0x38d1b717u), fSub(1.0, tLen2)));
+    float invTLen = 1.0 / tLen;
+    float oneMinusZ = fSub(1.0, tiltZ);
+    bool tilted = (1.0 > tiltZ);
+    float uY = fMul(tiltY, invTLen);
+    float uX = fMul(tiltX, invTLen);
+
+    float m01 = tilted ? -fMul(fMul(uY, oneMinusZ), uX) : 0.0;
+    float m00 = tilted ? fAdd(fMul(fMul(uY, uY), oneMinusZ), tiltZ) : 1.0;
+    float m11 = tilted ? fAdd(fMul(fMul(uX, uX), oneMinusZ), tiltZ) : 1.0;
+    float m02 = tilted ? tiltX : 0.0;
+    float m12 = tilted ? tiltY : 0.0;
+    float m20 = tilted ? -tiltX : 0.0;
+    float m21 = tilted ? -tiltY : 0.0;
+    float m22 = tilted ? tiltZ : 1.0;
+    vec3 tiltN = vec3(tiltX, tiltY, tiltZ);
+
+    vec3 c0 = vec3(
+        fFma(r0.z, m02, fFma(r0.y, m01, fMul(m00, r0.x))),
+        fFma(r0.z, m12, fFma(r0.y, m11, fMul(m01, r0.x))),
+        fFma(r0.z, m22, fFma(r0.y, m21, fMul(m20, r0.x)))
+    );
+    vec3 c1 = vec3(
+        fFma(r1.z, m02, fFma(r1.y, m01, fMul(m00, r1.x))),
+        fFma(r1.z, m12, fFma(r1.y, m11, fMul(m01, r1.x))),
+        fFma(r1.z, m22, fFma(r1.y, m21, fMul(m20, r1.x)))
+    );
+    vec3 c2 = vec3(
+        fFma(r2.z, m02, fFma(r2.y, m01, fMul(m00, r2.x))),
+        fFma(r2.z, m12, fFma(r2.y, m11, fMul(m01, r2.x))),
+        fFma(r2.z, m22, fFma(r2.y, m21, fMul(m20, r2.x)))
+    );
+
+    float xyScale = noXyScale ? 1.0 : instScale;
+    float instH = fMul(hMax, instScale);
+    float localZScaled = fMul(instScale, localPos.z);
+    float lx = fMul(xyScale, localPos.x);
+    float ly = fMul(xyScale, localPos.y);
+
+    vec3 xyPart = vec3(
+        fFma(ly, c1.x, fMul(lx, c0.x)),
+        fFma(ly, c1.y, fMul(lx, c0.y)),
+        fFma(ly, c1.z, fMul(lx, c0.z))
+    );
+    vec3 baseXY = vec3(fAdd(xyPart.x, instPos.x), fAdd(xyPart.y, instPos.y), fAdd(fFma(localZScaled, c2.z, xyPart.z), instPos.z));
+    vec3 relPos = vec3(fFma(localZScaled, c2.x, xyPart.x), fFma(localZScaled, c2.y, xyPart.y), fFma(localZScaled, c2.z, xyPart.z));
+    vec3 baseWorld = vec3(fAdd(relPos.x, instPos.x), fAdd(relPos.y, instPos.y), fAdd(relPos.z, instPos.z));
+    float rProj = fFma(relPos.z, tiltN.z, fFma(relPos.y, tiltN.y, fMul(relPos.x, tiltN.x)));
+    vec3 baseNoUp = vec3(fSub(baseWorld.x, fMul(rProj, tiltN.x)),
+                         fSub(baseWorld.y, fMul(rProj, tiltN.y)),
+                         fSub(baseWorld.z, fMul(rProj, tiltN.z)));
+
+    vec3 pivotPos = baseXY;
+    if (hasPivot) {
+        uint pivIdx = toSignedBits(fAdd(0.5, fMul(uintBitsToFloat(0x437f0000u), vCol.w)));
+        vec2 pivRaw = uintBitsToFloat(load2(typed, descriptor(modelTable, 0x00a0u), 0u, 0u, pivIdx, 0u));
+        float pxS = fMul(xyScale, pivRaw.x);
+        float pyS = fMul(xyScale, pivRaw.y);
+        pivotPos = vec3(
+            fAdd(fFma(pyS, c1.x, fMul(pxS, c0.x)), instPos.x),
+            fAdd(fFma(pyS, c1.y, fMul(pxS, c0.y)), instPos.y),
+            fAdd(fFma(localZScaled, c2.z, fFma(pyS, c1.z, fMul(pxS, c0.z))), instPos.z)
+        );
+    }
+
+    // Trample / flatten 2D map (0x0b88..0x0dc8)
+    Span d_s8_9e0 = table(sceneTable, 0x09e0u);
+    vec4 trInfo = uniformRow(d_s8_9e0, 0x80u);
+    float trInvHalf = 1.0 / fMul(trInfo.x, 0.5);
+    float trMargin = fMul(uintBitsToFloat(0x41200000u), 1.0 / trInfo.x);
+    float trX = fMul(fSub(pivotPos.x, trInfo.y), trInvHalf);
+    float trY = fMul(fSub(pivotPos.y, trInfo.z), trInvHalf);
+    float trEdge = fAdd(-1.0, trMargin);
+    float trInvM = 1.0 / trMargin;
+    float trW = fAdd(1.0, min(-clamp01(fMul(fAdd(trEdge, abs(trX)), trInvM)),
+                              -clamp01(fMul(fAdd(trEdge, abs(trY)), trInvM))));
+
+    vec2 trDir = vec2(1.0, 1.0);
+    float trStrength = 0.0;
+    bool keepVertex = true;
+    bool trZeroZFloor = false;
+    if (0.0 < trW) {
+        uvec4 s420 = samplerDesc(0x420u);
+        float trVOff = uniformFloat(d_s8_9e0, 0x90u);
+        TSharp tTr = toTSharp(loadTSharp(modelTable, 0x100u));
+        vec2 trUv = vec2(fAdd(fAdd(trInfo.w, 0.5), fMul(0.5, trX)),
+                         fAdd(fSub(0.5, trVOff), fMul(-0.5, trY)));
+        vec4 trSmp = rawSample(sample2DLod, tTr, s420, vec4(trUv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+        float sum0 = fAdd(abs(trSmp.w), fAdd(abs(trSmp.x), abs(trSmp.y)));
+        float sum1 = fAdd(abs(trSmp.w), fAdd(abs(fSub(1.0, trSmp.z)), fAdd(abs(fSub(1.0, trSmp.x)), abs(fSub(1.0, trSmp.y)))));
+        vec2 dirRaw = trSmp.xy;
+        if (sum0 == 0.0) {
+            dirRaw = hash3Dir24(floatBitsToUint(instPos.z), floatBitsToUint(instPos.y), floatBitsToUint(instPos.x));
+            trZeroZFloor = (trSmp.z == 1.0);
+        }
+        float st = clamp01(fMul(uintBitsToFloat(0x41000000u), trSmp.z));
+        if (instH < trSmp.w) {
+            st = 0.0;
+        }
+        trStrength = fMul(st, trW);
+        vec2 dMapped = vec2(fFma(2.0, dirRaw.x, -1.0), fFma(2.0, dirRaw.y, -1.0));
+        trDir = (trStrength != 0.0) ? dMapped : vec2(1.0, 1.0);
+        keepVertex = (sum1 != 0.0);
+    }
+
+    // World & camera distance for terrain normal tile blend (0x0dcc..0x10ec)
+    int tileCount = int(uniformWord(d_s8_780, archByteOff + 0x88u));
+    vec3 terrN = vec3(0.0, 0.0, 1.0);
+    if (tileCount > 0) {
+        Span d_m_e0_t = table(modelTable, 0x00e0u);
+        Span d_m_140_t = table(modelTable, 0x0140u);
+        vec4 mE0 = uniformRow(d_m_e0_t, 0x00u);
+        vec4 mE1 = uniformRow(d_m_e0_t, 0x10u);
+        vec4 mE2 = uniformRow(d_m_e0_t, 0x20u);
+        vec4 mE3 = uniformRow(d_m_e0_t, 0x30u);
+        vec4 cam0 = uniformRow(d_m_140_t, 0x00u);
+        vec4 cam1 = uniformRow(d_m_140_t, 0x10u);
+        vec4 cam2 = uniformRow(d_m_140_t, 0x20u);
+        vec4 cam3 = uniformRow(d_m_140_t, 0x30u);
+
+        vec3 wBase = vec3(
+            fFma(mE2.x, baseXY.z, fFma(mE0.x, baseXY.x, fFma(mE1.x, baseXY.y, mE3.x))),
+            fFma(mE2.y, baseXY.z, fFma(mE0.y, baseXY.x, fFma(mE1.y, baseXY.y, mE3.y))),
+            fFma(mE2.z, baseXY.z, fFma(mE0.z, baseXY.x, fFma(mE1.z, baseXY.y, mE3.z)))
+        );
+        vec3 cBase = vec3(
+            fFma(cam0.x, wBase.x, fFma(cam1.x, wBase.y, fFma(cam2.x, wBase.z, cam3.x))),
+            fFma(cam0.y, wBase.x, fFma(cam1.y, wBase.y, fFma(cam2.y, wBase.z, cam3.y))),
+            fFma(cam0.z, wBase.x, fFma(cam1.z, wBase.y, fFma(cam2.z, wBase.z, cam3.z)))
+        );
+        float camDist = sqrt(fFma(cBase.z, cBase.z, fFma(cBase.x, cBase.x, fMul(cBase.y, cBase.y))));
+
+        for (int ti = 0; ti < tileCount; ti++) {
+            uint tOff = (archWordOff + uint(ti) * 4u) << 2u;
+            uvec2 texIdx = uniformWord2(d_s8_780, tOff + 0x94u);
+            if ((texIdx.x | texIdx.y) == 0u) {
+                continue;
+            }
+            ivec2 tileXY = ivec2(uniformWord2(d_s8_780, tOff + 0x8cu));
+            float tx = fFma(float(tileXY.x), uintBitsToFloat(0xc4000000u), baseXY.x);
+            float ty = fFma(float(tileXY.y), uintBitsToFloat(0xc4000000u), baseXY.y);
+            float ux = fMul(uintBitsToFloat(0x3b000000u), tx);
+            float uy = fFma(uintBitsToFloat(0xbb000000u), ty, 1.0);
+            if (ux == clamp01(ux) && uy == clamp01(uy)) {
+                uvec4 s410 = samplerDesc(0x410u);
+                float uSmp = fFma(uintBitsToFloat(0x3aff0000u), tx, uintBitsToFloat(0x3b000000u));
+                float vSmp = fFma(uintBitsToFloat(0xbaff0000u), ty, uintBitsToFloat(0x3f7f8000u));
+                vec3 nHi = vec3(0.0, 0.0, 1.0);
+                if (texIdx.x != 0u) {
+                    TSharp tHi = toTSharp(loadTSharp(resHeapSlot, texIdx.x << 5u));
+                    vec2 s = rawSample(sample2DLod, tHi, s410, vec4(uSmp, vSmp, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xy;
+                    float nx = fFma(2.0, s.x, -1.0);
+                    float ny = fFma(2.0, s.y, -1.0);
+                    float nz = sqrt(max(uintBitsToFloat(0x38d1b717u), fFma(-nx, nx, fFma(-ny, ny, 1.0))));
+                    nHi = vec3(nx, ny, nz);
+                }
+                vec3 nLo = vec3(0.0, 0.0, 1.0);
+                if (texIdx.y != 0u) {
+                    TSharp tLo = toTSharp(loadTSharp(resHeapSlot, texIdx.y << 5u));
+                    vec2 s = rawSample(sample2DLod, tLo, s410, vec4(uSmp, vSmp, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xy;
+                    float nx = fFma(2.0, s.x, -1.0);
+                    float ny = fFma(2.0, s.y, -1.0);
+                    float nz = sqrt(max(uintBitsToFloat(0x38d1b717u), fFma(-nx, nx, fFma(-ny, ny, 1.0))));
+                    nLo = vec3(nx, ny, nz);
+                }
+                if (texIdx.x != 0u && texIdx.y != 0u) {
+                    vec2 lodP = uniformVec2(d_s8_9e0, 0xa4u);
+                    if (0.0 < lodP.y) {
+                        float f = clamp01(fMul(fSub(camDist, lodP.x), 1.0 / lodP.y));
+                        terrN = vec3(
+                            fFma(f, fSub(nLo.x, nHi.x), nHi.x),
+                            fFma(f, fAdd(nLo.y, nHi.y), -nHi.y),
+                            fFma(f, fSub(nLo.z, nHi.z), nHi.z)
+                        );
+                    } else {
+                        terrN = vec3(nHi.x, -nHi.y, nHi.z);
+                    }
+                } else if (texIdx.y != 0u) {
+                    terrN = nLo;
+                } else {
+                    terrN = vec3(nHi.x, -nHi.y, nHi.z);
+                }
+                break;
+            }
+        }
+    }
+
+    // Blend terrain normal into shading basis & pack normal/tangent/oct early (0x10ec..0x11d0, 0x4060..0x4154, 0x5180..0x5280)
+    Span d_s8_380 = table(sceneTable, 0x0380u);
+    vec4 matA0 = uniformRow(d_matCbv, 0x00a0u);
+    uint featFlags = uniformWord(d_s8_9e0, 0x00u);
+    float16_t hTerrZ = mulAddHalf(matA0.y, fAdd(-0.5, terrN.z), -0.0);
+
+    vec3 bUp = vec3(fFma(matA0.z, terrN.x, c2.x), fFma(matA0.z, terrN.y, c2.y), c2.z);
+    float bUpRsq = inversesqrt(fFma(bUp.x, bUp.x, fFma(bUp.z, bUp.z, fMul(bUp.y, bUp.y))));
+    bUp = vec3(fMul(bUp.x, bUpRsq), fMul(bUp.y, bUpRsq), fMul(bUpRsq, bUp.z));
+    vec3 bY = vec3(
+        fFma(-bUp.z, c0.y, fMul(bUp.y, c0.z)),
+        fFma(-bUp.x, c0.z, fMul(bUp.z, c0.x)),
+        fFma(-bUp.y, c0.x, fMul(bUp.x, c0.y))
+    );
+    vec3 bX = vec3(
+        fFma(-bY.z, bUp.y, fMul(bY.y, bUp.z)),
+        fFma(-bY.x, bUp.z, fMul(bY.z, bUp.x)),
+        fFma(-bY.y, bUp.x, fMul(bY.x, bUp.y))
+    );
+
+    vec3 wN = vec3(
+        fFma(rawN.z, bUp.x, fFma(rawN.y, bY.x, fMul(bX.x, rawN.x))),
+        fFma(rawN.z, bUp.y, fFma(rawN.y, bY.y, fMul(bX.y, rawN.x))),
+        fFma(rawN.z, bUp.z, fFma(rawN.y, bY.z, fMul(bX.z, rawN.x)))
+    );
+    vec3 wT = vec3(
+        fFma(rawT.z, bUp.x, fFma(rawT.y, bY.x, fMul(bX.x, rawT.x))),
+        fFma(rawT.z, bUp.y, fFma(rawT.y, bY.y, fMul(bX.y, rawT.x))),
+        fFma(rawT.z, bUp.z, fFma(rawT.y, bY.z, fMul(bX.z, rawT.x)))
+    );
+    float wNRsq = inversesqrt(fFma(wN.x, wN.x, fFma(wN.z, wN.z, fMul(wN.y, wN.y))));
+    float wTRsq0 = inversesqrt(fFma(wT.x, wT.x, fFma(wT.z, wT.z, fMul(wT.y, wT.y))));
+    float16_t hNx = mulAddHalf(wNRsq, wN.x, -0.0);
+    float16_t hNy = mulAddHalf(wNRsq, wN.y, -0.0);
+    float16_t hNz = mulAddHalf(wNRsq, wN.z, -0.0);
+    wT = vec3(fMul(wTRsq0, wT.x), fMul(wTRsq0, wT.y), fMul(wTRsq0, wT.z));
+    float wTRsq = inversesqrt(fFma(wT.x, wT.x, fFma(wT.z, wT.z, fMul(wT.y, wT.y))));
+    float16_t hTx = mulAddHalf(wTRsq, wT.x, -0.0);
+    float16_t hTy = mulAddHalf(wTRsq, wT.y, -0.0);
+    float16_t hTz = mulAddHalf(wTRsq, wT.z, -0.0);
+
+    vec3 outN = vec3(fFma(matA0.z, terrN.x, tiltN.x), fFma(matA0.z, terrN.y, tiltN.y), tiltN.z);
+    float outNRsq = inversesqrt(fFma(outN.x, outN.x, fFma(outN.z, outN.z, fMul(outN.y, outN.y))));
+    float oNx = fMul(outNRsq, outN.x);
+    float oNy = fMul(outNRsq, outN.y);
+    float invL1 = 1.0 / fFma(outNRsq, outN.z, fAdd(abs(oNy), abs(oNx)));
+    float qx = fMul(oNx, invL1);
+    float qy = fMul(oNy, invL1);
+    float octX = fMul(fAdd((0.0 <= qx) ? 0.0 : -0.0, qx), 0.5);
+    float octY = fMul(fAdd((0.0 <= qy) ? 0.0 : -0.0, qy), 0.5);
+    float packedOct = packHalfPair(mulAddHalfRtz(1.0, octX, 0.5), mulAddHalfRtz(1.0, octY, 0.5));
+
+    float colR = vCol.x;
+    float colG = ((featFlags & 2u) != 0u) ? vCol.w : vCol.y;
+    float colB = ((featFlags & 2u) != 0u) ? vExt.z : vCol.z;
+
+    // Current-frame & previous-frame wind evaluation in a 2-pass uniform loop (0x11d0..0x4060)
+    Span d_s8_6e0 = table(sceneTable, 0x06e0u);
+    float swayGate = (uintBitsToFloat(0x3f59999au) >= trStrength) ? 1.0 : 0.0;
+    vec3 wPos = vec3(0.0);
+    vec3 prevPos = vec3(0.0);
+    float16_t hSheen = float16_t(0.0);
+    for (int fi = 0; fi < 2; fi++) {
+        bool isPrev = (fi != 0);
+        uint wb = isPrev ? 0x2a8u : 0x000u;
+        uint texHiOff = isPrev ? 0x10e0u : 0xf60u;
+        uint texAltOff = isPrev ? 0x0fa0u : 0x1700u;
+        uint texIntOff = isPrev ? 0x1600u : 0x14c0u;
+        uint texLoOff = isPrev ? 0x0c20u : 0x1360u;
+        uint gustBufOff = isPrev ? 0x7c0u : 0x400u;
+        uint timeOff = isPrev ? 0x60cu : 0x608u;
+
+        vec3 windV = evalWindField(d_s8_380, wb, texHiOff, texAltOff, texIntOff, texLoOff, gustBufOff, baseXY, matA0.x, isPrev);
+        vec3 flV, wDirV;
+        float swV;
+        evalWindFlutterAndSway(d_matCbv, d_s8_380, d_s8_9e0, d_s8_6e0, wb, timeOff, featFlags,
+                               windV, instPos, c0, c1, c2, localPos.z, hMin, hMax, colR, colG, colB,
+                               isPrev, flV, wDirV, swV);
+
+        float sw = fMul(swV, swayGate);
+        vec3 bent = isPrev
+            ? vec3(fFma(sw, wDirV.x, c2.x), fFma(sw, wDirV.y, c2.y), fFma(sw, wDirV.z, c2.z))
+            : vec3(fAdd(fMul(sw, wDirV.x), c2.x), fAdd(fMul(sw, wDirV.y), c2.y), fAdd(fMul(sw, wDirV.z), c2.z));
+        float bentRsq = inversesqrt(isPrev
+            ? fFma(bent.x, bent.x, fFma(bent.z, bent.z, fMul(bent.y, bent.y)))
+            : fFma(bent.z, bent.z, fFma(bent.y, bent.y, fMul(bent.x, bent.x))));
+        vec3 p = vec3(
+            fAdd(fAdd(flV.x, instPos.x), fFma(localZScaled, fMul(bentRsq, bent.x), xyPart.x)),
+            fAdd(fAdd(flV.y, instPos.y), fFma(localZScaled, fMul(bentRsq, bent.y), xyPart.y)),
+            fAdd(fAdd(flV.z, instPos.z), fFma(localZScaled, fMul(bentRsq, bent.z), xyPart.z))
+        );
+        if (!isPrev) {
+            wPos = p;
+            vec4 s9e0_cc = uniformRow(d_s8_9e0, 0xccu);
+            float wSpd = sqrt(fFma(windV.z, windV.z, fFma(windV.y, windV.y, fMul(windV.x, windV.x))));
+            float wFac = fMul(fMul(matA0.w, s9e0_cc.w), clamp01(fMul(fSub(wSpd, s9e0_cc.x), 1.0 / fSub(s9e0_cc.y, s9e0_cc.x))));
+            float wAng = 1.0;
+            if ((featFlags & 8u) != 0u) {
+                float flRsq = inversesqrt(fFma(flV.x, flV.x, fFma(flV.z, flV.z, fMul(flV.y, flV.y))));
+                float cAng = max(uintBitsToFloat(0x3a83126fu), abs(cosine(fMul(uintBitsToFloat(0x3b360b60u), fSub(uintBitsToFloat(0x42b40000u), s9e0_cc.z)))));
+                float fDot = fFma(fMul(flRsq, flV.x), bent.x, fFma(fMul(flRsq, flV.y), bent.y, fMul(fMul(flRsq, flV.z), bent.z)));
+                wAng = clamp01(fMul(abs(fDot), 1.0 / cAng));
+            }
+            hSheen = mulAddHalf(wFac, wAng, -0.0);
+        } else {
+            prevPos = p;
+        }
+    }
+
+    // Collision bending (0x40cc..0x4f38)
+    float collMask = clamp01(fMul(uintBitsToFloat(0x409fffffu), fAdd(uintBitsToFloat(0xbdcccccdu), instH)));
+    float invCollMask = fSub(1.0, collMask);
+    if (0.0 < collMask) {
+        Span d_s8_780_c = table(sceneTable, 0x0780u);
+        Span d_matCbv_c = table(uniformTable, 0x0000u);
+        Span d_s8_9e0_c = table(sceneTable, 0x09e0u);
+        float hW = clamp01(fMul(uintBitsToFloat(0x4036db6du), fAdd(uintBitsToFloat(0xbe800000u), instH)));
+        applyCollisions(d_s8_780_c, d_matCbv_c, d_s8_9e0_c, archByteOff, archWordOff,
+                        0x14u, 24u, 0x00u, 4u, 0x560u,
+                        hasPivot, false, pivotPos, instPos, baseNoUp, tiltN, rawN,
+                        localZScaled, collStiff, hW, collMask, invCollMask, vExt.y, vExt.z, wPos);
+        applyCollisions(d_s8_780_c, d_matCbv_c, d_s8_9e0_c, archByteOff, archWordOff,
+                        0x3cu, 0x40u, 0x28u, 0x2cu, 0x500u,
+                        hasPivot, true, pivotPos, instPos, baseNoUp, tiltN, rawN,
+                        localZScaled, collStiff, hW, collMask, invCollMask, vExt.y, vExt.z, prevPos);
+    }
+
+    // Trample flatten & cull (0x4f38..0x50b8)
+    float trMul = uniformFloat(table(uniformTable, 0x0000u), 0x40u);
+    float trEff = fMul(fMul(trMul, trStrength), clamp01(fMul(uintBitsToFloat(0x40066666u), vExt.z)));
+    if (keepVertex) {
+        if (trEff != 0.0) {
+            float tDot = fFma(0.0, tiltN.z, fFma(tiltN.y, trDir.y, fMul(tiltN.x, trDir.x)));
+            vec3 pD = vec3(fSub(trDir.x, fMul(tDot, tiltN.x)),
+                           fSub(trDir.y, fMul(tDot, tiltN.y)),
+                           fMul(tiltN.z, tDot));
+            float pRsq = inversesqrt(fFma(pD.z, pD.z, fFma(pD.y, pD.y, fMul(pD.x, pD.x))));
+            float pShrink = fSub(1.0, fMul(0.5, clamp01(fMul(uintBitsToFloat(0x3faaaaabu), trEff))));
+            vec3 dScaled = vec3(fMul(fMul(pD.x, localZScaled), pRsq),
+                                fMul(fMul(pD.y, localZScaled), pRsq),
+                                fMul(fMul(pD.z, localZScaled), pRsq));
+            float zBias = trZeroZFloor ? 0.0 : fSub(uintBitsToFloat(0x3cf5c28fu), fMul(uintBitsToFloat(0x3c23d70au), invCollMask));
+
+            vec3 relC = vec3(fSub(wPos.x, instPos.x), fSub(wPos.y, instPos.y), fSub(wPos.z, instPos.z));
+            float rDotC = fFma(relC.z, tiltN.z, fFma(relC.y, tiltN.y, fMul(relC.x, tiltN.x)));
+            float pZC = fSub(wPos.z, fMul(rDotC, tiltN.z));
+            float flC = (instPos.z < pZC) ? instPos.z : pZC;
+            wPos.x = fAdd(fMul(fSub(fMul(dScaled.x, pShrink), fMul(rDotC, tiltN.x)), trEff), wPos.x);
+            wPos.y = fAdd(fMul(fSub(fMul(dScaled.y, pShrink), fMul(rDotC, tiltN.y)), trEff), wPos.y);
+            wPos.z = fAdd(fMul(fAdd(fSub(fAdd(fSub(zBias, wPos.z), flC), dScaled.z), fMul(fSub(pZC, flC), invCollMask)), trEff), wPos.z);
+
+            vec3 relP = vec3(fSub(prevPos.x, instPos.x), fSub(prevPos.y, instPos.y), fSub(prevPos.z, instPos.z));
+            float rDotP = fFma(relP.z, tiltN.z, fFma(relP.y, tiltN.y, fMul(relP.x, tiltN.x)));
+            float pZP = fFma(-rDotP, tiltN.z, prevPos.z);
+            float flP = (instPos.z < pZP) ? instPos.z : pZP;
+            prevPos.x = fFma(fFma(-rDotP, tiltN.x, fMul(dScaled.x, pShrink)), trEff, prevPos.x);
+            prevPos.y = fFma(fFma(-rDotP, tiltN.y, fMul(dScaled.y, pShrink)), trEff, prevPos.y);
+            prevPos.z = fFma(fFma(fSub(pZP, flP), invCollMask, fSub(fAdd(fSub(zBias, prevPos.z), flP), dScaled.z)), trEff, prevPos.z);
+        }
+    } else {
+        wPos.z = uintBitsToFloat(0xc59c4800u);
+    }
+
+    // Final clip & prevClip projection + late UV load (0x50b0..0x53ac)
+    Span d_m_e0 = table(modelTable, 0x00e0u);
+    Span d_m_140 = table(modelTable, 0x0140u);
+    Span d_m_80 = table(modelTable, 0x0080u);
+    vec4 mE0 = uniformRow(d_m_e0, 0x00u);
+    vec4 mE1 = uniformRow(d_m_e0, 0x10u);
+    vec4 mE2 = uniformRow(d_m_e0, 0x20u);
+    vec4 mE3 = uniformRow(d_m_e0, 0x30u);
+    vec4 vp0 = uniformRow(d_m_140, 0x160u);
+    vec4 vp1 = uniformRow(d_m_140, 0x170u);
+    vec4 vp2 = uniformRow(d_m_140, 0x180u);
+    vec4 vp3 = uniformRow(d_m_140, 0x190u);
+    vec4 pmE0 = uniformRow(d_m_e0, 0x40u);
+    vec4 pmE1 = uniformRow(d_m_e0, 0x50u);
+    vec4 pmE2 = uniformRow(d_m_e0, 0x60u);
+    vec4 pmE3 = uniformRow(d_m_e0, 0x70u);
+    vec4 pvp0 = uniformRow(d_m_140, 0x1a0u);
+    vec4 pvp1 = uniformRow(d_m_140, 0x1b0u);
+    vec4 pvp2 = uniformRow(d_m_140, 0x1c0u);
+    vec4 pvp3 = uniformRow(d_m_140, 0x1d0u);
+    vec2 mvScale = uniformVec2(d_m_80, 0x44u);
+
+    uint streamUV = uniformWord(streams, 0x000cu);
+    uint uvOff = ((streamUV >> 7u) & 0x01fffffcu) + vIdx * ((streamUV >> 3u) & 60u);
+    vec2 uv;
+    if ((streamUV & 15u) == 2u) {
+        uv = uintBitsToFloat(word2(streams, uvOff));
+    } else if ((streams.x & 3u) != 0u) {
+        vec2 rawUv = unpackSnorm2x16(word(streams, uvOff));
+        uv = vec2(fMul(qScale.w, rawUv.x), fMul(qScale.w, rawUv.y));
+    } else {
+        Span sUv = uvec4(streams.x, streams.y, streams.z, snorm16x2);
+        vec2 rawUv = uintBitsToFloat(load2(typed, sUv, uvOff, 0u, 0u, 0u));
+        uv = vec2(fMul(qScale.w, rawUv.x), fMul(qScale.w, rawUv.y));
+    }
+
+    vec3 wp = vec3(
+        fAdd(fAdd(mE3.x, fAdd(fMul(mE1.x, wPos.y), fMul(mE0.x, wPos.x))), fMul(mE2.x, wPos.z)),
+        fAdd(fAdd(mE3.y, fAdd(fMul(mE1.y, wPos.y), fMul(mE0.y, wPos.x))), fMul(mE2.y, wPos.z)),
+        fAdd(fAdd(mE3.z, fAdd(fMul(mE1.z, wPos.y), fMul(mE0.z, wPos.x))), fMul(mE2.z, wPos.z))
+    );
+    vec4 clip = vec4(
+        fAdd(vp3.x, fFma(vp2.x, wp.z, fFma(vp1.x, wp.y, fMul(vp0.x, wp.x)))),
+        fAdd(vp3.y, fFma(vp2.y, wp.z, fFma(vp1.y, wp.y, fMul(vp0.y, wp.x)))),
+        fAdd(vp3.z, fFma(vp2.z, wp.z, fFma(vp1.z, wp.y, fMul(vp0.z, wp.x)))),
+        fAdd(vp3.w, fFma(vp2.w, wp.z, fFma(vp1.w, wp.y, fMul(vp0.w, wp.x))))
+    );
+    float clipDist = (uintBitsToFloat(0xc59c4000u) > wPos.z) ? -1.0 : 0.0;
+
+    vec3 pwp = vec3(
+        fFma(pmE2.x, prevPos.z, fFma(pmE0.x, prevPos.x, fFma(pmE1.x, prevPos.y, pmE3.x))),
+        fFma(pmE2.y, prevPos.z, fFma(pmE0.y, prevPos.x, fFma(pmE1.y, prevPos.y, pmE3.y))),
+        fFma(pmE2.z, prevPos.z, fFma(pmE0.z, prevPos.x, fFma(pmE1.z, prevPos.y, pmE3.z)))
+    );
+    float prevX = fMul(fFma(pvp2.x, pwp.z, fFma(pvp1.x, pwp.y, fFma(pvp0.x, pwp.x, pvp3.x))), 0.5);
+    float prevY = fMul(fFma(-pvp2.y, pwp.z, -fFma(pvp1.y, pwp.y, fFma(pvp0.y, pwp.x, pvp3.y))), 0.5);
+    float prevW = fFma(pvp2.w, pwp.z, fFma(pvp1.w, pwp.y, fFma(pvp0.w, pwp.x, pvp3.w)));
+
+    float mvX = fMul(mvScale.x, prevX);
+    float mvY = fMul(mvScale.y, prevY);
+
+    gl_MeshVerticesEXT[lane].gl_Position = clip;
+    gl_MeshVerticesEXT[lane].gl_ClipDistance[0] = clipDist;
+    attr0[lane] = vec4(mvX, mvY, uv.x, uv.y);
+    attr1[lane] = vec4(wPos.x, wPos.y, wPos.z, prevW);
+    attr2[lane] = vec4(packedTintRG, packedTintBFade, packedOct, handWord);
+    attr3Lo[lane] = f16vec4(hNx, hNz, hTx, hTz);
+    attr3Hi[lane] = f16vec4(hNy, hSheen, hTy, hTerrZ);
+}

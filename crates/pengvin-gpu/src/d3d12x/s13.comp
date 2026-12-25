@@ -1,0 +1,1428 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#ifndef REBASED
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#endif
+#include "buffer_format.glsl"
+#ifndef REBASED
+#define COMPACT [[dont_unroll]]
+spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
+spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 load_pair(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 load_triple(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 load_row(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+#else
+#define COMPACT
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+#ifdef REBASED
+layout(set = 0, binding = 0, std140) uniform Globals {
+    uint64_t arena;
+    uint64_t size;
+} globals;
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint w[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ReadWords {
+    uint w[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
+    uvec4 q[];
+};
+
+// ---------------------------------------------------------------------------
+// Portable title-VA and GFX10 V# descriptor helpers
+// ---------------------------------------------------------------------------
+
+uint64_t title_va(uint64_t addr, uint64_t bytes) {
+#ifdef REBASED
+    uint64_t ok = (globals.size >= bytes && addr <= globals.size - bytes) ? addr : 0ul;
+    return globals.arena + ok;
+#else
+    return addr;
+#endif
+}
+
+bool va_in_arena(uint64_t addr, uint64_t bytes) {
+#ifdef REBASED
+    return globals.size >= bytes && addr <= globals.size - bytes;
+#else
+    return true;
+#endif
+}
+
+uvec4 load_desc_at(uint64_t va) {
+    return DescMem(title_va(va, 16ul)).q[0];
+}
+
+uvec4 table_desc(uint slot, uint byte_off) {
+    uint64_t base = uint64_t(root.p[slot]);
+    return load_desc_at(base + uint64_t(byte_off));
+}
+
+uvec4 bindless_desc(uint slot_idx) {
+    uint64_t base = uint64_t(root.p[10]);
+    uint64_t off = uint64_t(slot_idx) << 5;
+    return load_desc_at(base + off);
+}
+
+struct RawBuf {
+    uint64_t base;
+    uint size_bytes;
+};
+
+RawBuf to_raw_buf(uvec4 d) {
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint s = max(stride, 1u);
+    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
+    return RawBuf(base, d.z * s);
+}
+
+uint raw_load_u32(RawBuf b, uint off) {
+    if (b.size_bytes < 4u || off > b.size_bytes - 4u) {
+        return 0u;
+    }
+    return ReadWords(title_va(b.base + uint64_t(off), 4ul)).w[0];
+}
+
+#ifndef REBASED
+uvec4 raw_descriptor(RawBuf b) {
+#ifdef PENGVIN_GFX103
+    return uvec4(unpackUint2x32(b.base), b.size_bytes, 0x31016facu);
+#else
+    return uvec4(unpackUint2x32(b.base), b.size_bytes, 0x30016facu);
+#endif
+}
+
+uvec2 raw_load_uvec2(RawBuf b, uint off) {
+    return load_pair(9u, raw_descriptor(b), off, 0, 0, 0);
+}
+
+uvec3 raw_load_uvec3(RawBuf b, uint off) {
+    return load_triple(9u, raw_descriptor(b), off, 0, 0, 0);
+}
+
+uvec4 raw_load_uvec4(RawBuf b, uint off) {
+    return load_row(9u, raw_descriptor(b), off, 0, 0, 0);
+}
+#else
+uvec2 raw_load_uvec2(RawBuf b, uint off) {
+    if (b.size_bytes >= 8u && off <= b.size_bytes - 8u) {
+        ReadWords p = ReadWords(title_va(b.base + uint64_t(off), 8ul));
+        return uvec2(p.w[0], p.w[1]);
+    }
+    if (b.size_bytes < 4u || off > b.size_bytes - 4u) {
+        return uvec2(0u);
+    }
+    uint w0 = raw_load_u32(b, off);
+    uint w1 = (off <= 0xfffffffbu) ? raw_load_u32(b, off + 4u) : 0u;
+    return uvec2(w0, w1);
+}
+
+uvec3 raw_load_uvec3(RawBuf b, uint off) {
+    if (b.size_bytes >= 12u && off <= b.size_bytes - 12u) {
+        ReadWords p = ReadWords(title_va(b.base + uint64_t(off), 12ul));
+        return uvec3(p.w[0], p.w[1], p.w[2]);
+    }
+    if (b.size_bytes < 4u || off > b.size_bytes - 4u) {
+        return uvec3(0u);
+    }
+    uint w0 = raw_load_u32(b, off);
+    uint w1 = (off <= 0xfffffffbu) ? raw_load_u32(b, off + 4u) : 0u;
+    uint w2 = (off <= 0xfffffff7u) ? raw_load_u32(b, off + 8u) : 0u;
+    return uvec3(w0, w1, w2);
+}
+
+uvec4 raw_load_uvec4(RawBuf b, uint off) {
+    if (b.size_bytes >= 16u && off <= b.size_bytes - 16u) {
+        ReadWords p = ReadWords(title_va(b.base + uint64_t(off), 16ul));
+        return uvec4(p.w[0], p.w[1], p.w[2], p.w[3]);
+    }
+    if (b.size_bytes < 4u || off > b.size_bytes - 4u) {
+        return uvec4(0u);
+    }
+    uint w0 = raw_load_u32(b, off);
+    uint w1 = (off <= 0xfffffffbu) ? raw_load_u32(b, off + 4u) : 0u;
+    uint w2 = (off <= 0xfffffff7u) ? raw_load_u32(b, off + 8u) : 0u;
+    uint w3 = (off <= 0xfffffff3u) ? raw_load_u32(b, off + 12u) : 0u;
+    return uvec4(w0, w1, w2, w3);
+}
+#endif
+
+vec3 raw_load_vec3(RawBuf b, uint off) {
+    return uintBitsToFloat(raw_load_uvec3(b, off));
+}
+
+vec4 raw_load_vec4(RawBuf b, uint off) {
+    return uintBitsToFloat(raw_load_uvec4(b, off));
+}
+
+void raw_store_u32(RawBuf b, uint off, uint val) {
+    if (b.size_bytes >= 4u && off <= b.size_bytes - 4u) {
+        uint64_t va = b.base + uint64_t(off);
+        if (va_in_arena(va, 4ul)) {
+            Words(title_va(va, 4ul)).w[0] = val;
+        }
+    }
+}
+
+void raw_store_vec3(RawBuf b, uint off, vec3 v) {
+    uvec3 u = floatBitsToUint(v);
+    if (b.size_bytes >= 12u && off <= b.size_bytes - 12u) {
+        uint64_t va = b.base + uint64_t(off);
+        if (va_in_arena(va, 12ul)) {
+            Words p = Words(title_va(va, 12ul));
+            p.w[0] = u.x;
+            p.w[1] = u.y;
+            p.w[2] = u.z;
+        }
+    } else if (b.size_bytes >= 4u && off <= b.size_bytes - 4u) {
+        raw_store_u32(b, off, u.x);
+        if (off <= 0xfffffffbu) {
+            raw_store_u32(b, off + 4u, u.y);
+        }
+        if (off <= 0xfffffff7u) {
+            raw_store_u32(b, off + 8u, u.z);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portable GFX10 typed (formatted) buffer load / store helpers
+// ---------------------------------------------------------------------------
+
+// Packed entry matching gfx10_format_entry:
+//   bits  0.. 5: w0,  6..11: w1, 12..17: w2, 18..23: w3
+//   bits 24..26: nfmt (0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, 6 FLOAT)
+//   bits 28..30: channel count
+uint gfx10_format_entry(uint fmt) {
+#ifndef REBASED
+    const uint formats[78] = uint[78](
+        0x00000000u, 0x10000008u, 0x11000008u, 0x12000008u, 0x13000008u, 0x14000008u,
+        0x15000008u, 0x10000010u, 0x11000010u, 0x12000010u, 0x13000010u, 0x14000010u,
+        0x15000010u, 0x16000010u, 0x20000208u, 0x21000208u, 0x22000208u, 0x23000208u,
+        0x24000208u, 0x25000208u, 0x14000020u, 0x15000020u, 0x16000020u, 0x20000410u,
+        0x21000410u, 0x22000410u, 0x23000410u, 0x24000410u, 0x25000410u, 0x26000410u,
+        0x3000a2cbu, 0x3100a2cbu, 0x3200a2cbu, 0x3300a2cbu, 0x3400a2cbu, 0x3500a2cbu,
+        0x3600a2cbu, 0x3000b2cau, 0x3100b2cau, 0x3200b2cau, 0x3300b2cau, 0x3400b2cau,
+        0x3500b2cau, 0x3600b2cau, 0x4028a282u, 0x4128a282u, 0x4228a282u, 0x4328a282u,
+        0x4428a282u, 0x4528a282u, 0x4008a28au, 0x4108a28au, 0x4208a28au, 0x4308a28au,
+        0x4408a28au, 0x4508a28au, 0x40208208u, 0x41208208u, 0x42208208u, 0x43208208u,
+        0x44208208u, 0x45208208u, 0x24000820u, 0x25000820u, 0x26000820u, 0x40410410u,
+        0x41410410u, 0x42410410u, 0x43410410u, 0x44410410u, 0x45410410u, 0x46410410u,
+        0x34020820u, 0x35020820u, 0x36020820u, 0x44820820u, 0x45820820u, 0x46820820u
+    );
+    return formats[fmt <= 77u ? fmt : 0u];
+#else
+    uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, nfmt = 0u, cnt = 0u;
+    if (fmt >= 1u && fmt <= 6u) {
+        w0 = 8u; nfmt = fmt - 1u; cnt = 1u;
+    } else if (fmt >= 7u && fmt <= 13u) {
+        w0 = 16u; nfmt = fmt - 7u; cnt = 1u;
+    } else if (fmt >= 14u && fmt <= 19u) {
+        w0 = 8u; w1 = 8u; nfmt = fmt - 14u; cnt = 2u;
+    } else if (fmt >= 20u && fmt <= 22u) {
+        w0 = 32u; nfmt = fmt - 20u + 4u; cnt = 1u;
+    } else if (fmt >= 23u && fmt <= 29u) {
+        w0 = 16u; w1 = 16u; nfmt = fmt - 23u; cnt = 2u;
+    } else if (fmt >= 30u && fmt <= 36u) {
+        w0 = 11u; w1 = 11u; w2 = 10u; nfmt = fmt - 30u; cnt = 3u;
+    } else if (fmt >= 37u && fmt <= 43u) {
+        w0 = 10u; w1 = 11u; w2 = 11u; nfmt = fmt - 37u; cnt = 3u;
+    } else if (fmt >= 44u && fmt <= 49u) {
+        w0 = 2u; w1 = 10u; w2 = 10u; w3 = 10u; nfmt = fmt - 44u; cnt = 4u;
+    } else if (fmt >= 50u && fmt <= 55u) {
+        w0 = 10u; w1 = 10u; w2 = 10u; w3 = 2u; nfmt = fmt - 50u; cnt = 4u;
+    } else if (fmt >= 56u && fmt <= 61u) {
+        w0 = 8u; w1 = 8u; w2 = 8u; w3 = 8u; nfmt = fmt - 56u; cnt = 4u;
+    } else if (fmt >= 62u && fmt <= 64u) {
+        w0 = 32u; w1 = 32u; nfmt = fmt - 62u + 4u; cnt = 2u;
+    } else if (fmt >= 65u && fmt <= 71u) {
+        w0 = 16u; w1 = 16u; w2 = 16u; w3 = 16u; nfmt = fmt - 65u; cnt = 4u;
+    } else if (fmt >= 72u && fmt <= 74u) {
+        w0 = 32u; w1 = 32u; w2 = 32u; nfmt = fmt - 72u + 4u; cnt = 3u;
+    } else if (fmt >= 75u && fmt <= 77u) {
+        w0 = 32u; w1 = 32u; w2 = 32u; w3 = 32u; nfmt = fmt - 75u + 4u; cnt = 4u;
+    } else {
+        return 0u;
+    }
+    return w0 | (w1 << 6) | (w2 << 12) | (w3 << 18) | (nfmt << 24) | (cnt << 28);
+#endif
+}
+
+uint load_subword_u8(uint64_t va) {
+    uint shift = uint(va & 3ul) * 8u;
+    uint word = ReadWords(title_va(va & ~3ul, 4ul)).w[0];
+    return (word >> shift) & 0xffu;
+}
+
+uint load_subword_u16(uint64_t va) {
+    uint shift = uint(va & 2ul) * 8u;
+    uint word = ReadWords(title_va(va & ~3ul, 4ul)).w[0];
+    return (word >> shift) & 0xffffu;
+}
+
+uint decode_channel(uint word, uint at, uint w, uint nfmt) {
+    if (nfmt == 4u) {
+        return bitfieldExtract(word, int(at), int(w));
+    }
+    if (nfmt == 5u) {
+        return uint(bitfieldExtract(int(word), int(at), int(w)));
+    }
+    if (nfmt == 0u || nfmt == 2u) {
+        uint u = bitfieldExtract(word, int(at), int(w));
+        float f = float(u);
+        if (nfmt == 0u) {
+            float d = float((1u << w) - 1u);
+            f = (f == d) ? 1.0 : (f * (1.0 / d));
+        }
+        return floatBitsToUint(f);
+    }
+    if (nfmt == 1u || nfmt == 3u) {
+        int s = bitfieldExtract(int(word), int(at), int(w));
+        float f = float(s);
+        if (nfmt == 1u) {
+            float d = float((1u << (w - 1u)) - 1u);
+            f = max(f * (1.0 / d), -1.0);
+        }
+        return floatBitsToUint(f);
+    }
+    // FLOAT (nfmt == 6)
+    uint u = bitfieldExtract(word, int(at), int(w));
+    if (w == 32u) {
+        return u;
+    }
+    uint half_bits = (w == 11u) ? (u << 4) : (w == 10u ? (u << 5) : u);
+    return floatBitsToUint(unpackHalf2x16(half_bits).x);
+}
+
+struct TypedBuf {
+    uint64_t base;
+    uint stride;
+    uint num_records;
+    uint w3;
+    uint entry;
+    uint elem_bytes;
+    uint oob;
+    bool fast_raw32;
+};
+
+TypedBuf to_typed_buf(uvec4 d) {
+    uint fmt = bufferFormat(d.w);
+#ifndef REBASED
+    if ((d.w & 0xfffu) == 0xfacu && fmt >= 75u && fmt <= 77u) {
+        uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
+        uint e = 0x44820820u + ((fmt - 75u) << 24);
+        return TypedBuf(base, bitfieldExtract(d.y, 16, 14), d.z, d.w, e, 16u, bitfieldExtract(d.w, 28, 2), true);
+    }
+#endif
+    uint entry = gfx10_format_entry(fmt);
+    uint w0 = entry & 63u;
+    uint w1 = (entry >> 6) & 63u;
+    uint w2 = (entry >> 12) & 63u;
+    uint w3 = (entry >> 18) & 63u;
+    uint elem_bytes = (w0 + w1 + w2 + w3) >> 3;
+    uint nfmt = (entry >> 24) & 7u;
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint oob = bitfieldExtract(d.w, 28, 2);
+    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
+    bool id_swiz = (d.w & 0xfffu) == 0xfacu;
+    bool fast_raw32 = id_swiz && (nfmt >= 4u) && (w0 == 32u) && (elem_bytes == 16u || elem_bytes == 12u);
+    return TypedBuf(base, stride, d.z, d.w, entry, elem_bytes, oob, fast_raw32);
+}
+
+uvec4 typed_load_slow(TypedBuf b, uint64_t va) {
+    uint entry = b.entry;
+    uint w0 = entry & 63u;
+    uint w1 = (entry >> 6) & 63u;
+    uint w2 = (entry >> 12) & 63u;
+    uint w3 = (entry >> 18) & 63u;
+    uint nfmt = (entry >> 24) & 7u;
+    uint cnt = (entry >> 28) & 7u;
+
+    uvec4 raw = uvec4(0u);
+    if (b.elem_bytes == 1u) {
+        raw.x = load_subword_u8(va);
+    } else if (b.elem_bytes == 2u) {
+        raw.x = load_subword_u16(va);
+    } else if (b.elem_bytes == 4u) {
+        raw.x = ReadWords(title_va(va, 4ul)).w[0];
+    } else if (b.elem_bytes == 8u) {
+        ReadWords p = ReadWords(title_va(va, 8ul));
+        raw.xy = uvec2(p.w[0], p.w[1]);
+    } else if (b.elem_bytes == 12u) {
+        ReadWords p = ReadWords(title_va(va, 12ul));
+        raw.xyz = uvec3(p.w[0], p.w[1], p.w[2]);
+    } else if (b.elem_bytes == 16u) {
+        ReadWords p = ReadWords(title_va(va, 16ul));
+        raw = uvec4(p.w[0], p.w[1], p.w[2], p.w[3]);
+    }
+
+    bool is_int = (nfmt == 4u || nfmt == 5u);
+    uint one_bits = is_int ? 1u : 0x3f800000u;
+    uint widths[4] = uint[4](w0, w1, w2, w3);
+    uint ch[4] = uint[4](0u, 0u, 0u, one_bits);
+    uint bit_off = 0u;
+    COMPACT for (uint c = 0u; c < 4u; c++) {
+        if (c < cnt) {
+            uint wi = min(bit_off >> 5, 3u);
+            ch[c] = decode_channel(raw[wi], bit_off & 31u, widths[c], nfmt);
+        }
+        bit_off += widths[c];
+    }
+
+    uvec4 out_v = uvec4(0u);
+    COMPACT for (uint c = 0u; c < 4u; c++) {
+        uint sel = bitfieldExtract(b.w3, int(3u * c), 3);
+        if (sel >= 4u) {
+            out_v[c] = ch[min(sel - 4u, 3u)];
+        } else {
+            out_v[c] = (sel == 1u) ? one_bits : 0u;
+        }
+    }
+    return out_v;
+}
+
+uvec4 format_load_idxen(TypedBuf b, uint idx) {
+    if (b.entry == 0u) {
+        return uvec4(0u);
+    }
+    bool ok = (b.oob == 2u) ? (b.num_records != 0u) : ((b.oob == 3u) ? true : (idx < b.num_records));
+    if (b.oob == 0u && b.stride < b.elem_bytes) {
+        ok = false;
+    } else if (b.oob == 3u && b.num_records < b.elem_bytes) {
+        ok = false;
+    }
+    if (!ok) {
+        return uvec4(0u);
+    }
+
+    uint64_t va = b.base + uint64_t(idx) * uint64_t(b.stride);
+    if (b.fast_raw32) {
+        if (b.elem_bytes == 16u) {
+            ReadWords p = ReadWords(title_va(va, 16ul));
+            return uvec4(p.w[0], p.w[1], p.w[2], p.w[3]);
+        }
+        ReadWords p = ReadWords(title_va(va, 12ul));
+        uint nfmt = (b.entry >> 24) & 7u;
+        uint one_bits = (nfmt == 6u) ? 0x3f800000u : 1u;
+        return uvec4(p.w[0], p.w[1], p.w[2], one_bits);
+    }
+    return typed_load_slow(b, va);
+}
+
+void format_store_splat_u32_idxen(uvec4 d, uint idx, uint val) {
+    uint fmt = bufferFormat(d.w);
+#ifndef REBASED
+    uint elem_bytes = (fmt >= 20u && fmt <= 22u) ? 4u :
+                      (fmt >= 62u && fmt <= 64u) ? 8u :
+                      (fmt >= 72u && fmt <= 74u) ? 12u :
+                      (fmt >= 75u && fmt <= 77u) ? 16u : 0u;
+    if (elem_bytes == 0u) {
+        return;
+    }
+    const uint w0 = 32u, w1 = 32u, w2 = 32u, w3 = 32u, nfmt = 4u;
+#else
+    uint entry = gfx10_format_entry(fmt);
+    if (entry == 0u) {
+        return;
+    }
+    uint w0 = entry & 63u;
+    uint w1 = (entry >> 6) & 63u;
+    uint w2 = (entry >> 12) & 63u;
+    uint w3 = (entry >> 18) & 63u;
+    uint nfmt = (entry >> 24) & 7u;
+    uint elem_bytes = (w0 + w1 + w2 + w3) >> 3;
+
+#endif
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint oob = bitfieldExtract(d.w, 28, 2);
+    bool ok = (oob == 2u) ? (d.z != 0u) : ((oob == 3u) ? true : (idx < d.z));
+    if (oob == 0u && stride < elem_bytes) {
+        ok = false;
+    } else if (oob == 3u && d.z < elem_bytes) {
+        ok = false;
+    }
+    if (!ok) {
+        return;
+    }
+
+    uint64_t base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32);
+    uint64_t va = base + uint64_t(idx) * uint64_t(stride);
+
+    // Fast path for S13's output UAV format (R32_UINT / R32_FLOAT / R32_SINT).
+    if (elem_bytes == 4u && w0 == 32u && (nfmt == 4u || nfmt == 5u || nfmt == 6u)) {
+        if (va_in_arena(va, 4ul)) {
+            Words(title_va(va, 4ul)).w[0] = val;
+        }
+        return;
+    }
+    // General fallback for wider 32-bit-channel formats.
+    if (elem_bytes == 8u && w0 == 32u && w1 == 32u) {
+        if (va_in_arena(va, 8ul)) {
+            Words p = Words(title_va(va, 8ul));
+            p.w[0] = val;
+            p.w[1] = val;
+        }
+    } else if (elem_bytes == 12u && w0 == 32u && w1 == 32u && w2 == 32u) {
+        if (va_in_arena(va, 12ul)) {
+            Words p = Words(title_va(va, 12ul));
+            p.w[0] = val;
+            p.w[1] = val;
+            p.w[2] = val;
+        }
+    } else if (elem_bytes == 16u && w0 == 32u && w1 == 32u && w2 == 32u && w3 == 32u) {
+        if (va_in_arena(va, 16ul)) {
+            Words p = Words(title_va(va, 16ul));
+            p.w[0] = val;
+            p.w[1] = val;
+            p.w[2] = val;
+            p.w[3] = val;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Math & vertex attribute unpack helpers
+// ---------------------------------------------------------------------------
+
+float mul_legacy_inf_sign(float x) {
+    // Matches v_mul_legacy_f32(0x7f800000, x) followed by v_med3_f32(1.0, r, -1.0):
+    // 0.0 -> 0.0, >0 -> 1.0, <0 -> -1.0.
+    return (x == 0.0) ? 0.0 : ((x > 0.0) ? 1.0 : -1.0);
+}
+
+vec3 unpack_position(RawBuf vb, uint pos_off, uint pos_stride, uint local_vert) {
+    if (pos_stride == 12u) {
+        uint off = (pos_off & ~3u) + local_vert * 12u;
+        return raw_load_vec3(vb, off);
+    }
+    uint off = (pos_off + local_vert * pos_stride) & ~3u;
+    vec3 scale = raw_load_vec4(vb, 0x70u).xyz;
+    uvec4 bias4 = raw_load_uvec4(vb, 0x60u);
+    uvec2 q = raw_load_uvec2(vb, off);
+
+    float qx = float(q.x >> 8);
+    float qy = float(((q.y & 0xffffu) << 8) | (q.x & 0xffu));
+    float qz = float(q.y >> 16);
+
+    precise vec3 p = vec3(
+        fma(qx, scale.x, uintBitsToFloat(bias4.x)),
+        fma(qy, scale.y, uintBitsToFloat(bias4.y)),
+        fma(qz, scale.z, uintBitsToFloat(bias4.z))
+    );
+    uint axis = bias4.w;
+    return (axis == 0u) ? p.zyx : ((axis == 1u) ? p.yzx : p);
+}
+
+#ifdef REBASED
+vec2 ds_two_sum(float a, float b) {
+    precise float s = a + b;
+    precise float v = s - a;
+    precise float sv = s - v;
+    precise float ea = a - sv;
+    precise float eb = b - v;
+    precise float e = ea + eb;
+    return vec2(s, e);
+}
+
+vec2 ds_fast_two_sum(float a, float b) {
+    precise float s = a + b;
+    precise float sa = s - a;
+    precise float e = b - sa;
+    return vec2(s, e);
+}
+
+vec2 ds_two_prod(float a, float b) {
+    precise float p = a * b;
+    precise float e = fma(a, b, -p);
+    return vec2(p, e);
+}
+
+vec2 ds_mul(vec2 a, vec2 b) {
+    vec2 pe = ds_two_prod(a.x, b.x);
+    precise float e = fma(a.y, b.x, pe.y);
+    e = fma(a.x, b.y, e);
+    return ds_fast_two_sum(pe.x, e);
+}
+
+vec2 ds_add(vec2 a, vec2 b) {
+    vec2 se = ds_two_sum(a.x, b.x);
+    precise float e = se.y + a.y;
+    e = e + b.y;
+    return ds_fast_two_sum(se.x, e);
+}
+
+// Matches GFX10 v_sin_f32 / v_cos_f32 of turns (same double-single polynomial as pengvin-shader/src/spirv/turns.rs).
+float turns_trig(float angle, bool cosine) {
+    float whole = roundEven(angle);
+    precise float turn = angle - whole;
+    float size = abs(turn);
+    bool near = size <= 0.125;
+    bool middle = (!near) && (size < 0.375);
+    precise float left = 0.25 - size;
+    precise float rest = 0.5 - size;
+    float n = near ? size : (middle ? abs(left) : rest);
+    bool use_cos = middle ? (!cosine) : cosine;
+
+    bool small = n < uintBitsToFloat(0x32000000u);
+    precise float s_scaled = small ? (n * uintBitsToFloat(0x5b800000u)) : n;
+    float u_arg = small ? 0.0 : n;
+    vec2 u = ds_two_prod(u_arg, u_arg);
+
+    precise float pf = uintBitsToFloat(use_cos ? 0x40fce9c5u : 0x40747a1au);
+    pf = fma(pf, u.x, uintBitsToFloat(use_cos ? 0xc1d368f9u : 0xc17183a8u));
+    pf = fma(pf, u.x, uintBitsToFloat(use_cos ? 0x4270fa83u : 0x42283c1au));
+    pf = fma(pf, u.x, uintBitsToFloat(use_cos ? 0xc2aae9e4u : 0xc2996966u));
+
+    vec2 q = vec2(pf, 0.0);
+    q = ds_add(ds_mul(q, u), vec2(uintBitsToFloat(use_cos ? 0x4281e0f8u : 0x42a335e3u), uintBitsToFloat(use_cos ? 0x3601b5acu : 0x35eeb55cu)));
+    q = ds_add(ds_mul(q, u), vec2(uintBitsToFloat(use_cos ? 0xc19de9e6u : 0xc2255de7u), uintBitsToFloat(use_cos ? 0xb51be45eu : 0xb544b7cau)));
+    q = ds_add(ds_mul(q, u), vec2(uintBitsToFloat(use_cos ? 0x3f800000u : 0x40c90fdbu), uintBitsToFloat(use_cos ? 0x00000000u : 0xb43bbd2eu)));
+
+    precise float cos_val = q.x + q.y;
+    vec2 sp = ds_two_prod(s_scaled, q.x);
+    precise float slo = fma(s_scaled, q.y, sp.y);
+    precise float sin_raw = sp.x + slo;
+    precise float sin_dn = sin_raw * uintBitsToFloat(0x23800000u);
+    float sin_val = small ? sin_dn : sin_raw;
+    float v_raw = use_cos ? cos_val : sin_val;
+
+    uint v_bits = floatBitsToUint(v_raw);
+    float v = ((v_bits & 0x7fffffffu) < 0x00800000u) ? 0.0 : v_raw;
+
+    bool far = (!near) && (!middle);
+    bool cos_neg = near ? false : (middle ? (left < 0.0) : far);
+    bool neg = (cosine ? cos_neg : (turn < 0.0)) && (v != 0.0);
+    v = neg ? -v : v;
+    if (!cosine && angle == 0.0) {
+        v = angle;
+    }
+    return isinf(angle) ? uintBitsToFloat(0x7fc00000u) : v;
+}
+#endif
+
+vec3 decode_oct_unit(float ox, float oy) {
+    precise float oz = (1.0 - abs(ox)) - abs(oy);
+    precise float t = clamp(-oz, 0.0, 1.0);
+    precise float nx = ox + ((ox >= 0.0) ? -t : t);
+    precise float ny = oy + ((oy >= 0.0) ? -t : t);
+    precise float len2 = fma(nx, nx, fma(oz, oz, ny * ny));
+    float rlen = inversesqrt(len2);
+    return vec3(nx * rlen, ny * rlen, oz * rlen);
+}
+
+void unpack_normal_tangent(
+    RawBuf vb,
+    uint nrm_off,
+    uint nrm_stride,
+    uint tan_off,
+    uint tan_stride,
+    uint local_vert,
+    out vec3 N,
+    out vec3 T,
+    out float bitangent_sign
+) {
+    uint n_off = nrm_off + local_vert * nrm_stride;
+    if (tan_stride == 0u) {
+        uint w = raw_load_u32(vb, n_off & ~3u);
+        if (int(w) < 0) {
+            float s10 = uintBitsToFloat(0x3b002008u); // 2.0 / 1023.0
+            precise float ox = fma(s10, float(w & 0x3ffu), -1.0);
+            precise float oy = fma(s10, float(bitfieldExtract(w, 10, 10)), -1.0);
+            N = decode_oct_unit(ox, oy);
+
+            precise float ang = fma(
+                uintBitsToFloat(0x3bc9422cu),
+                float(bitfieldExtract(w, 20, 10)),
+                uintBitsToFloat(0xc0490fdbu)
+            );
+            precise float turns = uintBitsToFloat(0x3e22f983u) * ang;
+#ifndef REBASED
+            float sn = sine_turns(turns);
+            float cs = cosine_turns(turns);
+#else
+            float sn = turns_trig(turns, false);
+            float cs = turns_trig(turns, true);
+#endif
+
+            float sg = (N.z >= 0.0) ? 1.0 : -1.0;
+            float inv = 1.0 / (sg + N.z);
+            float sg_nx = sg * N.x;
+            float ny_inv = N.y * inv;
+            float nx_inv = inv * N.x;
+            float nxy_inv = ny_inv * N.x;
+            precise float bx_x = fma(nx_inv, sg_nx, -1.0);
+            precise float bx_y = sg * nxy_inv;
+            precise float by_y = fma(ny_inv, N.y, -sg);
+
+            T = vec3(
+                fma(bx_x, cs, -(sn * nxy_inv)),
+                fma(bx_y, cs, -(sn * by_y)),
+                fma(sg_nx, cs, -(sn * N.y))
+            );
+        } else {
+            float s8 = uintBitsToFloat(0x3c008081u); // 2.0 / 255.0
+            precise float ox = fma(s8, float(w & 0xffu), -1.0);
+            precise float oy = fma(s8, float((w >> 8) & 0xffu), -1.0);
+            N = decode_oct_unit(ox, oy);
+
+            float s7 = uintBitsToFloat(0x3c810204u); // 2.0 / 127.0
+            precise float tox = fma(s7, float(bitfieldExtract(w, 16, 7)), -1.0);
+            precise float toy = fma(s7, float(bitfieldExtract(w, 23, 7)), -1.0);
+            T = decode_oct_unit(tox, toy);
+        }
+        bitangent_sign = ((w & 0x40000000u) != 0u) ? -1.0 : 1.0;
+    } else {
+        uint nw = raw_load_u32(vb, n_off & ~3u);
+        uint tw = raw_load_u32(vb, (tan_off + local_vert * tan_stride) & ~3u);
+        float s10 = uintBitsToFloat(0x3b002008u);
+        N = vec3(
+            fma(s10, float(nw & 0x3ffu), -1.0),
+            fma(s10, float(bitfieldExtract(nw, 10, 10)), -1.0),
+            fma(s10, float(bitfieldExtract(nw, 20, 10)), -1.0)
+        );
+        T = vec3(
+            fma(s10, float(tw & 0x3ffu), -1.0),
+            fma(s10, float(bitfieldExtract(tw, 10, 10)), -1.0),
+            fma(s10, float(bitfieldExtract(tw, 20, 10)), -1.0)
+        );
+        bitangent_sign = (tw > 0x3fffffffu) ? 1.0 : -1.0;
+    }
+}
+
+uvec4 load_bone_indices_4(RawBuf vb, uint base_off, uint stride, uint local_vert, uint bone_offset) {
+    uvec4 idx;
+    if (stride == 16u) {
+        idx = raw_load_uvec4(vb, (base_off & ~3u) + (local_vert << 4));
+    } else if (stride == 8u) {
+        uvec2 p = raw_load_uvec2(vb, (base_off & ~3u) + (local_vert << 3));
+        idx = uvec4(p.x & 0xffffu, p.x >> 16, p.y & 0xffffu, p.y >> 16);
+    } else {
+        uint p = raw_load_u32(vb, (base_off + local_vert * stride) & ~3u);
+        idx = uvec4(p & 0xffu, (p >> 8) & 0xffu, (p >> 16) & 0xffu, p >> 24);
+    }
+    return idx + uvec4(bone_offset);
+}
+
+uint remap_bone_index(RawBuf byte_buf, uint remap_off, uint idx) {
+    uint word_off = (remap_off & ~3u) + ((idx >> 2) & 0x3fcu);
+    uint entry = raw_load_u32(byte_buf, word_off);
+    uint bit = idx & 15u;
+    uint hi = idx & 0xf000u;
+    uint bits16 = entry & 0xffffu;
+    if (((bits16 >> bit) & 1u) == 0u) {
+        return hi;
+    }
+    uint mask = (1u << bit) - 1u;
+    uint rank = uint(bitCount(bits16 & mask)) + ((entry >> 16) + 1u);
+    return rank | hi;
+}
+
+// ---------------------------------------------------------------------------
+// Bone palette linear blend (shared between current-frame and prev-frame)
+// ---------------------------------------------------------------------------
+
+struct BoneMat3x4 {
+    vec4 r0;
+    vec4 r1;
+    vec4 r2;
+};
+
+BoneMat3x4 load_bone(RawBuf palette, uint bone_idx) {
+    uint off = bone_idx * 48u;
+    return BoneMat3x4(
+        raw_load_vec4(palette, off),
+        raw_load_vec4(palette, off + 16u),
+        raw_load_vec4(palette, off + 32u)
+    );
+}
+
+BoneMat3x4 blend_bone_matrices(
+    RawBuf palette,
+    uint bone_base,
+    uint bi[8],
+    float w[8],
+    bool has_8_bones
+) {
+    BoneMat3x4 b0 = load_bone(palette, bone_base + (bi[0] & 0xfffu));
+    BoneMat3x4 m = BoneMat3x4(b0.r0 * w[0], b0.r1 * w[0], b0.r2 * w[0]);
+    uint count = has_8_bones ? 8u : 4u;
+    for (uint k = 1u; k < count; k++) {
+        if (w[k] == 0.0) {
+            break;
+        }
+        BoneMat3x4 bk = load_bone(palette, bone_base + (bi[k] & 0xfffu));
+        precise vec4 r0 = fma(bk.r0, vec4(w[k]), m.r0);
+        precise vec4 r1 = fma(bk.r1, vec4(w[k]), m.r1);
+        precise vec4 r2 = fma(bk.r2, vec4(w[k]), m.r2);
+        m = BoneMat3x4(r0, r1, r2);
+    }
+    return m;
+}
+
+vec3 apply_mat3x4_pos(BoneMat3x4 m, vec3 p) {
+    precise vec3 r = fma(vec3(m.r0.x, m.r1.x, m.r2.x), vec3(p.x), vec3(m.r0.w, m.r1.w, m.r2.w));
+    r = fma(vec3(m.r0.y, m.r1.y, m.r2.y), vec3(p.y), r);
+    r = fma(vec3(m.r0.z, m.r1.z, m.r2.z), vec3(p.z), r);
+    return r;
+}
+
+vec3 apply_mat3x4_dir_norm(BoneMat3x4 m, vec3 d) {
+    precise vec3 r = vec3(m.r0.x, m.r1.x, m.r2.x) * d.x;
+    r = fma(vec3(m.r0.y, m.r1.y, m.r2.y), vec3(d.y), r);
+    r = fma(vec3(m.r0.z, m.r1.z, m.r2.z), vec3(d.z), r);
+    precise float len2 = fma(r.x, r.x, fma(r.z, r.z, r.y * r.y));
+    return r * inversesqrt(len2);
+}
+
+// ---------------------------------------------------------------------------
+// Separated Step 1: Hexahedral cage deformation (position + Jacobian N/T)
+// ---------------------------------------------------------------------------
+
+void invert_rows_3x3(
+    vec3 a, vec3 b, vec3 c,
+    out vec3 r0, out vec3 r1, out vec3 r2
+) {
+    precise float c00 = fma(-b.z, c.y, c.z * b.y);
+    precise float c01_neg = fma(-b.z, c.x, c.z * b.x);
+    precise float c01 = fma(b.z, c.x, -(c.z * b.x));
+    precise float c02 = fma(-b.y, c.x, c.y * b.x);
+
+    precise float c10 = fma(-c.z, a.y, a.z * c.y);
+    precise float c11 = fma(-a.z, c.x, c.z * a.x);
+    precise float c12 = fma(-c.y, a.x, a.y * c.x);
+
+    precise float c20 = fma(-a.z, b.y, b.z * a.y);
+    precise float c21 = fma(-b.z, a.x, a.z * b.x);
+    precise float c22 = fma(-a.y, b.x, b.y * a.x);
+
+    precise float det = fma(c02, a.z, fma(-c01_neg, a.y, c00 * a.x));
+    float inv_det = 1.0 / det;
+
+    r0 = vec3(c00, c10, c20) * inv_det;
+    r1 = vec3(c01, c11, c21) * inv_det;
+    r2 = vec3(c02, c12, c22) * inv_det;
+}
+
+#ifndef REBASED
+bool direct_corners(TypedBuf b, uint first, uint last) {
+    return b.fast_raw32 && b.elem_bytes == 16u && b.stride == 16u && b.oob == 1u
+        && first < b.num_records && last < b.num_records - first;
+}
+
+vec3 read_corner(TypedBuf b, uint first, uint corner) {
+    uint64_t va = b.base + (uint64_t(first) << 4);
+    return uintBitsToFloat(DescMem(va).q[corner].xyz);
+}
+#endif
+
+bool try_deform_vertex(
+    uvec2 def_data,
+    uint bone_offset,
+    vec3 def_m0, vec3 def_m1, vec3 def_m2,
+    vec3 pos,
+    inout vec3 N,
+    inout vec3 T,
+    out vec3 cur_pos
+) {
+    cur_pos = pos;
+    int cell_i16 = bitfieldExtract(int(def_data.x), 0, 16);
+    if (cell_i16 < 0) {
+        return false;
+    }
+
+    RawBuf ent_tbl = to_raw_buf(table_desc(4u, 0x300u));
+    RawBuf def_tbl = to_raw_buf(table_desc(4u, 0x280u));
+    uint ent_idx = root.p[9] & 0x00ffffffu;
+    uint ent_word = raw_load_u32(ent_tbl, ent_idx * 48u + 0x24u);
+    uint deformer_off = (ent_word >> 16) * 0x62cu;
+    uint cp_base = raw_load_u32(def_tbl, deformer_off + 0x604u);
+    if (cp_base == 0xffffffffu) {
+        return false;
+    }
+
+    uint lut_base = raw_load_u32(def_tbl, deformer_off + 0x60cu);
+    TypedBuf lut_desc = to_typed_buf(table_desc(4u, 0x160u));
+    uvec4 hdr = format_load_idxen(lut_desc, lut_base);
+    uint cell_u16 = def_data.x & 0xffffu;
+    if (cell_u16 >= hdr.w) {
+        return false;
+    }
+
+    TypedBuf cp_desc = to_typed_buf(table_desc(4u, 0x260u));
+    uvec4 offs = format_load_idxen(lut_desc, lut_base + 1u);
+    uvec4 corners_packed = format_load_idxen(lut_desc, lut_base + cell_u16 + offs.y);
+    uint c[8] = uint[8](
+        corners_packed.x & 0xffffu, corners_packed.x >> 16,
+        corners_packed.y & 0xffffu, corners_packed.y >> 16,
+        corners_packed.z & 0xffffu, corners_packed.z >> 16,
+        corners_packed.w & 0xffffu, corners_packed.w >> 16
+    );
+
+    uvec4 d0_u = format_load_idxen(cp_desc, cp_base + c[0]);
+    bool bad0 = ((bone_offset == 0u) && (int(d0_u.w) < 0)) || (d0_u.x == 0xffffffffu);
+    if (bad0) {
+        cur_pos = vec3(0.0);
+        return true;
+    }
+
+    vec3 disp[8];
+    disp[0] = uintBitsToFloat(d0_u.xyz);
+#ifdef REBASED
+    for (uint k = 1u; k < 8u; k++) {
+        disp[k] = uintBitsToFloat(format_load_idxen(cp_desc, cp_base + c[k]).xyz);
+    }
+
+    uint rest_base = lut_base + offs.x;
+    vec3 rest[8];
+    for (uint k = 0u; k < 8u; k++) {
+        rest[k] = uintBitsToFloat(format_load_idxen(lut_desc, rest_base + c[k]).xyz);
+    }
+#else
+    uint rest_base = lut_base + offs.x;
+    vec3 rest[8];
+    uvec4 high = max(corners_packed & 0xffffu, corners_packed >> 16);
+    uint last = max(max(high.x, high.y), max(high.z, high.w));
+    if (direct_corners(cp_desc, cp_base, last) && direct_corners(lut_desc, rest_base, last)) {
+        for (uint k = 1u; k < 8u; k++) {
+            disp[k] = read_corner(cp_desc, cp_base, c[k]);
+        }
+        for (uint k = 0u; k < 8u; k++) {
+            rest[k] = read_corner(lut_desc, rest_base, c[k]);
+        }
+    } else {
+        COMPACT for (uint k = 1u; k < 8u; k++) {
+            disp[k] = uintBitsToFloat(format_load_idxen(cp_desc, cp_base + c[k]).xyz);
+        }
+
+        COMPACT for (uint k = 0u; k < 8u; k++) {
+            rest[k] = uintBitsToFloat(format_load_idxen(lut_desc, rest_base + c[k]).xyz);
+        }
+    }
+#endif
+
+    float inv65535 = uintBitsToFloat(0x37800080u);
+    float u = float(def_data.y & 0xffffu) * inv65535;
+    float v = float(def_data.x >> 16) * inv65535;
+    float w = float(def_data.y >> 16) * inv65535;
+    float iu = 1.0 - u;
+    float iv = 1.0 - v;
+    float iw = 1.0 - w;
+
+    float uv = u * v;
+    float vw = w * v;
+    float iuv = iu * v;
+    float iuiv = iu * iv;
+    float wiv = w * iv;
+    float uiv = iv * u;
+    float uiw = iw * u;
+    float uw = u * w;
+    float iuiw = iu * iw;
+    float iviw = iw * iv;
+    float iuw = iu * w;
+    float viw = iw * v;
+
+    // Trilinear displacement
+    precise vec3 D = disp[0] * (iuiv * iw);
+    D = fma(disp[1], vec3(wiv * iu), D);
+    D = fma(disp[2], vec3(uiv * iw), D);
+    D = fma(disp[3], vec3(uiv * w), D);
+    D = fma(disp[4], vec3(iuv * iw), D);
+    D = fma(disp[5], vec3(vw * iu), D);
+    D = fma(disp[6], vec3(uv * iw), D);
+    D = fma(disp[7], vec3(uv * w), D);
+
+    precise vec3 dp = fma(vec3(D.x), def_m0, pos);
+    dp = fma(vec3(D.y), def_m1, dp);
+    dp = fma(vec3(D.z), def_m2, dp);
+    cur_pos = dp;
+
+    vec3 def[8];
+    for (uint k = 0u; k < 8u; k++) {
+        def[k] = rest[k] + disp[k];
+    }
+
+    // Rest cage Jacobian rows (Rv, Ru, Rw)
+    precise vec3 Ru = (rest[2] - rest[0]) * iviw;
+    Ru = fma(rest[3] - rest[1], vec3(wiv), Ru);
+    Ru = fma(rest[6] - rest[4], vec3(viw), Ru);
+    Ru = fma(rest[7] - rest[5], vec3(vw), Ru);
+
+    precise vec3 Rv = (rest[4] - rest[0]) * iuiw;
+    Rv = fma(rest[5] - rest[1], vec3(iuw), Rv);
+    Rv = fma(rest[6] - rest[2], vec3(uiw), Rv);
+    Rv = fma(rest[7] - rest[3], vec3(uw), Rv);
+
+    precise vec3 Rw = (rest[1] - rest[0]) * iuiv;
+    Rw = fma(rest[3] - rest[2], vec3(uiv), Rw);
+    Rw = fma(rest[5] - rest[4], vec3(iuv), Rw);
+    Rw = fma(rest[7] - rest[6], vec3(uv), Rw);
+
+    // Deformed cage Jacobian rows (Dv, Du, Dw)
+    precise vec3 Du = (def[2] - def[0]) * iviw;
+    Du = fma(def[3] - def[1], vec3(wiv), Du);
+    Du = fma(def[6] - def[4], vec3(viw), Du);
+    Du = fma(def[7] - def[5], vec3(vw), Du);
+
+    precise vec3 Dv = (def[4] - def[0]) * iuiw;
+    Dv = fma(def[5] - def[1], vec3(iuw), Dv);
+    Dv = fma(def[6] - def[2], vec3(uiw), Dv);
+    Dv = fma(def[7] - def[3], vec3(uw), Dv);
+
+    precise vec3 Dw = (def[1] - def[0]) * iuiv;
+    Dw = fma(def[3] - def[2], vec3(uiv), Dw);
+    Dw = fma(def[5] - def[4], vec3(iuv), Dw);
+    Dw = fma(def[7] - def[6], vec3(uv), Dw);
+
+    vec3 ir0, ir1, ir2;
+    invert_rows_3x3(Rv, Ru, Rw, ir0, ir1, ir2);
+
+    precise vec3 F0 = fma(vec3(ir0.z), Dw, fma(vec3(ir0.y), Du, vec3(ir0.x) * Dv));
+    precise vec3 F1 = fma(vec3(ir1.z), Dw, fma(vec3(ir1.y), Du, vec3(ir1.x) * Dv));
+    precise vec3 F2 = fma(vec3(ir2.z), Dw, fma(vec3(ir2.y), Du, vec3(ir2.x) * Dv));
+
+    vec3 g0, g1, g2;
+    invert_rows_3x3(F0, F1, F2, g0, g1, g2);
+
+    precise vec3 m0 = vec3(
+        fma(def_m0.z, g0.z, fma(def_m0.y, g0.y, g0.x * def_m0.x)),
+        fma(def_m1.z, g0.z, fma(def_m1.y, g0.y, g0.x * def_m1.x)),
+        fma(def_m2.z, g0.z, fma(def_m2.y, g0.y, g0.x * def_m2.x))
+    );
+    precise vec3 m1 = vec3(
+        fma(def_m0.z, g1.z, fma(def_m0.y, g1.y, g1.x * def_m0.x)),
+        fma(def_m1.z, g1.z, fma(def_m1.y, g1.y, g1.x * def_m1.x)),
+        fma(def_m2.z, g1.z, fma(def_m2.y, g1.y, g1.x * def_m2.x))
+    );
+    precise vec3 m2 = vec3(
+        fma(def_m0.z, g2.z, fma(def_m0.y, g2.y, g2.x * def_m0.x)),
+        fma(def_m1.z, g2.z, fma(def_m1.y, g2.y, g2.x * def_m1.x)),
+        fma(def_m2.z, g2.z, fma(def_m2.y, g2.y, g2.x * def_m2.x))
+    );
+
+    precise vec3 nn = vec3(
+        fma(N.z, m0.z, fma(N.y, m0.y, m0.x * N.x)),
+        fma(N.z, m1.z, fma(N.y, m1.y, m1.x * N.x)),
+        fma(N.z, m2.z, fma(N.y, m2.y, m2.x * N.x))
+    );
+    precise float n_len2 = fma(nn.x, nn.x, fma(nn.z, nn.z, nn.y * nn.y));
+    N = nn * inversesqrt(n_len2);
+
+    precise vec3 nt = vec3(
+        fma(T.z, m0.z, fma(T.y, m0.y, m0.x * T.x)),
+        fma(T.z, m1.z, fma(T.y, m1.y, m1.x * T.x)),
+        fma(T.z, m2.z, fma(T.y, m2.y, m2.x * T.x))
+    );
+    precise float t_len2 = fma(nt.x, nt.x, fma(nt.z, nt.z, nt.y * nt.y));
+    T = nt * inversesqrt(t_len2);
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Separated Step 2: Rigid / previous-frame velocity position path (S20-like)
+// ---------------------------------------------------------------------------
+
+vec3 compute_prev_position(
+    bool used_deform_or_zero_skin,
+    uint mat_off,
+    RawBuf byte_buf,
+    BoneMat3x4 cur_skin,
+    BoneMat3x4 prev_skin,
+    vec3 L0, vec3 L1, vec3 L2, vec3 L3,
+    vec3 orig_pos,
+    vec3 cur_pos
+) {
+    float prev_diag_min = min(min(abs(prev_skin.r0.x), abs(prev_skin.r1.y)), abs(prev_skin.r2.z));
+    if (!used_deform_or_zero_skin) {
+        vec3 p = orig_pos;
+        if (mat_off != 0xffffffffu) {
+            precise vec3 lp = fma(L0, vec3(orig_pos.x), L3);
+            lp = fma(L1, vec3(orig_pos.y), lp);
+            lp = fma(L2, vec3(orig_pos.z), lp);
+            p = lp;
+        }
+        return (prev_diag_min != 0.0) ? apply_mat3x4_pos(prev_skin, p) : cur_pos;
+    }
+
+    BoneMat3x4 R;
+    if (mat_off != 0xffffffffu) {
+        uint base = mat_off & ~3u;
+        R = BoneMat3x4(
+            raw_load_vec4(byte_buf, base + 128u),
+            raw_load_vec4(byte_buf, base + 144u),
+            raw_load_vec4(byte_buf, base + 160u)
+        );
+    } else {
+        R = BoneMat3x4(
+            vec4(1.0, 0.0, 0.0, 0.0),
+            vec4(0.0, 1.0, 0.0, 0.0),
+            vec4(0.0, 0.0, 1.0, 0.0)
+        );
+    }
+
+    // v_cmp_class_f16(0x7c01, R.r0.x): bit 0 sentinel disables unskin/reskin.
+    vec3 prev_pos;
+    if ((floatBitsToUint(R.r0.x) & 1u) == 0u) {
+        precise vec3 m_t = cur_skin.r0.xyz * cur_skin.r0.w;
+        m_t = fma(cur_skin.r1.xyz, vec3(cur_skin.r1.w), m_t);
+        m_t = fma(cur_skin.r2.xyz, vec3(cur_skin.r2.w), m_t);
+
+        precise vec3 u = fma(vec3(cur_pos.x), cur_skin.r0.xyz, -m_t);
+        u = fma(cur_skin.r1.xyz, vec3(cur_pos.y), u);
+        u = fma(cur_skin.r2.xyz, vec3(cur_pos.z), u);
+
+        prev_pos = apply_mat3x4_pos(prev_skin, u);
+    } else {
+        prev_pos = cur_pos;
+    }
+
+    // v_cmpx_class_f16(0x7c01, R.r0.y): bit 0 sentinel enables rigid velocity transform.
+    if ((floatBitsToUint(R.r0.y) & 1u) != 0u) {
+        prev_pos = apply_mat3x4_pos(R, prev_pos);
+    }
+    return prev_pos;
+}
+
+// ---------------------------------------------------------------------------
+// Output encoders (octahedral normal/tangent + signed RGB9E5-style velocity)
+// ---------------------------------------------------------------------------
+
+uint pack_normal_tangent(vec3 N, vec3 T, float bitangent_sign) {
+    precise float l1 = abs(N.y) + abs(N.x) + abs(N.z);
+    float inv_l1 = 1.0 / l1;
+    precise float ox = N.x * inv_l1;
+    precise float oy = N.y * inv_l1;
+    precise float neg_z = clamp(-N.z * inv_l1, 0.0, 1.0);
+    precise float ex = ox + ((ox >= 0.0) ? neg_z : -neg_z);
+    precise float ey = oy + ((oy >= 0.0) ? neg_z : -neg_z);
+
+    // Reconstruct quantized octahedral frame for tangent angle encoding.
+    vec3 rn = decode_oct_unit(ex, ey);
+    float sg = (rn.z >= 0.0) ? 1.0 : -1.0;
+    float inv = 1.0 / (sg + rn.z);
+    float sg_x = sg * rn.x;
+    float ny_inv = rn.y * inv;
+    float nx_inv = inv * rn.x;
+    float nxy_inv = ny_inv * rn.x;
+    precise float by_y = fma(ny_inv, rn.y, -sg);
+    precise float bx_x = fma(nx_inv, sg_x, -1.0);
+    precise float bx_y = sg * nxy_inv;
+
+    precise float dot_bx = fma(T.x, bx_x, fma(T.y, bx_y, T.z * sg_x));
+    precise float dot_by_yz = fma(T.y, by_y, T.z * rn.y);
+    bool neg_sin = (T.x * nxy_inv) < -dot_by_yz;
+    float scale_ang = neg_sin ? 0.15915494 : -0.15915494;
+
+    float c = clamp(dot_bx, -1.0, 1.0);
+    float ac = abs(c);
+    float sq = sqrt(1.0 - ac);
+    precise float poly = fma(uintBitsToFloat(0xbc996e30u), ac, uintBitsToFloat(0x3d981627u));
+    poly = fma(ac, poly, uintBitsToFloat(0xbe593484u));
+    poly = fma(ac, poly, uintBitsToFloat(0x3fc90da4u));
+    precise float half_acos = fma(-sq, poly, uintBitsToFloat(0x3fc90fdbu));
+    float sgn = mul_legacy_inf_sign(c);
+    precise float angle = fma(-sgn, half_acos, uintBitsToFloat(0x3fc90fdbu));
+
+    precise float qa_f = clamp(fma(scale_ang, angle, 0.5), 0.0, 1.0);
+    uint qa = uint(fma(1023.0, qa_f, 0.5));
+
+    precise float qx_f = clamp(fma(0.5, ex, 0.5), 0.0, 1.0);
+    precise float qy_f = clamp(fma(0.5, ey, 0.5), 0.0, 1.0);
+    uint qx = uint(fma(1023.0, qx_f, 0.5));
+    uint qy = uint(fma(1023.0, qy_f, 0.5));
+
+    uint flags = (bitangent_sign < 0.0) ? 0xc0000000u : 0x80000000u;
+    return (qa << 20) | (qy << 10) | qx | flags;
+}
+
+uint pack_velocity(vec3 vel) {
+    float max_v = uintBitsToFloat(0x477f8000u); // 65408.0
+    float ax = clamp(abs(vel.x), 0.0, max_v);
+    float ay = clamp(abs(vel.y), 0.0, max_v);
+    float az = clamp(abs(vel.z), 0.0, max_v);
+
+    float m = max(max(uintBitsToFloat(0x37800000u), ay), ax);
+    m = max(m, az);
+
+    uint sx = (vel.x < 0.0) ? 1u : 0u;
+    uint sy = (vel.y >= 0.0) ? 0u : 0x00000200u;
+    uint sz = (vel.z >= 0.0) ? 0u : 0x00040000u;
+    uint signs = sz | sx | sy;
+
+    uint exp_u = (floatBitsToUint(m) + 0x07804000u) & 0x7f800000u;
+    float exp_f = uintBitsToFloat(exp_u);
+
+    uint mx = floatBitsToUint(exp_f + ax);
+    uint my = floatBitsToUint(exp_f + ay);
+    uint mz = floatBitsToUint(exp_f + az);
+
+    uint exp_field = (exp_u << 4) + 0x10000000u;
+    uint low = (mx & 0x000001feu) | signs;
+    uint hi = (mz << 18) | exp_field;
+    uint mid = (my << 9) | hi;
+    return (mid & 0xfffbfc00u) | low;
+}
+
+// ---------------------------------------------------------------------------
+// Main compute entry point
+// ---------------------------------------------------------------------------
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint batch_start = root.p[6];
+    uint batch_count = root.p[7];
+    if (batch_count == 0u) {
+        return;
+    }
+
+    RawBuf batch_tbl = to_raw_buf(table_desc(4u, 0x1c0u));
+#ifdef REBASED
+    uint batch_idx = 0xffffffffu;
+    for (uint i = 0u; i < batch_count; i++) {
+        uint cand = batch_start + i;
+        uvec2 range = raw_load_uvec2(batch_tbl, cand * 176u + 64u);
+        if (gid >= range.x && gid < range.x + range.y) {
+            batch_idx = cand;
+            break;
+        }
+    }
+    if (batch_idx == 0xffffffffu) {
+        return;
+    }
+#else
+    for (uint i = 0u; i < batch_count; i++) {
+        uint batch_idx = batch_start + i;
+        uvec2 range = raw_load_uvec2(batch_tbl, batch_idx * 176u + 64u);
+        if (!(gid >= range.x && gid < range.x + range.y)) {
+            continue;
+        }
+        if (batch_idx == 0xffffffffu) {
+            return;
+        }
+#endif
+    uint batch_off = batch_idx * 176u;
+    uvec4 b0 = raw_load_uvec4(batch_tbl, batch_off);
+#ifdef REBASED
+    uint start_vert = raw_load_u32(batch_tbl, batch_off + 64u);
+#else
+    uint start_vert = range.x;
+#endif
+    uvec2 vb_out = raw_load_uvec2(batch_tbl, batch_off + 72u);
+    uint local_vert = gid - start_vert;
+    uint out_idx = (vb_out.y & 0x00ffffffu) + gid;
+
+    RawBuf vb = to_raw_buf(bindless_desc(vb_out.x));
+
+    // 1. Unpack position, normal, tangent, bitangent sign
+    vec3 pos = unpack_position(vb, b0.x, b0.y, local_vert);
+    uvec4 b1 = raw_load_uvec4(batch_tbl, batch_off + 16u);
+    vec3 N, T;
+    float bitangent_sign;
+    unpack_normal_tangent(vb, b0.z, b0.w, b1.x, b1.y, local_vert, N, T, bitangent_sign);
+
+    // 2. Unpack skinning weights & bone indices
+    uvec4 b3 = raw_load_uvec4(batch_tbl, batch_off + 48u);
+    uvec3 b_meta = raw_load_uvec3(batch_tbl, batch_off + 116u);
+    float is_rigid_f = uintBitsToFloat(raw_load_u32(batch_tbl, batch_off + 100u));
+    uint bone_offset = uint(uintBitsToFloat(b_meta.x));
+    uint mat_off = b_meta.z;
+    uint bone_base = b3.z;
+    uint out_info = b3.w;
+
+    float w[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    uint bi[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    bool has_8_bones = false;
+
+    if (is_rigid_f != 0.0) {
+        uint b_idx = b1.z;
+        if (b1.w != 0u) {
+            uint byte_pos = b1.z + local_vert * b1.w;
+            uint dw = raw_load_u32(vb, byte_pos & ~3u);
+            uint shift = (byte_pos * 8u) & 24u;
+            uint mask = (b1.w == 2u) ? 0xffffu : 0xffu;
+            b_idx = (dw >> shift) & mask;
+        }
+        bi[0] = b_idx + bone_offset;
+        w[0] = 1.0;
+    } else {
+        uvec4 b2 = raw_load_uvec4(batch_tbl, batch_off + 32u);
+        uint wp1 = raw_load_u32(vb, (b2.x + local_vert * b2.y) & ~3u);
+        float inv255 = uintBitsToFloat(0x3b808081u);
+        w[0] = float(wp1 & 0xffu) * inv255;
+        w[1] = float((wp1 >> 8) & 0xffu) * inv255;
+        w[2] = float((wp1 >> 16) & 0xffu) * inv255;
+        w[3] = float(wp1 >> 24) * inv255;
+
+        uvec4 idx1 = load_bone_indices_4(vb, b1.z, b1.w, local_vert, bone_offset);
+        bi[0] = idx1.x;
+        bi[1] = idx1.y;
+        bi[2] = idx1.z;
+        bi[3] = idx1.w;
+
+        has_8_bones = (b2.w != 0u);
+        if (has_8_bones) {
+            uint wp2 = raw_load_u32(vb, (b3.x + local_vert * b3.y) & ~3u);
+            w[4] = float(wp2 & 0xffu) * inv255;
+            w[5] = float((wp2 >> 8) & 0xffu) * inv255;
+            w[6] = float((wp2 >> 16) & 0xffu) * inv255;
+            w[7] = float(wp2 >> 24) * inv255;
+
+            uvec4 idx2 = load_bone_indices_4(vb, b2.z, b2.w, local_vert, bone_offset);
+            bi[4] = idx2.x;
+            bi[5] = idx2.y;
+            bi[6] = idx2.z;
+            bi[7] = idx2.w;
+        }
+    }
+
+    // 3. Optional bitset-rank bone index remap
+    RawBuf byte_buf = to_raw_buf(table_desc(4u, 0x2e0u));
+    uint remap_off = uint(uintBitsToFloat(raw_load_u32(batch_tbl, batch_off + 96u)));
+    if (remap_off != 0xffffffffu) {
+        bi[0] = remap_bone_index(byte_buf, remap_off, bi[0]);
+        bi[1] = remap_bone_index(byte_buf, remap_off, bi[1]);
+        bi[2] = remap_bone_index(byte_buf, remap_off, bi[2]);
+        bi[3] = remap_bone_index(byte_buf, remap_off, bi[3]);
+        if (has_8_bones) {
+            bi[4] = remap_bone_index(byte_buf, remap_off, bi[4]);
+            bi[5] = remap_bone_index(byte_buf, remap_off, bi[5]);
+            bi[6] = remap_bone_index(byte_buf, remap_off, bi[6]);
+            bi[7] = remap_bone_index(byte_buf, remap_off, bi[7]);
+        }
+    }
+
+    // 4. Current-frame bone blend
+    RawBuf palette = to_raw_buf(table_desc(4u, 0x020u));
+    BoneMat3x4 cur_skin = blend_bone_matrices(palette, bone_base, bi, w, has_8_bones);
+    float cur_diag_min = min(min(abs(cur_skin.r0.x), abs(cur_skin.r1.y)), abs(cur_skin.r2.z));
+
+    // 5. Separated deformation step (falls back cleanly to standard skinning)
+    vec2 def_hdr = uintBitsToFloat(raw_load_uvec2(batch_tbl, batch_off + 88u));
+    uvec2 def_data = uvec2(0u);
+    if (def_hdr.y != 0.0) {
+        uint def_off = uint(fma(def_hdr.y, float(local_vert), float(uint(def_hdr.x)))) & ~3u;
+        def_data = raw_load_uvec2(vb, def_off);
+    }
+
+    precise float r0_yz2 = fma(cur_skin.r0.z, cur_skin.r0.z, cur_skin.r0.y * cur_skin.r0.y);
+    float r0_x2 = cur_skin.r0.x * cur_skin.r0.x;
+    bool r0_nonzero = (-r0_x2) < r0_yz2;
+
+    vec3 cur_pos = vec3(0.0);
+    bool used_deform_or_zero_skin = true;
+    if (r0_nonzero) {
+        vec3 def_m0 = vec3(1.0, 0.0, 0.0);
+        vec3 def_m1 = vec3(0.0, 1.0, 0.0);
+        vec3 def_m2 = vec3(0.0, 0.0, 1.0);
+        if (mat_off != 0xffffffffu) {
+            uint base = mat_off & ~3u;
+            def_m0 = raw_load_vec3(byte_buf, base + 64u);
+            def_m1 = raw_load_vec3(byte_buf, base + 80u);
+            def_m2 = raw_load_vec3(byte_buf, base + 96u);
+        }
+        bool deformed = try_deform_vertex(
+            def_data, bone_offset, def_m0, def_m1, def_m2, pos, N, T, cur_pos
+        );
+        used_deform_or_zero_skin = deformed;
+        if (!deformed) {
+            if (cur_diag_min != 0.0) {
+                cur_pos = apply_mat3x4_pos(cur_skin, pos);
+                N = apply_mat3x4_dir_norm(cur_skin, N);
+                T = apply_mat3x4_dir_norm(cur_skin, T);
+            } else {
+                cur_pos = vec3(0.0);
+            }
+        }
+    }
+
+    // 6. Local-space post-skin / pre-world transform
+    vec3 L0 = vec3(1.0, 0.0, 0.0);
+    vec3 L1 = vec3(0.0, 1.0, 0.0);
+    vec3 L2 = vec3(0.0, 0.0, 1.0);
+    vec3 L3 = vec3(0.0);
+    if (mat_off != 0xffffffffu) {
+        uint base = mat_off & ~3u;
+        L0 = raw_load_vec3(byte_buf, base);
+        L1 = raw_load_vec3(byte_buf, base + 16u);
+        L2 = raw_load_vec3(byte_buf, base + 32u);
+        L3 = raw_load_vec3(byte_buf, base + 48u);
+
+        precise vec3 cp = fma(L1, vec3(cur_pos.y), L3);
+        cp = fma(L0, vec3(cur_pos.x), cp);
+        cur_pos = fma(L2, vec3(cur_pos.z), cp);
+
+        precise vec3 nn = fma(L2, vec3(N.z), fma(L1, vec3(N.y), L0 * N.x));
+        precise vec3 nt = fma(L2, vec3(T.z), fma(L1, vec3(T.y), L0 * T.x));
+        N = nn;
+        T = nt;
+    }
+
+    // 7. Separated rigid / previous-frame velocity position path
+    vec2 world_prev = uintBitsToFloat(raw_load_uvec2(batch_tbl, batch_off + 168u));
+    uint world_idx = uint(world_prev.x);
+    uint prev_bone_base = uint(world_prev.y);
+    BoneMat3x4 prev_skin = blend_bone_matrices(palette, prev_bone_base, bi, w, has_8_bones);
+    vec3 prev_pos = compute_prev_position(
+        used_deform_or_zero_skin,
+        mat_off,
+        byte_buf,
+        cur_skin,
+        prev_skin,
+        L0, L1, L2, L3,
+        pos,
+        cur_pos
+    );
+
+    // 8. World transform, output encoding & 3 output stores
+    RawBuf world_tbl = to_raw_buf(table_desc(5u, 0x040u));
+    uint w_off = world_idx << 7;
+    vec3 W0 = raw_load_vec3(world_tbl, w_off);
+    vec3 W1 = raw_load_vec3(world_tbl, w_off + 16u);
+    vec3 W2 = raw_load_vec3(world_tbl, w_off + 32u);
+    vec3 W3 = raw_load_vec3(world_tbl, w_off + 48u);
+    vec3 PW0 = raw_load_vec3(world_tbl, w_off + 64u);
+    vec3 PW1 = raw_load_vec3(world_tbl, w_off + 80u);
+    vec3 PW2 = raw_load_vec3(world_tbl, w_off + 96u);
+    vec3 PW3 = raw_load_vec3(world_tbl, w_off + 112u);
+
+    precise vec3 cur_world = fma(W1, vec3(cur_pos.y), W3);
+    cur_world = fma(W0, vec3(cur_pos.x), cur_world);
+    cur_world = fma(W2, vec3(cur_pos.z), cur_world);
+
+    RawBuf out_pos_buf = to_raw_buf(table_desc(5u, 0x0e0u));
+    raw_store_vec3(out_pos_buf, out_idx * 12u, cur_pos);
+
+    uint packed_nt = pack_normal_tangent(N, T, bitangent_sign);
+    uint out_stride = out_info >> 24;
+    uint out_elem = out_idx * out_stride;
+    uvec4 out_uav = bindless_desc(out_info & 0x00ffffffu);
+    format_store_splat_u32_idxen(out_uav, out_elem, packed_nt);
+
+    if (out_info > 0x01ffffffu) {
+        precise vec3 vel = fma(-PW0, vec3(prev_pos.x), cur_world);
+        vel = fma(-PW1, vec3(prev_pos.y), vel);
+        vel = vel - PW3;
+        vel = fma(-PW2, vec3(prev_pos.z), vel);
+        uint packed_vel = pack_velocity(vel);
+        format_store_splat_u32_idxen(out_uav, out_elem + 1u, packed_vel);
+    }
+#ifndef REBASED
+        break;
+    }
+#endif
+}

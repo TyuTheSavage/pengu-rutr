@@ -1,0 +1,487 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+
+// Only for the 2x SDR midpoint, before HUD composition. Each invocation owns
+// one generated pixel. Never read a neighbour from the image we are changing.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform image2D midpoint;
+layout(binding=1) uniform texture2D realFrame;
+layout(binding=2) uniform texture2D motion;
+layout(binding=3) uniform texture2D sceneDepth;
+layout(push_constant) uniform Params {
+    ivec2 mvSize;      // active motion rectangle, excluding allocation padding
+    vec2 uvScale;      // signed current -> previous UV displacement per vector unit
+    ivec2 depthSize;   // active render rectangle
+    float nearOverFar;
+    uint inverted;
+    uint correction;  // 0 light-only test control, 1 standard, 2 adaptive
+    float oldScaleX;
+    float oldScaleY;
+} pc;
+
+vec2 displacement(vec2 uv) {
+    ivec2 p = clamp(ivec2(uv * vec2(pc.mvSize)), ivec2(0), pc.mvSize - 1);
+    return texelFetch(motion, p, 0).xy * pc.uvScale;
+}
+
+bool valid(vec2 v) {
+    // Also rejects NaNs, infinities and implausible motion across a cut.
+    return all(lessThan(abs(v), vec2(0.35)));
+}
+
+float peak(vec3 rgb) {
+    // Red tail lights can have low perceived luma.
+    return max(max(rgb.r, rgb.g), rgb.b);
+}
+
+bool inside(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0))) && all(lessThan(uv, vec2(1)));
+}
+
+// Perspective near / view Z. Relative separation in this space works even
+// for distant cars whose device depths differ by only a few ten-thousandths.
+float inverseDepth(vec2 uv) {
+    ivec2 p = clamp(ivec2(uv * vec2(pc.depthSize)), ivec2(0), pc.depthSize - 1);
+    float d = texelFetch(sceneDepth, p, 0).r;
+    // Decline clear values, clip planes and malformed (including NaN) depth.
+    if (!(d > 0.0 && d < 1.0)) return 0.0;
+    return mix(pc.nearOverFar, 1.0, pc.inverted != 0u ? d : 1.0 - d);
+}
+
+float separation(float a, float b) {
+    // The anchor a is positive. A rejected tap (b == 0) gives full separation.
+    return abs(a - b) / max(a, b);
+}
+
+const ivec2 crossOffsets[4] = ivec2[](ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1));
+
+void includePatch(ivec2 q, ivec2 last, inout vec3 lo, inout vec3 hi) {
+    for (int j = -2; j <= 2; ++j) {
+        for (int i = -2; i <= 2; ++i) {
+            ivec2 tap = clamp(q + ivec2(i,j), ivec2(0), last);
+            vec3 c = texelFetch(realFrame, tap, 0).rgb;
+            lo = min(lo, c);
+            hi = max(hi, c);
+        }
+    }
+}
+
+float minChannel(vec3 rgb) {
+    return min(min(rgb.r, rgb.g), rgb.b);
+}
+
+bool followsRoad(vec2 at, vec2 expected, float z, vec2 size, float travel) {
+    vec2 flow = displacement(at);
+    return valid(flow) && length((flow - expected) * size) <= 0.06 * (2.0 * travel)
+        && separation(z, inverseDepth(at)) <= 0.04;
+}
+
+float roadWeight(vec3 lo, vec3 hi) {
+    return (1.0 - smoothstep(0.52, 0.65, peak(hi)))
+        * (1.0 - smoothstep(0.12, 0.18, peak(hi - lo)));
+}
+
+// A shadow cast by the slower layer can move differently from the road.
+// Require two similar rises in every channel toward the lit road. A step
+// onto a marking or a bright plateau fails at least one of the two.
+float shadowRamp(vec2 uv, vec2 road, vec2 size, vec3 localHi) {
+    vec2 span = (uv - road) * size;
+    float distancePx = length(span);
+    if (distancePx < 12.0) return 0.0;
+    vec2 delta = span * (3.0 / distancePx);
+    vec2 q = road * size;
+    vec3 outer = texelFetch(realFrame, ivec2(q), 0).rgb;
+    vec3 middle = texelFetch(realFrame, ivec2(q + delta), 0).rgb;
+    vec3 inner = texelFetch(realFrame, ivec2(q + 2.0 * delta), 0).rgb;
+    float rise = minChannel(min(outer - middle, middle - inner));
+    float error = peak(abs(middle - 0.5 * (inner + outer)));
+    return smoothstep(0.005, 0.025, rise) * (1.0 - smoothstep(0.015, 0.04, error))
+        * smoothstep(0.02, 0.06, minChannel(outer - localHi))
+        * (1.0 - smoothstep(0.12, 0.18, peak(outer) - minChannel(outer)));
+}
+
+// Fast flow can leave the image before a reliable background sample
+// exists. Only limit positive excursions behind a slower layer.
+bool limitBorderLeak(ivec2 p, vec2 uv, vec2 size, vec4 fg, vec2 mv,
+                     vec2 probe, float travel, float z, float nearZ, inout vec3 result) {
+    vec3 here = texelFetch(realFrame, p, 0).rgb;
+    float high = peak(fg.rgb);
+    if (peak(here) >= 0.32 || high - peak(here) <= 0.075) return false;
+    vec2 slow = displacement(probe);
+    if (!valid(slow) || !inside(probe + slow)) return false;
+    float ratio = length(slow * size * 0.5) / travel;
+    float weight = smoothstep(12.0, 22.0, travel) * (1.0 - smoothstep(0.35, 0.55, ratio));
+    weight *= smoothstep(0.015, 0.055, separation(z, nearZ));
+    // Avoid suppressing the actual moving edge. Its estimated current
+    // location and the nearby visible end of the road must agree.
+    vec2 anchor = uv - 0.5 * slow;
+    vec2 source = uv - 0.5 * mv;
+    vec2 border = clamp(source, 0.5 / size, 1.0 - 0.5 / size);
+    if (weight <= 0.0 || !inside(anchor)) return false;
+    float borderZ = inverseDepth(border);
+    float dz = max(separation(z, inverseDepth(anchor)), separation(z, borderZ));
+    vec2 a = displacement(anchor);
+    vec2 b = displacement(border);
+    if (!valid(a) || !valid(b)) return false;
+    float residual = max(length((a - mv) * size), length((b - mv) * size)) / (2.0 * travel);
+    weight *= 1.0 - smoothstep(0.08, 0.16, dz);
+    weight *= 1.0 - smoothstep(0.15, 0.30, residual);
+    if (weight <= 0.0) return false;
+
+    vec3 localHi = here, localLo = here;
+    ivec2 last = ivec2(size) - 1;
+    includePatch(p, last, localLo, localHi);
+    includePatch(ivec2(anchor * size), last, localLo, localHi);
+    if (peak(localHi) >= 0.32 || peak(localHi - localLo) >= 0.18) return false;
+    vec3 roadLo = vec3(1.0), roadHi = vec3(0.0);
+    includePatch(ivec2(border * size), last, roadLo, roadHi);
+
+    // Retain the original limit when all three patches agree.
+    vec3 hi = max(localHi, roadHi), lo = min(localLo, roadLo);
+    float uniformWeight = weight * (1.0 - smoothstep(0.22, 0.32, peak(hi)));
+    uniformWeight *= 1.0 - smoothstep(0.075, 0.18, peak(hi - lo));
+    uniformWeight *= smoothstep(0.075, 0.16, high - peak(hi));
+
+    // A partially lit road can legitimately exceed the local shadow range.
+    // Require a dark, quiet patch at both the pixel and the slow projection
+    // and a broad RGB lift. Leave some of the lighting change intact.
+    float shade = 0.8 * weight * roadWeight(roadLo, roadHi);
+    shade *= smoothstep(0.06, 0.13, minChannel(fg.rgb - localHi));
+    shade *= 1.0 - smoothstep(0.24, 0.30, peak(localHi));
+    shade *= 1.0 - smoothstep(0.06, 0.10, peak(localHi - localLo));
+    shade *= 1.0 - smoothstep(0.12, 0.18, high - minChannel(fg.rgb));
+    shade *= 1.0 - smoothstep(0.52, 0.65, high);
+    if (peak(roadHi) <= peak(localHi) + 0.02) shade = 0.0;
+    if (shade > 0.0) {
+        // Check for an intervening surface or a bright edge on the way out.
+        vec2 halfway = mix(uv, border, 0.5);
+        if (!followsRoad(halfway, 0.5 * (mv + b), 0.5 * (z + borderZ), size, travel)) shade = 0.0;
+        vec3 mid = texelFetch(realFrame, ivec2(halfway * size), 0).rgb;
+        shade *= 1.0 - smoothstep(0.04, 0.10, peak(abs(mid - localHi)));
+        // Protect lights and texture at the refined road projection used
+        // by the ordinary edge guard, which can be several pixels away.
+        vec2 refined = uv - 0.5 * b;
+        vec2 road = border;
+        if (shade > 0.0 && inside(source) && inside(refined)) {
+            road = refined;
+            if (!followsRoad(road, b, borderZ, size, travel)) shade = 0.0;
+            if (any(notEqual(ivec2(road * size), ivec2(border * size)))) {
+                vec3 refinedLo = vec3(1.0), refinedHi = vec3(0.0);
+                includePatch(ivec2(road * size), last, refinedLo, refinedHi);
+                shade *= roadWeight(refinedLo, refinedHi);
+            }
+        }
+        shade *= shadowRamp(uv, road, size, localHi);
+    }
+    if (max(uniformWeight, shade) <= 0.0) return false;
+    vec3 limited = mix(fg.rgb, min(fg.rgb, hi + vec3(0.035)), uniformWeight);
+    vec3 shaded = mix(fg.rgb, min(fg.rgb, localHi + vec3(0.035)), shade);
+    result = min(limited, shaded);
+    return true;
+}
+
+// At half a frame of outward travel the midpoint loses its current
+// endpoint. Bridge that change of support only on continuous surfaces.
+bool roadSeam(ivec2 p, vec2 uv, vec2 size, vec4 fg, vec2 mv,
+              vec2 probe, float travel, float z, float nearZ, inout vec3 result) {
+    if (z <= 0.0 || nearZ <= 0.0 || any(lessThan(size, vec2(2.0)))) return false;
+    vec2 room = mix(1.0 - uv, uv, greaterThan(mv, vec2(0.0)));
+    vec2 frames = room / max(abs(mv), vec2(1e-7));
+    float reach = min(frames.x, frames.y);
+    float weight = smoothstep(0.28, 0.48, reach) * (1.0 - smoothstep(0.60, 0.81, reach));
+    weight *= smoothstep(12.0, 24.0, travel) * (1.0 - smoothstep(80.0, 96.0, travel));
+    weight *= smoothstep(0.20, 0.27, peak(fg.rgb));
+    if (weight <= 0.0) return false;
+
+    // Skip lights and saturated features before walking the motion path.
+    vec3 here = texelFetch(realFrame, p, 0).rgb;
+    float high = peak(max(here, fg.rgb));
+    float chroma = max(peak(abs(here - here.gbr)), peak(abs(fg.rgb - fg.gbr)));
+    // Dim, matching pavement can contain subtle markings. In shadow
+    // require an actual excess over the visible surface before acting.
+    float lit = smoothstep(0.30, 0.42, high);
+    float excess = smoothstep(0.06, 0.12, peak(fg.rgb) - peak(here));
+    weight *= max(lit, excess);
+    if (weight <= 0.0 || high >= 0.92 || chroma >= 0.19) return false;
+
+    // Extend the last visible surface continuously past the crossing.
+    // Allow perspective expansion but reject layer changes.
+    vec2 margin = 0.5 / size;
+    vec2 at = clamp(uv - 0.5 * mv, margin, 1.0 - margin);
+    vec2 refined = displacement(at);
+    vec2 inward = displacement(probe);
+    if (!valid(refined) || !valid(inward)) return false;
+    vec2 source = clamp(uv - 0.5 * refined, margin, 1.0 - margin);
+    float dz = max(separation(z, nearZ), separation(z, inverseDepth(at)));
+    float error = max(length((refined - mv) * size), length((inward - mv) * size));
+    weight *= 1.0 - smoothstep(0.09, 0.15, dz);
+    weight *= 1.0 - smoothstep(0.17, 0.26, error / (2.0 * travel));
+    if (weight <= 0.0) return false;
+
+    // Check the path and the local depth/flow footprints independently
+    // of the slope across the whole displacement. Motion and depth can
+    // have different active resolutions.
+    float spread = 0.0;
+    vec3 ends[2]; // visible current endpoint and inward lighting reference
+    for (int i = 0; i < 2; ++i) {
+        vec2 centre = i == 0 ? source : probe;
+        vec2 flow = i == 0 ? displacement(source) : inward;
+        vec2 middle = mix(uv, centre, 0.5);
+        vec2 midFlow = displacement(middle);
+        float depth = i == 0 ? inverseDepth(source) : nearZ;
+        if (!valid(flow) || !valid(midFlow) || depth <= 0.0 || !inside(centre + flow)) return false;
+        dz = separation(0.5 * (z + depth), inverseDepth(middle));
+        error = length((midFlow - 0.5 * (mv + flow)) * size);
+        // At the clipped endpoint check the next visible texel back
+        // along motion. Taps further out would hit the same clamped edge.
+        if (i == 0) {
+            vec2 delta = mv / max(abs(mv.x), abs(mv.y));
+            vec2 other = displacement(centre + delta / vec2(pc.mvSize));
+            if (!valid(other)) return false;
+            error = max(error, length((other - flow) * size));
+            dz = max(dz, separation(depth, inverseDepth(centre + delta / vec2(pc.depthSize))));
+        }
+        weight *= 1.0 - smoothstep(0.015, 0.045, dz);
+        weight *= 1.0 - smoothstep(1.0, 3.0, error);
+        if (weight <= 0.0) return false;
+
+        // Fractional taps avoid snapping real texture to the motion grid.
+        vec2 pos = clamp(centre * size - 0.5, vec2(0.0), size - 1.0);
+        ivec2 q = min(ivec2(pos), ivec2(size) - 2);
+        vec2 f = pos - vec2(q);
+        vec3 a = texelFetch(realFrame, q, 0).rgb;
+        vec3 b = texelFetch(realFrame, q + ivec2(1,0), 0).rgb;
+        vec3 c = texelFetch(realFrame, q + ivec2(0,1), 0).rgb;
+        vec3 d = texelFetch(realFrame, q + ivec2(1,1), 0).rgb;
+        spread = max(spread, peak(max(max(a,b), max(c,d)) - min(min(a,b), min(c,d))));
+        ends[i] = mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+        chroma = max(chroma, peak(abs(ends[i] - ends[i].gbr)));
+    }
+
+    // Check the seed footprint too, including paint at the same depth.
+    vec3 lo = here, hi = here;
+    for (int i = 0; i < 4; ++i) {
+        vec2 delta = vec2(crossOffsets[i]);
+        vec2 other = displacement(uv + delta / vec2(pc.mvSize));
+        if (!valid(other)) return false;
+        weight *= 1.0 - smoothstep(1.0, 3.0, length((other - mv) * size));
+        float diff = separation(z, inverseDepth(uv + delta / vec2(pc.depthSize)));
+        weight *= 1.0 - smoothstep(0.015, 0.045, diff);
+        ivec2 q = clamp(p + crossOffsets[i], ivec2(0), ivec2(size) - 1);
+        vec3 tap = texelFetch(realFrame, q, 0).rgb;
+        lo = min(lo, tap);
+        hi = max(hi, tap);
+    }
+    weight *= 1.0 - smoothstep(0.06, 0.14, max(spread, peak(hi - lo)));
+    lo = min(ends[0], ends[1]);
+    hi = max(ends[0], ends[1]);
+    weight *= 1.0 - smoothstep(0.82, 0.92, max(high, peak(hi)));
+    weight *= 1.0 - smoothstep(0.10, 0.19, chroma);
+    // Decline an inward highlight, or a line outside the range of both
+    // references. A gradual rise toward the border can be lit pavement.
+    weight *= 1.0 - smoothstep(0.10, 0.21, peak(ends[1] - ends[0]));
+    weight *= 1.0 - smoothstep(0.07, 0.16, peak(abs(here - clamp(here, lo, hi))));
+    weight *= 1.0 - smoothstep(0.05, 0.095, peak(abs(fg.rgb - clamp(fg.rgb, lo, hi))));
+    if (weight <= 0.0) return false;
+
+    // Both taps are from the current frame. Use the inward one to bound
+    // illumination when the last visible texel is much brighter. Keep
+    // FSR's contribution and limit any lift of an existing shadow.
+    float mismatch = smoothstep(0.0, 0.12, peak(abs(fg.rgb - ends[0])));
+    vec3 limited = min(mix(ends[0], ends[1], 0.2), ends[1] + 0.05);
+    vec3 target = mix(ends[0], limited, mismatch);
+    // A projected dark texel can still fall on the other side of a
+    // lighting gradient. Keep the change small on a locally lit surface.
+    float drop = mix(0.25, 0.06, smoothstep(0.28, 0.50, peak(here)));
+    vec3 change = clamp(target - fg.rgb, vec3(-drop), vec3(0.05));
+    result = fg.rgb + change * (0.78 * weight);
+    return true;
+}
+
+// Adaptive mode needs only the previous motion field.
+layout(binding=4) uniform texture2D oldMotion;
+
+void ordinary(ivec2 p, ivec2 size, vec2 uv, float edge, vec2 mv, vec4 fg, inout vec3 result) {
+    float high = peak(fg.rgb);
+    if (high <= 0.20) return;
+    // Only sample depth when outward motion puts the background
+    // within one frame of the border. Keep all other pixels on the
+    // original edge path, including interior depth discontinuities.
+    if (pc.correction != 0u && !inside(uv - mv)) {
+        float travel = length(mv * vec2(size) * 0.5);
+        vec2 probe = uv + mv * 0.5;
+        if (travel > 12.0 && travel < 96.0 && inside(probe)) {
+            float z = inverseDepth(uv);
+            float nearZ = inverseDepth(probe);
+            if (z > 0.0 && nearZ > z &&
+                limitBorderLeak(p, uv, vec2(size), fg, mv, probe, travel, z, nearZ, result)) return;
+            if (roadSeam(p, uv, vec2(size), fg, mv, probe, travel, z, nearZ, result)) return;
+        }
+    }
+    // Measure screen travel per real frame, independent of render resolution.
+    // Faster motion widens the affected strip from 6% up to 22% per side.
+    float speed = smoothstep(0.006, 0.045, length(mv));
+    float band = smoothstep(mix(0.88, 0.56, speed), 1.0, edge);
+    if (speed * band <= 0.0) return;
+
+    // Invert the midpoint displacement. Use the projected motion to refine
+    // the estimate, declining disocclusions and samples outside the viewport.
+    vec2 at = uv - mv * 0.5;
+    if (any(lessThan(at, vec2(0))) || any(greaterThanEqual(at, vec2(1)))) return;
+    vec2 refined = displacement(at);
+    if (!valid(refined)) return;
+    float disagreement = length(refined - mv) / max(length(mv), 1e-5);
+    float confidence = 1.0 - smoothstep(0.12, 0.45, disagreement);
+    if (confidence <= 0.0) return;
+    ivec2 q = ivec2(floor((uv - refined * 0.5) * vec2(size)));
+    if (any(lessThan(q, ivec2(1))) || any(greaterThanEqual(q, size - 1))) return;
+
+    // A bright feature supported by the real endpoint may be the actual
+    // lamp. Protect it, allowing for a pixel of motion/quantization error.
+    vec3 reference = texelFetch(realFrame, q, 0).rgb;
+    float supported = peak(reference);
+    // The neighbourhood can only raise support. If its centre already
+    // makes excess zero, skip the eight other reads on this path.
+    if (high - supported <= 0.10) return;
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i)
+            supported = max(supported, peak(texelFetch(realFrame, q + ivec2(i,j), 0).rgb));
+    float excess = smoothstep(0.10, 0.38, high - supported);
+    float weight = 0.86 * speed * band * confidence * excess * smoothstep(0.20, 0.50, high);
+    if (weight <= 0.0) return;
+    // Never add a second light or brighten any channel. Preserve alpha.
+    result = mix(fg.rgb, min(fg.rgb, reference), weight);
+}
+
+// Backward motion points inward on a road moving out of view. Estimate
+// the lost midpoint footprint from six patches, away from the chase car.
+// All lanes in a tile must participate, including the partial last tile.
+shared float borderSamples[18];
+const vec2 anchors[6] = vec2[](
+    vec2(.18, .985), vec2(.82, .985),
+    vec2(.02, .66), vec2(.98, .66),
+    vec2(.02, .965), vec2(.98, .965)
+);
+
+void gatherBorder() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 18u) {
+        uint n = lane / 3u;
+        float delta = (float(lane % 3u) - 1.0) * .024;
+        vec2 at = anchors[n] + (n < 2u ? vec2(delta, 0) : vec2(0, delta));
+        vec2 flow = displacement(at);
+        vec2 prev = texelFetch(oldMotion, ivec2(at * vec2(pc.mvSize)), 0).xy
+                  * vec2(pc.oldScaleX, pc.oldScaleY);
+        // A missing current sample never inherits stale motion.
+        if (!valid(flow)) flow = vec2(0);
+        else if (valid(prev)) flow = mix(flow, prev, .35);
+        borderSamples[lane] = n < 2u ? -flow.y : ((n % 2u) == 0u ? flow.x : -flow.x);
+    }
+    barrier();
+}
+
+float patchMedian(int i) {
+    float a = borderSamples[3*i], b = borderSamples[3*i+1], c = borderSamples[3*i+2];
+    return clamp(c, min(a,b), max(a,b));
+}
+
+// Distances are positive on the real-frame side. At driving speed keep
+// five percent of each axis beyond the estimated half-frame exit line.
+// Smooth the extent, not the opacity of the entire outer field.
+float borderWeight(vec2 uv, vec2 size, out vec2 band) {
+    band = vec2(0);
+    vec2 down = vec2(patchMedian(0), patchMedian(1));
+    vec2 shoulder = vec2(patchMedian(2), patchMedian(3));
+    vec2 corner = vec2(patchMedian(4), patchMedian(5));
+    // A lateral pan lacks expansion. Ignore isolated border motion.
+    float expansion = 0.5 * (corner.x + corner.y);
+    float amount = smoothstep(.012, .045, .5 * (down.x + down.y))
+                 * smoothstep(.008, .03, expansion);
+    if (amount <= 0.0) return 0.0;
+    float bottom = mix(down.x, down.y, smoothstep(.18, .82, uv.x));
+    vec2 sideways = mix(shoulder, corner, clamp((uv.y - .66) / .305, 0.0, 1.0));
+    vec2 sides = (.05 + .5 * clamp(sideways, vec2(0), vec2(.32)))
+               * smoothstep(.43, .66, uv.y);
+    float depth = .05 + .5 * clamp(bottom, 0.0, .32);
+    float x = (uv.x < .5 ? sides.x : sides.y) * amount - min(uv.x, 1.0-uv.x);
+    vec2 dist = vec2(x, amount * depth - (1.0-uv.y)) * size;
+    // Round the join. Keep the feather narrow to limit doubled markings.
+    float feather = max(2.0, size.y * .012);
+    float join = max(0.0, 1.0 - abs(dist.x - dist.y) / (2.0 * feather));
+    float signedPx = max(dist.x, dist.y) + .5 * feather * join * join;
+    // Do not leave a feather-width stripe when the mask recedes to zero.
+    float extent = dist.x > dist.y
+        ? amount * (uv.x < .5 ? sides.x : sides.y) * size.x
+        : amount * depth * size.y;
+    float ramp = smoothstep(0.0, feather, extent);
+    band = vec2(-signedPx, ramp);
+    return ramp * smoothstep(-feather, 0.0, signedPx);
+}
+
+// Instead of cross-fading far-apart markings, ease the sample position
+// from B (outside) towards B's midpoint projection (inside). Decline
+// across motion/depth discontinuities or without a full bilinear footprint.
+vec3 alignBorder(vec3 fallback, vec2 uv, vec2 size, vec2 band) {
+    float inward = band.x;
+    float width = .10 * size.y;
+    if (band.y <= 0.0 || inward <= 0.0 || inward >= width) return fallback;
+    vec2 mv = displacement(uv);
+    if (!valid(mv)) return fallback;
+    float halfPx = .5 * length(mv * size);
+    float trust = band.y * smoothstep(3.0, 12.0, halfPx);
+    // Keep the interpolation monotone even under very large travel.
+    trust *= 1.0 - smoothstep(.54, .66, halfPx / width);
+    if (trust <= 0.0) return fallback;
+    float phase = smoothstep(0.0, width, inward);
+    vec2 at = uv - .5 * phase * mv;
+    if (!inside(at - 0.5 / size) || !inside(at + 0.5 / size)) return fallback;
+    vec2 flow = displacement(at);
+    float z = inverseDepth(uv);
+    if (!valid(flow) || z <= 0.0) return fallback;
+    trust *= 1.0 - smoothstep(.08, .20, separation(z, inverseDepth(at)));
+    trust *= 1.0 - smoothstep(.12, .3, length((mv - flow) * size) / (2.0 * halfPx));
+    trust *= 1.0 - smoothstep(.70, 1.0, inward / width);
+    if (trust <= 0.0) return fallback;
+    vec2 coord = at * size - .5;
+    ivec2 q = ivec2(floor(coord));
+    vec2 f = fract(coord);
+    vec3 c = mix(mix(texelFetch(realFrame, q, 0).rgb,
+                     texelFetch(realFrame, q + ivec2(1,0), 0).rgb, f.x),
+                 mix(texelFetch(realFrame, q + ivec2(0,1), 0).rgb,
+                     texelFetch(realFrame, q + ivec2(1,1), 0).rgb, f.x), f.y);
+    return mix(fallback, c, trust);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(midpoint);
+    // Uniform across each workgroup. Do this before returning out-of-range lanes.
+    bool maskTile = pc.correction == 2u &&
+        float(gl_WorkGroupID.y * 8u + 8u) > .43 * float(size.y);
+    if (maskTile) gatherBorder();
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    vec2 eccentricity = abs(uv * 2.0 - 1.0);
+    float edge = max(eccentricity.x, eccentricity.y);
+    vec2 band = vec2(0);
+    float hold = 0.0;
+    if (maskTile && uv.y > .43) hold = borderWeight(uv, vec2(size), band);
+    bool align = pc.correction == 2u && band.y > 0.0 && band.x > 0.0 && band.x < .10 * size.y;
+    if (edge <= .56 && hold <= 0.0 && !align) return;
+    vec4 fg = imageLoad(midpoint, p);
+    vec3 result = fg.rgb;
+    if (hold < 1.0 && edge > .56 && peak(fg.rgb) > .20) {
+        vec2 mv = displacement(uv);
+        if (valid(mv)) {
+            ordinary(p, size, uv, edge, mv, fg, result);
+        }
+    }
+    if (hold > 0.0) {
+        // Use B, the current real endpoint, before separate HUD composition.
+        vec3 real = texelFetch(realFrame, p, 0).rgb;
+        result = mix(result, real, hold);
+    }
+    if (align) result = alignBorder(result, uv, vec2(size), band);
+    if (any(notEqual(result, fg.rgb))) imageStore(midpoint, p, vec4(result, fg.a));
+}

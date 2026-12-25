@@ -1,0 +1,17 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "layer.glsl"
+layout(binding = 1) uniform utexture2D surfaces;
+layout(binding = 2) uniform texture2D scene;
+layout(binding = 5) uniform texture2D motion;
+
+Layer layerAt(ivec2 p) { return layerOf(texelFetch(surfaces, p, 0).xy); }
+
+vec2 drift(ivec2 p, vec2 uv, float z, vec2 invSize) {
+    return drift(texelFetch(scene, p, 0).x, texelFetch(motion, p, 0).xy, uv, z, invSize);
+}
+
+void main() {
+    prepare(0.04);
+}

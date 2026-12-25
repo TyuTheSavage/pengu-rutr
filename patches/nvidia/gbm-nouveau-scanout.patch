@@ -1,0 +1,41 @@
+diff --git a/src/gbm/main/gbm.c b/src/gbm/main/gbm.c
+index 9b7b1cc..fa03712 100644
+--- a/src/gbm/main/gbm.c
++++ b/src/gbm/main/gbm.c
+@@ -42,4 +42,7 @@
+ #include <errno.h>
+
++#include <stdbool.h>
++#include <drm_fourcc.h>
++#include <xf86drm.h>
+ #include "gbm.h"
+ #include "gbmint.h"
+@@ -547,4 +550,28 @@ gbm_bo_create_with_modifiers2(struct gbm_device *gbm,
+    }
+
++   if ((flags & GBM_BO_USE_SCANOUT) && height <= 128 && count > 1 && count <= 64) {
++      uint64_t compatible[64];
++      unsigned int n = 0;
++      bool tiled = false;
++      for (unsigned int i = 0; i < count; i++) {
++         const uint64_t mod = modifiers[i];
++         const unsigned int level = mod & 0xf;
++         if (level <= 5 && mod == DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 2, 6, level)) {
++            if (level && height <= (4u << level))
++               continue;
++            tiled = true;
++         }
++         compatible[n++] = mod;
++      }
++      if (tiled && n < count) {
++         drmVersionPtr v = drmGetVersion(gbm_device_get_fd(gbm));
++         bool nouveau = v && v->name && strcmp(v->name, "nouveau") == 0;
++         if (v)
++            drmFreeVersion(v);
++         if (nouveau)
++            return gbm->v0.bo_create(gbm, width, height, format, flags, compatible, n);
++      }
++   }
++
+    return gbm->v0.bo_create(gbm, width, height, format, flags, modifiers, count);
+ }

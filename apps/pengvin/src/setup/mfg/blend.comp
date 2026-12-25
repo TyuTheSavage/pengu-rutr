@@ -1,0 +1,154 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform utexture2D gameX;
+layout(set = 0, binding = 1) uniform utexture2D gameY;
+layout(set = 0, binding = 4) uniform texture2D before;
+layout(set = 0, binding = 5) uniform texture2D current;
+layout(set = 0, binding = 6) uniform texture2D seen;
+layout(set = 0, binding = 7) uniform texture2D pyramid;
+layout(set = 0, binding = 8) readonly buffer Counters { uint resets; uint frames; };
+layout(set = 0, binding = 128) writeonly uniform image2D outColour;
+layout(set = 0, binding = 129, r32f) writeonly uniform image2D outHole;
+layout(set = 0, binding = 256) uniform Constants {
+    layout(offset = 0) ivec2 renderSize;
+    layout(offset = 8) ivec2 displaySize;
+    layout(offset = 32) ivec2 rectSize;
+    layout(offset = 96) ivec2 maxRenderSize;
+    layout(offset = 112) ivec2 drawBase;
+    layout(offset = 120) ivec2 drawSize;
+    layout(offset = 176) ivec2 rectBase;
+};
+layout(set = 0, binding = 320) uniform sampler linearClamp;
+
+vec2 unpackHalf(uint x, uint y) {
+    return vec2(unpackHalf2x16(x & 0xffffu).x, unpackHalf2x16(y & 0xffffu).x);
+}
+
+vec3 landedOn(ivec2 p) {
+    uint x = texelFetch(gameX, p, 0).x;
+    float near = float(x >> 21 & 1023u);
+    if (near == 0.0) {
+        return vec3(0.0);
+    }
+    if (x >> 31 == 0u) {
+        near = max(1023.0 - near, 1.0);
+    }
+    return vec3(unpackHalf(x, texelFetch(gameY, p, 0).x), pow(1023.0 / near - 1.0 + 1e-4, 1.0 / 0.33));
+}
+
+vec3 landed(vec2 at) {
+    return landedOn(clamp(ivec2(at * vec2(renderSize)), ivec2(0), renderSize - 1));
+}
+
+const ivec2 AROUND[8] = ivec2[8](ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1), ivec2(-1, 0));
+
+vec3 joined(vec2 at) {
+    ivec2 p = clamp(ivec2(at * vec2(renderSize)), ivec2(1), renderSize - 2);
+    vec3 here = landedOn(p), side[8];
+    float behind = here.z > 0.0 ? here.z * 0.97 : 1e9;
+    int first = -1;
+    for (int k = 0; k < 8; k++) {
+        side[k] = landedOn(p + AROUND[k]);
+        if (side[k].z > 0.0 && side[k].z < behind && (first < 0 || side[k].z < side[first].z)) {
+            first = k;
+        }
+    }
+    if (first < 0) {
+        return here;
+    }
+    for (int k = 3; k < 6; k++) {
+        vec3 across = side[first + k & 7];
+        if (across.z > 0.0 && across.z < behind && length((across.xy - side[first].xy) * vec2(rectSize)) < 1.0) {
+            return side[first];
+        }
+    }
+    return here;
+}
+
+vec2 gameMotion(vec2 at) {
+    vec3 here = joined(at);
+    if (here.z > 0.0) {
+        return here.xy;
+    }
+    vec2 edge = min(at, 1.0 - at);
+    if (min(edge.x, edge.y) < 0.15) {
+        vec2 in1 = normalize((0.5 - at) * vec2(rectSize)) / vec2(rectSize);
+        for (float d = 8.0; d < 200.0; d *= 1.3) {
+            vec3 v = landed(at + in1 * d);
+            if (v.z > 0.0) {
+                vec3 w = landed(at + in1 * (d + 6.0));
+                return w.z > 0.0 ? w.xy : v.xy;
+            }
+        }
+    }
+    ivec2 size = renderSize;
+    for (int level = 0; level < 11; level++) {
+        size /= 2;
+        if (any(lessThan(size, ivec2(1)))) {
+            break;
+        }
+        vec2 q = at * vec2(size) - 0.5;
+        ivec2 i = ivec2(floor(q));
+        vec2 f = q - vec2(i);
+        vec4 sum = vec4(0.0);
+        float weight = 0.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 o = ivec2(k & 1, k >> 1);
+            ivec2 c = i + o;
+            if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, size))) {
+                continue;
+            }
+            vec4 v = texelFetch(pyramid, c, level);
+            if (v.z > 0.0) {
+                vec2 b = mix(1.0 - f, f, vec2(o));
+                sum += v * (b.x * b.y * v.z);
+                weight += b.x * b.y * v.z;
+            }
+        }
+        if (weight > 0.0) {
+            return sum.xy / weight;
+        }
+    }
+    return vec2(0.0);
+}
+
+float inside(vec2 at) {
+    vec2 d = min(at, 1.0 - at);
+    return smoothstep(0.0, 0.03, min(d.x, d.y));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    vec3 now = texelFetch(current, px, 0).rgb;
+    ivec2 d = px - drawBase;
+    if (frames == 0u || any(lessThan(d, ivec2(0))) || any(greaterThanEqual(d, drawSize))) {
+        imageStore(outColour, px, vec4(now, 1.0));
+        imageStore(outHole, px, vec4(0.0));
+        return;
+    }
+    vec2 texel = 1.0 / vec2(displaySize);
+    vec2 at = (vec2(px - rectBase) + 0.5) / vec2(rectSize);
+    vec2 screen = (vec2(px) + 0.5) * texel;
+    vec2 scale = vec2(rectSize) * texel;
+    const float toBefore = 2.0 * TIME, toCurrent = 2.0 * (1.0 - TIME);
+
+    vec2 motion = gameMotion(at);
+    vec2 mask = textureLod(sampler2D(seen, linearClamp), at * vec2(renderSize) / vec2(maxRenderSize), 0.0).xy;
+    float vBefore = step(0.999, mask.x), vCurrent = step(0.999, mask.y);
+    float iBefore = inside(at + motion * toBefore), iCurrent = inside(at - motion * toCurrent);
+    if (vBefore * iBefore + vCurrent * iCurrent < 0.01) {
+        vBefore = vCurrent = 1.0;
+    }
+    vec3 cBefore = textureLod(sampler2D(before, linearClamp), screen + motion * toBefore * scale, 0.0).rgb;
+    vec3 cCurrent = textureLod(sampler2D(current, linearClamp), screen - motion * toCurrent * scale, 0.0).rgb;
+
+    float nearer = pow(TIME, LEAN), other = pow(1.0 - TIME, LEAN);
+    float lean = nearer / (nearer + other);
+    float wBefore = (1.0 - lean) * iBefore * vBefore, wCurrent = lean * iCurrent * vCurrent;
+    float weight = wBefore + wCurrent;
+    vec3 colour = weight > 1e-6 ? (cBefore * wBefore + cCurrent * wCurrent) / weight : mix(texelFetch(before, px, 0).rgb, now, TIME);
+    imageStore(outColour, px, vec4(colour, 1.0));
+    imageStore(outHole, px, vec4(0.0));
+}

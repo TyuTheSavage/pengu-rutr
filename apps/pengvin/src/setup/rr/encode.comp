@@ -1,0 +1,256 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+// What the network sees of a pixel: its light and surface, and what the last frame's picture and features held there.
+// Mirrored light moves with what it shows, so a second place is looked up behind the surface.
+layout(binding = 0) uniform texture2D depths;
+layout(binding = 1) uniform texture2D normals;
+layout(binding = 2) uniform texture2D motion;
+layout(binding = 3) uniform texture2D albedo;
+layout(binding = 4) uniform texture2D level;
+layout(binding = 5) uniform texture2D halfNormals;
+layout(binding = 6) uniform texture2D distances;
+layout(binding = 7) uniform texture2D glosses;
+layout(binding = 8) uniform texture2D levels;
+layout(binding = 9) uniform texture2D lastDepths;
+layout(binding = 10) uniform texture2D lastNormals;
+layout(binding = 11) uniform texture2D kept0;
+layout(binding = 12) uniform texture2D kept1;
+layout(binding = 13) uniform texture2D light;
+layout(binding = 14, rgba16f) uniform image2D colors[8];
+layout(binding = 15) writeonly uniform image2D known;
+layout(binding = 16, std430) readonly buffer Tiles { uvec2 tiles[]; };
+layout(binding = 17, std430) writeonly buffer Maps { uint maps[]; };
+layout(binding = 18, std140) uniform Frame { vec4 frame[87]; };
+layout(binding = 19) uniform sampler smoothed;
+#include "step.glsl"
+
+// The four pixels around a place come first, then those the wider curve adds.
+const ivec2 TAPS[12] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 2}, {1, -1}, {1, 2}, {2, 0}, {2, 1}};
+
+struct Past {
+    vec4 color;
+    float share;
+};
+
+vec3 unfold(vec2 folded) {
+    vec2 v = folded * 2.0 - 1.0;
+    float z = 1.0 - abs(v.x) - abs(v.y), t = max(-z, 0.0);
+    return vec3(v + mix(vec2(t), vec2(-t), greaterThanEqual(v, vec2(0.0))), z);
+}
+
+bool inside(vec2 uv) {
+    return all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+}
+
+// A place in the last frame, from this frame's camera.
+vec3 before(vec2 uv, float z) {
+    vec3 v = vec3(abs(z) * (uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0)) * vec2(frame[36].x, frame[37].y), z);
+    return frame[44].xyz * v.x + frame[45].xyz * v.y + frame[46].xyz * v.z + frame[47].xyz;
+}
+
+vec4 curve(float t) {
+    vec4 d = vec4(1.0 + t, t, 1.0 - t, 2.0 - t), s = d * d, c = s * d;
+    return vec4(2.0 - 4.0 * d.x + 2.5 * s.x - 0.5 * c.x, 1.0 - 2.5 * s.yz + 1.5 * c.yz, 2.0 - 4.0 * d.w + 2.5 * s.w - 0.5 * c.w);
+}
+
+vec4 corners(vec2 t) {
+    return vec4((1.0 - t.x) * (1.0 - t.y), t.x * (1.0 - t.y), (1.0 - t.x) * t.y, t.x * t.y);
+}
+
+Past settle(vec4 sum, float total, float share, vec4 least, vec4 most) {
+    if (!(total > SOME)) share = 0.0;
+    vec4 color = sum / max(total, SOME);
+    if (any(isnan(color.rgb)) || any(isinf(color.rgb))) return Past(vec4(0.0), 0.0);
+    if (isnan(color.a) || isinf(color.a)) color.a = share = 0.0;
+    return Past(min(max(color, least), most) * share, share);
+}
+
+// The nearest four of the last picture's pixels, by weights that need not add up to one.
+Past gathered(vec4 a, vec4 b, vec4 c, vec4 d, vec4 w) {
+    vec4 square = w * w;
+    vec4 sum = vec4(a.rgb * w.x + b.rgb * w.y + c.rgb * w.z + d.rgb * w.w, a.a * square.x + b.a * square.y + c.a * square.z + d.a * square.w);
+    float total = dot(w, vec4(1.0));
+    return settle(sum, total, total, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+}
+
+// Two packed normals each: not negative where they are within 70 degrees of this one.
+f16vec2 alike(f16vec3 facing, f16vec2 x, f16vec2 y) {
+    x = x * float16_t(2.0) - float16_t(1.0);
+    y = y * float16_t(2.0) - float16_t(1.0);
+    f16vec2 z = float16_t(1.0) - abs(x) - abs(y);
+    u16vec2 t = float16BitsToUint16(max(-z, float16_t(0.0)));
+    x -= uint16BitsToFloat16(t | float16BitsToUint16(x) & uint16_t(0x8000));
+    y -= uint16BitsToFloat16(t | float16BitsToUint16(y) & uint16_t(0x8000));
+    f16vec2 same = x * facing.x + y * facing.y + z * facing.z;
+    return same * abs(same) - float16_t(0.1225) * (x * x + y * y + z * z);
+}
+
+float compress(float v) {
+    return sign(v) * log2(abs(v) * 64.0 + 1.0) * 0.166047632694244384765625;
+}
+
+vec4 stretch(vec4 v) {
+    return clamp(v * inversesqrt(1.0 - clamp(v * v, 0.0, 1.0)), -16.0, 16.0);
+}
+
+vec2 hue(vec3 c) {
+    return vec2(dot(c, vec3(-0.114572100341320037841796875, -0.385427892208099365234375, 0.5)),
+                dot(c, vec3(0.5, -0.4541529119014739990234375, -0.0458470918238162994384765625)));
+}
+
+float likeness(float a, float b) {
+    return clamp((clamp(1.0 - abs(a - b) / max(a, max(b, 0.01)), 0.0, 1.0) - 0.8) * 10.0, 0.0, 1.0);
+}
+
+float eased(float t) {
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// A twentieth of noise on what the network sees, which it was taught with.
+uint encode(vec4 v, uint random) {
+    f16vec4 noisy = f16vec4(v) * (f16vec4(random & 255u, random >> 8 & 255u, random >> 16 & 255u, random >> 24) * float16_t(0.00039215688593685626983642578125) + float16_t(0.95));
+    u16vec4 bits = float16BitsToUint16(clamp(noisy, float16_t(-448.0), float16_t(448.0)) * float16_t(1.0 / 256.0));
+    u16vec4 bytes = (bits & uint16_t(0x7fff)) + uint16_t(64) >> uint16_t(7) | bits >> uint16_t(8) & uint16_t(0x80);
+    return pack32(u16vec2(bytes.xz | bytes.yw << uint16_t(8)));
+}
+
+uint shuffled(uint v) {
+    v ^= v >> 15;
+    v *= 0x2c1b3c6du;
+    return v ^ v >> 13;
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    ivec2 q = ivec2(p);
+    vec2 uv = (vec2(p) + 0.5) * frame[52].zw, scaled = uv * frame[51].xy * frame[54].zw;
+    float z = texelFetch(depths, q, 0).x;
+    vec4 surface = texelFetch(normals, q, 0);
+    vec3 moved = texelFetch(motion, q, 0).xyz, share = texelFetch(albedo, q, 0).rgb;
+    vec3 now = clamp(texelFetch(light, q, 0).rgb, vec3(LEAST), vec3(frame[56].w)) * share, around[8];
+    float middle = texelFetch(level, ivec2(0), 0).x + textureLod(sampler2D(levels, smoothed), scaled, 0.0).x;
+    float rough = textureLod(sampler2D(glosses, smoothed), scaled, 0.0).x, away = textureLod(sampler2D(distances, smoothed), scaled, 0.0).x;
+    vec3 mean = textureLod(sampler2D(halfNormals, smoothed), scaled, 0.0).xyz;
+    const ivec2 ring[8] = {{-5, -5}, {0, -5}, {5, -5}, {-5, 0}, {5, 0}, {-5, 5}, {0, 5}, {5, 5}};
+    [[unroll]] for (int i = 0; i < 8; ++i) around[i] = texelFetch(halfNormals, q + ring[i] >> 1, 0).xyz;
+
+    vec3 facing = normalize(unfold(surface.xy));
+    float gloss = surface.z * surface.z;
+    vec3 view = vec3(abs(z) * (uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0)) * vec2(frame[12].x, frame[13].y), z);
+    vec3 place = frame[20].xyz * view.x + frame[21].xyz * view.y + frame[22].xyz * view.z + frame[23].xyz;
+    vec3 eye = normalize(-place);
+    float front = clamp(dot(eye, mean), 0.0, 1.0);
+    bool skip = skipped(p);
+
+    Past past = Past(vec4(0.0), 0.0);
+    vec4 first = vec4(0.0), second = vec4(0.0);
+    if (!restarted() && !skip) {
+        uvec2 shape = floatBitsToUint(frame[50].xy);
+        float pixel = frame[13].y * abs(z) * frame[56].y * 2.0 / float(shape.y) * float(min(shape.x, shape.y));
+        float slack = max(pixel * 0.25 / (front * 0.95 + 0.05), frame[56].y);
+        vec2 from = uv + moved.xy * frame[55].xy, at = from * frame[51].zw - 0.5, t = fract(at);
+        ivec2 base = ivec2(floor(at));
+        vec2 texel = frame[52].zw;
+        vec4 g0 = textureGather(sampler2D(lastDepths, smoothed), vec2(base) * texel), g1 = textureGather(sampler2D(lastDepths, smoothed), vec2(base + ivec2(2, 0)) * texel);
+        vec4 g2 = textureGather(sampler2D(lastDepths, smoothed), vec2(base + ivec2(0, 2)) * texel), g3 = textureGather(sampler2D(lastDepths, smoothed), vec2(base + 2) * texel);
+        f16vec2 turned[12];
+        vec4 old[12];
+        [[unroll]] for (int i = 0; i < 12; ++i) turned[i] = f16vec2(texelFetch(lastNormals, base + TAPS[i], 0).xy);
+        [[unroll]] for (int i = 0; i < 12; ++i) old[i] = imageLoad(colors[current()], base + TAPS[i]);
+        vec2 wide = from * frame[54].zw * frame[51].zw;
+        first = textureLod(sampler2D(kept0, smoothed), wide, 0.0);
+        second = textureLod(sampler2D(kept1, smoothed), wide, 0.0);
+
+        float depth[12] = {g0.y, g1.x, g2.z, g3.w, g0.x, g2.w, g0.z, g2.y, g1.w, g3.x, g1.y, g3.z};
+        float closest = max(abs(z + moved.z * frame[55].z) - slack, frame[60].w), low = abs(depth[0]), high = low;
+        f16vec2 turns[6], turn = f16vec2(1.0);
+        [[unroll]] for (int i = 1; i < 12; ++i) low = min(low, abs(depth[i])), high = max(high, abs(depth[i]));
+        [[unroll]] for (int i = 0; i < 6; ++i) {
+            turns[i] = alike(f16vec3(facing), f16vec2(turned[2 * i].x, turned[2 * i + 1].x), f16vec2(turned[2 * i].y, turned[2 * i + 1].y));
+            turn = min(turn, turns[i]);
+        }
+        if (low >= closest && high <= frame[61].w && min(turn.x, turn.y) >= float16_t(0.0) && all(lessThan(uvec2(base - 1), shape - 3u))) {
+            vec4 cx = curve(t.x), cy = curve(t.y), sum = vec4(0.0), least = old[0], most = old[0];
+            float total = 0.0;
+            [[unroll]] for (int i = 0; i < 12; ++i) {
+                float weight = cx[TAPS[i].x + 1] * cy[TAPS[i].y + 1];
+                sum += old[i] * vec4(vec3(weight), weight * weight);
+                total += weight;
+                least = min(least, old[i]);
+                most = max(most, old[i]);
+            }
+            past = settle(sum, total, 1.0, least, most);
+        } else {
+            vec4 weights = corners(t);
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                float d = abs(depth[i]);
+                if (!all(bvec4(d >= closest, d <= frame[61].w, turns[i >> 1][i & 1] >= float16_t(0.0), all(lessThan(uvec2(base + TAPS[i]), shape))))) weights[i] = 0.0;
+            }
+            past = gathered(old[0], old[1], old[2], old[3], weights);
+        }
+        float kept = past.share * float(inside(from));
+        first *= kept;
+        second *= kept;
+
+        float bend = 1.0 - front, even = -8.5;
+        [[unroll]] for (int i = 0; i < 8; ++i) even += max(dot(around[i], facing), 0.0) * 1.25;
+        if (away > 0.01 && past.share > 0.0 && front < 0.8 && even > 0.0) {
+            ivec2 nearest = ivec2(greaterThanEqual(t, vec2(0.5)));
+            vec3 seen = mix(place, before(from, depth[nearest.x + nearest.y * 2]), bend) - eye * (away * bend);
+            vec4 shown = frame[24] * seen.x + frame[25] * seen.y + frame[26] * seen.z + frame[27];
+            vec2 mirrored = shown.xy / shown.w * vec2(0.5, -0.5) + 0.5;
+            if (inside(mirrored) && length(mirrored - from) * frame[51].z > 0.5) {
+                vec2 step = mirrored - uv, ahead = mirrored + step, further = ahead + step;
+                at = mirrored * frame[51].zw - 0.5, t = fract(at);
+                base = ivec2(floor(at));
+                vec4 deep = textureGather(sampler2D(lastDepths, smoothed), vec2(base + 1) * texel).wzxy;
+                vec4 c0 = imageLoad(colors[current()], base), c1 = imageLoad(colors[current()], base + ivec2(1, 0));
+                vec4 c2 = imageLoad(colors[current()], base + ivec2(0, 1)), c3 = imageLoad(colors[current()], base + 1);
+                vec3 n0 = textureLod(sampler2D(lastNormals, smoothed), mirrored, 0.0).xyz, n1 = textureLod(sampler2D(lastNormals, smoothed), ahead, 0.0).xyz;
+                vec3 n2 = textureLod(sampler2D(lastNormals, smoothed), further, 0.0).xyz;
+                wide = mirrored * frame[54].zw * frame[51].zw;
+                vec4 far0 = textureLod(sampler2D(kept0, smoothed), wide, 0.0), far1 = textureLod(sampler2D(kept1, smoothed), wide, 0.0);
+                slack = max(pixel * 5.0, frame[56].y);
+                vec4 weights = corners(t);
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    vec2 there = (vec2(base + TAPS[i]) + 0.5) * texel;
+                    float d = abs(deep[i]);
+                    if (!(inside(there) && d >= frame[60].w && d <= frame[61].w && abs(dot(place - before(there, deep[i]), facing)) <= slack)) weights[i] = 0.0;
+                }
+                Past other = gathered(c0, c1, c2, c3, weights);
+                if (other.share > 0.0) {
+                    float lobe = max(atan(gloss), 0.005);
+                    vec3 bends = vec3(dot(facing, normalize(unfold(n0.xy))), inside(ahead) ? dot(facing, normalize(unfold(n1.xy))) : 1.0, inside(further) ? dot(facing, normalize(unfold(n2.xy))) : 1.0);
+                    vec3 match = 1.0 - clamp(acos(clamp(bends, 0.0, 1.0)) / lobe, 0.0, 1.0);
+                    match = mix(match, vec3(1.0), greaterThan(match, vec3(0.8)));
+                    float weight = other.share * past.share * match.x * match.y * match.z * (1.0 - clamp(pow(front + 0.2, 4.0), 0.0, 1.0))
+                        * eased(clamp(even, 0.0, 1.0)) * eased(likeness(gloss, n0.z * n0.z))
+                        * (inside(ahead) ? eased(likeness(gloss, n1.z * n1.z)) : 1.0) * (inside(further) ? eased(likeness(gloss, n2.z * n2.z)) : 1.0);
+                    if (weight > 0.0) {
+                        past.color = mix(past.color, other.color, weight);
+                        first = mix(first, far0 * (other.share * past.share), weight);
+                        second = mix(second, far1 * (other.share * past.share), weight);
+                    }
+                }
+            }
+        }
+    }
+    imageStore(known, q, vec4(past.share));
+    imageStore(colors[current() ^ 4u], q, nearest(past.color));
+
+    uvec3 map = floatBitsToUint(frame[62].xyz);
+    if (any(greaterThanEqual(p, map.xy))) return;
+    bool fresh = floatBitsToUint(frame[57].z) != 0u;
+    vec3 held = max(share, vec3(0.01)) * past.color.rgb;
+    float bright = dot(share, LUMINANCE);
+    vec4 a = vec4(compress(middle * dot(now, LUMINANCE)), 0.0, 0.0, 0.0);
+    vec4 b = vec4(bright, compress(length(fresh ? hue(now) : hue(now) - hue(held))), front, rough);
+    if (!fresh) a.yz = vec2(compress(dot(held, LUMINANCE) * middle), compress(sqrt(max(bright, 0.01) * past.color.a) * middle)) * past.share;
+    uint to = p.x * 16u + 16u + map.z + (map.x * 16u + 544u) * (p.y + 1u) >> 2;
+    uint random = shuffled((p.x | p.y << 12) * 0x9e3779b9u + floatBitsToUint(frame[58].x) * 0x7f4a7c15u);
+    maps[to] = encode(a, random);
+    maps[to + 1u] = encode(b, shuffled(random));
+    maps[to + 2u] = fresh ? 0u : encode(stretch(first) * past.share, shuffled(random + 1u));
+    maps[to + 3u] = fresh ? 0u : encode(stretch(second) * past.share, shuffled(random + 2u));
+}

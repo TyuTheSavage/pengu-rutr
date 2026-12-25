@@ -1,0 +1,97 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "records.glsl"
+
+layout(local_size_x = 64) in;
+#if defined(PACKED)
+layout(push_constant, std430) uniform Input { Table table; uint rows; uint shift; } pc;
+#elif defined(TABLE)
+layout(push_constant, std430) uniform Input { Table table; } pc;
+#else
+layout(push_constant, std430) uniform Input { Record draw; } pc;
+#endif
+
+#ifdef GRID
+void grid(uint64_t source, Result dst, Record draw) {
+    uint total = 0;
+    for (uint row = 0; row < MESH_ROW_COUNT; ++row) {
+        if (row < draw.gridRows) total += groups(Pairs(source).pair[row], 0u, draw);
+        dst.word[4 + row] = total;
+    }
+    uint y = total > MESH_GROUPS ? (total + MESH_GROUPS - 1u) / MESH_GROUPS : 1u;
+    dst.word[0] = y == 1u ? total : (total - 1u) / y + 1u;
+    dst.word[1] = y;
+    dst.word[2] = 1;
+    dst.word[3] = 0;
+    dst.word[11] = 0;
+}
+#endif
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+#if defined(PACKED)
+    uint row = i >> pc.shift;
+    if (row >= pc.rows) return;
+    Record draw = pc.table.entry[row];
+    i -= row << pc.shift;
+#elif defined(TABLE)
+    Record draw = pc.table.entry[gl_GlobalInvocationID.y];
+#else
+    Record draw = pc.draw;
+#endif
+    if (i >= draw.maxDraws) return;
+    uint64_t source = draw.source + uint64_t(i) * draw.stride;
+    bool live = counted(source, draw.count, i);
+#ifdef DRAW
+    Result dst = Result(draw.destination + uint64_t(i) * DRAW_RECORD);
+    uvec4 data = uvec4(0);
+    uint last = 0;
+    if (live) {
+        Words src = Words(source);
+        data = uvec4(src.word[0], src.word[1], src.word[2], src.word[3]);
+        if (draw.most > 4u) last = src.word[4];
+        const uint drawWork = 1u << 26;
+        uint cap = drawWork / max(1u, data.x);
+        measure(draw.stats, source, data, last, data.y > cap, false);
+        data.y = min(data.y, cap);
+    }
+    dst.word[0] = data.x;
+    dst.word[1] = data.y;
+    dst.word[2] = data.z;
+    dst.word[3] = data.w;
+    dst.word[4] = last;
+#elif defined(STREAM)
+    uint capacity = draw.most & MESH_GROUPS;
+    uint windows = (MESH_GROUPS - 1u) / capacity + 1u;
+    uint left = live ? work(source, draw.stats, MESH_GROUPS).x : 0u;
+    for (uint w = 0; w < windows; ++w) {
+        uint n = min(capacity, left);
+        uint64_t at = draw.destination + uint64_t(i * windows + w) * STREAM_RECORD;
+        stream(at, n, draw.most >> 16, 0);
+        if (draw.gridRows != 0u) {
+            uint64_t indexDraw = at + uint64_t(draw.maxDraws * windows) * STREAM_RECORD;
+            indexedStream(indexDraw, n, draw.most >> 16, 0u, 0u, draw.gridRows);
+        }
+        left -= n;
+    }
+#else
+    Result dst = Result(draw.destination + 12ul * i);
+#ifdef DISPATCH
+    const uint dispatchX = 0x7fffffffu;
+    uvec3 size = live ? work(source, draw.stats, dispatchX) : uvec3(0);
+#else
+#ifdef GRID
+    if (live && draw.gridRows != 0u) {
+        grid(source, dst, draw);
+        return;
+    }
+#endif
+    uvec3 size = uvec3(live ? work(source, draw.stats, draw.most).x : 0u, 1, 1);
+#endif
+    dst.word[0] = size.x;
+    dst.word[1] = size.y;
+    dst.word[2] = size.z;
+#endif
+}

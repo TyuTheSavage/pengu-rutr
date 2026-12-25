@@ -1,0 +1,350 @@
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+  */
+ #include "priv.h"
++#include <core/device.h>
+
+ static const struct nvkm_gsp_func
+ gb202_gsp = {
+@@ -24,15 +25,21 @@
+ 	{}
+ };
+
++static const struct nvkm_gsp_fwif gb206_gsps[] = {
++	{ 0, gh100_gsp_load, &gb202_gsp, &r570_rm_gb20x, "580.196.11" },
++	{}
++};
++
+ int
+ gb202_gsp_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	      struct nvkm_gsp **pgsp)
+ {
+-	return nvkm_gsp_new_(gb202_gsps, device, type, inst, pgsp);
++	return nvkm_gsp_new_(device->chipset == 0x1b6 ? gb206_gsps : gb202_gsps,
++			     device, type, inst, pgsp);
+ }
+
+ NVKM_GSP_FIRMWARE_FMC(gb202, 570.144);
+ NVKM_GSP_FIRMWARE_FMC(gb203, 570.144);
+ NVKM_GSP_FIRMWARE_FMC(gb205, 570.144);
+-NVKM_GSP_FIRMWARE_FMC(gb206, 570.144);
++NVKM_GSP_FIRMWARE_FMC(gb206, 580.196.11);
+ NVKM_GSP_FIRMWARE_FMC(gb207, 570.144);
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
+@@ -24,20 +24,34 @@
+ #include "nvrm/ctrl.h"
+ #include "nvrm/rpcfn.h"
+
++struct r580_ctrl_extra {
++	u32 rmctrl_flags;
++	u32 access_right;
++	u64 reserved;
++};
++
++static size_t
++ctrl_extra(struct nvkm_gsp_object *object)
++{
++	return object->client->gsp->subdev.device->chipset == 0x1b6 ?
++		sizeof(struct r580_ctrl_extra) : 0;
++}
++
+ static void
+ r535_gsp_rpc_rm_ctrl_done(struct nvkm_gsp_object *object, void *params)
+ {
+-	rpc_gsp_rm_control_v03_00 *rpc = to_payload_hdr(params, rpc);
++	rpc_gsp_rm_control_v03_00 *rpc;
+
+ 	if (!params)
+ 		return;
++	rpc = to_payload_hdr(params - ctrl_extra(object), rpc);
+ 	nvkm_gsp_rpc_done(object->client->gsp, rpc);
+ }
+
+ static int
+ r535_gsp_rpc_rm_ctrl_push(struct nvkm_gsp_object *object, void **params, u32 repc)
+ {
+-	rpc_gsp_rm_control_v03_00 *rpc = to_payload_hdr((*params), rpc);
++	rpc_gsp_rm_control_v03_00 *rpc = to_payload_hdr(*params - ctrl_extra(object), rpc);
+ 	struct nvkm_gsp *gsp = object->client->gsp;
+ 	int ret = 0;
+
+@@ -55,7 +69,7 @@
+ 	}
+
+ 	if (repc)
+-		*params = rpc->params;
++		*params = rpc->params + ctrl_extra(object);
+ 	else
+ 		nvkm_gsp_rpc_done(gsp, rpc);
+
+@@ -73,7 +87,7 @@
+ 		   client->object.handle, object->handle, cmd, params_size);
+
+ 	rpc = nvkm_gsp_rpc_get(gsp, NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL,
+-			       sizeof(*rpc) + params_size);
++			       sizeof(*rpc) + ctrl_extra(object) + params_size);
+ 	if (IS_ERR(rpc))
+ 		return rpc;
+
+@@ -82,7 +96,7 @@
+ 	rpc->cmd	= cmd;
+ 	rpc->status     = 0;
+ 	rpc->paramsSize = params_size;
+-	return rpc->params;
++	return rpc->params + ctrl_extra(object);
+ }
+
+ const struct nvkm_rm_api_ctrl
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+@@ -207,7 +207,8 @@
+ 		}
+
+ 		ctrl = nvkm_gsp_rm_ctrl_get(&chan->rm.object,
+-					    NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, sizeof(*ctrl));
++					    NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, sizeof(*ctrl) +
++					    (fifo->engine.subdev.device->chipset == 0x1b6 ? sizeof(NvBool) : 0));
+ 		if (WARN_ON(IS_ERR(ctrl)))
+ 			return PTR_ERR(ctrl);
+
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
+@@ -134,20 +134,32 @@
+ r535_gsp_intr_get_table(struct nvkm_gsp *gsp)
+ {
+ 	NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS *ctrl;
++	struct r580_intr_table {
++		u32 table_len;
++		NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY table[NV2080_CTRL_INTERNAL_INTR_MAX_TABLE_SIZE];
++		u64 subtree_mask[NV2080_INTR_CATEGORY_ENUM_COUNT];
++	};
++	const u32 size = gsp->subdev.device->chipset == 0x1b6 ?
++		sizeof(struct r580_intr_table) : sizeof(*ctrl);
+ 	const struct nvkm_rm_api *rmapi = gsp->rm->api;
+ 	int ret = 0;
+
+ 	ctrl = nvkm_gsp_rm_ctrl_get(&gsp->internal.device.subdevice,
+-				    NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE, sizeof(*ctrl));
++				    NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE, size);
+ 	if (IS_ERR(ctrl))
+ 		return PTR_ERR(ctrl);
+
+-	ret = nvkm_gsp_rm_ctrl_push(&gsp->internal.device.subdevice, &ctrl, sizeof(*ctrl));
++	ret = nvkm_gsp_rm_ctrl_push(&gsp->internal.device.subdevice, &ctrl, size);
+ 	if (WARN_ON(ret)) {
+ 		nvkm_gsp_rm_ctrl_done(&gsp->internal.device.subdevice, ctrl);
+ 		return ret;
+ 	}
+
++	if (ctrl->tableLen > ARRAY_SIZE(ctrl->table)) {
++		nvkm_gsp_rm_ctrl_done(&gsp->internal.device.subdevice, ctrl);
++		return -EINVAL;
++	}
++
+ 	for (unsigned i = 0; i < ctrl->tableLen; i++) {
+ 		enum nvkm_subdev_type type;
+ 		int inst;
+@@ -157,8 +169,14 @@
+ 			   ctrl->table[i].engineIdx, ctrl->table[i].pmcIntrMask,
+ 			   ctrl->table[i].vectorStall, ctrl->table[i].vectorNonStall);
+
+-		if (!rmapi->gsp->xlat_mc_engine_idx(ctrl->table[i].engineIdx, &type, &inst))
++		if (gsp->subdev.device->chipset == 0x1b6 && ctrl->table[i].engineIdx == 177) {
++			type = NVKM_ENGINE_DISP;
++			inst = 1;
++		} else if (gsp->subdev.device->chipset == 0x1b6 && ctrl->table[i].engineIdx == 176) {
++			continue;
++		} else if (!rmapi->gsp->xlat_mc_engine_idx(ctrl->table[i].engineIdx, &type, &inst)) {
+ 			continue;
++		}
+
+ 		if (WARN_ON(gsp->intr_nr == ARRAY_SIZE(gsp->intr))) {
+ 			ret = -ENOSPC;
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/vmm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/vmm.c
+@@ -52,7 +52,13 @@
+ int
+ r535_mmu_vaspace_new(struct nvkm_vmm *vmm, u32 handle, bool external)
+ {
++	struct r580_vaspace {
++		NV_VASPACE_ALLOCATION_PARAMETERS base;
++		u32 pasid;
++	};
+ 	NV_VASPACE_ALLOCATION_PARAMETERS *args;
++	const u32 size = vmm->mmu->subdev.device->chipset == 0x1b6 ?
++		sizeof(struct r580_vaspace) : sizeof(*args);
+ 	int ret;
+
+ 	ret = nvkm_gsp_client_device_ctor(vmm->mmu->subdev.device->gsp,
+@@ -61,7 +67,7 @@
+ 		return ret;
+
+ 	args = nvkm_gsp_rm_alloc_get(&vmm->rm.device.object, handle, FERMI_VASPACE_A,
+-				     sizeof(*args), &vmm->rm.object);
++				     size, &vmm->rm.object);
+ 	if (IS_ERR(args))
+ 		return PTR_ERR(args);
+
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -157,20 +157,44 @@
+ 	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
+ }
+
++struct r580_dp_caps {
++	NvU32 subDeviceInstance;
++	NvU32 sorIndex;
++	NvU32 maxLinkRate;
++	NvU32 dpVersionsSupported;
++	NvU32 UHBRSupportedByGpu;
++	NvBool bIsMultistreamSupported;
++	NvBool bIsSCEnabled;
++	NvBool bHasIncreasedWatermarkLimits;
++	NvBool bIsPC2Disabled;
++	NvBool isSingleHeadMSTSupported;
++	NvBool bFECSupported;
++	NvBool bIsTrainPhyRepeater;
++	NvBool bOverrideLinkBw;
++	NvBool bUseRgFlushSequence;
++	NvBool bSupportDPDownSpread;
++	NvBool bAvoidHBR3;
++	NvBool bIsDpTunnelingHwBugWarEnabled;
++	NV0073_CTRL_CMD_DSC_CAP_PARAMS DSC;
++};
++
+ static int
+ r570_dp_get_caps(struct nvkm_disp *disp, int *plink_bw, bool *pmst, bool *pwm)
+ {
+ 	NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS *ctrl;
++	struct r580_dp_caps *caps;
++	const bool r580 = disp->engine.subdev.device->chipset == 0x1b6;
++	const u32 size = r580 ? sizeof(struct r580_dp_caps) : sizeof(*ctrl);
+ 	int ret;
+
+ 	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
+-				    NV0073_CTRL_CMD_DP_GET_CAPS, sizeof(*ctrl));
++				    NV0073_CTRL_CMD_DP_GET_CAPS, size);
+ 	if (IS_ERR(ctrl))
+ 		return PTR_ERR(ctrl);
+
+ 	ctrl->sorIndex = ~0;
+
+-	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, size);
+ 	if (ret) {
+ 		nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+ 		return ret;
+@@ -194,8 +218,9 @@
+ 		break;
+ 	}
+
+-	*pmst = ctrl->bIsMultistreamSupported;
+-	*pwm = ctrl->bHasIncreasedWatermarkLimits;
++	caps = (void *)ctrl;
++	*pmst = r580 ? caps->bIsMultistreamSupported : ctrl->bIsMultistreamSupported;
++	*pwm = r580 ? caps->bHasIncreasedWatermarkLimits : ctrl->bHasIncreasedWatermarkLimits;
+ 	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+ 	return 0;
+ }
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
+@@ -83,6 +83,43 @@
+ 	}
+ }
+
++struct r580_region {
++	NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO common;
++	NvBool extra_type;
++};
++
++struct r580_static_info {
++	u8 prefix[offsetof(GspStaticConfigInfo, fbRegionInfoParams)];
++	u32 count;
++	struct r580_region regions[NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES];
++	u8 suffix[sizeof(GspStaticConfigInfo) - offsetof(GspStaticConfigInfo, sriovCaps)];
++	NvBool reboot;
++};
++
++static GspStaticConfigInfo *
++r580_static_info_read(struct nvkm_gsp *gsp)
++{
++	struct r580_static_info *src;
++	GspStaticConfigInfo *dst;
++
++	static_assert(sizeof(*src) == 1792);
++	src = nvkm_gsp_rpc_rd(gsp, NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO, sizeof(*src));
++	if (IS_ERR(src))
++		return ERR_CAST(src);
++	if (src->count > ARRAY_SIZE(src->regions)) {
++		nvkm_gsp_rpc_done(gsp, src);
++		return ERR_PTR(-EINVAL);
++	}
++
++	dst = (void *)src;
++	for (u32 i = 1; i < src->count; i++)
++		memmove(&dst->fbRegionInfoParams.fbRegion[i], &src->regions[i].common,
++			sizeof(src->regions[i].common));
++	memmove((u8 *)dst + offsetof(GspStaticConfigInfo, sriovCaps), src->suffix,
++		sizeof(src->suffix));
++	return dst;
++}
++
+ static int
+ r570_gsp_get_static_info(struct nvkm_gsp *gsp)
+ {
+@@ -91,7 +128,10 @@
+ 	u32 tpc_mask;
+ 	int ret;
+
+-	rpc = nvkm_gsp_rpc_rd(gsp, NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO, sizeof(*rpc));
++	if (gsp->subdev.device->chipset == 0x1b6)
++		rpc = r580_static_info_read(gsp);
++	else
++		rpc = nvkm_gsp_rpc_rd(gsp, NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO, sizeof(*rpc));
+ 	if (IS_ERR(rpc))
+ 		return PTR_ERR(rpc);
+
+@@ -171,12 +211,24 @@
+ {
+ 	struct nvkm_device *device = gsp->subdev.device;
+ 	struct pci_dev *pdev = container_of(device, struct nvkm_device_pci, device)->pdev;
++	struct {
++		GspSystemInfo base;
++		NvBool bIsCmcBasedHws;
++		NvBool bGspNocatEnabled;
++		NvBool bS0ixSupport;
++		NvBool bWindowChannelAlwaysMapped;
++	} *extended;
+ 	GspSystemInfo *info;
++	const bool gb206 = device->chipset == 0x1b6;
++
++	static_assert(sizeof(*info) == 928);
++	static_assert(sizeof(*extended) == 936);
+
+ 	if (WARN_ON(device->type == NVKM_DEVICE_TEGRA))
+ 		return -ENOSYS;
+
+-	info = nvkm_gsp_rpc_get(gsp, NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, sizeof(*info));
++	info = nvkm_gsp_rpc_get(gsp, NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
++				gb206 ? sizeof(*extended) : sizeof(*info));
+ 	if (IS_ERR(info))
+ 		return PTR_ERR(info);
+
+@@ -193,6 +245,14 @@
+ 	r570_gsp_acpi_info(gsp, &info->acpiMethodData);
+ 	info->bIsPrimary = video_is_primary_device(device->dev);
+ 	info->bPreserveVideoMemoryAllocations = false;
++	if (gb206) {
++		extended = (void *)info;
++		info->hostPageSize = PAGE_SIZE;
++		extended->bIsCmcBasedHws = false;
++		extended->bGspNocatEnabled = gsp->subdev.debug >= NV_DBG_DEBUG;
++		extended->bS0ixSupport = false;
++		extended->bWindowChannelAlwaysMapped = false;
++	}
+
+ 	return nvkm_gsp_rpc_wr(gsp, info, NVKM_GSP_RPC_REPLY_NOSEQ);
+ }

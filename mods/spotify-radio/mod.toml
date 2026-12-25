@@ -1,0 +1,4 @@
+name = "Spotify Radio"
+author = "Dot"
+library = "spotify-radio.so"
+enabled = false

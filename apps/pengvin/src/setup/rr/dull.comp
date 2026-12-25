@@ -1,0 +1,9 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define LAYER
+#include "mark.glsl"
+layout(binding = 2) uniform utexture2D surfaces;
+
+bool rough(ivec2 p) {
+    return (texelFetch(surfaces, p, 0).x >> 24 & 31u) != 0u;
+}

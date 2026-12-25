@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "../compose/pq.glsl"
+#include "../compose/colour.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Settings { float white; };
+layout(binding = 0) uniform texture2D source;
+#ifdef RESTORE
+layout(binding = 1, rgb10_a2) uniform image2D target;
+#else
+layout(binding = 1, rgba8) writeonly uniform image2D target;
+#endif
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, imageSize(target)))) return;
+#ifdef RESTORE
+    vec4 pq = imageLoad(target, at);
+#else
+    vec4 pq = texelFetch(source, at, 0);
+#endif
+    // Compress all channels together so highlights keep their hue. Recreate
+    // the same quantized model input when measuring the neural correction.
+    vec3 original = decode_pq(pq.rgb);
+    vec3 rgb = max(rec2020_to_rec709(original), 0.0);
+    float scale = white + max(max(rgb.r, rgb.g), rgb.b);
+    vec3 input8 = roundEven(encode(rgb / scale) * 255.0);
+#ifdef RESTORE
+    vec3 output8 = roundEven(texelFetch(source, at, 0).rgb * 255.0);
+    if (all(equal(input8, output8))) return;
+    vec3 delta = decode(output8 / 255.0) - decode(input8 / 255.0);
+    vec3 corrected = original + rec709_to_rec2020(delta * scale);
+    imageStore(target, at, vec4(encode_pq(corrected), pq.a));
+#else
+    imageStore(target, at, vec4(input8 / 255.0, 1.0));
+#endif
+}

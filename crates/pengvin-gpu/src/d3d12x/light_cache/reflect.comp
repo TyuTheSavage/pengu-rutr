@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "common.glsl"
+#include "recall.glsl"
+#include "../../external/reflection.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform utexture2D rays;
+layout(binding = 1) uniform texture2D depths;
+layout(binding = 2) uniform texture2D surfaces;
+layout(binding = 3) uniform utexture2D materials;
+layout(binding = 4) uniform writeonly uimage2D kept;
+
+const uint UNTRACED = 0x20000000u;
+const uint BINS = 0x4000u;
+const float ROUGH = 0.25;
+const float MIRRORED = 0.99966;
+
+uvec2 traced(uvec2 p) {
+    Floats s = frame.screen;
+    if (s.at[0] == s.at[12]) return p;
+    uvec2 by = uvec2(roundEven(vec2(s.at[2], s.at[3]) * vec2(s.at[12], s.at[13])));
+    uvec2 q = p * by;
+    uint a = q.y * 1664525u + 1013904223u;
+    uint b = (a + q.x) * 1664525u + 1013904223u;
+    uint c = b * 1664525u + a;
+    b ^= b >> 16u;
+    c ^= c >> 16u;
+    uint d = c * 1664525u + b;
+    uint e = d * 1664525u + c;
+    d ^= d >> 16u;
+    e ^= e >> 16u;
+    return q + ((uvec2(d, e) + floatBitsToUint(vec2(s.at[128], s.at[129]))) & 1u);
+}
+
+bool find(uvec2 p, uint at, out Learnt found, out uint material, out uint light) {
+    uint ray = texelFetch(rays, ivec2(p), 0).x;
+    uvec2 objects = frame.objects;
+    if (objects == uvec2(0u) || int(ray) >= 0 || ray == ~0u || (ray & UNTRACED) != 0u) return false;
+    material = texelFetch(materials, ivec2(p), 0).x;
+    uvec3 hit;
+    if ((material & ~SPECIAL) >= min(frame.binCount, BINS) || !landed(at, hit)) return false;
+    uvec2 q = traced(p);
+    vec3 seen = unproject(q);
+    vec3 facet = octahedral(ray & 0xffffffu);
+    vec3 d = reflect(normalize(seen), facet);
+    float reach = distanceTo(hit);
+    vec3 from = seen * texelFetch(depths, ivec2(p), 0).x;
+    vec4 surface = texelFetch(surfaces, ivec2(q), 0);
+    bool spread = surface.a >= ROUGH && dot(octahedral(bytes(surface.rgb)), facet) < MIRRORED;
+    bool allowCoarse = spread && (surface.a >= 0.45 || reach >= 12.0);
+    found.ray = at;
+    uint turns;
+    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, allowCoarse, found, turns);
+    light = UNLIT;
+    if (frame.serving != 0u && spread && slot != ~0u) {
+        uint bin = material & ~SPECIAL;
+        uint many = (material & SPECIAL) != 0u ? frame.special.at[bin] : frame.bins.at[bin];
+        if (skips(at, material, many, turns)) light = packLight(frame.cells.at[slot].light * frame.exposure.at[1]);
+    }
+    return true;
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    uvec2 size = picture();
+    begin();
+    bool inside = all(lessThan(p, size));
+    uint at = p.y * size.x + p.x;
+    Learnt found;
+    uint material;
+    uint light = UNLIT;
+    bool valid = inside && find(p, at, found, material, light);
+    bool lit = valid && light != UNLIT;
+    uint queued = append(valid && !lit, false);
+    if (!inside) return;
+    frame.radiance.at[at] = lit ? light : UNLIT;
+    if (lit) {
+        imageStore(kept, ivec2(p), uvec4(NONE));
+        uncount(material);
+    } else if (valid) {
+        enqueue(queued, found);
+    }
+}

@@ -1,0 +1,236 @@
+// One benchmark export: the in-game figures, the measured frame times as a graph, system and settings.
+import { Ink, Locale, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink, TextField } from "kit.slint";
+import { Replay, ReplayPanel } from "replay.slint";
+import { Segmented, ScrollView } from "kit.slint";
+
+export struct RunStat { label: string, value: string, hero: bool }
+export struct RunScene { name: string, time: string, median: string, low: string, peak: string, stalls: string }
+export struct RunFact { label: string, value: string }
+export struct FrameBand { x: float, mean: float, low: float, high: float, peak: float }
+
+// One figure: label above, value large; the headline figure in the accent colour.
+export component StatTile inherits Card {
+    in property <RunStat> stat;
+    height: 96px;
+    // Equal shares of the row whatever the label length.
+    preferred-width: 0px; min-width: 0px;
+    VerticalLayout {
+        padding-left: Ink.space-5; padding-right: Ink.space-4; spacing: Ink.space-1; alignment: center;
+        Caption { text: Locale.t(root.stat.label); overflow: elide; wrap: no-wrap; }
+        Text { text: root.stat.value; color: root.stat.hero ? Ink.accent : Ink.text; font-size: Ink.page-title-size; font-weight: Ink.bold; overflow: elide; }
+    }
+}
+
+export component FrametimeGraph inherits Card {
+    in property <bool> interactive;
+    in property <bool> compact;
+    callback inspect(float);
+    callback peak();
+    in property <float> trigger: -1;
+    in property <[FrameBand]> bands;
+    in property <string> note;
+    in property <string> max-label;
+    in property <string> peak-label;
+    property <length> axis: 90px;
+    min-height: root.compact ? 244px : 312px;
+    VerticalLayout {
+        padding: root.compact ? Ink.space-4 : Ink.space-5; spacing: root.compact ? Ink.space-3 : Ink.space-4;
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            SectionTitle { text: Locale.t("Frame time"); vertical-alignment: center; }
+            Caption { text: Locale.t("Mean and P5–P95"); vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Caption { text: Locale.t(root.note); vertical-alignment: center; overflow: elide; wrap: no-wrap; }
+            if root.interactive: Action { label: Locale.t("Jump to peak"); kind: ActionKind.quiet; target-height: 32px; horizontal-padding: Ink.space-2; activate => { root.peak(); } }
+        }
+        chart := Rectangle {
+            vertical-stretch: 1;
+            plot := Rectangle {
+                x: root.axis; width: parent.width - root.axis; height: parent.height;
+                clip: true;
+                for i in 5: Rectangle { y: min(plot.height - 1px, plot.height * i / 4); width: plot.width; height: 1px; background: Ink.line-soft; }
+                for b in root.bands: Rectangle {
+                    x: max(0px, plot.width * b.x - self.width / 2);
+                    width: max(1px, plot.width / 160);
+                    y: plot.height - plot.height * b.high;
+                    height: max(1px, plot.height * (b.high - b.low));
+                    background: Ink.accent;
+                    opacity: 0.35;
+                }
+                for b in root.bands: Rectangle {
+                    x: max(0px, plot.width * b.x - self.width / 2);
+                    width: max(1px, plot.width / 160);
+                    y: plot.height - plot.height * b.mean - 1px;
+                    height: 2px;
+                    background: Ink.accent;
+                }
+                if root.interactive: TouchArea { mouse-cursor: crosshair; clicked => { root.inspect(self.mouse-x / max(1px,self.width)); } }
+                if root.trigger >= 0: Rectangle { x: clamp(plot.width * root.trigger - 1px, 0px, plot.width - 2px); width: 2px; height: parent.height; background: Ink.text; }
+            }
+            MonoText { x: 0; y: 0; width: root.axis - Ink.space-3; text: root.max-label; color: Ink.muted; horizontal-alignment: right; }
+            MonoText { x: 0; y: chart.height - self.preferred-height; width: root.axis - Ink.space-3; text: "0 ms"; color: Ink.muted; horizontal-alignment: right; }
+        }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        peaks := Rectangle {
+            height: root.compact ? 48px : 68px;
+            VerticalLayout { x: 0; alignment: center; width: root.axis - Ink.space-3; spacing: Ink.space-1;
+                Caption { text: Locale.t("Peak"); horizontal-alignment: right; }
+                MonoText { text: root.peak-label; color: Ink.text; horizontal-alignment: right; }
+            }
+            strip := Rectangle {
+                x: root.axis; width: parent.width - root.axis; clip: true;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+                for b in root.bands: Rectangle {
+                    x: max(0px, strip.width * b.x - self.width / 2);
+                    width: max(1px, strip.width / 160);
+                    y: strip.height - self.height;
+                    height: max(1px, strip.height * b.peak);
+                    background: b.peak == 1 ? Ink.accent : Ink.muted;
+                }
+                if root.interactive: TouchArea { mouse-cursor: crosshair; clicked => { root.inspect(self.mouse-x / max(1px, self.width)); } }
+                if root.trigger >= 0: Rectangle { x: clamp(strip.width * root.trigger - 1px, 0px, strip.width - 2px); width: 2px; height: parent.height; background: Ink.text; }
+            }
+        }
+    }
+}
+
+// Label and value rows under a section title, for figures and for facts.
+export component FactsCard inherits Card {
+    in property <string> title;
+    in property <[RunFact]> facts;
+    VerticalLayout {
+        padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2; alignment: start;
+        HorizontalLayout { padding-bottom: Ink.space-1; SectionTitle { text: root.title; } }
+        for fact[i] in root.facts: Rectangle {
+            height: Ink.control-height;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                Caption { text: Locale.t(fact.label); width: 40%; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+                Text { text: Locale.t(fact.value); color: Ink.text; font-size: Ink.label-size; horizontal-alignment: right; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            }
+            if i < root.facts.length - 1: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+        }
+    }
+}
+
+component SceneRow inherits HorizontalLayout {
+    in property <RunScene> scene;
+    in property <bool> heading;
+    spacing: Ink.space-3;
+    height: Ink.control-height;
+    Caption { text: root.scene.name; color: root.heading ? Ink.muted : Ink.text; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+    for cell in [root.scene.time, root.scene.median, root.scene.low, root.scene.peak, root.scene.stalls]: Caption {
+        text: cell; color: root.heading ? Ink.muted : Ink.text; horizontal-alignment: right; vertical-alignment: center; width: 106px; wrap: no-wrap; overflow: elide;
+    }
+}
+
+component SceneTable inherits VerticalLayout {
+    in property <string> label;
+    in property <[RunScene]> scenes;
+    SceneRow { heading: true; scene: { name: root.label, time: Locale.t("Time (s)"), median: Locale.t("Median FPS"), low: Locale.t("1% low FPS"), peak: Locale.t("Worst frame"), stalls: Locale.t("Over 50 ms") }; }
+    for scene in root.scenes: VerticalLayout {
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SceneRow { scene: scene; }
+    }
+}
+
+export component BenchmarkDetailsPage inherits Rectangle {
+    in property <string> id;
+    in property <string> meta;
+    in property <string> name;
+    in property <string> error;
+    in property <[RunStat]> fps;
+    in property <[RunScene]> scenes;
+    in property <[RunFact]> frames;
+    in property <[RunFact]> work;
+    in property <bool> free;
+    in property <[FrameBand]> bands;
+    in property <string> graph-note;
+    in property <string> graph-max;
+    in property <string> peak-label;
+    in property <[RunFact]> system;
+    in property <[RunFact]> settings;
+    callback back();
+    callback export();
+    callback rename(string);
+    callback open-folder();
+
+    ScrollView {
+        content-width: self.visible-width;
+        content-height: max(details.preferred-height, self.visible-height);
+        details := VerticalLayout {
+            width: parent.width; alignment: start;
+            padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-5; padding-bottom: Ink.page-padding;
+            spacing: Ink.space-5;
+            VerticalLayout {
+                spacing: Ink.space-2;
+                HorizontalLayout { alignment: start; TextLink { label: Locale.t("← All runs"); activate => { root.back(); } } }
+                HorizontalLayout {
+                    spacing: Ink.space-3;
+                    VerticalLayout {
+                        spacing: Ink.space-1; alignment: center; horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: Ink.space-3; alignment: start;
+                            PageTitle { text: root.id == "" && Replay.available ? Locale.t("Frame replay") : root.scenes.length > 0 ? "Rush hour" : Locale.t("Benchmark run"); vertical-alignment: center; }
+                            if Replay.available && root.id != "": Segmented {
+                                width: 278px; label: Locale.t("Run details"); model: [Locale.t("Performance"), Locale.t("Frame replay")]; current: Replay.shown ? 1 : 0;
+                                picked(index) => { Replay.shown = index == 1; }
+                            }
+                        }
+                    }
+                    if Replay.shown: Action { label: Locale.t("Compare…"); enabled: Replay.ready; activate => { Replay.compare(); } }
+                    if Replay.shown: Action { label: Locale.t("Save results"); icon: "download"; enabled: Replay.ready; activate => { Replay.save(); } }
+                    if !Replay.shown: VerticalLayout { alignment: center; Action { label: Locale.t("Export JSON"); icon: "download"; enabled: root.id != ""; activate => { root.export(); } } }
+                    VerticalLayout { alignment: center; Action { label: Locale.t("Open folder"); icon: "folder"; activate => { root.open-folder(); } } }
+                }
+                if !Replay.shown: HorizontalLayout {
+                    spacing: Ink.space-4; alignment: start;
+                    name-field := TextField {
+                        width: 360px; label: Locale.t("Run name"); placeholder: Locale.t("Name this run"); enabled: root.id != "";
+                        text: root.name;
+                        property <string> saved: root.name;
+                        changed saved => { if !self.dirty { self.text = self.saved; } }
+                        // What was kept comes back into the field: the name as the list shows it, or the old one.
+                        committed(text) => { root.rename(text); self.text = root.name; }
+                    }
+                    VerticalLayout { alignment: center;
+                        Action { label: Locale.t("Save"); icon: "check"; enabled: root.id != "" && name-field.text != root.name; accessible-enabled: self.enabled;
+                            activate => { if name-field.text != root.name { name-field.submit(); } } }
+                    }
+                    if root.meta != "": VerticalLayout { alignment: center; Caption { text: root.meta; color: Ink.disabled; overflow: elide; wrap: no-wrap; } }
+                }
+            }
+
+            if Replay.shown: ReplayPanel { enabled: root.free; }
+            if !Replay.shown && root.error != "": Card { VerticalLayout {
+                padding: Ink.space-5; spacing: Ink.space-2; alignment: start;
+                SectionTitle { text: Locale.t("Couldn't open report"); color: Ink.warn-text; }
+                BodyText { text: root.error; }
+            } }
+
+            if !Replay.shown && root.error == "" && root.id == "": Card { height: 120px;
+                VerticalLayout { alignment: center; Caption { text: Locale.t("No run selected"); horizontal-alignment: center; } }
+            }
+
+            if !Replay.shown && root.error == "" && root.id != "": VerticalLayout {
+                spacing: Ink.space-5;
+                if root.fps.length > 0: HorizontalLayout { spacing: Ink.space-3;
+                    for stat in root.fps: StatTile { stat: stat; horizontal-stretch: 1; }
+                }
+                if root.bands.length > 0 || root.frames.length > 0: HorizontalLayout { spacing: Ink.space-5;
+                    if root.bands.length > 0: FrametimeGraph { horizontal-stretch: 2; bands: root.bands; note: root.graph-note; max-label: root.graph-max; peak-label: root.peak-label; }
+                    if root.frames.length > 0: FactsCard { horizontal-stretch: 1; min-width: 260px; title: Locale.t("Frame times"); facts: root.frames; }
+                }
+                if root.scenes.length > 0: Card { VerticalLayout {
+                    padding: Ink.space-5; spacing: Ink.space-4;
+                    SceneTable { label: Locale.t("Scene"); scenes: root.scenes; }
+                } }
+                if root.work.length > 0: FactsCard { title: Locale.t("Measured work"); facts: root.work; }
+                if root.system.length > 0 || root.settings.length > 0: HorizontalLayout { spacing: Ink.space-5;
+                    if root.system.length > 0: FactsCard { title: Locale.t("System"); facts: root.system; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
+                    if root.settings.length > 0: FactsCard { title: Locale.t("Settings"); facts: root.settings; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
+                }
+            }
+        }
+    }
+}

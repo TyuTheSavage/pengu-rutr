@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// The mean light of each square of 64 pixels and its spread, then of the whole picture. AMD's shader waits for each texel
+// before it reads the next.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, rgba16f) readonly uniform image2D lights;
+layout(binding = 1) writeonly uniform image2D whole;
+layout(binding = 2) writeonly uniform image2D exposures;
+layout(binding = 3, rg32f) uniform image2D levels;
+layout(binding = 4) writeonly uniform image2D spreads;
+layout(binding = 5, std140) uniform Frame { vec4 frame[87]; };
+layout(binding = 6, std140) uniform Stage { uint stage; };
+
+const float SOME = 9.9999999747524270787835121154785e-07;
+
+shared vec4 parts[64];
+
+vec4 gather(vec4 own) {
+    vec4 total = subgroupAdd(own);
+    if (subgroupElect()) parts[gl_SubgroupID] = total;
+    barrier();
+    total = parts[0];
+    for (uint i = 1; i < gl_NumSubgroups; ++i) total += parts[i];
+    return total;
+}
+
+float exposure(float level) {
+    return 1.0 / (exp2(level * 1.44269502162933349609375) * 8.0 * 1.2000000476837158203125 + SOME);
+}
+
+void main() {
+    ivec2 size = floatBitsToInt(frame[50].xy), corner = ivec2(gl_GlobalInvocationID.xy) * 4;
+    if (stage != 0u) {
+        vec2 sum = vec2(0.0), texels[16];
+        [[unroll]] for (int i = 0; i < 16; ++i) texels[i] = imageLoad(levels, corner + ivec2(i & 3, i >> 2)).xy;
+        [[unroll]] for (int i = 0; i < 16; ++i)
+            if (all(lessThan(corner + ivec2(i & 3, i >> 2), size >> 6)) && !any(isnan(texels[i])) && !any(isinf(texels[i]))) sum += texels[i];
+        vec4 total = gather(vec4(sum, 0.0, 0.0));
+        if ((gl_LocalInvocationIndex | gl_WorkGroupID.x | gl_WorkGroupID.y) == 0u) imageStore(whole, ivec2(0), vec4(exposure(total.x / max(total.y, SOME))));
+        return;
+    }
+    // Each pixel here is a square of four, of the logarithm of its mean, whether it has any light, the mean and its square.
+    vec4 light = imageLoad(lights, ivec2(gl_GlobalInvocationID.xy));
+    vec4 total = gather(vec4(0.693147182464599609375 * light.x, light.yz, light.w * light.w));
+    if (gl_LocalInvocationIndex != 0u) return;
+    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    float weight = max(total.y, SOME), level = total.x / weight, mean = total.z / weight;
+    imageStore(levels, tile, vec4(level, total.y / weight, level, level));
+    imageStore(spreads, tile, vec4(mean, sqrt(max(total.w / weight - mean * mean, 0.0)), mean, mean));
+    imageStore(exposures, tile, vec4(exposure(level)));
+}

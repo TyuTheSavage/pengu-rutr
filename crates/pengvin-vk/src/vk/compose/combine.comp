@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "pq.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform image2D frame;
+#ifndef BARE
+layout(binding = 1) uniform texture2D ui;
+#endif
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(frame);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+#ifdef BARE
+    vec4 layer = vec4(0.0);
+#else
+    vec4 layer = texelFetch(ui, at, 0);
+#endif
+#ifndef SWAP
+    if (!(dot(layer, layer) > 0.0)) {
+        return;
+    }
+#endif
+    vec4 colour = imageLoad(frame, at);
+    colour.a = 1.0;
+#ifdef HDR
+    colour.rgb = decode_pq(colour.rgb);
+#endif
+    colour.rgb = layer.rgb + colour.rgb * (1.0 - layer.a);
+#ifdef HDR
+    colour.rgb = encode_pq(colour.rgb);
+#endif
+#ifdef SWAP
+    // The copy that follows moves bytes, into an image with red and blue the other way round.
+    colour = colour.bgra;
+#endif
+    imageStore(frame, at, colour);
+}

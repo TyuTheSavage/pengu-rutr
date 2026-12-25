@@ -1,0 +1,89 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+
+uint unpack_shadow(uint value, uint scale) {
+    uint raw = value & 63u;
+    return (raw * raw * scale + 1984u) / 3969u;
+}
+
+#ifdef PLAIN
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform readonly uimage2D src;
+layout(binding = 1) uniform writeonly uimage2D dst;
+layout(push_constant) uniform Size { uvec2 extent; } pc;
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(at, pc.extent))) return;
+    uint value = unpack_shadow(imageLoad(src, ivec2(at)).r, 255u);
+    imageStore(dst, ivec2(at), uvec4(value, 0, 0, 0));
+}
+#else
+// The RT local shadow composite, part 2 of 2 (port of rt_local_shadow_resolve.comp of Hufflez's Linux build).
+//
+// One 8x8 group per work item of scan.comp, walked grid-stride over a fixed dispatch (Hufflez's dispatches
+// indirectly on the count, which can pass the group count limit): the primary texel unpacked from
+// BankedFormat3ETargets[idx] (6-bit sqrt shadow; read only: next frame's history) or the item's uniform value,
+// and the secondary texel of RtResolveTarget (8-bit linear) or the item's uniform value, into
+// TraceResolveFormat3ETarget (t232).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r8ui) uniform readonly uimage2D u_prim_atlas;
+layout(set = 0, binding = 1, r8ui) uniform readonly uimage2D u_sec_atlas;
+layout(set = 0, binding = 2, r8ui) uniform writeonly uimage2D u_dst_atlas;
+layout(set = 0, binding = 3) readonly buffer Work {
+    uvec2 items[];
+} work;
+layout(set = 0, binding = 4) readonly buffer Counters {
+    uint count;
+} counters;
+
+layout(push_constant) uniform Push {
+    uint prim_pitch;
+    uint sec_pitch;
+    uint dst_pitch;
+    uint dst_w;
+    uint dst_h;
+    uint max_slots;
+    uint product;
+} pc;
+
+ivec2 slot_origin(uint slot, uint pitch) {
+#ifdef POWER_OF_TWO_PITCHES
+    // Selected only when all three pitches are powers of two, including 1.
+    return ivec2((slot & (pitch - 1u)) * 8u, (slot >> findLSB(pitch)) * 8u);
+#else
+    uint row = slot / pitch;
+    return ivec2((slot - row * pitch) * 8u, row * 8u);
+#endif
+}
+
+void main() {
+    uint n = min(counters.count, pc.max_slots);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    for (uint wi = gl_WorkGroupID.x; wi < n; wi += gl_NumWorkGroups.x) {
+        uvec2 item = work.items[wi];
+
+        uint s_val;
+        if (item.y >= 256u)
+            s_val = imageLoad(u_sec_atlas, slot_origin(item.y - 256u, pc.sec_pitch) + lid).r;
+        else
+            s_val = item.y;
+
+        uint value;
+        if (item.x >= 256u) {
+            uint raw = imageLoad(u_prim_atlas, slot_origin(item.x - 256u, pc.prim_pitch) + lid).r;
+            uint scale = pc.product != 0u ? s_val : 255u;
+            value = unpack_shadow(raw, scale);
+            if (pc.product == 0u)
+                value = min(value, s_val);
+        } else {
+            value = pc.product != 0u ? (item.x * s_val + 127u) / 255u : min(item.x, s_val);
+        }
+
+        ivec2 dst = slot_origin(wi, pc.dst_pitch) + lid;
+        if (dst.x < int(pc.dst_w) && dst.y < int(pc.dst_h))
+            imageStore(u_dst_atlas, dst, uvec4(value, 0u, 0u, 0u));
+    }
+}
+#endif

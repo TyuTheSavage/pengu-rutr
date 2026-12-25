@@ -1,0 +1,7 @@
+name = "Phone App Example"
+version = "0.1.0"
+author = "PengVIn"
+description = "Adds an app to the phone that can add more."
+library = "libphone_app.so"
+abi = "1.7"
+enabled = false

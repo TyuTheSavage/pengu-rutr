@@ -1,0 +1,336 @@
+import { Ink, Locale, Motion, Pressable, Glyph, Action, ActionKind, Card, Toggle, Segmented, TextLink, IconButton, PageTitle, SectionTitle, Caption, MonoText, Badge, Tone } from "kit.slint";
+import { ListView, ScrollView } from "kit.slint";
+
+export struct Permission { key: string, title: string, help: string, on: bool, fields: int, added: int }
+// `when` is English with `when-time` in place of its placeholder, if it has one.
+export struct Record { id: string, title: string, when: string, when-time: string, size: string, status: string, tone: Tone, failure: string, can-retry: bool }
+export struct LocalFile { path: string, name: string, kind: string, when: string, when-time: string, size: string, image: bool, sensitive: bool, attached: bool }
+export struct FieldRow { level: int, key: string, text: string, added: bool, values: bool }
+export struct DataRow { label: string, value: string, empty: bool }
+
+export global Privacy {
+    in property <bool> blocked;
+    callback set-blocked(bool);
+    in property <[Permission]> permissions;
+    in property <bool> invite;
+    in property <bool> changed;
+    in property <int> added;
+    in property <bool> dumps;
+    in property <string> error;
+    in-out property <bool> notice-hidden;
+    in property <[Record]> records;
+    in property <[LocalFile]> files;
+    in property <[FieldRow]> fields;
+    in-out property <int> view;
+    in-out property <bool> technical;
+    in property <string> open-id;
+    in property <Record> open;
+    in property <[DataRow]> open-rows;
+    in property <string> open-error;
+    in property <string> open-json;
+    callback allow(string, bool);
+    callback dismiss();
+    callback inspect(string);
+    callback last-values(string);
+    callback close();
+    callback export();
+    callback erase(string);
+    callback erase-all();
+    callback erase-file(string);
+    callback show-file(string);
+    in property <bool> busy;
+    callback retry();
+    callback refresh();
+    callback reload();
+}
+
+export component ReadFailure inherits HorizontalLayout {
+    spacing: Ink.space-3;
+    Caption { text: Locale.t(Privacy.error); color: Ink.warn-text; vertical-alignment: center; horizontal-stretch: 1; }
+    VerticalLayout { alignment: center; TextLink { label: Locale.t("Try again"); activate => { Privacy.reload(); } } }
+}
+
+export component DeliveryIssue inherits HorizontalLayout {
+    in property <string> message;
+    in property <bool> can-retry;
+    callback retry();
+    spacing: Ink.space-3;
+    Text { text: Locale.t(root.message); color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+    if root.can-retry && !Privacy.blocked: Action {
+        label: Locale.t("Try again"); icon: "refresh"; enabled: !Privacy.busy;
+        activate => { root.retry(); }
+    }
+}
+
+export component Confirm inherits HorizontalLayout {
+    in property <string> label: Locale.t("Delete");
+    in property <string> question;
+    in property <bool> link;
+    in property <bool> enabled: true;
+    out property <bool> asking;
+    callback confirmed();
+    spacing: Ink.space-3; alignment: end;
+    if !root.asking && !root.link: Action { label: root.label; kind: ActionKind.danger; enabled: root.enabled; activate => { root.asking = true; } }
+    if !root.asking && root.link: VerticalLayout { alignment: center; TextLink { label: root.label; enabled: root.enabled; activate => { root.asking = true; } } }
+    if root.asking: Caption { text: root.question; color: Ink.text; vertical-alignment: center; wrap: no-wrap; }
+    if root.asking: VerticalLayout { alignment: center; TextLink { label: root.label; activate => { root.asking = false; root.confirmed(); } } }
+    if root.asking: VerticalLayout { alignment: center; TextLink { label: Locale.t("Cancel"); activate => { root.asking = false; } } }
+}
+
+export component FileGlyph inherits VerticalLayout {
+    in property <LocalFile> file;
+    alignment: center;
+    Glyph { name: root.file.image ? "image" : root.file.kind == "Performance capture" || root.file.kind == "Performance statistics" ? "activity" : root.file.kind == "Controls capture" ? "gamepad" : "file"; colour: Ink.muted; }
+}
+
+component PermissionRow inherits Rectangle {
+    in property <Permission> item;
+    in property <bool> divider;
+    HorizontalLayout {
+        padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-4;
+        VerticalLayout {
+            spacing: 2px; alignment: center; horizontal-stretch: 1;
+            Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; }
+            Text { text: Locale.t(root.item.help); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start; spacing: Ink.space-2;
+                TextLink { label: Locale.t("What’s included"); size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = false; Privacy.view = 2; } }
+                if root.item.added > 0: VerticalLayout { alignment: center; TextLink { label: Locale.fill(Locale.t("{count} new"), "count", root.item.added); size: Ink.caption-size; activate => { Privacy.close(); Privacy.technical = true; Privacy.view = 2; } } }
+            }
+        }
+        VerticalLayout { alignment: center; Toggle { enabled: !Privacy.blocked || root.item.on; checked: root.item.on; label: root.item.title; toggled(on) => { Privacy.allow(root.item.key, on); } } }
+    }
+    if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+}
+
+component RecordRow inherits Pressable {
+    in property <Record> item;
+    height: Ink.row-height;
+    accessible-role: AccessibleRole.list-item; accessible-label: Locale.t(root.item.title);
+    activate => { Privacy.inspect(root.item.id); }
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; }
+            Text { text: Locale.fill(Locale.t(root.item.when), "", root.item.when-time); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
+        Text { text: root.item.size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+        VerticalLayout { alignment: center; width: 128px; HorizontalLayout { alignment: end; Badge { label: root.item.status; tone: root.item.tone; } } }
+        VerticalLayout { alignment: center; Glyph { name: "chevron-right"; colour: Ink.muted; } }
+    }
+    Rectangle { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+}
+
+component FileRow inherits Rectangle {
+    in property <LocalFile> item;
+    height: Ink.row-height;
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-2; spacing: Ink.space-3;
+        FileGlyph { file: root.item; }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: Locale.t(root.item.kind); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; }
+            Text { text: Locale.fill(Locale.t(root.item.when), "", root.item.when-time); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
+        if !confirm.asking: Text { text: root.item.size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+        if !confirm.asking: VerticalLayout { alignment: center; IconButton { icon: "folder"; quiet: true; size: 36px; colour: Ink.muted; accessible-label: Locale.t("Show in folder"); activate => { Privacy.show-file(root.item.path); } } }
+        confirm := Confirm { link: true; question: Locale.t("Delete this file?"); confirmed => { Privacy.erase-file(root.item.path); } }
+    }
+    Rectangle { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+}
+
+component DataGroup inherits VerticalLayout {
+    in property <string> title;
+    in property <string> detail;
+    spacing: Ink.space-1;
+    Text { text: root.title; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; wrap: word-wrap; }
+    Text { text: root.detail; color: Ink.muted; font-size: Ink.label-size; wrap: word-wrap; }
+}
+
+component SharedData inherits ScrollView {
+    content-width: self.visible-width;
+    content-height: overview.preferred-height;
+    overview := VerticalLayout {
+        width: parent.width; padding: Ink.space-3; spacing: Ink.space-4; alignment: start;
+        SectionTitle { text: Locale.t("With Performance or Stability"); }
+        DataGroup { title: Locale.t("Your PC"); detail: Locale.t("Processor, graphics card, memory, Linux kernel and graphics driver."); }
+        DataGroup { title: Locale.t("Your setup"); detail: Locale.t("PengVIn version, display and graphics settings, shader cache and number of mods."); }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SectionTitle { text: Locale.t("Performance"); }
+        DataGroup { title: Locale.t("How the title runs"); detail: Locale.t("Frame rates, delays, loading times and changes since a previous version on this PC."); }
+        DataGroup { title: Locale.t("When the title slows down"); detail: Locale.t("Frame times, memory use, shader work and settings changes around a stutter or freeze."); }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SectionTitle { text: Locale.t("Stability"); }
+        DataGroup { title: Locale.t("How the session ended"); detail: Locale.t("Startup time, session length and whether the title closed normally."); }
+        DataGroup { title: Locale.t("What went wrong"); detail: Locale.t("Error codes, active threads, functions and modules involved in a crash, and graphics driver faults."); }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SectionTitle { text: Locale.t("Mod names"); }
+        DataGroup { title: Locale.t("Your mods"); detail: Locale.t("Names and versions of the mods turned on, and which ones were running in a crash."); }
+    }
+}
+
+component FieldLine inherits Rectangle {
+    in property <FieldRow> item;
+    height: root.item.level == 0 ? Ink.control-height + Ink.space-2 : root.item.level == 1 ? Ink.compact-height : 30px;
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+        if root.item.level == 0: SectionTitle { text: Locale.t(root.item.text); vertical-alignment: bottom; horizontal-stretch: 1; }
+        if root.item.level == 0 && root.item.values: VerticalLayout { alignment: end; TextLink { label: Locale.t("Last recorded values"); size: Ink.caption-size; activate => { Privacy.last-values(root.item.key); } } }
+        if root.item.level == 1: Text { text: root.item.text; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: bottom; horizontal-stretch: 1; }
+        if root.item.level == 2: MonoText { text: root.item.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        if root.item.level == 2 && root.item.added: VerticalLayout { alignment: center; Badge { label: Locale.t("New"); tone: Tone.warn; } }
+    }
+}
+
+export component DataLine inherits Rectangle {
+    in property <DataRow> item;
+    height: max(34px, max(key.preferred-height, data.preferred-height) + Ink.space-2 * 2);
+    HorizontalLayout {
+        padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-4;
+        key := MonoText { text: Locale.t(root.item.label); color: Ink.link; width: 46%; vertical-alignment: center; wrap: char-wrap; }
+        data := Text { text: root.item.empty ? Locale.t("Not recorded") : Locale.t(root.item.value); color: root.item.empty ? Ink.disabled : Ink.text; font-size: Ink.label-size; vertical-alignment: center; wrap: char-wrap; horizontal-stretch: 1; }
+    }
+    Rectangle { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+}
+
+component Empty inherits VerticalLayout {
+    in property <string> text;
+    alignment: center; padding: Ink.space-6;
+    Caption { text: root.text; color: Ink.disabled; horizontal-alignment: center; }
+}
+
+export component PrivacyPage inherits Rectangle {
+    callback report();
+    callback back();
+    callback erased();
+    property <length> gap: root.height < 620px ? Ink.space-4 : Ink.space-5;
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: root.gap + Ink.space-2; padding-bottom: root.gap + Ink.space-2;
+        spacing: root.gap;
+        HorizontalLayout {
+            height: Ink.control-height; spacing: Ink.space-3;
+            PageTitle { text: Locale.t("Privacy"); vertical-alignment: center; horizontal-stretch: 1; }
+            Action { label: Locale.t("Report a problem"); icon: "flag"; activate => { root.report(); } }
+        }
+        if Privacy.error != "": ReadFailure { }
+        HorizontalLayout {
+            spacing: Ink.space-5; vertical-stretch: 1;
+            ScrollView {
+                width: 360px;
+                content-width: self.visible-width;
+                content-height: side.preferred-height;
+            side := VerticalLayout {
+                width: parent.width; spacing: Ink.space-4; alignment: start;
+                Card {
+                    VerticalLayout {
+                        padding: Ink.space-5; spacing: Ink.space-2;
+                        HorizontalLayout {
+                            spacing: Ink.space-3;
+                            SectionTitle { text: Locale.t("Block Iroh connections"); horizontal-stretch: 1; vertical-alignment: center; }
+                            Toggle { label: Locale.t("Block Iroh connections"); checked: Privacy.blocked; toggled(on) => { Privacy.set-blocked(on); } }
+                        }
+                        Caption { text: Privacy.blocked
+                            ? Locale.t("Experiments are off. Unblocking resumes sharing and sends pending reports.")
+                            : Locale.t("Experiments, diagnostic sharing and problem reports use iroh.link."); }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2;
+                        SectionTitle { text: Privacy.blocked ? Locale.t("Sharing paused") : Locale.t("Share with the PengVIn team"); }
+                        if Privacy.changed: HorizontalLayout {
+                            padding-top: Ink.space-3; spacing: Ink.space-2;
+                            VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn-text; } }
+                            Text {
+                                text: Privacy.added == 1 ? Locale.t("This version records 1 new field. Affected permissions are off.")
+                                    : Privacy.added > 1 ? Locale.fill(Locale.t("This version records {count} new fields. Affected permissions are off."), "count", Privacy.added)
+                                    : Locale.t("Privacy settings changed. Affected permissions are off.");
+                                color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; horizontal-stretch: 1;
+                            }
+                        }
+                        for item[i] in Privacy.permissions: PermissionRow { item: item; divider: i < Privacy.permissions.length - 1; }
+                    }
+                }
+            }
+            }
+            Card {
+                horizontal-stretch: 1;
+                if Privacy.open-id == "": VerticalLayout {
+                    padding: Ink.space-3; spacing: Ink.space-2;
+                    HorizontalLayout {
+                        spacing: Ink.space-3; height: Ink.control-height;
+                        Segmented {
+                            width: 348px; label: Locale.t("Shown");
+                            model: [Locale.t("Records"), Locale.t("Local files"), Locale.t("Shared data")];
+                            current: Privacy.view;
+                            picked(index) => { Privacy.view = index; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if Privacy.view < 2 && (Privacy.records.length > 0 || Privacy.files.length > 0): Confirm {
+                            link: true; label: Locale.t("Delete everything"); question: Locale.t("Delete all records and files?");
+                            confirmed => { Privacy.erase-all(); root.erased(); }
+                        }
+                        if Privacy.view == 2: VerticalLayout {
+                            alignment: center;
+                            TextLink { label: Privacy.technical ? Locale.t("Overview") : Locale.t("All fields"); activate => { Privacy.technical = !Privacy.technical; } }
+                        }
+                        if Privacy.view < 2: VerticalLayout { alignment: center; IconButton { icon: "refresh"; quiet: true; size: 36px; colour: Ink.muted; enabled: !Privacy.busy && !Privacy.blocked; accessible-label: Locale.t("Refresh"); activate => { Privacy.refresh(); } } }
+                    }
+                    if Privacy.view == 0 && Privacy.records.length == 0 && Privacy.error == "": Empty { vertical-stretch: 1; text: Locale.t("Nothing recorded yet."); }
+                    if Privacy.view == 0 && Privacy.records.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for item in Privacy.records: RecordRow { item: item; }
+                    }
+                    if Privacy.view == 1 && Privacy.files.length == 0 && Privacy.error == "": Empty { vertical-stretch: 1; text: Locale.t("No local files."); }
+                    if Privacy.view == 1 && Privacy.files.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for item in Privacy.files: FileRow { item: item; }
+                    }
+                    if Privacy.view == 2 && !Privacy.technical: SharedData { vertical-stretch: 1; }
+                    if Privacy.view == 2 && Privacy.technical: ListView {
+                        vertical-stretch: 1;
+                        for item in Privacy.fields: FieldLine { item: item; }
+                    }
+                }
+                if Privacy.open-id != "": VerticalLayout {
+                    padding: Ink.space-3; spacing: Ink.space-2;
+                    HorizontalLayout {
+                        spacing: Ink.space-3; height: Ink.control-height;
+                        IconButton { icon: "arrow-left"; quiet: true; accessible-label: Locale.t("Back"); activate => { Privacy.close(); } }
+                        VerticalLayout {
+                            alignment: center; spacing: 2px; horizontal-stretch: 1;
+                            Text { text: Locale.t(Privacy.open.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; overflow: elide; }
+                            Text { text: Locale.fill(Locale.t(Privacy.open.when), "", Privacy.open.when-time); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+                        }
+                        if !erase.asking: VerticalLayout { alignment: center; Badge { label: Privacy.open.status; tone: Privacy.open.tone; } }
+                        if !erase.asking: IconButton {
+                            property <bool> copied;
+                            property <string> shown: Privacy.open-json;
+                            changed shown => { self.copied = false; }
+                            icon: self.copied ? "check" : "copy"; quiet: true; colour: Ink.muted; enabled: Privacy.open-json != ""; accessible-label: Locale.t("Copy");
+                            activate => { clip.select-all(); clip.copy(); clip.clear-selection(); self.copied = true; }
+                        }
+                        if !erase.asking: Action { label: Locale.t("Export…"); enabled: Privacy.open-json != ""; activate => { Privacy.export(); } }
+                        erase := Confirm { question: Locale.t("Delete this record?"); confirmed => { Privacy.erase(Privacy.open-id); } }
+                    }
+                    Rectangle {
+                        height: 1px; background: Ink.line-soft;
+                        clip := TextInput { visible: false; width: 0px; height: 0px; text: Privacy.open-json; read-only: true; single-line: false; }
+                    }
+                    if Privacy.open.failure != "": DeliveryIssue {
+                        message: Privacy.open.failure;
+                        can-retry: Privacy.open.can-retry;
+                        retry => { Privacy.retry(); }
+                    }
+                    if Privacy.open-error != "": Empty { vertical-stretch: 1; text: Locale.t(Privacy.open-error); }
+
+                    if Privacy.open-error == "": ListView {
+                        vertical-stretch: 1;
+                        for item in Privacy.open-rows: DataLine { item: item; }
+                    }
+                }
+            }
+        }
+    }
+}

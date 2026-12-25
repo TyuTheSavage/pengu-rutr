@@ -1,0 +1,181 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "network.glsl"
+
+layout(constant_id = 8) const uint MIXED = 16;
+layout(constant_id = 9) const uint SKIP = 0;
+layout(constant_id = 10) const bool RESIDUAL = true;
+layout(constant_id = 11) const uint PAIRED = 0;
+
+const uint MIXED_WORDS = MIXED / 16, MIXED_SHARE = MIXED / PARTS, HELD = PARTS > 1 ? 1 : WORDS;
+const uint MIXED_BIAS = BASE + MIXED * MIXED * 9, EXPAND = MIXED_BIAS + MIXED * 64;
+const uint EXPAND_BIAS = EXPAND + INPUTS * INPUTS * 2, CONTRACT = EXPAND_BIAS + INPUTS * 128;
+const uint CONTRACT_BIAS = CONTRACT + INPUTS * INPUTS * 2;
+const uint LAST = LINES - 1, WIDTH = COLUMNS + 2, AREA = WIDTH * (ROWS + 2);
+
+shared uvec4 tile[AREA * MIXED_WORDS * 2];
+shared uvec4 features[PARTS > 1 ? COLUMNS * WORDS * 2 : 1];
+shared uvec4 hidden[PARTS > 1 ? COLUMNS * WORDS * 4 : 1];
+
+uint part = gl_SubgroupID % PARTS;
+f16vec2 center[LINES][HELD][8];
+
+void load(uvec4 source, uvec2 origin) {
+    [[unroll]] for (uint first = 0; first < AREA; first += gl_WorkGroupSize.x) {
+        uint i = min(first + gl_SubgroupID * COLUMNS + gl_SubgroupInvocationID, AREA - 1);
+        uint index = at(source, origin + uvec2(i % WIDTH, i / WIDTH) - 1, INPUTS);
+        [[unroll]] for (uint word = 0; word < MIXED_WORDS; ++word) {
+            read(0, index + word);
+            [[unroll]] for (uint k = 0; k < 2; ++k)
+                tile[(word * 2 + k) * AREA + i] = pack(signal[0], k * 4);
+        }
+    }
+    [[unroll]] for (uint line = 0; line < LINES; ++line)
+        [[unroll]] for (uint held = PARTS > 1 ? 0 : MIXED_WORDS; held < HELD; ++held) {
+            uint word = part + held;
+            read(line, at(source, origin + cell(line), INPUTS) + word);
+            center[line][held] = signal[line];
+            if (PARTS > 1 && word >= MIXED_WORDS)
+                [[unroll]] for (uint k = 0; k < 2; ++k)
+                    features[(word * 2 + k) * COLUMNS + gl_SubgroupInvocationID] = pack(signal[line], k * 4);
+        }
+}
+f16vec2[8] near(uvec2 corner, uint word) {
+    uint index = word * 2 * AREA + corner.y * WIDTH + corner.x;
+    return unpack(tile[index], tile[index + AREA]);
+}
+
+void mix() {
+    begin(MIXED_SHARE, MIXED_BIAS + part * MIXED_SHARE * 4);
+    [[dont_unroll]] for (uint p = 0; p < 9; ++p)
+        [[unroll]] for (uint word = 0; word < MIXED_WORDS; ++word) {
+            [[unroll]] for (uint line = 0; line < LINES; ++line)
+                signal[line] = near(cell(line) + uvec2(p % 3, p / 3), word);
+            multiply(MIXED_SHARE, BASE + (p * MIXED + part * MIXED_SHARE) * MIXED + word * 16, MIXED);
+        }
+    if (PARTS == 1)
+        [[unroll]] for (uint line = 0; line < LINES; ++line)
+            center[line][0] = near(cell(line) + 1, 0);
+}
+
+void mixPaired() {
+    uint index[LINES];
+    [[unroll]] for (uint line = 0; line < LINES; ++line)
+        [[unroll]] for (uint k = 0; k < 16; ++k)
+            sums[line][k] = 0;
+    [[dont_unroll]] for (uint x = 0; x < 3; ++x) {
+        uvec2 corner = cell(0) + uvec2(x, 0);
+        f16vec2 upper[8] = near(corner + uvec2(0, 1), 0), lower[8] = near(corner + uvec2(0, 2), 0);
+        [[unroll]] for (uint k = 0; k < 8; ++k) {
+            signal[0][k] = lower[k] + upper[k];
+            signal[LAST][k] = lower[k] - upper[k];
+        }
+        if (x == 1) {
+            center[0][0] = upper;
+            center[LAST][0] = lower;
+        }
+        index[0] = PAIRED + x * 128;
+        index[LAST] = PAIRED + (x + 3) * 128;
+        multiply(16, index, 16);
+    }
+    [[unroll]] for (uint k = 0; k < 16; ++k) {
+        float even = sums[0][k], odd = sums[LAST][k], bias = biases[MIXED_BIAS / 4 + k];
+        sums[0][k] = even + odd + bias;
+        sums[LAST][k] = even - odd + bias;
+    }
+    [[dont_unroll]] for (uint x = 0; x < 3; ++x) {
+        uvec2 corner = cell(0) + uvec2(x, 0);
+        f16vec2 rows[4][8];
+        [[unroll]] for (uint y = 0; y < 4; ++y)
+            rows[y] = near(corner + uvec2(0, y), 0);
+        [[unroll]] for (uint k = 0; k < 8; ++k) {
+            signal[0][k] = rows[0][k] - rows[2][k];
+            signal[LAST][k] = rows[3][k] - rows[1][k];
+        }
+        index[0] = (BASE + x * 256) / 2;
+        index[LAST] = (BASE + (x + 6) * 256) / 2;
+        multiply(16, index, 16);
+    }
+}
+
+void stretch() {
+    f16vec2 mixture[LINES][8];
+    float results[LINES][INPUTS];
+    [[unroll]] for (uint line = 0; line < LINES; ++line) {
+        mixture[line] = narrow(line, 0, -448.0);
+        [[unroll]] for (uint k = 0; k < INPUTS; ++k)
+            results[line][k] = biases[CONTRACT_BIAS / 4 + k];
+    }
+    [[dont_unroll]] for (uint share = 0; share < WORDS * 2; ++share) {
+        begin(16, EXPAND_BIAS + share * 64);
+        [[unroll]] for (uint word = 0; word < WORDS; ++word) {
+            [[unroll]] for (uint line = 0; line < LINES; ++line)
+                signal[line] = word == 0 ? mixture[line] : center[line][word];
+            multiply(16, EXPAND + (share * INPUTS + word) * 16, INPUTS);
+        }
+        [[unroll]] for (uint line = 0; line < LINES; ++line) {
+            signal[line] = narrow(line, 0, 0.0);
+            [[unroll]] for (uint k = 0; k < INPUTS; ++k)
+                sums[line][k] = results[line][k];
+        }
+        multiply(INPUTS, CONTRACT + share * 16, INPUTS * 2);
+        [[unroll]] for (uint line = 0; line < LINES; ++line)
+            [[unroll]] for (uint k = 0; k < INPUTS; ++k)
+                results[line][k] = sums[line][k];
+    }
+}
+
+void stretchShared() {
+    const uint lane = gl_SubgroupInvocationID;
+    f16vec2 mixture[8] = narrow(0, 0, -448.0);
+    [[unroll]] for (uint k = 0; k < MIXED_SHARE / 2; ++k) {
+        uint half2 = part * MIXED_SHARE / 2 + k;
+        features[half2 / 4 * COLUMNS + lane][half2 % 4] = packFloat2x16(mixture[k]);
+    }
+    barrier();
+
+    begin(32, EXPAND_BIAS + part * 128);
+    [[dont_unroll]] for (uint word = 0; word < WORDS; ++word) {
+        signal[0] = unpack(features[word * 2 * COLUMNS + lane], features[(word * 2 + 1) * COLUMNS + lane]);
+        multiply(32, EXPAND + (part * 2 * INPUTS + word) * 16, INPUTS);
+    }
+    [[unroll]] for (uint k = 0; k < 4; ++k)
+        hidden[(part * 4 + k) * COLUMNS + lane] = pack(narrow(0, k / 2, 0.0), k % 2 * 4);
+    barrier();
+
+    begin(16, CONTRACT_BIAS + part * 64);
+    [[dont_unroll]] for (uint word = 0; word < WORDS * 2; ++word) {
+        signal[0] = unpack(hidden[word * 2 * COLUMNS + lane], hidden[(word * 2 + 1) * COLUMNS + lane]);
+        multiply(16, CONTRACT + (part * INPUTS * 2 + word) * 16, INPUTS * 2);
+    }
+}
+
+void add(uint line, uint word, f16vec2 values[8]) {
+    [[unroll]] for (uint k = 0; k < 16; ++k)
+        sums[line][word * 16 + k] += float(values[k / 4 * 2 + k % 2][k / 2 % 2]);
+}
+
+void main() {
+    uvec4 source = shapes[SOURCE], target = shapes[SOURCE + 1];
+    uvec2 origin = gl_WorkGroupID.xy * uvec2(COLUMNS, ROWS);
+    load(source, origin);
+    barrier();
+
+    if (PAIRED != 0) mixPaired();
+    else mix();
+    if (PARTS > 1) stretchShared();
+    else stretch();
+
+    [[unroll]] for (uint line = 0; line < LINES; ++line) {
+        uvec2 pixel = origin + cell(line);
+        [[unroll]] for (uint held = 0; held < HELD; ++held) {
+            uint word = part + held;
+            if (RESIDUAL) add(line, held, center[line][held]);
+            if (SKIP != 0) {
+                read(line, at(shapes[SKIP], pixel, INPUTS) + word);
+                add(line, held, signal[line]);
+            }
+            if (covered(target, pixel, 16)) write(line, held, at(target, pixel, INPUTS) + word);
+        }
+    }
+}

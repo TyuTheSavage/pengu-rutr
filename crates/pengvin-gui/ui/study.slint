@@ -1,0 +1,250 @@
+import { Ink, Locale, Card, Pressable, MonoText, IconButton, SectionTitle, BodyText, Caption, Action, ActionKind } from "kit.slint";
+import { ScrollView } from "kit.slint";
+import { FrametimeGraph } from "details.slint";
+import { RunResult, StudyFrame, ExperimentGraph, Destination, Lab } from "experiment-model.slint";
+import { Back, CenterIcon, Facts, Meter, Rule, Selection } from "experiment-controls.slint";
+
+component FrameReading inherits VerticalLayout {
+    in property <string> label;
+    in property <float> value;
+    spacing: Ink.space-1;
+    Caption { text: root.label; }
+    MonoText { text: round(root.value * 100) / 100; }
+}
+
+component Timing inherits HorizontalLayout {
+    in property <StudyFrame> sample;
+    spacing: Ink.space-3;
+    if root.sample.cpu >= 0: FrameReading { label: Locale.t("CPU (ms)"); value: root.sample.cpu; }
+    if root.sample.gpu >= 0: FrameReading { label: Locale.t("GPU (ms)"); value: root.sample.gpu; }
+    if root.sample.queue >= 0: FrameReading { label: Locale.t("Queue (ms)"); value: root.sample.queue; }
+    if root.sample.acquire >= 0: FrameReading { label: Locale.t("Acquire (ms)"); value: root.sample.acquire; }
+}
+
+component StudyTimeline inherits VerticalLayout {
+    in property <RunResult> entry;
+    in property <int> pass;
+    changed pass => { root.selected = -1; }
+    property <ExperimentGraph> graph: root.entry.graphs[root.pass];
+    property <int> selected: -1;
+    property <int> index: root.selected < 0 || root.selected >= root.count ? root.graph.worst : root.selected;
+    property <int> count: root.graph.frames.length;
+    property <StudyFrame> sample: root.graph.frames[root.index];
+    property <bool> timing: root.sample.cpu >= 0 || root.sample.gpu >= 0 || root.sample.queue >= 0 || root.sample.acquire >= 0;
+    property <bool> extra: root.sample.ram >= 0 || root.sample.vram >= 0 || root.sample.urgent >= 0;
+    in property <bool> compact;
+    in property <bool> short;
+    in property <bool> show-pass;
+    property <bool> split: root.compact && root.extra && root.timing;
+    spacing: Ink.space-3;
+    FrametimeGraph { compact: root.short; bands: root.graph.bands; note: root.show-pass ? root.graph.label : ""; max-label: root.graph.scale; peak-label: root.graph.peak;
+        interactive: root.count > 0; trigger: root.count > 0 ? (root.index + 0.5) / root.count : -1;
+        peak => { root.selected = -1; }
+        inspect(x) => { root.selected = clamp(floor(x * root.count), 0, root.count - 1); }
+    }
+    if root.count > 0: HorizontalLayout { spacing: Ink.space-3;
+        IconButton { icon: "arrow-left"; accessible-label: Locale.t("Previous frame"); enabled: root.index > 0; activate => { root.selected = root.index - 1; } }
+        FrameReading { label: Locale.t("Frame"); value: root.sample.ordinal; }
+        if root.sample.at >= 0: FrameReading { label: Locale.t("Time (s)"); value: root.sample.at; }
+        FrameReading { label: Locale.t("Duration (ms)"); value: root.sample.ms; }
+        if !root.split: Timing { sample: root.sample; }
+        if root.sample.ram >= 0: FrameReading { label: Locale.t("RAM (GiB)"); value: root.sample.ram; }
+        if root.sample.vram >= 0: FrameReading { label: Locale.t("VRAM (GiB)"); value: root.sample.vram; }
+        if root.sample.urgent >= 0: FrameReading { label: Locale.t("Urgent"); value: root.sample.urgent; }
+        IconButton { icon: "arrow-right"; accessible-label: Locale.t("Next frame"); enabled: root.index + 1 < root.count; activate => { root.selected = root.index + 1; } }
+    }
+    if root.count > 0 && (root.sample.shader != "" || root.sample.links > 0): HorizontalLayout { spacing: Ink.space-3; alignment: start;
+        if root.sample.links > 0: FrameReading { label: Locale.t("Urgent links"); value: root.sample.links; }
+        if root.sample.shader != "": FrameReading { label: Locale.fill(Locale.t("Shader {shader} (µs)"), "shader", root.sample.shader); value: root.sample.dispatch; }
+    }
+    if root.count > 0 && root.split: Timing { sample: root.sample; padding-left: 56px; padding-right: 56px; }
+}
+
+component Trials inherits Card {
+    in property <RunResult> entry;
+    in-out property <int> current;
+    in property <int> row-limit;
+    property <bool> named: root.entry.trials[0].setup != "";
+    property <bool> numbered: !root.named || root.entry.repeated;
+    property <bool> roles: root.entry.trials[0].role != "";
+    in property <bool> stack;
+    property <length> reading-width: root.entry.draws ? 144px : 116px;
+    property <length> tail-width: root.entry.draws ? root.reading-width : 104px;
+    VerticalLayout { padding: Ink.space-2; spacing: Ink.space-1;
+        HorizontalLayout { spacing: Ink.space-3; padding: Ink.space-2;
+            if root.named && root.numbered: Caption { text: Locale.t("Pass"); width: 44px; vertical-alignment: center; }
+            if root.roles && !root.stack: Caption { text: Locale.t("Role"); width: 98px; vertical-alignment: center; }
+            SectionTitle { text: root.named ? Locale.t("Setup") : Locale.t("Pass"); horizontal-stretch: 1; }
+            if root.entry.shader-study: Caption { text: Locale.t("Compiled"); width: 78px; horizontal-alignment: right; }
+            if root.entry.shader-study: Caption { text: Locale.t("Cached"); width: 72px; horizontal-alignment: right; }
+            if root.entry.shader-study: Caption { text: Locale.t("Failed"); width: 56px; horizontal-alignment: right; }
+            if root.entry.shader-study: Caption { text: Locale.t("Peak RAM"); width: 86px; horizontal-alignment: right; }
+            if root.entry.trial-duration: Caption { text: Locale.t("Duration"); width: 104px; horizontal-alignment: right; }
+            if root.entry.trial-tail != "": Caption { text: Locale.t(root.entry.trial-tail); width: root.tail-width; horizontal-alignment: right; }
+            if root.entry.trial-reading: Caption { text: Locale.t(root.entry.trial-title); width: root.reading-width; horizontal-alignment: right; }
+        }
+        ScrollView { content-width: self.visible-width;
+            height: root.entry.graphs.length > 0 ? min(rows.preferred-height, root.row-limit * Ink.control-height) : rows.preferred-height;
+            rows := VerticalLayout { alignment: start;
+                for trial[i] in root.entry.trials: row := Rectangle {
+                    property <bool> selected: root.entry.trials.length > 1 && trial.graph-index == root.current;
+                    min-height: Ink.control-height;
+                    if self.selected: Selection {}
+                    if !self.selected: Rule { y: 0px; }
+                    HorizontalLayout { spacing: Ink.space-3; padding: Ink.space-2;
+                        if root.numbered: MonoText { text: i + 1; width: 44px; vertical-alignment: center; color: root.named ? Ink.muted : Ink.text; }
+                        if root.roles && !root.stack: Caption { text: Locale.t(trial.role); width: 98px; vertical-alignment: center; }
+                        VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: Ink.space-1;
+                            if root.roles && root.stack: Caption { text: Locale.t(trial.role); }
+                            if root.named: BodyText { text: trial.setup; font-weight: row.selected ? Ink.semibold : Ink.regular; }
+                            if trial.initial: Caption { text: Locale.t("Initial cache"); }
+                        }
+                        if root.entry.shader-study: MonoText { text: trial.reused ? "–" : trial.compiled; width: 78px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.shader-study: MonoText { text: trial.reused ? Locale.t("Reused") : trial.cached; width: 72px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.shader-study: MonoText { text: trial.reused ? "–" : trial.failed; width: 56px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.shader-study: MonoText { text: trial.ram; width: 86px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.trial-duration: MonoText { text: trial.duration; width: 104px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.trial-tail != "": MonoText { text: trial.tail; width: root.tail-width; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.entry.trial-reading: MonoText { text: trial.reading; width: root.reading-width; horizontal-alignment: right; vertical-alignment: center; font-weight: Ink.medium; }
+                    }
+                    if root.entry.graphs.length > 1 && trial.graph-index >= 0: Pressable {
+                        accessible-role: button; accessible-label: Locale.fill(Locale.fill(root.numbered ? Locale.t("Show frame times for pass {number} {setup}") : Locale.t("Show frame times for {setup}"), "number", i + 1), "setup", Locale.t(trial.role) + " " + trial.setup);
+                        accessible-item-selected: row.selected;
+                        activate => { root.current = trial.graph-index; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Measures inherits Card {
+    in property <RunResult> entry;
+    property <bool> compare: root.entry.variants > 1;
+    VerticalLayout { padding: Ink.space-4; spacing: Ink.space-3;
+        SectionTitle { text: root.compare ? Locale.t("Compare setups") : Locale.t("Measurements"); }
+        for metric in root.entry.metrics: VerticalLayout { spacing: Ink.space-2;
+            if root.compare && metric.label != "": Rule {}
+            HorizontalLayout { spacing: Ink.space-3; min-height: 22px;
+                BodyText { text: Locale.t(metric.label); width: 146px; wrap: word-wrap; font-size: Ink.label-size; color: root.compare ? Ink.text : Ink.muted; vertical-alignment: center; }
+                if root.compare: Caption { text: metric.variant; vertical-alignment: center; width: 122px; wrap: word-wrap; }
+                if root.compare: VerticalLayout { horizontal-stretch: 1; alignment: center; if metric.level >= 0: Meter { level: metric.level; fill: Ink.muted; } }
+                if !root.compare: Rectangle { horizontal-stretch: 1; }
+                MonoText { text: metric.reading; width: root.entry.draws ? 144px : 110px; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+    }
+}
+
+component Shots inherits VerticalLayout {
+    in property <RunResult> entry;
+    spacing: Ink.space-4;
+    for shot in root.entry.shots: HorizontalLayout { spacing: Ink.space-4;
+        VerticalLayout { spacing: Ink.space-2; if shot.label != "": Caption { text: Locale.t(shot.label); } Image { source: shot.picture; height: 200px; image-fit: contain; } }
+        if shot.compared: VerticalLayout { spacing: Ink.space-2; Caption { text: Locale.t("Pixel difference from first setup"); } Image { source: shot.difference; height: 200px; image-fit: contain; } }
+    }
+}
+
+component Conditions inherits VerticalLayout {
+    in property <RunResult> entry;
+    alignment: start; spacing: Ink.space-4;
+    if root.entry.conditions.length == 1: Facts { items: root.entry.conditions; label-width: 132px; }
+    if root.entry.conditions.length > 1: Card { VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
+        SectionTitle { text: Locale.t("Run settings"); }
+        Facts { items: root.entry.conditions; label-width: 132px; }
+    } }
+    if root.entry.facts.length == 1: Facts { items: root.entry.facts; label-width: 132px; }
+    if root.entry.facts.length > 1: Card { VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
+        SectionTitle { text: Locale.t("Run details"); }
+        Facts { items: root.entry.facts; label-width: 144px; }
+    } }
+}
+
+export component RunDetails inherits VerticalLayout {
+    in property <RunResult> entry;
+    in property <bool> admin;
+    in property <bool> loading;
+    in property <string> error;
+    callback back();
+    property <bool> compare: root.entry.variants > 1;
+    property <int> current;
+    property <string> record: root.entry.record;
+    changed record => { root.current = 0; }
+    property <bool> inline-metrics: root.entry.shader-study && !root.compare && root.entry.highlights.length > 0 && root.entry.metrics.length <= 2;
+    property <bool> side-by-side: !root.inline-metrics && root.entry.metrics.length > 0 && root.width >= (root.compare ? 1110px : 745px);
+    property <bool> from-machine: root.admin && root.origin.machine;
+    property <bool> by-machine: root.admin && !root.from-machine;
+    property <bool> narrow: root.width < 790px;
+    property <length> space: root.height - (root.admin ? Ink.control-height : 0px);
+    property <int> row-limit: root.space < 560px ? 2 : root.space < 610px ? 3 : 4;
+    property <bool> short-chart: root.space < 620px || (root.entry.trials.length > 2 && root.space < 680px);
+    property <string> previous: root.origin.title != "" ? root.origin.title : root.entry.title;
+    in property <Destination> origin;
+    spacing: Ink.space-3;
+    HorizontalLayout { spacing: Ink.space-3;
+        if root.admin: Back { label: root.previous; horizontal-stretch: 1; activate => { root.back(); } }
+        if !root.admin: HorizontalLayout { spacing: Ink.space-3; horizontal-stretch: 1; min-width: 0px;
+            IconButton { icon: "arrow-left"; quiet: true; accessible-label: Locale.fill(Locale.t("Back to {page}"), "page", Locale.t(root.previous)); activate => { root.back(); } }
+            VerticalLayout { alignment: center; spacing: Ink.space-1; horizontal-stretch: 1; min-width: 0px;
+                SectionTitle { text: Locale.t(root.entry.title); font-size: 21px; wrap: word-wrap; }
+                Caption { text: root.entry.gpu; }
+            }
+            if root.entry.passes != "": Caption { text: root.entry.passes; vertical-alignment: center; }
+        }
+        if root.loading: Caption { text: Locale.t("Reading run data…"); vertical-alignment: center; }
+        Caption { text: root.entry.finished; vertical-alignment: center; }
+        if (root.entry.state != "Failed" || root.entry.note == "") && (root.entry.state != "Completed" || (root.entry.highlights.length == 0 && root.entry.metrics.length == 0)): BodyText { text: Locale.t(root.entry.state); font-weight: Ink.medium; color: root.entry.state == "Failed" ? Ink.warn-text : Ink.text; vertical-alignment: center; }
+    }
+    ScrollView { vertical-stretch: 1; content-width: self.visible-width;
+        VerticalLayout { alignment: start; spacing: Ink.space-4; padding-bottom: Ink.space-4;
+            if root.admin: HorizontalLayout { spacing: Ink.space-3;
+                SectionTitle { text: root.by-machine ? root.entry.gpu : Locale.t(root.entry.title); font-size: 21px; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; }
+                if root.entry.passes != "": Caption { text: root.entry.passes; vertical-alignment: center; }
+            }
+            if root.error != "": Caption { text: Locale.t(root.error); color: Ink.warn-text; }
+            if root.entry.mismatch != "" || root.entry.note != "": HorizontalLayout { spacing: Ink.space-3;
+                CenterIcon { icon: "alert"; tone: Ink.warn-text; }
+                VerticalLayout { alignment: center; spacing: Ink.space-1; horizontal-stretch: 1;
+                    if root.entry.mismatch != "": BodyText { text: Locale.t(root.entry.mismatch); color: Ink.warn-text; }
+                    if root.entry.note != "": BodyText { text: Locale.t(root.entry.note); color: Ink.warn-text; wrap: word-wrap; }
+                }
+                if root.entry.review: HorizontalLayout { spacing: Ink.space-3; horizontal-stretch: 0;
+                    VerticalLayout { alignment: center; Action { label: Locale.t("Don’t send"); enabled: !root.loading; activate => { Lab.command("withhold-result", root.entry.record); } } }
+                    VerticalLayout { alignment: center; Action { label: Locale.t("Send result"); kind: ActionKind.primary; enabled: !root.loading; activate => { Lab.command("send-result", root.entry.record); } } }
+                }
+            }
+            if root.entry.review && root.entry.shots.length > 0: Shots { entry: root.entry; }
+            if root.entry.highlights.length > 0: Card {
+                VerticalLayout { padding: Ink.space-4; spacing: Ink.space-4;
+                    HorizontalLayout { spacing: root.narrow ? Ink.space-2 : Ink.space-4;
+                        for item[i] in root.entry.highlights: HorizontalLayout { spacing: root.narrow ? Ink.space-2 : Ink.space-4; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                            if i > 0: Rectangle { width: 1px; background: Ink.line; }
+                            VerticalLayout { horizontal-stretch: 1; spacing: Ink.space-2;
+                                Caption { text: Locale.t(item.label); }
+                                MonoText { text: item.value; font-size: root.narrow ? 17px : 21px; font-weight: Ink.medium; }
+                            }
+                        }
+                    }
+                    if root.inline-metrics && root.entry.metrics.length > 0: Rule {}
+                    if root.inline-metrics: HorizontalLayout { spacing: Ink.space-5; alignment: start;
+                        for metric in root.entry.metrics: HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                            Caption { text: Locale.t(metric.label); vertical-alignment: center; }
+
+                            MonoText { text: metric.reading; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+            if root.entry.trials.length > 0: Trials { entry: root.entry; current <=> root.current; row-limit: root.row-limit; stack: root.width < (root.entry.shader-study ? 930px : 760px); }
+            if root.entry.graphs.length > 0: StudyTimeline { entry: root.entry; pass: root.current; compact: root.width < 970px;
+                short: root.short-chart; show-pass: root.entry.trials.length > root.row-limit; }
+            if !root.entry.review && root.entry.shots.length > 0: Shots { entry: root.entry; }
+            if root.side-by-side: HorizontalLayout { spacing: Ink.space-4;
+                VerticalLayout { alignment: start; horizontal-stretch: 1; min-width: 0px; Measures { entry: root.entry; } }
+                Conditions { entry: root.entry; horizontal-stretch: 1; min-width: 0px; }
+            }
+            if !root.inline-metrics && !root.side-by-side && root.entry.metrics.length > 0: Measures { entry: root.entry; }
+            if !root.side-by-side: Conditions { entry: root.entry; }
+        }
+    }
+}

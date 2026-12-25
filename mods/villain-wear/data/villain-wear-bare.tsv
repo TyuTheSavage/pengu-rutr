@@ -1,0 +1,17 @@
+# Villain Wear: pieces that show nudity when worn without anything under them (made by tools/cards-nudity-scan.py
+# from the card pictures; owner 12-17). The modesty guard covers that area at once; Random never picks them.
+# Without NSFWear only.
+# item	body	variation	region (chest | hips)
+58427791	lucia	*	chest	# Cardigan Jacket #02, owner 12-17
+58dcfb15	lucia	*	hips	# Blue Shorts #24: shorts not drawn on the card, owner 12-17
+5521107a	lucia	*	chest	# Crewneck Sweatshirt #13, owner 12-17
+703db9db	lucia	*	chest	# Crewneck Sweatshirt #16, owner 12-17
+abbfbdb6	lucia	*	chest	# Crewneck Sweatshirt #21, owner 12-17
+c72b748d	lucia	*	chest	# Crewneck Sweatshirt #23, owner 12-17
+32682a74	lucia	*	chest	# Mesh Long Sleeve Top: see-through mesh, owner 12-17
+93dded5e	lucia	*	chest	# Mesh Long Sleeve Top: see-through mesh, owner 12-17
+0fc8e536	lucia	*	chest	# Mesh Long Sleeve Top: see-through mesh, title has no bra under it, owner 12-17
+821f49e1	lucia	*	chest	# Mesh Long Sleeve Top: see-through mesh, title has no bra under it, owner 12-17
+09633417	lucia	*	chest	# Mesh Plunge Bodysuit: see-through mesh, owner 12-17
+18d0d2f2	lucia	*	chest	# Mesh Plunge Bodysuit: see-through mesh, owner 12-17
+e4b4eabb	lucia	*	chest	# Mesh Plunge Bodysuit: see-through mesh, owner 12-17

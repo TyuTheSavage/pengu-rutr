@@ -1,0 +1,21 @@
+[package]
+name = "cac-ui"
+version = "0.1.0"
+edition.workspace = true
+description = "Villain Wear interface: software-rendered, host-testable. Draws into an RGBA canvas that the overlay uploads as one quad."
+authors = ["Villain <https://github.com/Villain-GH>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+cac-core = { path = "../core" }
+cac-render = { path = "../render" }
+cac-font = { path = "../font" }
+# card capture pictures (BC1 + deflate, findings/CI); in the offline registry
+miniz_oxide = "=0.8.9"
+# WebP cards with 8-bit alpha (tools/cards-cutout.py); pure Rust, MIT OR Apache-2.0, already in the lockfile
+image-webp = "=0.2.5"
+cac-body-pure = { path = "../body-pure" }
+
+[lints]
+workspace = true

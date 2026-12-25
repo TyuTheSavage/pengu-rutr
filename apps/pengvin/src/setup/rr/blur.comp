@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(binding = 0) uniform texture2D depths;
+layout(binding = 1) uniform texture2D normals;
+layout(binding = 2) uniform texture2D trusts;
+layout(binding = 3) uniform texture2D shares;
+layout(binding = 4, rgba16f) uniform image2D colors[8];
+layout(binding = 5, std430) readonly buffer Tiles { uvec2 tiles[]; };
+layout(binding = 6, std430) readonly buffer Maps { uint maps[]; };
+layout(binding = 7, std140) uniform Frame { vec4 frame[87]; };
+layout(binding = 8) uniform sampler smoothed;
+layout(constant_id = 0) const int STEP = 2;
+#include "blur.glsl"
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (skipped(p)) return;
+    vec4 color = imageLoad(colors[current()], ivec2(p));
+    if (blur(p, color)) imageStore(colors[current()], ivec2(p), nearest(color));
+}

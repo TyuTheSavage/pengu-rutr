@@ -1,0 +1,103 @@
+// The boot screen's Saves picker (`pengvin pick-save`): a playthrough, then one of its story saves to start the title
+// from. Esc cancels; a save is picked by click, Enter or double-click on its row.
+import { ScrollView } from "std-widgets.slint";
+import { Ink, Locale, Action, ActionKind, Pressable, Select, SectionTitle, Caption } from "kit.slint";
+
+export struct SaveRow {
+    title: string,
+    detail: string,
+}
+
+export component PickWindow inherits Window {
+    in property <[string]> playthroughs;
+    in-out property <int> playthrough;
+    in property <[SaveRow]> saves;
+    in-out property <int> selected: 0;
+    // The last input came from a pad: the hints show its buttons, else the keyboard's keys.
+    in-out property <bool> pad;
+    callback playthrough-picked(int);
+    callback load(int, int);
+    callback cancel();
+    // Pad and arrow keys move the highlight; the list follows it.
+    changed selected => {
+        if root.selected * 52px < -list.content-y { list.content-y = -root.selected * 52px; }
+        if (root.selected + 1) * 52px > list.visible-height - list.content-y { list.content-y = list.visible-height - (root.selected + 1) * 52px; }
+    }
+    title: Locale.t("Saves");
+    icon: @image-url("../assets/icon-256.png");
+    preferred-width: 560px;
+    min-width: 420px;
+    preferred-height: 520px;
+    background: Ink.page;
+    default-font-family: "Inter";
+    keys := FocusScope {
+        key-pressed(event) => {
+            root.pad = false;
+            if event.text == Key.LeftArrow && root.playthrough > 0 {
+                root.playthrough -= 1; root.selected = 0; root.playthrough-picked(root.playthrough); return accept;
+            }
+            if event.text == Key.RightArrow && root.playthrough < root.playthroughs.length - 1 {
+                root.playthrough += 1; root.selected = 0; root.playthrough-picked(root.playthrough); return accept;
+            }
+            if event.text == Key.Escape { root.cancel(); return accept; }
+            if event.text == Key.UpArrow && root.selected > 0 { root.selected -= 1; return accept; }
+            if event.text == Key.DownArrow && root.selected < root.saves.length - 1 { root.selected += 1; return accept; }
+            if event.text == Key.Return && root.saves.length > 0 { root.load(root.playthrough, root.selected); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-3;
+            SectionTitle { text: Locale.t("Saves"); }
+            Caption { text: Locale.t("Pick a save to start from."); font-size: Ink.body-size; }
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                Text { text: Locale.t("Playthrough"); color: Ink.text; font-size: Ink.body-size; vertical-alignment: center; }
+                Select {
+                    horizontal-stretch: 1;
+                    model: root.playthroughs;
+                    current-index: root.playthrough;
+                    picked(index) => { root.playthrough = index; root.selected = 0; root.playthrough-picked(index); }
+                }
+            }
+            if root.saves.length == 0: Caption { text: Locale.t("No saves in this playthrough yet."); font-size: Ink.body-size; }
+            list := ScrollView {
+                vertical-stretch: 1;
+                min-height: 200px;
+                VerticalLayout {
+                    for row[i] in root.saves: Pressable {
+                        height: 52px;
+                        activate => { root.selected = i; }
+                        Rectangle {
+                            border-radius: Ink.control-radius;
+                            background: i == root.selected ? Ink.control-hover : transparent;
+                            border-width: i == root.selected ? 1px : 0px;
+                            border-color: Ink.accent;
+                        }
+                        TouchArea {
+                            clicked => { root.selected = i; keys.focus(); }
+                            double-clicked => { root.load(root.playthrough, i); }
+                        }
+                        VerticalLayout {
+                            padding-left: Ink.space-3; padding-right: Ink.space-3; alignment: center; spacing: 2px;
+                            Text { text: row.title; color: Ink.text; font-size: Ink.body-size; overflow: elide; }
+                            Text { text: row.detail; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+                        }
+                    }
+                }
+            }
+            Caption {
+                text: root.pad
+                    ? Locale.t("Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Cancel")
+                    : Locale.t("↑ / ↓: Save    ← / →: Playthrough    Enter: Load    Esc: Cancel");
+            }
+            HorizontalLayout {
+                spacing: Ink.space-2; padding-top: Ink.space-2; alignment: end;
+                Action { label: Locale.t("Cancel"); activate => { root.cancel(); } }
+                Action {
+                    label: Locale.t("Load"); kind: ActionKind.primary; enabled: root.saves.length > 0;
+                    activate => { root.load(root.playthrough, root.selected); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,79 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#extension GL_GOOGLE_include_directive : require
+#include "queued.glsl"
+
+layout(local_size_x = REGION_ROWS) in;
+
+layout(push_constant, std430) uniform Queue {
+    Jobs jobs;
+    Commands stream;
+    uint rows;
+} pc;
+
+shared uint mask[REGION_ROWS / 32];
+shared uvec3 shape[REGION_ROWS];
+shared uint keep[REGION_ROWS];
+
+uvec3 combine(uint i, uint count) {
+    uvec3 sum = uvec3(0);
+    for (uint j = i; j < i + count; ++j) {
+        uvec3 dims = shape[j];
+        if (dims.x == 0) continue;
+        if ((sum.x != 0 && any(notEqual(sum.yz, dims.yz))) || dims.x > 65535u - sum.x) return shape[i];
+        sum = uvec3(sum.x + dims.x, dims.yz);
+    }
+    keep[i] = count;
+    for (uint j = i + 1; j < i + count; ++j) keep[j] = 0;
+    return sum;
+}
+
+void put(uint command, uint word, uint value) {
+    pc.stream.command[command].root[word >> 2][word & 3u] = value;
+}
+
+void appendRows(uint i, uint count, uint command) {
+    uint split = pc.jobs.job[i].destination;
+    uint base = shape[i].x;
+    for (uint j = 1; j < count; ++j) {
+        put(command, split + j - 1, ~base);
+        uint dst = pc.jobs.job[i + j].destination;
+        for (uint k = 4; k < split; ++k) put(command, dst + k - 4, pc.jobs.job[i + j].root[k >> 2][k & 3u]);
+        base += shape[i + j].x;
+    }
+}
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    if (i < REGION_ROWS / 32) mask[i] = 0;
+    uvec3 groups = uvec3(0);
+    uint count = 0;
+    if (i < pc.rows) {
+        Grid grid = Grid(pc.jobs.job[i].grid);
+        groups = uvec3(grid.x, grid.y, grid.z);
+        if (any(equal(groups, uvec3(0)))) groups = uvec3(0);
+        count = pc.jobs.job[i].count;
+    }
+    shape[i] = groups;
+    keep[i] = 1;
+    barrier();
+    if (count > 1) groups = combine(i, count);
+    barrier();
+    bool run = groups.x != 0 && keep[i] != 0;
+    uint word = i >> 5;
+    uint bit = 1u << (i & 31u);
+    if (run) atomicOr(mask[word], bit);
+    barrier();
+    if (i == 0) {
+        uint total = 0;
+        for (uint j = 0; j < REGION_ROWS / 32; ++j) total += bitCount(mask[j]);
+        pc.stream.count = uvec4(total, 0, 0, 0);
+    }
+    if (!run) return;
+    uint dest = bitCount(mask[word] & (bit - 1u));
+    for (uint j = 0; j < word; ++j) dest += bitCount(mask[j]);
+    enqueue(pc.jobs, pc.stream, i, dest, groups);
+    if (keep[i] > 1) appendRows(i, keep[i], dest);
+}

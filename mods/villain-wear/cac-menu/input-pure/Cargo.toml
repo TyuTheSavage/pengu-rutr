@@ -1,0 +1,13 @@
+[package]
+name = "cac-input-pure"
+version = "0.1.0"
+edition.workspace = true
+authors = ["Villain <https://github.com/Villain-GH>"]
+description = "Villain Wear input interception, pure part: vkey to char, edge detectors, RAWINPUT/XINPUT byte layouts and neutralising, lock-free InputSink. No Windows types; host-tested."
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

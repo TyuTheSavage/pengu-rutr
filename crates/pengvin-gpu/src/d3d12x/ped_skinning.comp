@@ -1,0 +1,2193 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#if defined(PED_GFX12) || defined(PED_GFX103)
+#define PED_NATIVE_TYPED
+#endif
+
+#if defined(PED_NATIVE_TYPED) || defined(PED_NATIVE_RAW)
+#extension GL_EXT_spirv_intrinsics : require
+#endif
+
+#ifdef PED_NATIVE_TYPED
+#extension GL_KHR_shader_subgroup_basic : require
+#endif
+#extension GL_GOOGLE_include_directive : require
+#include "buffer_format.glsl"
+
+#ifdef PED_NATIVE_TYPED
+spirv_instruction(set = "RADV.alu", id = 1) float sinTurns(float x);
+spirv_instruction(set = "RADV.alu", id = 2) float cosTurns(float x);
+spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
+spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
+#endif
+
+#if defined(PED_NATIVE_TYPED) || defined(PED_NATIVE_RAW)
+spirv_instruction(set = "RADV.raw_desc", id = 8) void store3(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base, uvec3 data);
+spirv_instruction(set = "RADV.raw_desc", id = 8) void store4(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base, uvec4 data);
+spirv_instruction(set = "RADV.raw_desc", id = 8) void storeHalves(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base, uvec2 data);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint load1(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 load2(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 load3(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 load4(uint flags, uvec4 desc, uint vo, uint so, uint ix, uint base);
+#endif
+
+#define COMPACT [[dont_unroll]]
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+#ifdef REBASED
+layout(set = 0, binding = 0, scalar) uniform Globals {
+    uint64_t arena_gpu_va;
+    uint64_t space_size;
+    uint flags;
+    uint _pad;
+    uint64_t code_dir_va;
+    uint code_dir_mask;
+    uint _pad2;
+} globals;
+#endif
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer RefU8 { uint8_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer RefU16 { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RefU32 { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RefU32x2 { uvec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RefU32x3 { uvec3 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RefU32x4 { uvec4 v; };
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) writeonly buffer RefU8RW { uint8_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer RefU16RW { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer RefU32RW { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer RefU32x3RW { uvec3 v; };
+
+// -----------------------------------------------------------------------------
+// Float / ALU semantics matching GFX10 (float_mode = 0xc0) and spirv/valu.rs
+// -----------------------------------------------------------------------------
+
+float flushF32(float x) {
+#ifdef REBASED
+    uint b = floatBitsToUint(x);
+    return (b & 0x7f800000u) == 0u ? uintBitsToFloat(b & 0x80000000u) : x;
+#else
+    return x;
+#endif
+}
+
+float settleProd(float a, float b, float p) {
+#ifdef REBASED
+    uint ub = floatBitsToUint(p);
+    if ((ub & 0x7f800000u) != 0x7f800000u) {
+        float absA = uintBitsToFloat(floatBitsToUint(a) & 0x7fffffffu);
+        float absB = uintBitsToFloat(floatBitsToUint(b) & 0x7fffffffu);
+        precise float diff = fma(absA, absB, -uintBitsToFloat(0x00800000u));
+        if ((floatBitsToUint(diff) & 0x80000000u) != 0u) {
+            return uintBitsToFloat(ub & 0x80000000u);
+        }
+    }
+    return flushF32(p);
+#else
+    return p;
+#endif
+}
+
+#ifdef REBASED
+uint settleFusedMin(float fa, float fb, float fc, uint u) {
+    uint a = floatBitsToUint(fa);
+    uint b = floatBitsToUint(fb);
+    uint c = floatBitsToUint(fc);
+    uint ea = (a >> 23u) & 0xffu;
+    uint eb = (b >> 23u) & 0xffu;
+    uint ma = (a & 0x007fffffu) | ((ea != 0u) ? 0x00800000u : 0u);
+    uint mb = (b & 0x007fffffu) | ((eb != 0u) ? 0x00800000u : 0u);
+    uint64_t q = uint64_t(ma) * uint64_t(mb);
+    int f = 151 - int(ea) - int(eb);
+    if (f <= 0) {
+        return u;
+    }
+    uint fcShift = uint(clamp(f, 1, 63));
+    int t = f - 31;
+    uint tcShift = uint(clamp(t, 0, 63));
+    uint64_t unit = uint64_t(1) << fcShift;
+    uint64_t halfUnit = unit >> 1u;
+    uint64_t r = q & (unit - uint64_t(1));
+    uint64_t step = (t >= 0) ? (uint64_t(1) << tcShift) : uint64_t(0);
+    bool pastStep = step < r;
+    bool over = halfUnit < r;
+    bool under = r < halfUnit;
+    bool tie = r == halfUnit;
+    bool flip = int(a ^ b ^ u) < 0;
+    bool offTie = flip ? (under && pastStep) : over;
+    bool whole = (((q >> fcShift) & uint64_t(1)) != uint64_t(0));
+    uint ec = (c >> 23u) & 0xffu;
+    bool last = (ec <= 1u) && ((c & 1u) != 0u);
+    bool odd = (whole != last);
+    bool tieTiny = tie && (odd != flip);
+    bool tiny = tieTiny || offTie;
+    return tiny ? (u & 0x80000000u) : u;
+}
+#endif
+
+float fMul(float a, float b) {
+    a = flushF32(a);
+    b = flushF32(b);
+    precise float p = a * b;
+    return settleProd(a, b, p);
+}
+
+float fAdd(float a, float b) {
+    a = flushF32(a);
+    b = flushF32(b);
+    precise float s = a + b;
+    return flushF32(s);
+}
+
+float fSub(float a, float b) {
+    a = flushF32(a);
+    b = flushF32(b);
+    precise float d = a - b;
+    return flushF32(d);
+}
+
+float fFma(float a, float b, float c) {
+    a = flushF32(a);
+    b = flushF32(b);
+    c = flushF32(c);
+    precise float r = fma(a, b, c);
+#ifdef REBASED
+    uint u = floatBitsToUint(flushF32(r));
+    if ((u & 0x7fffffffu) == 0x00800000u) {
+        u = settleFusedMin(a, b, c, u);
+    }
+    return uintBitsToFloat(u);
+#else
+    return r;
+#endif
+}
+
+float fMul2(float x) {
+    float v = flushF32(x);
+    if (floatBitsToUint(v) == 0x80000000u) v = 0.0;
+    precise float r = v * 2.0;
+    return r;
+}
+
+float fMul4(float x) {
+    float v = flushF32(x);
+    if (floatBitsToUint(v) == 0x80000000u) v = 0.0;
+    precise float r = v * 4.0;
+    return r;
+}
+
+float fDiv2(float x) {
+    float v = flushF32(x);
+    if (floatBitsToUint(v) == 0x80000000u) v = 0.0;
+    precise float r = v * 0.5;
+#ifdef REBASED
+    if ((floatBitsToUint(v) & 0x7fffffffu) < 0x01000000u) {
+        return uintBitsToFloat(floatBitsToUint(r) & 0x80000000u);
+    }
+#endif
+    return r;
+}
+
+float clamp01(float x) {
+#ifdef REBASED
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u || (u & 0x80000000u) != 0u) return 0.0;
+    if (u > 0x3f800000u) return 1.0;
+    return flushF32(x);
+#else
+    return isnan(x) ? 0.0 : clamp(x, 0.0, 1.0);
+#endif
+}
+
+float rcpF32(float a) {
+    a = flushF32(a);
+    precise float r = 1.0 / a;
+#ifdef REBASED
+    uint ua = floatBitsToUint(a);
+    uint m = ua & 0x7fffffffu;
+    if (m > 0x7e800000u && m < 0x7f800000u) {
+        return uintBitsToFloat(ua & 0x80000000u);
+    }
+    return flushF32(r);
+#else
+    return r;
+#endif
+}
+
+float fmaMixLo(float a, uint packed, float c) {
+    float b = unpackHalf2x16(packed).x;
+    return fFma(a, b, c);
+}
+
+float fmaMixHi(float a, uint packed, float c) {
+    float b = unpackHalf2x16(packed).y;
+    return fFma(a, b, c);
+}
+
+float nminF32(float a, float b) {
+    a = flushF32(a);
+    b = flushF32(b);
+    if (isnan(a)) return b;
+    if (isnan(b)) return a;
+    return min(a, b);
+}
+
+float nmaxF32(float a, float b) {
+    a = flushF32(a);
+    b = flushF32(b);
+    if (isnan(a)) return b;
+    if (isnan(b)) return a;
+    return max(a, b);
+}
+
+float med3F32(float a, float b, float c) {
+    float lo = nminF32(a, b);
+    float hi = nmaxF32(a, b);
+    float middle = nmaxF32(lo, nminF32(hi, c));
+    float least = nminF32(lo, c);
+    return (isnan(a) || isnan(b) || isnan(c)) ? least : middle;
+}
+
+float mulLegacyF32(float a, float b) {
+    a = flushF32(a);
+    b = flushF32(b);
+    precise float prod = a * b;
+    float r = settleProd(a, b, prod);
+    float smaller = nminF32(abs(a), abs(b));
+    return flushF32(smaller == 0.0 ? 0.0 : r);
+}
+
+#ifndef PED_NATIVE_TYPED
+uint f2uSat(float a) {
+    a = flushF32(a);
+    if (isnan(a) || a <= 0.0) return 0u;
+    if (a >= uintBitsToFloat(0x4f800000u)) return 0xffffffffu;
+    return uint(a);
+}
+
+int f2iSat(float a) {
+    a = flushF32(a);
+    if (isnan(a)) return 0;
+    if (a <= -2147483648.0) return -2147483648;
+    if (a >= uintBitsToFloat(0x4f000000u)) return 2147483647;
+    return int(a);
+}
+#endif
+
+float fSqrt(float a) { return sqrt(flushF32(a)); }
+float fRsq(float a) { return inversesqrt(flushF32(a)); }
+
+bool fEq(float a, float b) { return flushF32(a) == flushF32(b); }
+bool fLt(float a, float b) { return flushF32(a) < flushF32(b); }
+bool fLe(float a, float b) { return flushF32(a) <= flushF32(b); }
+bool fGt(float a, float b) { return flushF32(a) > flushF32(b); }
+bool fGe(float a, float b) { return flushF32(a) >= flushF32(b); }
+bool fNeq(float a, float b) { return !(flushF32(a) == flushF32(b)); }
+bool fNge(float a, float b) { return !(flushF32(a) >= flushF32(b)); }
+bool fNgt(float a, float b) { return !(flushF32(a) > flushF32(b)); }
+bool fNle(float a, float b) { return !(flushF32(a) <= flushF32(b)); }
+bool fNlt(float a, float b) { return !(flushF32(a) < flushF32(b)); }
+
+#ifdef REBASED
+// Double-single turns reduction + degree-12 Taylor polynomial matching crates/pengvin-shader/src/spirv/turns.rs.
+vec2 dsTwoSum(float a, float b) {
+    precise float s = a + b;
+    precise float v = s - a;
+    precise float sv = s - v;
+    precise float e = (a - sv) + (b - v);
+    return vec2(s, e);
+}
+
+vec2 dsFastTwoSum(float a, float b) {
+    precise float s = a + b;
+    precise float d = s - a;
+    precise float e = b - d;
+    return vec2(s, e);
+}
+
+vec2 dsTwoProd(float a, float b) {
+    precise float p = a * b;
+    precise float e = fma(a, b, -p);
+    return vec2(p, e);
+}
+
+vec2 dsMul(vec2 a, vec2 b) {
+    precise vec2 pe = dsTwoProd(a.x, b.x);
+    precise float e = fma(a.y, b.x, pe.y);
+    e = fma(a.x, b.y, e);
+    return dsFastTwoSum(pe.x, e);
+}
+
+vec2 dsAdd(vec2 a, vec2 b) {
+    precise vec2 se = dsTwoSum(a.x, b.x);
+    precise float e = (se.y + a.y) + b.y;
+    return dsFastTwoSum(se.x, e);
+}
+
+float portableTurns(float angle, bool cosine) {
+    uint ub = floatBitsToUint(angle);
+    if ((ub & 0x7f800000u) == 0u) {
+        angle = uintBitsToFloat(ub & 0x80000000u);
+    }
+    if (isinf(angle)) {
+        return uintBitsToFloat(0x7fc00000u);
+    }
+    float whole = roundEven(angle);
+    precise float turn = angle - whole;
+    float size = abs(turn);
+    bool near = size <= 0.125;
+    bool middle = !near && (size < 0.375);
+    precise float left = 0.25 - size;
+    precise float rest = 0.5 - size;
+    float n = near ? size : (middle ? abs(left) : rest);
+    bool useCos = middle ? !cosine : cosine;
+
+    const float TINY_CUT = uintBitsToFloat(0x32000000u);
+    const float SCALE_UP = uintBitsToFloat(0x5b800000u);
+    const float SCALE_DN = uintBitsToFloat(0x23800000u);
+    bool small = n < TINY_CUT;
+    precise float sScaled = small ? (n * SCALE_UP) : n;
+    float uArg = small ? 0.0 : n;
+    precise vec2 u = dsTwoProd(uArg, uArg);
+
+    precise float pf = uintBitsToFloat(useCos ? 0x40fce9c5u : 0x40747a1au);
+    pf = fma(pf, u.x, uintBitsToFloat(useCos ? 0xc1d368f9u : 0xc17183a8u));
+    pf = fma(pf, u.x, uintBitsToFloat(useCos ? 0x4270fa83u : 0x42283c1au));
+    pf = fma(pf, u.x, uintBitsToFloat(useCos ? 0xc2aae9e4u : 0xc2996966u));
+
+    precise vec2 q = vec2(pf, 0.0);
+    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(useCos ? 0x4281e0f8u : 0x42a335e3u), uintBitsToFloat(useCos ? 0x3601b5acu : 0x35eeb55cu)));
+    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(useCos ? 0xc19de9e6u : 0xc2255de7u), uintBitsToFloat(useCos ? 0xb51be45eu : 0xb544b7cau)));
+    q = dsAdd(dsMul(q, u), vec2(uintBitsToFloat(useCos ? 0x3f800000u : 0x40c90fdbu), uintBitsToFloat(useCos ? 0x00000000u : 0xb43bbd2eu)));
+
+    precise float cosVal = q.x + q.y;
+    precise vec2 sp = dsTwoProd(sScaled, q.x);
+    precise float slo = fma(sScaled, q.y, sp.y);
+    precise float sinRaw = sp.x + slo;
+    precise float sinDn = sinRaw * SCALE_DN;
+    float sinVal = small ? sinDn : sinRaw;
+    float v = useCos ? cosVal : sinVal;
+
+    uint vb = floatBitsToUint(v);
+    if ((vb & 0x7fffffffu) < 0x00800000u) {
+        v = 0.0;
+    }
+
+    bool far = !near && !middle;
+    bool cosNeg = near ? false : (middle ? (left < 0.0) : far);
+    bool neg = cosine ? cosNeg : (turn < 0.0);
+    if (neg && (v != 0.0)) {
+        v = -v;
+    }
+    if (!cosine && (angle == 0.0)) {
+        v = angle;
+    }
+    return v;
+}
+#endif
+
+void sincosRad(float angRad, out float sa, out float ca) {
+#ifdef REBASED
+    float turns = fMul(uintBitsToFloat(0x3e22f983u), angRad);
+    sa = portableTurns(turns, false);
+    ca = portableTurns(turns, true);
+#elif defined(PED_NATIVE_TYPED)
+    float turns = fMul(uintBitsToFloat(0x3e22f983u), angRad);
+    sa = sinTurns(turns);
+    ca = cosTurns(turns);
+#else
+    sa = sin(angRad);
+    ca = cos(angRad);
+#endif
+}
+
+// -----------------------------------------------------------------------------
+// Memory / Addressing / GFX10 Descriptor Helpers
+// -----------------------------------------------------------------------------
+
+uint64_t rebaseAddr(uint64_t va, uint64_t bytes, out bool inside) {
+#ifdef REBASED
+    inside = (bytes <= globals.space_size) && (va <= (globals.space_size - bytes));
+    return globals.arena_gpu_va + (inside ? va : uint64_t(0));
+#else
+    inside = true;
+    return va;
+#endif
+}
+
+uint memLoadU32(uint64_t titleVa) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(4), ok);
+    return ok ? RefU32(addr).v : 0u;
+}
+
+uvec2 memLoadU32x2(uint64_t titleVa) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(8), ok);
+    return ok ? RefU32x2(addr).v : uvec2(0u);
+}
+
+uvec3 memLoadU32x3(uint64_t titleVa) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(12), ok);
+    return ok ? RefU32x3(addr).v : uvec3(0u);
+}
+
+uvec4 memLoadU32x4(uint64_t titleVa) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(16), ok);
+    return ok ? RefU32x4(addr).v : uvec4(0u);
+}
+
+uint memLoadU16(uint64_t titleVa) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(2), ok);
+    return ok ? uint(RefU16(addr).v) : 0u;
+}
+
+uint memLoadU8(uint64_t titleVa) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(1), ok);
+    return ok ? uint(RefU8(addr).v) : 0u;
+}
+
+void memStoreU32(uint64_t titleVa, uint val) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(4), ok);
+    if (ok) RefU32RW(addr).v = val;
+}
+
+void memStoreU32x3(uint64_t titleVa, uvec3 val) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(12), ok);
+    if (ok) RefU32x3RW(addr).v = val;
+}
+
+void memStoreU16(uint64_t titleVa, uint val) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(2), ok);
+    if (ok) RefU16RW(addr).v = uint16_t(val);
+}
+
+void memStoreU8(uint64_t titleVa, uint val) {
+    bool ok;
+    uint64_t addr = rebaseAddr(titleVa, uint64_t(1), ok);
+    if (ok) RefU8RW(addr).v = uint8_t(val);
+}
+
+uvec4 loadDescTable(uint tableBase, uint byteOff) {
+    uint64_t va = (uint64_t(tableBase) + uint64_t(byteOff)) & ~uint64_t(3);
+    return memLoadU32x4(va);
+}
+
+uvec4 loadHeapDesc(uint heapIdx) {
+    uint64_t va = uint64_t(root.p[10]) + (uint64_t(heapIdx) << 5u);
+    return memLoadU32x4(va);
+}
+
+uint globalLoadU32(uint64_t va) {
+    if (va == uint64_t(0)) return 0u;
+    bool ok;
+    uint64_t addr = rebaseAddr(va, uint64_t(4), ok);
+    return ok ? RefU32(addr).v : 0u;
+}
+
+#if !defined(PED_NATIVE_TYPED) && !defined(PED_NATIVE_RAW)
+struct RawBuf {
+    uint64_t base;
+    uint limit;
+};
+
+RawBuf makeRawBuf(uvec4 d) {
+    uint stride = max(1u, bitfieldExtract(d.y, 16, 14));
+    RawBuf b;
+    b.base = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32u);
+    b.limit = d.z * stride;
+    return b;
+}
+
+bool rawWordOk(RawBuf b, uint byteOff) {
+    return (b.limit >= 4u) && (byteOff <= (b.limit - 4u));
+}
+
+uint rawLoad1(RawBuf b, uint byteOff) {
+    if (!rawWordOk(b, byteOff)) return 0u;
+    return memLoadU32(b.base + uint64_t(byteOff));
+}
+
+uvec2 rawLoad2(RawBuf b, uint byteOff) {
+    if ((b.limit >= 8u) && (byteOff <= (b.limit - 8u))) {
+        return memLoadU32x2(b.base + uint64_t(byteOff));
+    }
+    return uvec2(
+        rawLoad1(b, byteOff),
+        rawLoad1(b, byteOff + 4u)
+    );
+}
+
+uvec3 rawLoad3(RawBuf b, uint byteOff) {
+    if ((b.limit >= 12u) && (byteOff <= (b.limit - 12u))) {
+        return memLoadU32x3(b.base + uint64_t(byteOff));
+    }
+    return uvec3(
+        rawLoad1(b, byteOff),
+        rawLoad1(b, byteOff + 4u),
+        rawLoad1(b, byteOff + 8u)
+    );
+}
+
+uvec4 rawLoad4(RawBuf b, uint byteOff) {
+    if ((b.limit >= 16u) && (byteOff <= (b.limit - 16u))) {
+        return memLoadU32x4(b.base + uint64_t(byteOff));
+    }
+    return uvec4(
+        rawLoad1(b, byteOff),
+        rawLoad1(b, byteOff + 4u),
+        rawLoad1(b, byteOff + 8u),
+        rawLoad1(b, byteOff + 12u)
+    );
+}
+
+void rawStore3(RawBuf b, uint byteOff, uvec3 v) {
+    if ((b.limit >= 12u) && (byteOff <= (b.limit - 12u))) {
+        memStoreU32x3(b.base + uint64_t(byteOff), v);
+        return;
+    }
+    if (rawWordOk(b, byteOff)) memStoreU32(b.base + uint64_t(byteOff), v.x);
+    if (rawWordOk(b, byteOff + 4u)) memStoreU32(b.base + uint64_t(byteOff + 4u), v.y);
+    if (rawWordOk(b, byteOff + 8u)) memStoreU32(b.base + uint64_t(byteOff + 8u), v.z);
+}
+#else
+struct RawBuf {
+    uvec4 desc;
+};
+
+RawBuf makeRawBuf(uvec4 d) {
+    uint stride = max(1u, bitfieldExtract(d.y, 16, 14));
+#ifdef PED_GFX103
+    return RawBuf(uvec4(d.x, d.y & 65535u, d.z * stride, 0x31016facu));
+#else
+    return RawBuf(uvec4(d.x, d.y & 65535u, d.z * stride, 0x30016facu));
+#endif
+}
+
+uint rawLoad1(RawBuf b, uint byteOff) {
+    return load1(9u, b.desc, byteOff, 0u, 0u, 0u);
+}
+
+uvec2 rawLoad2(RawBuf b, uint byteOff) {
+    return load2(9u, b.desc, byteOff, 0u, 0u, 0u);
+}
+
+uvec3 rawLoad3(RawBuf b, uint byteOff) {
+    return load3(9u, b.desc, byteOff, 0u, 0u, 0u);
+}
+
+uvec4 rawLoad4(RawBuf b, uint byteOff) {
+    return load4(9u, b.desc, byteOff, 0u, 0u, 0u);
+}
+
+void rawStore3(RawBuf b, uint byteOff, uvec3 v) {
+    store3(9u, b.desc, byteOff, 0u, 0u, 0u, v);
+}
+#endif
+
+uint sBufLimitDword(uvec4 d, uint byteOff, out uint64_t baseVa, out uint64_t limit64) {
+    baseVa = uint64_t(d.x & ~3u) | (uint64_t(d.y & 0xffffu) << 32u);
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    limit64 = (stride == 0u) ? uint64_t(d.z) : (uint64_t(d.z) * uint64_t(stride));
+    return byteOff & ~3u;
+}
+
+uint sBufLoad1(uvec4 d, uint byteOff) {
+    uint64_t baseVa;
+    uint64_t limit64;
+    uint off = sBufLimitDword(d, byteOff, baseVa, limit64);
+    if ((uint64_t(off) + uint64_t(4)) > limit64) return 0u;
+    return memLoadU32(baseVa + uint64_t(off));
+}
+
+uvec2 sBufLoad2(uvec4 d, uint byteOff) {
+    uint64_t baseVa;
+    uint64_t limit64;
+    uint off = sBufLimitDword(d, byteOff, baseVa, limit64);
+    if ((uint64_t(off) + uint64_t(8)) <= limit64) {
+        return memLoadU32x2(baseVa + uint64_t(off));
+    }
+    return uvec2(
+        ((uint64_t(off) + uint64_t(4)) <= limit64) ? memLoadU32(baseVa + uint64_t(off)) : 0u,
+        ((uint64_t(off) + uint64_t(8)) <= limit64) ? memLoadU32(baseVa + uint64_t(off + 4u)) : 0u
+    );
+}
+
+uvec4 sBufLoad4(uvec4 d, uint byteOff) {
+    uint64_t baseVa;
+    uint64_t limit64;
+    uint off = sBufLimitDword(d, byteOff, baseVa, limit64);
+    if ((uint64_t(off) + uint64_t(16)) <= limit64) {
+        return memLoadU32x4(baseVa + uint64_t(off));
+    }
+    uvec4 r = uvec4(0u);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint64_t o = uint64_t(off) + uint64_t(k * 4u);
+        if ((o + uint64_t(4)) <= limit64) r[k] = memLoadU32(baseVa + o);
+    }
+    return r;
+}
+
+// -----------------------------------------------------------------------------
+// GFX10 Formatted Buffer Load/Store (full 78-format parity + fast paths)
+// Matches crates/pengvin-shader/src/spirv/mem.rs
+// -----------------------------------------------------------------------------
+
+#ifndef PED_NATIVE_TYPED
+uint gfx10FormatEntry(uint fmt) {
+    const uint formats[78] = uint[78](
+        0x00000000u, 0x10000008u, 0x11000008u, 0x12000008u, 0x13000008u, 0x14000008u,
+        0x15000008u, 0x10000010u, 0x11000010u, 0x12000010u, 0x13000010u, 0x14000010u,
+        0x15000010u, 0x16000010u, 0x20000208u, 0x21000208u, 0x22000208u, 0x23000208u,
+        0x24000208u, 0x25000208u, 0x14000020u, 0x15000020u, 0x16000020u, 0x20000410u,
+        0x21000410u, 0x22000410u, 0x23000410u, 0x24000410u, 0x25000410u, 0x26000410u,
+        0x3000a2cbu, 0x3100a2cbu, 0x3200a2cbu, 0x3300a2cbu, 0x3400a2cbu, 0x3500a2cbu,
+        0x3600a2cbu, 0x3000b2cau, 0x3100b2cau, 0x3200b2cau, 0x3300b2cau, 0x3400b2cau,
+        0x3500b2cau, 0x3600b2cau, 0x4028a282u, 0x4128a282u, 0x4228a282u, 0x4328a282u,
+        0x4428a282u, 0x4528a282u, 0x4008a28au, 0x4108a28au, 0x4208a28au, 0x4308a28au,
+        0x4408a28au, 0x4508a28au, 0x40208208u, 0x41208208u, 0x42208208u, 0x43208208u,
+        0x44208208u, 0x45208208u, 0x24000820u, 0x25000820u, 0x26000820u, 0x40410410u,
+        0x41410410u, 0x42410410u, 0x43410410u, 0x44410410u, 0x45410410u, 0x46410410u,
+        0x34020820u, 0x35020820u, 0x36020820u, 0x44820820u, 0x45820820u, 0x46820820u
+    );
+    return formats[(fmt <= 77u) ? fmt : 0u];
+}
+
+bool formattedInRange(uvec4 d, uint vindex, uint elemBytes, out uint64_t elemVa) {
+    uint64_t baseVa = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32u);
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint numRecords = d.z;
+    uint oob = bitfieldExtract(d.w, 28, 2);
+
+    elemVa = (stride == 0u) ? baseVa : (baseVa + uint64_t(vindex) * uint64_t(stride));
+
+    bool gate;
+    uint limit;
+    bool checksOff;
+    if (oob == 0u) {
+        gate = (vindex < numRecords);
+        limit = stride;
+        checksOff = true;
+    } else if (oob == 2u) {
+        gate = (numRecords != 0u);
+        limit = 0xffffffffu;
+        checksOff = false;
+    } else if (oob == 3u) {
+        gate = true;
+        limit = numRecords;
+        checksOff = true;
+    } else {
+        gate = (vindex < numRecords);
+        limit = 0xffffffffu;
+        checksOff = false;
+    }
+
+    if (!gate) return false;
+    if (!checksOff) return true;
+    return (limit >= elemBytes);
+}
+
+uint normDivide(float value, float maxV, float inv) {
+    float q = fMul(value, inv);
+    float r = fFma(-q, maxV, value);
+    return floatBitsToUint(fFma(r, inv, q));
+}
+
+uint formattedLoadX(uvec4 d, uint vindex) {
+    uint fmt = bufferFormat(d.w);
+    uint sel = d.w & 7u;
+
+    uint entry = gfx10FormatEntry(fmt);
+    uvec4 widths = uvec4(
+        entry & 0x3fu,
+        (entry >> 6u) & 0x3fu,
+        (entry >> 12u) & 0x3fu,
+        (entry >> 18u) & 0x3fu
+    );
+    uint nfmt = (entry >> 24u) & 7u;
+    uint count = (entry >> 28u) & 7u;
+    uint s01 = widths.x + widths.y;
+    uint s012 = s01 + widths.z;
+    uint bits = s012 + widths.w;
+    uint elemBytes = bits >> 3u;
+
+    bool isInt = (nfmt == 4u || nfmt == 5u);
+    uint oneVal = isInt ? 1u : floatBitsToUint(1.0);
+
+    uint64_t elemVa;
+    if (!formattedInRange(d, vindex, elemBytes, elemVa)) {
+        return (sel == 1u) ? oneVal : 0u;
+    }
+
+    if (sel < 4u) {
+        return (sel == 1u) ? oneVal : 0u;
+    }
+    uint ci = min(sel - 4u, 3u);
+    if (ci >= count) {
+        return (ci == 3u) ? oneVal : 0u;
+    }
+
+    uvec4 offsets = uvec4(0u, widths.x, s01, s012);
+    uint w = widths[ci];
+    uint bitOff = offsets[ci];
+
+    uint word = 0u;
+    if (bits == 8u) {
+        word = memLoadU8(elemVa);
+    } else if (bits == 16u) {
+        word = memLoadU16(elemVa);
+    } else if (bits >= 32u) {
+        uint wordByteOff = (bitOff >> 5u) << 2u;
+        word = memLoadU32(elemVa + uint64_t(wordByteOff));
+    }
+
+    bool isUnorm = (nfmt == 0u);
+    bool isSnorm = (nfmt == 1u);
+    bool isSscaled = (nfmt == 3u);
+    bool isSint = (nfmt == 5u);
+    bool signedFmt = (isSnorm || isSscaled || isSint);
+    bool isNum = (nfmt < 4u);
+
+    uint bit = bitOff & 31u;
+    uint u = bitfieldExtract(word, int(bit), int(w));
+    int si = bitfieldExtract(int(word), int(bit), int(w));
+    uint ival = signedFmt ? uint(si) : u;
+    if (isInt) return ival;
+
+    if (isNum) {
+        float conv = signedFmt ? float(si) : float(u);
+        uint w1 = max(w, 1u);
+        uint wm1 = w1 - 1u;
+        uint umaxI = bitfieldExtract(0xffffffffu, 0, int(w));
+        uint smaxI = bitfieldExtract(0xffffffffu, 0, int(wm1));
+        float maxV = isSnorm ? float(smaxI) : (isUnorm ? float(umaxI) : 1.0);
+        float inv = 1.0;
+        if (isUnorm) {
+            inv = 1.0 / float(umaxI);
+        } else if (isSnorm) {
+            inv = 1.0 / float(smaxI);
+        }
+        uint normBits = normDivide(conv, maxV, inv);
+        if (isSnorm) {
+            float f = uintBitsToFloat(normBits);
+            if (!isnan(f)) f = max(f, -1.0);
+            normBits = floatBitsToUint(f);
+        }
+        return normBits;
+    }
+
+    if (w == 32u) return u;
+    uint halfBits = (w == 11u) ? (u << 4u) : ((w == 10u) ? (u << 5u) : u);
+    vec2 unpacked = unpackHalf2x16(halfBits);
+    uint widened = floatBitsToUint(unpacked.x);
+    if ((halfBits & 0x7c00u) == 0x7c00u) {
+        return ((halfBits & 0x8000u) << 16u) | 0x7f800000u | ((halfBits & 0x03ffu) << 13u);
+    }
+    return widened;
+}
+
+uint fastRemapElem(uint64_t baseVa, uint stride, uint numRec, uint fmt, uint oob, uint elemBytes, uint vindex) {
+    if (vindex >= numRec || (oob == 0u && stride < elemBytes)) {
+        return 0u;
+    }
+    uint64_t va = (stride == 0u) ? baseVa : (baseVa + uint64_t(vindex) * uint64_t(stride));
+    if (fmt == 20u) return memLoadU32(va);
+    if (fmt == 11u) return memLoadU16(va);
+    return memLoadU8(va);
+}
+
+void remapBoneIndices(
+    uvec4 d,
+    uint remapBase,
+    bool has8Bones,
+    bool loadY,
+    uvec4 in0,
+    uvec4 in1,
+    out uvec4 out0,
+    out uvec4 out1
+) {
+    out0 = uvec4(0u);
+    out1 = uvec4(0u);
+    uint fmt = bufferFormat(d.w);
+    uint oob = bitfieldExtract(d.w, 28, 2);
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint sel = d.w & 7u;
+    if (sel == 4u && oob <= 1u && (fmt == 20u || fmt == 11u || fmt == 5u)) {
+        uint64_t baseVa = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32u);
+        uint elemBytes = (fmt == 20u) ? 4u : ((fmt == 11u) ? 2u : 1u);
+        out0.x = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in0.x & 0xfffu) + remapBase);
+        if (loadY) {
+            out0.y = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in0.y & 0xfffu) + remapBase);
+        }
+        out0.z = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in0.z & 0xfffu) + remapBase);
+        out0.w = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in0.w & 0xfffu) + remapBase);
+        if (has8Bones) {
+            out1.x = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in1.x & 0xfffu) + remapBase);
+            out1.y = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in1.y & 0xfffu) + remapBase);
+            out1.z = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in1.z & 0xfffu) + remapBase);
+            out1.w = fastRemapElem(baseVa, stride, d.z, fmt, oob, elemBytes, (in1.w & 0xfffu) + remapBase);
+        }
+        return;
+    }
+    uint inArr[8] = uint[8](in0.x, in0.y, in0.z, in0.w, in1.x, in1.y, in1.z, in1.w);
+    uint outArr[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uint n = has8Bones ? 8u : 4u;
+    COMPACT for (uint k = 0u; k < n; ++k) {
+        if (k == 1u && !loadY) continue;
+        outArr[k] = formattedLoadX(d, (inArr[k] & 0xfffu) + remapBase);
+    }
+    out0 = uvec4(outArr[0], outArr[1], outArr[2], outArr[3]);
+    out1 = uvec4(outArr[4], outArr[5], outArr[6], outArr[7]);
+}
+
+uint normStore(float value, float bound, float scale) {
+    float finiteOrInf = isnan(value) ? 0.0 : value;
+    float clamped = clamp(finiteOrInf, bound, 1.0);
+    float mag = abs(clamped);
+    float estimate = fMul(mag, scale);
+    float lo = floor(estimate);
+    float mid = fAdd(lo, 0.5);
+    float side = fFma(mag, scale, -mid);
+    uint rounded = uint(lo) + ((side >= 0.0) ? 1u : 0u);
+    return (clamped < 0.0) ? (0u - rounded) : rounded;
+}
+
+uint halfBitsTowardZero(float f) {
+    uint bits = floatBitsToUint(f);
+    uint high = bits >> 16u;
+    uint sign = high & 0x8000u;
+    uint mag = bits & 0x7fffffffu;
+    uint exponent = mag >> 23u;
+    uint fraction = mag & 0x007fffffu;
+    uint normal = (mag >> 13u) - (112u << 10u);
+    uint significand = fraction | 0x00800000u;
+    uint shift = min(126u - min(exponent, 113u), 31u);
+    uint denormal = significand >> shift;
+    uint h = (exponent >= 113u) ? normal : denormal;
+    if (exponent >= 143u) h = 0x7bffu;
+    if (mag == 0x7f800000u) h = 0x7c00u;
+    return sign | h;
+}
+
+void formattedStore(uvec4 d, uint vindex, uvec4 rawVals, bool isD16) {
+    uint fmt = bufferFormat(d.w);
+    uint oob = bitfieldExtract(d.w, 28, 2);
+    uint stride = bitfieldExtract(d.y, 16, 14);
+
+    if (oob <= 1u && fmt == 20u && (!isD16 || rawVals.x == 0u)) {
+        if (vindex >= d.z || (oob == 0u && stride < 4u)) return;
+        uint64_t baseVa = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32u);
+        uint64_t va = (stride == 0u) ? baseVa : (baseVa + uint64_t(vindex) * uint64_t(stride));
+        memStoreU32(va, isD16 ? 0u : rawVals.x);
+        return;
+    }
+    if (isD16 && oob <= 1u && fmt == 11u && rawVals.x == 0u) {
+        if (vindex >= d.z || (oob == 0u && stride < 2u)) return;
+        uint64_t baseVa = uint64_t(d.x) | (uint64_t(d.y & 0xffffu) << 32u);
+        uint64_t va = (stride == 0u) ? baseVa : (baseVa + uint64_t(vindex) * uint64_t(stride));
+        memStoreU16(va, 0u);
+        return;
+    }
+
+    uint entry = gfx10FormatEntry(fmt);
+    uvec4 widths = uvec4(
+        entry & 0x3fu,
+        (entry >> 6u) & 0x3fu,
+        (entry >> 12u) & 0x3fu,
+        (entry >> 18u) & 0x3fu
+    );
+    uint nfmt = (entry >> 24u) & 7u;
+    uint bits = widths.x + widths.y + widths.z + widths.w;
+    uint elemBytes = bits >> 3u;
+
+    uint64_t elemVa;
+    if (!formattedInRange(d, vindex, elemBytes, elemVa)) {
+        return;
+    }
+
+    uvec4 vals = uvec4(0u);
+    uvec4 rawHalves = uvec4(0u);
+    if (isD16) {
+        uint halfU = rawVals.x & 0xffffu;
+        rawHalves.x = halfU;
+        if (nfmt == 5u) {
+            vals.x = uint(bitfieldExtract(int(halfU), 0, 16));
+        } else if (nfmt == 4u) {
+            vals.x = halfU;
+        } else {
+            float f = float(unpackHalf2x16(halfU).x);
+            vals.x = floatBitsToUint(f);
+        }
+    } else {
+        vals = rawVals;
+    }
+
+    uvec4 dw = uvec4(0u);
+    uint offset = 0u;
+    COMPACT for (uint c = 0u; c < 4u; ++c) {
+        uint w = widths[c];
+        if (w == 0u) continue;
+        uint given = vals[c];
+        uint raw;
+        if (nfmt < 4u) {
+            float f = uintBitsToFloat(given);
+            uint wm1 = w - 1u;
+            float umaxF = float(bitfieldExtract(0xffffffffu, 0, int(w)));
+            float smaxF = float(bitfieldExtract(0xffffffffu, 0, int(wm1)));
+            bool signedNorm = (nfmt & 1u) != 0u;
+            raw = normStore(f, signedNorm ? -1.0 : 0.0, signedNorm ? smaxF : umaxF);
+        } else if (nfmt == 4u) {
+            uint umax = bitfieldExtract(0xffffffffu, 0, int(w));
+            raw = min(given, umax);
+        } else if (nfmt == 5u) {
+            uint umax = bitfieldExtract(0xffffffffu, 0, int(w));
+            int smax = int(umax >> 1u);
+            raw = uint(clamp(int(given), ~smax, smax));
+        } else if (w == 32u) {
+            raw = given;
+        } else if (isD16 && w == 16u) {
+            raw = rawHalves[c];
+        } else {
+            float f = uintBitsToFloat(given);
+            uint rtz = halfBitsTowardZero(f);
+            bool isNan = isnan(f);
+            uint mant = bitfieldExtract(given, 0, 23);
+            if ((w == 10u || w == 11u) && !isNan && ((given >> 31u) != 0u)) {
+                raw = 0u;
+            } else if (w == 10u) {
+                raw = isNan ? (0x3e0u | max(mant >> 18u, 1u)) : (rtz >> 5u);
+            } else if (w == 11u) {
+                raw = isNan ? (0x7c0u | max(mant >> 17u, 1u)) : (rtz >> 4u);
+            } else if (isNan) {
+                uint signBit = (given >> 16u) & 0x8000u;
+                raw = signBit | 0x7c00u | max(mant >> 13u, 1u);
+            } else {
+                raw = rtz;
+            }
+        }
+        uint idx = offset >> 5u;
+        uint bit = offset & 31u;
+        dw[idx] = bitfieldInsert(dw[idx], raw, int(bit), int(w));
+        offset += w;
+    }
+
+    if (bits == 8u) {
+        memStoreU8(elemVa, dw.x & 0xffu);
+    } else if (bits == 16u) {
+        memStoreU16(elemVa, dw.x & 0xffffu);
+    } else if (bits == 32u) {
+        memStoreU32(elemVa, dw.x);
+    } else if (bits == 64u) {
+        memStoreU32(elemVa, dw.x);
+        memStoreU32(elemVa + uint64_t(4), dw.y);
+    } else if (bits == 96u) {
+        memStoreU32x3(elemVa, dw.xyz);
+    } else if (bits == 128u) {
+        memStoreU32(elemVa, dw.x);
+        memStoreU32(elemVa + uint64_t(4), dw.y);
+        memStoreU32(elemVa + uint64_t(8), dw.z);
+        memStoreU32(elemVa + uint64_t(12), dw.w);
+    }
+}
+#else
+#ifdef PED_GFX103
+#define TYPED_BUFFER_GFX103
+#endif
+#include "typed_buffer_gfx12.glsl"
+
+uint remapIndex(TypedBuf b, uint index) {
+    uint off = recordOffset(b, index);
+    uint result = load1(0x100009u, b.desc, off, 0u, 0u, 0u);
+    return b.fillW && off == 0x80000000u ? 0u : result;
+}
+
+void remapBoneIndices(
+    uvec4 d,
+    uint remapBase,
+    bool has8Bones,
+    bool loadY,
+    uvec4 in0,
+    uvec4 in1,
+    out uvec4 out0,
+    out uvec4 out1
+) {
+    TypedBuf b = typedBuf(d, false);
+    uint start = remapBase + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+    uint sel = b.desc.w & 7u;
+    uint bytes = 0x7ffffff0u - b.bias - b.last;
+    if (sel >= 4u && remapBase <= 0x1efe0u && b.stride >= bytes && ((b.bias | b.stride) & b.alignMask) == 0u) {
+        uint count = b.unindexed ? 0x20000u : min(b.records, 0x20000u);
+        b.desc.z = b.enabled ? b.bias + count * b.stride : 0u;
+        uint off = b.bias + start * b.stride;
+        uvec4 x = (in0 & 4095u) * b.stride + off;
+        out0.x = load1(0x100009u, b.desc, x.x, 0u, 0u, 0u);
+        out0.z = load1(0x100009u, b.desc, x.z, 0u, 0u, 0u);
+        out0.w = load1(0x100009u, b.desc, x.w, 0u, 0u, 0u);
+        out0.y = loadY ? load1(0x100009u, b.desc, x.y, 0u, 0u, 0u) : 0u;
+        out1 = uvec4(0u);
+        if (has8Bones) {
+            uvec4 y = (in1 & 4095u) * b.stride + off;
+            out1.x = load1(0x100009u, b.desc, y.x, 0u, 0u, 0u);
+            out1.y = load1(0x100009u, b.desc, y.y, 0u, 0u, 0u);
+            out1.z = load1(0x100009u, b.desc, y.z, 0u, 0u, 0u);
+            out1.w = load1(0x100009u, b.desc, y.w, 0u, 0u, 0u);
+        }
+        return;
+    }
+    uvec4 ix = (in0 & 4095u) + start;
+    out0.x = remapIndex(b, ix.x);
+    out0.z = remapIndex(b, ix.z);
+    out0.w = remapIndex(b, ix.w);
+    out0.y = loadY ? remapIndex(b, ix.y) : 0u;
+    out1 = uvec4(0u);
+    if (has8Bones) {
+        uvec4 iy = (in1 & 4095u) + start;
+        out1.x = remapIndex(b, iy.x);
+        out1.y = remapIndex(b, iy.y);
+        out1.z = remapIndex(b, iy.z);
+        out1.w = remapIndex(b, iy.w);
+    }
+}
+
+void formattedStore(uvec4 d, uint vindex, uvec4 rawVals, bool isD16) {
+    TypedBuf b = typedBuf(d, true);
+    uint index = vindex + bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+    uint off = recordOffset(b, index);
+    if (isD16) {
+        storeHalves(0xf00009u, b.desc, off, 0u, 0u, 0u, uvec2(0u));
+    } else {
+        store4(0x100009u, b.desc, off, 0u, 0u, 0u, rawVals);
+    }
+}
+#endif
+
+// -----------------------------------------------------------------------------
+// Geometry / Frame Encoding & Skinning Helpers (Stages 4, 5, 6, 15)
+// -----------------------------------------------------------------------------
+
+vec3 octDecode(float ox, float oy) {
+    float z = fSub(fSub(1.0, abs(ox)), abs(oy));
+    float t = clamp01(fAdd(-z, 0.0));
+    float fx = fAdd(fLe(0.0, ox) ? -t : t, ox);
+    float fy = fAdd(fLe(0.0, oy) ? -t : t, oy);
+    float r = fRsq(fFma(fx, fx, fFma(z, z, fMul(fy, fy))));
+    return vec3(fMul(fx, r), fMul(fy, r), fMul(r, z));
+}
+
+void decodePackedFrame(uint word, out vec3 n, out vec3 t, out float handedness) {
+    if (int(word) < 0) {
+        uint iy = (word >> 10u) & 0x3ffu;
+        uint ix = word & 0x3ffu;
+        float fy = fFma(uintBitsToFloat(0x3b002008u), float(iy), -1.0);
+        float fx = fFma(uintBitsToFloat(0x3b002008u), float(ix), -1.0);
+        n = octDecode(fx, fy);
+
+        uint ia = (word >> 20u) & 0x3ffu;
+        float angRad = fFma(uintBitsToFloat(0x3bc9422cu), float(ia), uintBitsToFloat(0xc0490fdbu));
+        float sa, ca;
+        sincosRad(angRad, sa, ca);
+
+        float s = fLe(0.0, n.z) ? 1.0 : -1.0;
+        float denom = fAdd(s, n.z);
+        float s_nx = fMul(s, n.x);
+        float invD = rcpF32(denom);
+        float ny_r = fMul(n.y, invD);
+        float nx_r = fMul(invD, n.x);
+        float xy_r = fMul(ny_r, n.x);
+        float b1y = fFma(ny_r, n.y, -s);
+        float b2x = fFma(nx_r, s_nx, -1.0);
+        float b2y = fMul(s, xy_r);
+        t.x = fFma(b2x, ca, -fMul(sa, xy_r));
+        t.y = fFma(b2y, ca, -fMul(sa, b1y));
+        t.z = fFma(s_nx, ca, -fMul(sa, n.y));
+    } else {
+        uint b1 = (word >> 8u) & 0xffu;
+        uint b0 = word & 0xffu;
+        float ny = fFma(uintBitsToFloat(0x3c008081u), float(b1), -1.0);
+        float nx = fFma(uintBitsToFloat(0x3c008081u), float(b0), -1.0);
+        n = octDecode(nx, ny);
+
+        uint t1 = (word >> 23u) & 0x7fu;
+        uint t0 = (word >> 16u) & 0x7fu;
+        float ty = fFma(uintBitsToFloat(0x3c810204u), float(t1), -1.0);
+        float tx = fFma(uintBitsToFloat(0x3c810204u), float(t0), -1.0);
+        t = octDecode(tx, ty);
+    }
+    handedness = ((word & 0x40000000u) != 0u) ? -1.0 : 1.0;
+}
+
+uint encodePackedFrame(vec3 n, vec3 t, float handedness) {
+    // 1. Format A (bit31 = 1): 10+10 oct normal + 10-bit Frisvad angle + bit30 sign
+    float nL1 = fAdd(fAdd(abs(n.y), abs(n.x)), abs(n.z));
+    float invL1 = rcpF32(nL1);
+    float oxA = fMul(n.x, invL1);
+    float oyA = fMul(n.y, invL1);
+    float foldN = clamp01(fMul(-n.z, invL1));
+    float foyA = fAdd(fLe(0.0, oyA) ? foldN : -foldN, oyA);
+    float foxA = fAdd(fLe(0.0, oxA) ? foldN : -foldN, oxA);
+
+    vec3 rN = octDecode(foxA, foyA);
+    float rs = fLe(0.0, rN.z) ? 1.0 : -1.0;
+    float rInv = rcpF32(fAdd(rs, rN.z));
+    float rs_nx = fMul(rs, rN.x);
+    float rny_r = fMul(rN.y, rInv);
+    float rnx_r = fMul(rInv, rN.x);
+    float rxy_r = fMul(rny_r, rN.x);
+    float rb1y = fFma(rny_r, rN.y, -rs);
+    float rb2x = fFma(rnx_r, rs_nx, -1.0);
+    float rb2y = fMul(rs, rxy_r);
+
+    float qOy = clamp01(fFma(0.5, foyA, 0.5));
+    float qOx = clamp01(fFma(0.5, foxA, 0.5));
+    uint qy10 = f2uSat(fFma(uintBitsToFloat(0x447fc000u), qOy, 0.5));
+    uint qx10 = f2uSat(fFma(uintBitsToFloat(0x447fc000u), qOx, 0.5));
+
+    float atanSign = fLt(fMul(t.x, rxy_r), -fFma(t.y, rb1y, fMul(t.z, rN.y))) ? 0.15915494 : -0.15915494;
+    float dotB2 = fFma(t.x, rb2x, fFma(t.y, rb2y, fMul(t.z, rs_nx)));
+#ifndef PED_NATIVE_TYPED
+    float cdot = med3F32(dotB2, -1.0, 1.0);
+#else
+    float cdot = isnan(dotB2) ? -1.0 : clamp(dotB2, -1.0, 1.0);
+#endif
+    float poly = fFma(abs(cdot), uintBitsToFloat(0xbc996e30u), uintBitsToFloat(0x3d981627u));
+    poly = fFma(abs(cdot), poly, uintBitsToFloat(0xbe593484u));
+    float s1mc = fSqrt(fSub(1.0, abs(cdot)));
+    poly = fFma(abs(cdot), poly, uintBitsToFloat(0x3fc90da4u));
+#ifndef PED_NATIVE_TYPED
+    float sgnC = med3F32(1.0, mulLegacyF32(uintBitsToFloat(0x7f800000u), cdot), -1.0);
+#else
+    float sgnC = sign(cdot);
+#endif
+    float acosPart = fFma(-s1mc, poly, uintBitsToFloat(0x3fc90fdbu));
+    float angleRad = fFma(-sgnC, acosPart, uintBitsToFloat(0x3fc90fdbu));
+    float normAng = clamp01(fFma(atanSign, angleRad, 0.5));
+    uint qa10 = f2uSat(fFma(uintBitsToFloat(0x447fc000u), normAng, 0.5));
+
+    uint packedA = (qa10 << 20u) | ((qy10 << 10u) | qx10) | (fGt(0.0, handedness) ? 0xc0000000u : 0x80000000u);
+
+    // 2. Format B (bit31 = 0): 8+8 oct normal + 7+7 oct tangent + bit30 sign
+    uint n8x = f2uSat(fFma(uintBitsToFloat(0x437f0000u), qOx, 0.5));
+    uint n8y = f2uSat(fFma(uintBitsToFloat(0x437f0000u), qOy, 0.5));
+    float tL1 = fAdd(fAdd(abs(t.y), abs(t.x)), abs(t.z));
+    float tInvL1 = rcpF32(tL1);
+    float tox = fMul(t.x, tInvL1);
+    float toy = fMul(t.y, tInvL1);
+    float foldT = clamp01(fMul(-t.z, tInvL1));
+    float sFoldX = fLe(0.0, tox) ? foldT : -foldT;
+    float sFoldY = fLe(0.0, toy) ? foldT : -foldT;
+    float htox = clamp01(fAdd(0.5, fDiv2(fAdd(sFoldX, tox))));
+    float htoy = clamp01(fAdd(0.5, fDiv2(fAdd(sFoldY, toy))));
+    uint t7x = f2uSat(fFma(uintBitsToFloat(0x42fe0000u), htox, 0.5));
+    uint t7y = f2uSat(fFma(uintBitsToFloat(0x42fe0000u), htoy, 0.5));
+    uint packedB = (t7y << 23u) | (t7x << 16u) | (n8y << 8u) | n8x | (fGt(0.0, handedness) ? 0x40000000u : 0u);
+
+    // Reconstruct both formats to select lower error (bit31=1 in A vs bit31=0 in B)
+    float rqOxA = fFma(uintBitsToFloat(0x3b002008u), float(packedA & 0x3ffu), -1.0);
+    float rqOyA = fFma(uintBitsToFloat(0x3b002008u), float((packedA >> 10u) & 0x3ffu), -1.0);
+    vec3 recNA = octDecode(rqOxA, rqOyA);
+    float rAngRad = fFma(uintBitsToFloat(0x3bc9422cu), float((packedA >> 20u) & 0x3ffu), uintBitsToFloat(0xc0490fdbu));
+    float rsa, rca;
+    sincosRad(rAngRad, rsa, rca);
+    float rsA = fLe(0.0, recNA.z) ? 1.0 : -1.0;
+    float riA = rcpF32(fAdd(rsA, recNA.z));
+    float rs_nxA = fMul(rsA, recNA.x);
+    float rnyA = fMul(recNA.y, riA);
+    float rnxA = fMul(riA, recNA.x);
+    float rxyA = fMul(rnyA, recNA.x);
+    float rb1yA = fFma(rnyA, recNA.y, -rsA);
+    float rb2xA = fFma(rnxA, rs_nxA, -1.0);
+    float rb2yA = fMul(rsA, rxyA);
+    vec3 recTA;
+    recTA.x = fFma(rb2xA, rca, -fMul(rsa, rxyA));
+    recTA.y = fFma(rb2yA, rca, -fMul(rsa, rb1yA));
+    recTA.z = fFma(rs_nxA, rca, -fMul(rsa, recNA.y));
+
+    float bnOx = fFma(uintBitsToFloat(0x3c008081u), float(packedB & 0xffu), -1.0);
+    float bnOy = fFma(uintBitsToFloat(0x3c008081u), float((packedB >> 8u) & 0xffu), -1.0);
+    vec3 recNB = octDecode(bnOx, bnOy);
+    float btOx = fFma(uintBitsToFloat(0x3c810204u), float((packedB >> 16u) & 0x7fu), -1.0);
+    float btOy = fFma(uintBitsToFloat(0x3c810204u), float((packedB >> 23u) & 0x7fu), -1.0);
+    vec3 recTB = octDecode(btOx, btOy);
+
+    float nErrA = fFma(-n.x, recNA.x, -fFma(n.y, recNA.y, fFma(n.z, recNA.z, -2.0)));
+    float tDotA = fFma(t.x, recTA.x, fFma(t.y, recTA.y, fFma(t.z, recTA.z, ((packedA & 0x40000000u) != 0u) ? -handedness : handedness)));
+    float errA = fSub(nErrA, tDotA);
+
+    float nErrB = fFma(-n.x, recNB.x, -fFma(n.y, recNB.y, fFma(n.z, recNB.z, -2.0)));
+    float tDotB = fFma(t.x, recTB.x, fFma(t.y, recTB.y, fFma(t.z, recTB.z, ((packedB & 0x40000000u) != 0u) ? -handedness : handedness)));
+    float errB = fSub(nErrB, tDotB);
+
+    return fLt(errA, errB) ? packedA : packedB;
+}
+
+vec3 unpackPos64(uvec2 raw, vec4 bias, vec3 scale, bool permute) {
+    uint mid = ((raw.y & 0xffffu) << 8u) | (raw.x & 0xffu);
+    float x = fFma(float(raw.x >> 8u), scale.x, bias.x);
+    float y = fFma(float(mid), scale.y, bias.y);
+    float z = fFma(float(raw.y >> 16u), scale.z, bias.z);
+    if (!permute) {
+        return vec3(x, y, z);
+    }
+    uint axis = floatBitsToUint(bias.w);
+    if (axis == 0u) return vec3(z, y, x);
+    if (axis == 1u) return vec3(y, z, x);
+    return vec3(x, y, z);
+}
+
+void loadBoneIndices(RawBuf vbuf, uint off, uint stride, uint localVtx, out uvec4 bi) {
+    if (stride == 16u) {
+        bi = rawLoad4(vbuf, (off & ~3u) + (localVtx << 4u));
+    } else if (stride == 8u) {
+        uvec2 p = rawLoad2(vbuf, (off & ~3u) + (localVtx << 3u));
+        bi = uvec4(p.x & 0xffffu, p.x >> 16u, p.y & 0xffffu, p.y >> 16u);
+    } else {
+        uint w = rawLoad1(vbuf, (off + localVtx * stride) & ~3u);
+        bi = uvec4(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu, w >> 24u);
+    }
+}
+
+uint remapSparseBone(RawBuf buf2e0, uint baseOff, uint bi) {
+    uint addr = (baseOff & ~3u) + ((bi >> 2u) & 0x3fcu);
+    uint w = rawLoad1(buf2e0, addr);
+    uint bit = bi & 15u;
+    uint present = (w >> bit) & 1u;
+    uint hiBits = bi & 0xfffff000u;
+    if (present == 0u) return hiBits;
+    uint mask = (bit == 0u) ? 0u : ((1u << bit) - 1u);
+    uint cnt = bitCount((w & 0xffffu) & mask) + (w >> 16u) + 1u;
+    return cnt | hiBits;
+}
+
+struct Mat3x4 {
+    vec4 r0;
+    vec4 r1;
+    vec4 r2;
+};
+
+Mat3x4 loadBoneMat(RawBuf boneBuf, uint boneIdx, uint baseBone) {
+    uint off = ((boneIdx & 0xfffu) + baseBone) * 48u;
+    Mat3x4 m;
+    m.r0 = uintBitsToFloat(rawLoad4(boneBuf, off));
+    m.r1 = uintBitsToFloat(rawLoad4(boneBuf, off + 16u));
+    m.r2 = uintBitsToFloat(rawLoad4(boneBuf, off + 32u));
+    return m;
+}
+
+void mulMat(out Mat3x4 m, Mat3x4 src, float w) {
+    m.r0 = vec4(fMul(src.r0.x, w), fMul(src.r0.y, w), fMul(src.r0.z, w), fMul(src.r0.w, w));
+    m.r1 = vec4(fMul(src.r1.x, w), fMul(src.r1.y, w), fMul(src.r1.z, w), fMul(src.r1.w, w));
+    m.r2 = vec4(fMul(src.r2.x, w), fMul(src.r2.y, w), fMul(src.r2.z, w), fMul(src.r2.w, w));
+}
+
+void fmacMat(inout Mat3x4 m, Mat3x4 src, float w) {
+    m.r0 = vec4(fFma(src.r0.x, w, m.r0.x), fFma(src.r0.y, w, m.r0.y), fFma(src.r0.z, w, m.r0.z), fFma(src.r0.w, w, m.r0.w));
+    m.r1 = vec4(fFma(src.r1.x, w, m.r1.x), fFma(src.r1.y, w, m.r1.y), fFma(src.r1.z, w, m.r1.z), fFma(src.r1.w, w, m.r1.w));
+    m.r2 = vec4(fFma(src.r2.x, w, m.r2.x), fFma(src.r2.y, w, m.r2.y), fFma(src.r2.z, w, m.r2.z), fFma(src.r2.w, w, m.r2.w));
+}
+
+void blendBones(
+    out Mat3x4 m,
+    RawBuf boneBuf,
+    uint baseBone,
+    bool has8Bones,
+    uvec4 bi0, float w0, float w1, float w2, float w3,
+    uvec4 bi1, float w4, float w5, float w6, float w7
+) {
+    mulMat(m, loadBoneMat(boneBuf, bi0.x, baseBone), w0);
+#ifndef PED_NATIVE_TYPED
+    uint idx[7] = uint[7](bi0.y, bi0.z, bi0.w, bi1.x, bi1.y, bi1.z, bi1.w);
+    float ws[7] = float[7](w1, w2, w3, w4, w5, w6, w7);
+    uint n = has8Bones ? 7u : 3u;
+    COMPACT for (uint k = 0u; k < n; ++k) {
+        if (!fNeq(ws[k], 0.0)) {
+            break;
+        }
+        fmacMat(m, loadBoneMat(boneBuf, idx[k], baseBone), ws[k]);
+    }
+#else
+    if (!fNeq(w1, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi0.y, baseBone), w1);
+    if (!fNeq(w2, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi0.z, baseBone), w2);
+    if (!fNeq(w3, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi0.w, baseBone), w3);
+    if (!has8Bones) return;
+    if (!fNeq(w4, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi1.x, baseBone), w4);
+    if (!fNeq(w5, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi1.y, baseBone), w5);
+    if (!fNeq(w6, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi1.z, baseBone), w6);
+    if (!fNeq(w7, 0.0)) return;
+    fmacMat(m, loadBoneMat(boneBuf, bi1.w, baseBone), w7);
+#endif
+}
+
+void blendDualQuats(
+    uvec4 q0r, uvec4 q1r, uvec4 q2r,
+    float dqW0, float dqW1, float dqW2,
+    out float r0, out float r1, out float r2, out float r3,
+    out float d0, out float d1, out float d2, out float d3
+) {
+    r0 = fmaMixLo(dqW0, q0r.x, -0.0);
+    r1 = fmaMixLo(dqW0, q0r.y, -0.0);
+    r2 = fmaMixLo(dqW0, q0r.z, -0.0);
+    r3 = fmaMixLo(dqW0, q0r.w, -0.0);
+    d0 = fmaMixHi(dqW0, q0r.x, -0.0);
+    d1 = fmaMixHi(dqW0, q0r.y, -0.0);
+    d2 = fmaMixHi(dqW0, q0r.z, -0.0);
+    d3 = fmaMixHi(dqW0, q0r.w, -0.0);
+
+    float q01_rest = fmaMixLo(r2, q1r.z, fmaMixLo(r1, q1r.y, fmaMixLo(r3, q1r.w, -0.0)));
+    float q01_0 = fmaMixLo(r0, q1r.x, -0.0);
+    float s1w = fLt(q01_0, -q01_rest) ? -dqW1 : dqW1;
+    r0 = fmaMixLo(s1w, q1r.x, r0);
+    r1 = fmaMixLo(s1w, q1r.y, r1);
+    r2 = fmaMixLo(s1w, q1r.z, r2);
+    r3 = fmaMixLo(s1w, q1r.w, r3);
+    d0 = fmaMixHi(s1w, q1r.x, d0);
+    d1 = fmaMixHi(s1w, q1r.y, d1);
+    d2 = fmaMixHi(s1w, q1r.z, d2);
+    d3 = fmaMixHi(s1w, q1r.w, d3);
+
+    float q02_rest = fmaMixLo(r2, q2r.z, fmaMixLo(r1, q2r.y, fmaMixLo(r3, q2r.w, -0.0)));
+    float q02_0 = fmaMixLo(r0, q2r.x, -0.0);
+    float s2w = fLt(q02_0, -q02_rest) ? -dqW2 : dqW2;
+    r0 = fmaMixLo(s2w, q2r.x, r0);
+    r1 = fmaMixLo(s2w, q2r.y, r1);
+    r2 = fmaMixLo(s2w, q2r.z, r2);
+    r3 = fmaMixLo(s2w, q2r.w, r3);
+    d0 = fmaMixHi(s2w, q2r.x, d0);
+    d1 = fmaMixHi(s2w, q2r.y, d1);
+    d2 = fmaMixHi(s2w, q2r.z, d2);
+    d3 = fmaMixHi(s2w, q2r.w, d3);
+
+    float invQ = fRsq(fFma(r3, r3, fFma(r2, r2, fFma(r0, r0, fMul(r1, r1)))));
+    r0 = fMul(r0, invQ); r1 = fMul(r1, invQ); r2 = fMul(r2, invQ); r3 = fMul(r3, invQ);
+    d0 = fMul(d0, invQ); d1 = fMul(d1, invQ); d2 = fMul(d2, invQ); d3 = fMul(d3, invQ);
+}
+
+vec3 dqTransformPoint(float r0, float r1, float r2, float r3, float d0, float d1, float d2, float d3, vec3 p) {
+    float cx = fFma(r3, p.x, fFma(-r2, p.y, fMul(r1, p.z)));
+    float cy = fFma(r3, p.y, fFma(-r0, p.z, fMul(r2, p.x)));
+    float cz = fFma(r3, p.z, fFma(-r1, p.x, fMul(r0, p.y)));
+    float t0 = fFma(-d3, r0, fFma(-r2, d1, fMul(r3, d0)));
+    float t1 = fFma(-d3, r1, fFma(-r0, d2, fMul(r3, d1)));
+    float t2 = fFma(-d3, r2, fFma(-r1, d0, fMul(r3, d2)));
+    float vx = fFma(fAdd(cz, d2), r1, fFma(-cy, r2, t0));
+    float vy = fFma(fAdd(cx, d0), r2, fFma(-cz, r0, t1));
+    float vz = fFma(fAdd(cy, d1), r0, fFma(-cx, r1, t2));
+    return vec3(
+        fFma(2.0, vx, p.x),
+        fFma(2.0, vy, p.y),
+        fFma(2.0, vz, p.z)
+    );
+}
+
+vec3 dqRotateDir(float r0, float r1, float r2, float r3, vec3 d) {
+    float cx = fFma(r3, d.x, fFma(-r2, d.y, fMul(r1, d.z)));
+    float cy = fFma(r3, d.y, fFma(-r0, d.z, fMul(r2, d.x)));
+    float cz = fFma(r3, d.z, fFma(-r1, d.x, fMul(r0, d.y)));
+    return vec3(
+        fFma(2.0, fFma(-cy, r2, fMul(cz, r1)), d.x),
+        fFma(2.0, fFma(-cz, r0, fMul(cx, r2)), d.y),
+        fFma(2.0, fFma(-cx, r1, fMul(cy, r0)), d.z)
+    );
+}
+
+void main() {
+    uint tid = (gl_WorkGroupID.x << 5u) + gl_LocalInvocationID.x;
+    uint s4 = root.p[4];
+    uint s5 = root.p[5];
+    uint s6 = root.p[6];
+    uint s7 = root.p[7];
+    uint s8 = root.p[8];
+    uint s9 = root.p[9];
+
+    // Stage 1: batch search in table(s4, 0x1c0), stride 0xb0
+    uvec4 desc1c0 = loadDescTable(s4, 0x1c0u);
+    // The raw_desc loads take the V# as a scalar operand: RADV reads it from the first active lane.
+    // A wave whose vertices span two batches would use one batch's heap descriptors for both, so
+    // the batches are walked with a wave-uniform batchIdx.
+    for (uint i = 0u; i < s7; ++i) {
+        uint batchIdx = i + s6;
+        uint off = batchIdx * 0xb0u + 64u;
+        uvec2 hdr = sBufLoad2(desc1c0, off);
+        if (!(hdr.x <= tid && tid < hdr.x + hdr.y)) continue;
+        if (batchIdx == 0xffffffffu) return;
+
+    // Stage 2: batch fields & mode decode
+    RawBuf buf1c0 = makeRawBuf(desc1c0);
+    uvec4 rawDesc2e0 = loadDescTable(s4, 0x2e0u);
+    RawBuf buf2e0 = makeRawBuf(rawDesc2e0);
+
+    uint batchOff = batchIdx * 0xb0u;
+    uint startVtx = rawLoad1(buf1c0, batchOff + 64u);
+    uvec2 v4v5 = rawLoad2(buf1c0, batchOff + 72u);
+    uint localVtx = tid - startVtx;
+    uint v4HeapIdx = v4v5.x;
+    uint outVtx = (v4v5.y & 0x00ffffffu) + tid;
+    uint boneRemapOff = ((s8 & 2u) != 0u) ? f2uSat(uintBitsToFloat(rawLoad1(buf1c0, batchOff + 96u))) : 0xffffffffu;
+
+    uvec4 batch48 = rawLoad4(buf1c0, batchOff + 48u);
+    uvec4 batch80 = rawLoad4(buf1c0, batchOff + 80u);
+    uint uavHeapIdx = batch48.w & 0x00ffffffu;
+    uint outStride = batch48.w >> 24u;
+    bool hasVelocity = (batch48.w > 0x01ffffffu);
+
+    // Stage 3: optional clothing visibility culling
+    uint prevRemap = 0xffffffffu;
+    uint currRemap = 0xffffffffu;
+    if (fLe(0.0, uintBitsToFloat(batch80.y))) {
+        uvec2 vis = rawLoad2(buf1c0, batchOff + 96u);
+        if (fNeq(0.0, uintBitsToFloat(vis.y))) {
+#ifndef PED_NATIVE_TYPED
+            uint visStride = f2uSat(uintBitsToFloat(vis.y));
+            uint visOff = f2uSat(uintBitsToFloat(vis.x));
+            uint visByte = (visStride * localVtx + visOff) & ~3u;
+            uvec4 vbufDesc = loadHeapDesc(v4HeapIdx);
+            RawBuf vbuf = makeRawBuf(vbufDesc);
+            uint visWord = rawLoad1(vbuf, visByte);
+
+            uint pedIdx = f2uSat(uintBitsToFloat(batch80.y)) & 0x1fffffu;
+            RawBuf buf300 = makeRawBuf(loadDescTable(s4, 0x300u));
+            RawBuf buf000 = makeRawBuf(loadDescTable(s4, 0x000u));
+            uint pedCompWord = rawLoad1(buf300, pedIdx * 48u + 28u);
+            uint pedVisSlot = rawLoad1(buf000, (pedCompWord >> 16u) * 0x1a0u + 160u);
+
+            uint slotA = uint(f2iSat(uintBitsToFloat(batch80.z)));
+            uint maskIdA = f2uSat(fMul(uintBitsToFloat(0x3f800041u), float(visWord & 0xffu)));
+            uint mAm1 = maskIdA - 1u;
+            uint mAShift = uint(int(mAm1) >> 7);
+            uvec4 visMaskA = uvec4(0u);
+            if (slotA < 20u && mAShift < 2u) {
+                RawBuf buf1e0 = makeRawBuf(loadDescTable(s4, 0x1e0u));
+                uint idx4 = ((slotA << 5u) + (mAShift << 4u)) >> 2u;
+                visMaskA = rawLoad4(buf1e0, (pedVisSlot * 0x140u + idx4) << 2u);
+            }
+
+            uint slotB = uint(f2iSat(uintBitsToFloat(batch80.w)));
+            uint maskIdB = f2uSat(fMul(uintBitsToFloat(0x3f800041u), float((visWord >> 8u) & 0xffu)));
+            uint mBm1 = maskIdB - 1u;
+            uint mBShift = uint(int(mBm1) >> 7);
+            uvec4 visMaskB = uvec4(0u);
+            if (slotB < 20u && mBShift < 2u) {
+                RawBuf buf1e0 = makeRawBuf(loadDescTable(s4, 0x1e0u));
+                uint idx4 = ((slotB << 5u) + ((mBShift << 4u) + 0x280u)) >> 2u;
+                visMaskB = rawLoad4(buf1e0, (pedVisSlot * 0x140u + idx4) << 2u);
+            }
+
+            bool hitA = false;
+            if (mAm1 < 0x100u) {
+                uint wi = bitfieldExtract(maskIdA + 0x7fu, 5, 2);
+                hitA = (bitfieldExtract(visMaskA[wi], int((maskIdA + 31u) & 31u), 1) != 0u);
+            }
+            bool hitB = false;
+            if (!hitA && (mBm1 < 0x100u)) {
+                uint wi = bitfieldExtract(maskIdB + 0x7fu, 5, 2);
+                hitB = (bitfieldExtract(visMaskB[wi], int((maskIdB + 31u) & 31u), 1) != 0u);
+            }
+#else
+            bool hitA = false;
+            bool hitB = false;
+            uint slotA = uint(f2iSat(uintBitsToFloat(batch80.z)));
+            uint slotB = uint(f2iSat(uintBitsToFloat(batch80.w)));
+            if (min(slotA, slotB) < 20u) {
+                uint visStride = f2uSat(uintBitsToFloat(vis.y));
+                uint visOff = f2uSat(uintBitsToFloat(vis.x));
+                uint visByte = (visStride * localVtx + visOff) & ~3u;
+                uint visWord = rawLoad1(makeRawBuf(loadHeapDesc(v4HeapIdx)), visByte);
+                uint bitA = (visWord & 255u) - 1u;
+                uint bitB = bitfieldExtract(visWord, 8, 8) - 1u;
+                uint pedIdx = f2uSat(uintBitsToFloat(batch80.y)) & 0x1fffffu;
+                RawBuf buf300 = makeRawBuf(loadDescTable(s4, 0x300u));
+                RawBuf buf000 = makeRawBuf(loadDescTable(s4, 0x000u));
+                uint pedCompWord = rawLoad1(buf300, pedIdx * 48u + 28u);
+                uint row = rawLoad1(buf000, (pedCompWord >> 16u) * 0x1a0u + 160u) * 0x500u;
+                RawBuf masks = makeRawBuf(loadDescTable(s4, 0x1e0u));
+                if (slotA < 20u && bitA < 255u) {
+                    uint bits = rawLoad1(masks, row + slotA * 32u + (bitA >> 5u) * 4u);
+                    hitA = ((bits >> (bitA & 31u)) & 1u) != 0u;
+                }
+                if (slotB < 20u && bitB < 255u) {
+                    uint bits = rawLoad1(masks, row + 0x280u + slotB * 32u + (bitB >> 5u) * 4u);
+                    hitB = ((bits >> (bitB & 31u)) & 1u) != 0u;
+                }
+            }
+#endif
+            if (hitA || hitB) {
+                RawBuf outPosBuf = makeRawBuf(loadDescTable(s5, 0x0e0u));
+                rawStore3(outPosBuf, outVtx * 12u, uvec3(0u));
+                uvec4 outUavDesc = loadHeapDesc(uavHeapIdx);
+                formattedStore(outUavDesc, outVtx * outStride, uvec4(0u), true);
+                return;
+            }
+            if (hasVelocity) {
+                prevRemap = f2uSat(uintBitsToFloat(rawLoad1(buf1c0, batchOff + 120u)));
+            }
+            currRemap = f2uSat(uintBitsToFloat(rawLoad1(buf1c0, batchOff + 112u)));
+        }
+    }
+
+    // Stage 4: load base position
+    uvec4 batch0 = rawLoad4(buf1c0, batchOff);
+    vec3 basePos;
+    {
+        uvec4 vbufDesc = loadHeapDesc(v4HeapIdx);
+        RawBuf vbuf = makeRawBuf(vbufDesc);
+        if (batch0.y == 12u) {
+            basePos = uintBitsToFloat(rawLoad3(vbuf, (batch0.x & ~3u) + localVtx * 12u));
+        } else {
+            uvec2 rawP = rawLoad2(vbuf, (batch0.x + localVtx * batch0.y) & ~3u);
+            vec4 bias = uintBitsToFloat(rawLoad4(vbuf, 0x60u));
+            vec3 scale = uintBitsToFloat(rawLoad3(vbuf, 0x70u));
+            basePos = unpackPos64(rawP, bias, scale, true);
+        }
+    }
+
+    // Stage 5: load base normal, tangent & handedness
+    uvec4 batch16 = rawLoad4(buf1c0, batchOff + 16u);
+    vec3 baseN;
+    vec3 baseT;
+    float handedness;
+    {
+        uvec4 vbufDesc = loadHeapDesc(v4HeapIdx);
+        RawBuf vbuf = makeRawBuf(vbufDesc);
+        if (batch16.y == 0u) {
+            uint word = rawLoad1(vbuf, (batch0.z + localVtx * batch0.w) & ~3u);
+            decodePackedFrame(word, baseN, baseT, handedness);
+        } else {
+            uint nWord = rawLoad1(vbuf, (batch0.z + localVtx * batch0.w) & ~3u);
+            uint tWord = rawLoad1(vbuf, (batch16.x + localVtx * batch16.y) & ~3u);
+            float s10 = uintBitsToFloat(0x3b002008u);
+            baseN = vec3(
+                fFma(s10, float(nWord & 0x3ffu), -1.0),
+                fFma(s10, float((nWord >> 10u) & 0x3ffu), -1.0),
+                fFma(s10, float((nWord >> 20u) & 0x3ffu), -1.0)
+            );
+            baseT = vec3(
+                fFma(s10, float(tWord & 0x3ffu), -1.0),
+                fFma(s10, float((tWord >> 10u) & 0x3ffu), -1.0),
+                fFma(s10, float((tWord >> 20u) & 0x3ffu), -1.0)
+            );
+            handedness = (tWord > 0x3fffffffu) ? 1.0 : -1.0;
+        }
+    }
+
+    // Stage 6: branch around skinning stages when unskinned (store shared with Stage 15)
+    bool unskinned = (batch16.w == 0u);
+    vec3 currPos = basePos;
+    vec3 currN = baseN;
+    vec3 currT = baseT;
+    vec3 prevPos = basePos;
+
+    if (!unskinned) {
+    // Stage 7: load 4 or 8 bone weights and bone indices
+    uvec4 batch32 = rawLoad4(buf1c0, batchOff + 32u);
+    uvec4 bw0Raw;
+    uvec4 bi0;
+    {
+        uvec4 vbufDesc = loadHeapDesc(v4HeapIdx);
+        RawBuf vbuf = makeRawBuf(vbufDesc);
+        uint wWord = rawLoad1(vbuf, (batch32.x + localVtx * batch32.y) & ~3u);
+        bw0Raw = uvec4(wWord & 0xffu, (wWord >> 8u) & 0xffu, (wWord >> 16u) & 0xffu, wWord >> 24u);
+        loadBoneIndices(vbuf, batch16.z, batch16.w, localVtx, bi0);
+    }
+
+    uvec3 batch116 = rawLoad3(buf1c0, batchOff + 116u);
+    uint boneBase = f2uSat(uintBitsToFloat(batch116.x));
+    bi0 += uvec4(boneBase);
+
+    float w4 = 0.0, w5 = 0.0, w6 = 0.0, w7 = 0.0;
+    uvec4 bi1 = uvec4(0u);
+    bool has8Bones = (batch32.w != 0u);
+    if (has8Bones) {
+        uvec4 vbufDesc = loadHeapDesc(v4HeapIdx);
+        RawBuf vbuf = makeRawBuf(vbufDesc);
+        uint wWord2 = rawLoad1(vbuf, (batch48.x + localVtx * batch48.y) & ~3u);
+        uint w4u = wWord2 & 0xffu;
+        uint w5u = (wWord2 >> 8u) & 0xffu;
+        uint w6u = (wWord2 >> 16u) & 0xffu;
+        uint w7u = wWord2 >> 24u;
+        loadBoneIndices(vbuf, batch32.z, batch32.w, localVtx, bi1);
+        float wScale = uintBitsToFloat(0x3b808081u);
+        w4 = fMul(wScale, float(w4u));
+        w5 = fMul(wScale, float(w5u));
+        w6 = fMul(wScale, float(w6u));
+        w7 = fMul(wScale, float(w7u));
+        bi1 += uvec4(boneBase);
+    }
+
+    // Stage 8: blend shapes / morphs (tags live in bi0[0..3] after boneBase add, matching disasm lines 1154-1433)
+    uvec3 batch124 = rawLoad3(buf1c0, batchOff + 124u);
+    uint remapHeapIdx = f2uSat(uintBitsToFloat(batch124.x));
+    uint morphHeapIdx = f2uSat(uintBitsToFloat(batch124.y));
+    uint morphInfoOff = f2uSat(uintBitsToFloat(batch124.z)) & ~3u;
+    uint morphWord3 = rawLoad1(buf2e0, morphInfoOff + 12u);
+    uint morphEnable = 0u;
+    uint morphModeSz = 0u;
+    if (morphWord3 != 0u) {
+        uint mhWord = globalLoadU32(uint64_t(root.p[10]) + (uint64_t(morphHeapIdx) << 5u) + uint64_t(8)) & ~3u;
+        morphEnable = min(mhWord, f2uSat(uintBitsToFloat(batch80.x)) & 1u);
+        morphModeSz = mhWord;
+    }
+    {
+        uvec2 mHdr = rawLoad2(buf2e0, morphInfoOff);
+        uint tag = bi0.w & 0xff000000u;
+        uint idxRaw = (bi0.y >> 16u) - 1u;
+        bool badIdx = (bi0.y == 0x0000ffffu) || (tag != 0xb6000000u) || (morphModeSz == 0u);
+        uint morphIdx = badIdx ? 0x0000ffffu : idxRaw;
+        if ((morphEnable != 0u) && (morphIdx < 0x0000ffffu)) {
+            uvec4 mDesc = loadHeapDesc(morphHeapIdx);
+            RawBuf mbuf = makeRawBuf(mDesc);
+            uint mOff = mHdr.x & ~3u;
+            uint mOff2 = ((mHdr.y + mHdr.x) & ~3u) + (morphIdx << 2u);
+            vec4 mBias = uintBitsToFloat(rawLoad4(mbuf, mOff));
+            vec3 mScale = uintBitsToFloat(rawLoad3(mbuf, mOff + 16u));
+            uvec2 rawMP = rawLoad2(mbuf, mOff + 28u + (morphIdx << 3u));
+            uint rawMN = rawLoad1(mbuf, mOff2);
+            basePos = unpackPos64(rawMP, mBias, mScale, true);
+            float s10 = uintBitsToFloat(0x3b002008u);
+            baseN = vec3(
+                fFma(s10, float(rawMN & 0x3ffu), -1.0),
+                fFma(s10, float((rawMN >> 10u) & 0x3ffu), -1.0),
+                fFma(s10, float((rawMN >> 20u) & 0x3ffu), -1.0)
+            );
+        } else {
+            uint deltaHeapIdx = f2uSat(uintBitsToFloat(rawLoad1(buf1c0, batchOff + 136u)));
+            if (deltaHeapIdx != 0u) {
+                uint dIdxRaw = (bi0.z >> 16u) - 1u;
+                uint szBits = globalLoadU32(uint64_t(root.p[10]) + (uint64_t(deltaHeapIdx) << 5u) + uint64_t(8)) & ~15u;
+                bool skipDelta = (tag != 0xb6000000u) || (szBits == 0u);
+                uint dIdx = skipDelta ? 0x0000ffffu : dIdxRaw;
+                vec3 deltaPos = vec3(0.0);
+                if (dIdx <= 0x0000fffeu) {
+                    uvec4 dDesc = loadHeapDesc(deltaHeapIdx);
+                    RawBuf dbuf = makeRawBuf(dDesc);
+                    uvec4 dHdrU = rawLoad4(dbuf, 0u);
+                    bool dCompressed = (dHdrU.x != 0u);
+                    uint dByteOff = (dCompressed ? 8u : 12u) * dIdx + 32u;
+                    if (!dCompressed) {
+                        deltaPos = uintBitsToFloat(rawLoad3(dbuf, dByteOff));
+                    } else {
+                        vec3 dScale = uintBitsToFloat(rawLoad3(dbuf, 16u));
+                        uvec2 rawD = rawLoad2(dbuf, dByteOff);
+                        vec3 baseD = vec3(uintBitsToFloat(dHdrU.y), uintBitsToFloat(dHdrU.z), uintBitsToFloat(dHdrU.w));
+                        deltaPos = unpackPos64(rawD, vec4(baseD, 0.0), dScale, false);
+                    }
+                }
+                basePos = vec3(fAdd(deltaPos.x, basePos.x), fAdd(deltaPos.y, basePos.y), fAdd(deltaPos.z, basePos.z));
+            }
+        }
+
+        if (morphEnable != 0u) {
+            uint m54Sz = globalLoadU32(uint64_t(root.p[10]) + (uint64_t(morphHeapIdx) << 5u) + uint64_t(8)) & ~3u;
+            if ((tag == 0x54000000u) && (m54Sz != 0u)) {
+                uvec4 mDesc = loadHeapDesc(morphHeapIdx);
+                RawBuf mbuf = makeRawBuf(mDesc);
+                uint mOff = mHdr.x & ~3u;
+                uint mIdx54 = ((bi0.z >> 28u) << 12u) | bitfieldExtract(bi0.w, 12, 12);
+                vec4 mBias = uintBitsToFloat(rawLoad4(mbuf, mOff));
+                vec3 mScale = uintBitsToFloat(rawLoad3(mbuf, mOff + 16u));
+                uvec2 rawMP = rawLoad2(mbuf, mOff + 28u + (mIdx54 << 3u));
+                vec3 p54 = unpackPos64(rawMP, mBias, mScale, true);
+                float f16Scale = uintBitsToFloat(0x3a83126fu);
+                uint dx16 = bitfieldExtract(bi0.x, 12, 16);
+                uint dy16 = bitfieldExtract(bi0.y, 12, 16);
+                uint dz16 = bitfieldExtract(bi0.z, 12, 16);
+                basePos = vec3(
+                    fmaMixLo(f16Scale, dx16, p54.x),
+                    fmaMixLo(f16Scale, dy16, p54.y),
+                    fmaMixLo(f16Scale, dz16, p54.z)
+                );
+            }
+        }
+    }
+
+    // Stage 9: linear blend skinning (current frame)
+    float wScale = uintBitsToFloat(0x3b808081u);
+    float w0 = fMul(wScale, float(bw0Raw.x));
+    float w1 = fMul(wScale, float(bw0Raw.y));
+    float w2 = fMul(wScale, float(bw0Raw.z));
+    float w3 = fMul(wScale, float(bw0Raw.w));
+    uint matBase = batch48.z;
+    RawBuf boneBuf = makeRawBuf(loadDescTable(s4, 0x020u));
+    Mat3x4 currMat;
+    uvec4 skinBi0 = bi0;
+    uvec4 skinBi1 = bi1;
+    float sw0 = w0, sw1 = w1, sw2 = w2, sw3 = w3;
+    float sw4 = w4, sw5 = w5, sw6 = w6, sw7 = w7;
+    if (currRemap == 0xffffffffu) {
+        if (boneRemapOff != 0xffffffffu) {
+            skinBi0 = uvec4(
+                remapSparseBone(buf2e0, boneRemapOff, bi0.x),
+                remapSparseBone(buf2e0, boneRemapOff, bi0.y),
+                remapSparseBone(buf2e0, boneRemapOff, bi0.z),
+                remapSparseBone(buf2e0, boneRemapOff, bi0.w)
+            );
+            if (has8Bones) {
+                skinBi1 = uvec4(
+                    remapSparseBone(buf2e0, boneRemapOff, bi1.x),
+                    remapSparseBone(buf2e0, boneRemapOff, bi1.y),
+                    remapSparseBone(buf2e0, boneRemapOff, bi1.z),
+                    remapSparseBone(buf2e0, boneRemapOff, bi1.w)
+                );
+            }
+            bi0 = skinBi0;
+            bi1 = skinBi1;
+        }
+    } else {
+        precise float sum0 = float(bw0Raw.x) + float(bw0Raw.y) + float(bw0Raw.z) + float(bw0Raw.w);
+        float wSum = fAdd(fAdd(fAdd(fFma(wScale, sum0, w4), w5), w6), w7);
+        float invW = rcpF32(wSum);
+        sw0 = fMul(w0, invW);
+        sw1 = fMul(w1, invW);
+        sw2 = fMul(w2, invW);
+        sw3 = fMul(w3, invW);
+        sw4 = has8Bones ? fMul(w4, invW) : 0.0;
+        sw5 = has8Bones ? fMul(w5, invW) : 0.0;
+        sw6 = has8Bones ? fMul(w6, invW) : 0.0;
+        sw7 = has8Bones ? fMul(w7, invW) : 0.0;
+
+        uvec4 remapDesc = loadHeapDesc(remapHeapIdx);
+        remapBoneIndices(remapDesc, currRemap, has8Bones, fNeq(sw1, 0.0), bi0, bi1, skinBi0, skinBi1);
+#ifdef PED_NATIVE_TYPED
+        if (prevRemap == currRemap) {
+            bi0 = (bi0 & ~4095u) | (skinBi0 & 4095u);
+            bi1 = skinBi1;
+        }
+#endif
+    }
+    blendBones(currMat, boneBuf, matBase, has8Bones, skinBi0, sw0, sw1, sw2, sw3, skinBi1, sw4, sw5, sw6, sw7);
+
+    // Stage 10: collision / deformation zone
+    bool isMode2 = (s8 & 2u) != 0u;
+    bool condDeform = isMode2 && (boneRemapOff == 0xffffffffu) && (boneBase == 0u) && (s9 != 0xffffffffu);
+    float minDiag = nminF32(nminF32(abs(currMat.r0.x), abs(currMat.r1.y)), abs(currMat.r2.z));
+    if (condDeform) {
+        uint extraOff = batch116.z & ~3u;
+        vec3 ex0 = uintBitsToFloat(rawLoad3(buf2e0, extraOff));
+        vec3 ex1 = uintBitsToFloat(rawLoad3(buf2e0, extraOff + 16u));
+        vec3 ex2 = uintBitsToFloat(rawLoad3(buf2e0, extraOff + 32u));
+        vec3 ex3 = uintBitsToFloat(rawLoad3(buf2e0, extraOff + 48u));
+
+        vec4 origin = uintBitsToFloat(sBufLoad4(loadDescTable(s5, 0x100u), 0u));
+        uint s9Aligned = s9 & ~3u;
+        vec4 dz0 = uintBitsToFloat(sBufLoad4(rawDesc2e0, s9Aligned));
+        vec4 dz1 = uintBitsToFloat(sBufLoad4(rawDesc2e0, s9Aligned + 16u));
+        vec4 dz2 = uintBitsToFloat(sBufLoad4(rawDesc2e0, s9Aligned + 32u));
+        vec4 dz3 = uintBitsToFloat(sBufLoad4(rawDesc2e0, s9Aligned + 48u));
+
+        vec3 tmpP = vec3(
+            fFma(currMat.r0.z, basePos.z, fFma(currMat.r0.y, basePos.y, fFma(currMat.r0.x, basePos.x, currMat.r0.w))),
+            fFma(currMat.r1.z, basePos.z, fFma(currMat.r1.y, basePos.y, fFma(currMat.r1.x, basePos.x, currMat.r1.w))),
+            fFma(currMat.r2.z, basePos.z, fFma(currMat.r2.y, basePos.y, fFma(currMat.r2.x, basePos.x, currMat.r2.w)))
+        );
+        vec3 wp = vec3(
+            fAdd(origin.x, fFma(tmpP.z, ex2.x, fFma(tmpP.y, ex1.x, fFma(tmpP.x, ex0.x, ex3.x)))),
+            fAdd(origin.y, fFma(tmpP.z, ex2.y, fFma(tmpP.y, ex1.y, fFma(tmpP.x, ex0.y, ex3.y)))),
+            fAdd(origin.z, fFma(tmpP.z, ex2.z, fFma(tmpP.y, ex1.z, fFma(tmpP.x, ex0.z, ex3.z))))
+        );
+
+        float thickness = fSub(dz1.y, dz1.x);
+        if (!fNge(0.0, thickness)) {
+            basePos = vec3(0.0);
+        } else {
+            float limitDist = uintBitsToFloat(sBufLoad1(rawDesc2e0, s9Aligned + 0x50u));
+            float sq2 = fFma(basePos.y, basePos.y, fMul(basePos.z, basePos.z));
+            float fastR = uintBitsToFloat(0x1fbd1df5u + uint(int(floatBitsToUint(sq2)) >> 1));
+            if (fNeq(limitDist, 0.0) && fNgt(limitDist, fastR)) {
+                vec4 dz4 = uintBitsToFloat(sBufLoad4(rawDesc2e0, s9Aligned + 64u));
+                float v13 = fSub(dz1.y, dz2.y);
+                float planeA = fFma(-dz3.x, wp.x, -fFma(dz3.y, wp.y, fFma(dz3.z, wp.z, -dz2.x)));
+                float planeB = fFma(-dz4.x, wp.x, -fFma(dz4.y, wp.y, fFma(dz4.z, wp.z, -dz4.w)));
+                float v29 = fMul(fSub(dz1.y, dz2.y), rcpF32(dz1.w));
+                float wMask = fNlt(v29, fastR) ? 1.0 : 0.0;
+                float blendA = fMul(dz0.w, clamp01(fMul(fMul(nmaxF32(0.0, planeA), wMask), rcpF32(dz0.x))));
+                basePos.x = fFma(blendA, basePos.x, basePos.x);
+                float stepYZ = 0.0;
+                if (fNgt(0.0, planeA)) {
+                    float v13b = fSub(v13, dz2.w);
+                    float v40 = clamp01(fMul(blendA, rcpF32(fSub(dz1.z, dz2.y))));
+                    float v13s = clamp01(fMul(fMul(dz1.w, fFma(-v13b, rcpF32(dz1.w), fastR)), rcpF32(fSub(dz1.y, v13b))));
+                    float v50 = fFma(fMul(fMul(v40, v40), fMul(dz2.z, uintBitsToFloat(0x3f333334u))), fFma(-2.0, v40, 3.0), 0.5);
+                    float v43 = clamp01(fFma(fMul(fMul(v13s, v13s), fSub(dz3.w, dz2.x)), fFma(-2.0, v13s, 3.0), planeA));
+                    stepYZ = fMul(v50, v43);
+                }
+                float minPlane = nminF32(0.0, planeB);
+                basePos.y = fFma(dz0.y, stepYZ, basePos.y);
+                basePos.z = fFma(dz0.z, stepYZ, basePos.z);
+                basePos.y = fFma(basePos.y, minPlane, basePos.y);
+                basePos.z = fFma(basePos.z, minPlane, basePos.z);
+            }
+        }
+    }
+
+    // Stage 11: apply LBS matrix to pos, normal, tangent
+    currPos = vec3(
+        fFma(basePos.z, currMat.r0.z, fFma(basePos.y, currMat.r0.y, fFma(basePos.x, currMat.r0.x, currMat.r0.w))),
+        fFma(basePos.z, currMat.r1.z, fFma(basePos.y, currMat.r1.y, fFma(basePos.x, currMat.r1.x, currMat.r1.w))),
+        fFma(basePos.z, currMat.r2.z, fFma(basePos.y, currMat.r2.y, fFma(basePos.x, currMat.r2.x, currMat.r2.w)))
+    );
+    if (fNeq(minDiag, 0.0)) {
+        vec3 rn = vec3(
+            fFma(currMat.r0.z, baseN.z, fFma(currMat.r0.y, baseN.y, fMul(currMat.r0.x, baseN.x))),
+            fFma(currMat.r1.z, baseN.z, fFma(currMat.r1.y, baseN.y, fMul(currMat.r1.x, baseN.x))),
+            fFma(currMat.r2.z, baseN.z, fFma(currMat.r2.y, baseN.y, fMul(currMat.r2.x, baseN.x)))
+        );
+        vec3 rt = vec3(
+            fFma(currMat.r0.z, baseT.z, fFma(currMat.r0.y, baseT.y, fMul(currMat.r0.x, baseT.x))),
+            fFma(currMat.r1.z, baseT.z, fFma(currMat.r1.y, baseT.y, fMul(currMat.r1.x, baseT.x))),
+            fFma(currMat.r2.z, baseT.z, fFma(currMat.r2.y, baseT.y, fMul(currMat.r2.x, baseT.x)))
+        );
+        float invN = fRsq(fFma(rn.x, rn.x, fFma(rn.z, rn.z, fMul(rn.y, rn.y))));
+        float invT = fRsq(fFma(rt.x, rt.x, fFma(rt.z, rt.z, fMul(rt.y, rt.y))));
+        currN = vec3(fMul(invN, rn.x), fMul(invN, rn.y), fMul(invN, rn.z));
+        currT = vec3(fMul(invT, rt.x), fMul(invT, rt.y), fMul(invT, rt.z));
+    }
+
+    // Stage 12: dual-quaternion secondary motion (current frame)
+    uvec2 batch104 = rawLoad2(buf1c0, batchOff + 104u);
+    uint dqOff = f2uSat(uintBitsToFloat(batch104.y)) & ~3u;
+#ifndef PED_NATIVE_TYPED
+    uvec4 dqMeta0 = rawLoad4(buf2e0, dqOff);
+    uvec3 dqMeta4 = rawLoad3(buf2e0, dqOff + 64u);
+#else
+    uvec3 dqMeta4 = uvec3(0u);
+#endif
+    uint dqSlot = 0xffffffffu;
+    uvec3 dqIdx = uvec3(0xffffffffu);
+    float dqBlend = 0.0;
+    float dqW0 = 0.0, dqW1 = 0.0, dqW2 = 0.0;
+    bool didDQ = false;
+
+    if (fLt(0.0, uintBitsToFloat(batch104.x))) {
+        if ((bi0.w & 0xff000000u) == 0xb2000000u) {
+#ifdef PED_NATIVE_TYPED
+            uvec4 dqMeta0 = rawLoad4(buf2e0, dqOff);
+            dqMeta4 = rawLoad3(buf2e0, dqOff + 64u);
+#endif
+            uint slotSel = bitfieldExtract(bi0.w, 20, 4) - 1u;
+            uint slotCand = (slotSel < 4u) ? dqMeta0[slotSel] : dqMeta0.w;
+            if ((slotSel <= 3u) && (slotCand != 0xffffffffu)) {
+                uvec4 dqMeta1 = rawLoad4(buf2e0, dqOff + 16u);
+                float dqScale = uintBitsToFloat(0x3b808081u);
+                float v34 = fMul(dqScale, float(bitfieldExtract(bi0.z, 12, 8)));
+                float v64 = fMul(dqScale, float(bitfieldExtract(bi0.x, 12, 8)));
+                float v65 = fMul(dqScale, float(bitfieldExtract(bi0.y, 12, 8)));
+                uint rawB0 = bi0.x >> 20u;
+                uint rawB1 = bi0.y >> 20u;
+                uint rawB2 = bi0.z >> 20u;
+                uint b0 = rawB0 - 1u;
+                uint b1 = rawB1 - 1u;
+                uint b2 = rawB2 - 1u;
+
+                float metaW = uintBitsToFloat(dqMeta1[min(slotSel, 3u)]);
+                float maskVal;
+                if (dqMeta4.x == 0u) {
+                    uvec4 dqMeta2 = rawLoad4(buf2e0, dqOff + 32u);
+                    RawBuf dqMaskBuf = makeRawBuf(loadDescTable(s5, 0x080u));
+                    uint baseRow = dqMeta2[min(slotSel, 3u)] + slotCand;
+#ifndef PED_NATIVE_TYPED
+                    uvec4 r0 = rawLoad4(dqMaskBuf, (baseRow + (b0 >> 4u)) << 4u);
+                    uvec4 r1 = rawLoad4(dqMaskBuf, (baseRow + (b1 >> 4u)) << 4u);
+                    uvec4 r2 = rawLoad4(dqMaskBuf, (baseRow + (b2 >> 4u)) << 4u);
+                    float m0 = float(bitfieldExtract(r0[bitfieldExtract(b0, 2, 2)], int((rawB0 * 8u - 8u) & 24u), 8));
+                    float m1 = float(bitfieldExtract(r1[bitfieldExtract(b1, 2, 2)], int((rawB1 * 8u - 8u) & 24u), 8));
+                    float m2 = float(bitfieldExtract(r2[bitfieldExtract(b2, 2, 2)], int((rawB2 * 8u - 8u) & 24u), 8));
+#else
+                    uint r0 = rawLoad1(dqMaskBuf, (baseRow << 4u) + (b0 & ~3u));
+                    uint r1 = rawLoad1(dqMaskBuf, (baseRow << 4u) + (b1 & ~3u));
+                    uint r2 = rawLoad1(dqMaskBuf, (baseRow << 4u) + (b2 & ~3u));
+                    float m0 = float(bitfieldExtract(r0, int((b0 & 3u) * 8u), 8));
+                    float m1 = float(bitfieldExtract(r1, int((b1 & 3u) * 8u), 8));
+                    float m2 = float(bitfieldExtract(r2, int((b2 & 3u) * 8u), 8));
+#endif
+                    maskVal = fMul(fMul(dqScale, metaW), fFma(m2, v34, fFma(m1, v65, fMul(m0, v64))));
+                } else {
+                    float factor = fFma(uintBitsToFloat(0xbb808081u), float(bitfieldExtract(bi0.w, 12, 8)), 1.0);
+                    maskVal = fMul(metaW, factor);
+                }
+
+                if (fLt(0.0, maskVal)) {
+                    dqSlot = slotCand;
+                    dqIdx = uvec3(b0, b1, b2);
+                    dqBlend = maskVal;
+                    dqW0 = v64;
+                    dqW1 = v65;
+                    dqW2 = v34;
+                    didDQ = true;
+
+                    RawBuf dqCurrBuf = makeRawBuf(loadDescTable(s5, 0x080u));
+                    uvec4 q0r = rawLoad4(dqCurrBuf, (dqSlot + dqIdx.x) << 4u);
+                    uvec4 q1r = rawLoad4(dqCurrBuf, (dqSlot + dqIdx.y) << 4u);
+                    uvec4 q2r = rawLoad4(dqCurrBuf, (dqSlot + dqIdx.z) << 4u);
+
+                    float b49 = clamp01(dqBlend);
+                    float bulgeK = fMul(fMul(4.0, uintBitsToFloat(dqMeta4.z)), b49);
+                    bulgeK = fMul(bulgeK, fSub(1.0, b49));
+
+                    float r0, r1, r2, r3, d0, d1, d2, d3;
+                    blendDualQuats(q0r, q1r, q2r, dqW0, dqW1, dqW2, r0, r1, r2, r3, d0, d1, d2, d3);
+
+                    vec3 dqT = dqTransformPoint(r0, r1, r2, r3, d0, d1, d2, d3, basePos);
+                    vec3 dqN = dqRotateDir(r0, r1, r2, r3, baseN);
+
+                    float bulgeLenSq = fFma(fSub(currPos.x, dqT.x), fSub(currPos.x, dqT.x), fFma(fSub(currPos.z, dqT.z), fSub(currPos.z, dqT.z), fMul(fSub(currPos.y, dqT.y), fSub(currPos.y, dqT.y))));
+                    float dotNT = fFma(currN.x, dqN.x, fFma(currN.y, dqN.y, fMul(currN.z, dqN.z)));
+                    float sMin = nmaxF32(uintBitsToFloat(0x3a83126fu), fMul2(fSub(1.0, dotNT)));
+                    float sCos = fSub(1.0, fSqrt(nmaxF32(0.0, fDiv2(fAdd(1.0, dotNT)))));
+                    float bulgeScale = fMul(fMul(bulgeK, sCos), fSqrt(fMul(bulgeLenSq, rcpF32(sMin))));
+
+                    // Apply exact tangent transform lines 2737-2820
+                    float cx_t = fFma(r3, baseT.x, fFma(-r2, baseT.y, fMul(r1, baseT.z)));
+                    float cy_t = fFma(r3, baseT.y, fFma(-r0, baseT.z, fMul(r2, baseT.x)));
+                    float cz_t = fFma(r3, baseT.z, fFma(-r1, baseT.x, fMul(r0, baseT.y)));
+                    float dtx = fAdd(fSub(baseT.x, currT.x), fMul2(fFma(-cy_t, r2, fMul(cz_t, r1))));
+                    float dty = fAdd(fSub(baseT.y, currT.y), fMul2(fFma(-cz_t, r0, fMul(cx_t, r2))));
+                    float dtz = fAdd(fSub(baseT.z, currT.z), fMul2(fFma(-cx_t, r1, fMul(cy_t, r0))));
+
+                    currPos = vec3(
+                        fFma(fSub(dqT.x, currPos.x), dqBlend, currPos.x),
+                        fFma(fSub(dqT.y, currPos.y), dqBlend, currPos.y),
+                        fFma(fSub(dqT.z, currPos.z), dqBlend, currPos.z)
+                    );
+                    currN = vec3(
+                        fFma(fSub(dqN.x, currN.x), dqBlend, currN.x),
+                        fFma(fSub(dqN.y, currN.y), dqBlend, currN.y),
+                        fFma(fSub(dqN.z, currN.z), dqBlend, currN.z)
+                    );
+                    currT = vec3(
+                        fFma(dtx, dqBlend, currT.x),
+                        fFma(dty, dqBlend, currT.y),
+                        fFma(dtz, dqBlend, currT.z)
+                    );
+
+                    if (dqMeta4.y != 0u) {
+                        float bx = fMul(currN.x, bulgeScale);
+                        float by = fMul(currN.y, bulgeScale);
+                        float bz = fMul(currN.z, bulgeScale);
+                        float nLen = nmaxF32(uintBitsToFloat(0x34000000u), fFma(currN.x, currN.x, fFma(currN.z, currN.z, fMul(currN.y, currN.y))));
+                        float invNL = fRsq(nLen);
+                        currPos = vec3(
+                            fFma(bx, invNL, currPos.x),
+                            fFma(by, invNL, currPos.y),
+                            fFma(bz, invNL, currPos.z)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 13: extra 3x4 transform (mode2 && !condDeform && batch116.z != -1)
+    if (isMode2 && !condDeform && (batch116.z != 0xffffffffu)) {
+        uint extraOff = batch116.z & ~3u;
+        vec3 ex0 = uintBitsToFloat(rawLoad3(buf2e0, extraOff));
+        vec3 ex1 = uintBitsToFloat(rawLoad3(buf2e0, extraOff + 16u));
+        vec3 ex2 = uintBitsToFloat(rawLoad3(buf2e0, extraOff + 32u));
+        vec3 ex3 = uintBitsToFloat(rawLoad3(buf2e0, extraOff + 48u));
+
+        vec3 nextPos = vec3(
+            fFma(currPos.z, ex2.x, fFma(currPos.x, ex0.x, fFma(currPos.y, ex1.x, ex3.x))),
+            fFma(currPos.z, ex2.y, fFma(currPos.x, ex0.y, fFma(currPos.y, ex1.y, ex3.y))),
+            fFma(currPos.z, ex2.z, fFma(currPos.x, ex0.z, fFma(currPos.y, ex1.z, ex3.z)))
+        );
+        vec3 nextN = vec3(
+            fFma(currN.z, ex2.x, fFma(currN.y, ex1.x, fMul(currN.x, ex0.x))),
+            fFma(currN.z, ex2.y, fFma(currN.y, ex1.y, fMul(currN.x, ex0.y))),
+            fFma(currN.z, ex2.z, fFma(currN.y, ex1.z, fMul(currN.x, ex0.z)))
+        );
+        vec3 nextT = vec3(
+            fFma(currT.z, ex2.x, fFma(currT.y, ex1.x, fMul(currT.x, ex0.x))),
+            fFma(currT.z, ex2.y, fFma(currT.y, ex1.y, fMul(currT.x, ex0.y))),
+            fFma(currT.z, ex2.z, fFma(currT.y, ex1.z, fMul(currT.x, ex0.z)))
+        );
+        currPos = nextPos;
+        currN = nextN;
+        currT = nextT;
+    }
+
+    // Stage 14: previous-frame skinning & previous-frame DQ secondary motion
+    prevPos = currPos;
+    Mat3x4 prevMat;
+    prevMat.r0 = vec4(0.0);
+    prevMat.r1 = vec4(0.0);
+    prevMat.r2 = vec4(0.0);
+
+    if ((currRemap != 0xffffffffu) && (prevRemap != 0xffffffffu)) {
+        uint prevBoneBase = f2uSat(uintBitsToFloat(rawLoad1(buf1c0, batchOff + 172u)));
+#ifndef PED_NATIVE_TYPED
+        uvec4 remapDesc = loadHeapDesc(remapHeapIdx);
+        uvec4 pBi0;
+        uvec4 pBi1;
+        remapBoneIndices(remapDesc, prevRemap, has8Bones, fNeq(w1, 0.0), bi0, bi1, pBi0, pBi1);
+#else
+        uvec4 pBi0 = bi0, pBi1 = bi1;
+        if (prevRemap != currRemap) {
+            uvec4 remapDesc = loadHeapDesc(remapHeapIdx);
+            remapBoneIndices(remapDesc, prevRemap, has8Bones, fNeq(w1, 0.0), bi0, bi1, pBi0, pBi1);
+        }
+#endif
+        blendBones(prevMat, boneBuf, prevBoneBase, has8Bones, pBi0, w0, w1, w2, w3, pBi1, w4, w5, w6, w7);
+
+        float minPrevDiag = nminF32(nminF32(abs(prevMat.r0.x), abs(prevMat.r1.y)), abs(prevMat.r2.z));
+        if (fNeq(minPrevDiag, 0.0)) {
+            prevPos = vec3(
+                fFma(basePos.z, prevMat.r0.z, fFma(basePos.y, prevMat.r0.y, fFma(basePos.x, prevMat.r0.x, prevMat.r0.w))),
+                fFma(basePos.z, prevMat.r1.z, fFma(basePos.y, prevMat.r1.y, fFma(basePos.x, prevMat.r1.x, prevMat.r1.w))),
+                fFma(basePos.z, prevMat.r2.z, fFma(basePos.y, prevMat.r2.y, fFma(basePos.x, prevMat.r2.x, prevMat.r2.w)))
+            );
+        }
+    }
+
+#ifndef PED_NATIVE_TYPED
+    if (didDQ) {
+#else
+    if (hasVelocity && didDQ) {
+#endif
+        RawBuf dqPrevBuf = makeRawBuf(loadDescTable(s5, 0x060u));
+        uvec4 pq0 = rawLoad4(dqPrevBuf, (dqSlot + dqIdx.x) << 4u);
+        uvec4 pq1 = rawLoad4(dqPrevBuf, (dqSlot + dqIdx.y) << 4u);
+        uvec4 pq2 = rawLoad4(dqPrevBuf, (dqSlot + dqIdx.z) << 4u);
+
+        float pb = clamp01(dqBlend);
+        float pBulgeK = fMul(fMul4(fMul(uintBitsToFloat(dqMeta4.z), pb)), fSub(1.0, pb));
+
+        float r0, r1, r2, r3, d0, d1, d2, d3;
+        blendDualQuats(pq0, pq1, pq2, dqW0, dqW1, dqW2, r0, r1, r2, r3, d0, d1, d2, d3);
+
+        vec3 rawMatPos = vec3(
+            fFma(prevMat.r0.z, basePos.z, fFma(prevMat.r0.y, basePos.y, fFma(prevMat.r0.x, basePos.x, prevMat.r0.w))),
+            fFma(prevMat.r1.z, basePos.z, fFma(prevMat.r1.y, basePos.y, fFma(prevMat.r1.x, basePos.x, prevMat.r1.w))),
+            fFma(prevMat.r2.z, basePos.z, fFma(prevMat.r2.y, basePos.y, fFma(prevMat.r2.x, basePos.x, prevMat.r2.w)))
+        );
+        vec3 rawMatN = vec3(
+            fFma(prevMat.r0.z, baseN.z, fFma(prevMat.r0.y, baseN.y, fMul(prevMat.r0.x, baseN.x))),
+            fFma(prevMat.r1.z, baseN.z, fFma(prevMat.r1.y, baseN.y, fMul(prevMat.r1.x, baseN.x))),
+            fFma(prevMat.r2.z, baseN.z, fFma(prevMat.r2.y, baseN.y, fMul(prevMat.r2.x, baseN.x)))
+        );
+        float invPrevN = fRsq(fFma(rawMatN.x, rawMatN.x, fFma(rawMatN.z, rawMatN.z, fMul(rawMatN.y, rawMatN.y))));
+        rawMatN = vec3(fMul(invPrevN, rawMatN.x), fMul(invPrevN, rawMatN.y), fMul(invPrevN, rawMatN.z));
+
+        vec3 pDqT = dqTransformPoint(r0, r1, r2, r3, d0, d1, d2, d3, basePos);
+        vec3 pDqN = dqRotateDir(r0, r1, r2, r3, baseN);
+
+        vec3 diffP = vec3(fSub(rawMatPos.x, pDqT.x), fSub(rawMatPos.y, pDqT.y), fSub(rawMatPos.z, pDqT.z));
+        float pLenSq = fFma(diffP.x, diffP.x, fFma(diffP.z, diffP.z, fMul(diffP.y, diffP.y)));
+        float pDotNT = fFma(rawMatN.x, pDqN.x, fFma(rawMatN.y, pDqN.y, fMul(rawMatN.z, pDqN.z)));
+        float psMin = nmaxF32(uintBitsToFloat(0x3a83126fu), fMul2(fSub(1.0, pDotNT)));
+        float psCos = fSub(1.0, fSqrt(nmaxF32(0.0, fDiv2(fAdd(1.0, pDotNT)))));
+        float pBulgeScale = fMul(fMul(pBulgeK, psCos), fSqrt(fMul(pLenSq, rcpF32(psMin))));
+
+        prevPos = vec3(
+            fFma(fSub(pDqT.x, prevPos.x), dqBlend, prevPos.x),
+            fFma(fSub(pDqT.y, prevPos.y), dqBlend, prevPos.y),
+            fFma(fSub(pDqT.z, prevPos.z), dqBlend, prevPos.z)
+        );
+        if (dqMeta4.y != 0u) {
+            rawMatN = vec3(
+                fFma(fSub(pDqN.x, rawMatN.x), dqBlend, rawMatN.x),
+                fFma(fSub(pDqN.y, rawMatN.y), dqBlend, rawMatN.y),
+                fFma(fSub(pDqN.z, rawMatN.z), dqBlend, rawMatN.z)
+            );
+            float nL = nmaxF32(uintBitsToFloat(0x34000000u), fFma(rawMatN.x, rawMatN.x, fFma(rawMatN.z, rawMatN.z, fMul(rawMatN.y, rawMatN.y))));
+            float invN = fRsq(nL);
+            float bx = fMul(pBulgeScale, rawMatN.x);
+            float by = fMul(pBulgeScale, rawMatN.y);
+            float bz = fMul(pBulgeScale, rawMatN.z);
+            prevPos = vec3(
+                fFma(bx, invN, prevPos.x),
+                fFma(by, invN, prevPos.y),
+                fFma(bz, invN, prevPos.z)
+            );
+        }
+    }
+    } // end !unskinned
+
+    // Stage 15: store outputs & velocity (shared with unskinned path)
+    RawBuf outPosBuf = makeRawBuf(loadDescTable(s5, 0x0e0u));
+    rawStore3(outPosBuf, outVtx * 12u, floatBitsToUint(currPos));
+
+    uint packedFrame = encodePackedFrame(currN, currT, handedness);
+    uint outIdx = outVtx * outStride;
+    uvec4 outUavDesc = loadHeapDesc(uavHeapIdx);
+    formattedStore(outUavDesc, outIdx, uvec4(packedFrame), false);
+
+    if (hasVelocity) {
+        uint velWord = 0u;
+        if (!unskinned) {
+            uint objIdx = f2uSat(uintBitsToFloat(rawLoad1(buf1c0, batchOff + 168u)));
+            RawBuf objBuf = makeRawBuf(loadDescTable(s5, 0x040u));
+            uint objOff = objIdx << 7u;
+            vec3 cw0 = uintBitsToFloat(rawLoad3(objBuf, objOff));
+            vec3 cw1 = uintBitsToFloat(rawLoad3(objBuf, objOff + 16u));
+            vec3 cw2 = uintBitsToFloat(rawLoad3(objBuf, objOff + 32u));
+            vec3 cw3 = uintBitsToFloat(rawLoad3(objBuf, objOff + 48u));
+            vec3 pw0 = uintBitsToFloat(rawLoad3(objBuf, objOff + 64u));
+            vec3 pw1 = uintBitsToFloat(rawLoad3(objBuf, objOff + 80u));
+            vec3 pw2 = uintBitsToFloat(rawLoad3(objBuf, objOff + 96u));
+            vec3 pw3 = uintBitsToFloat(rawLoad3(objBuf, objOff + 112u));
+
+            vec3 wc = vec3(
+                fFma(currPos.z, cw2.x, fFma(currPos.x, cw0.x, fFma(currPos.y, cw1.x, cw3.x))),
+                fFma(currPos.z, cw2.y, fFma(currPos.x, cw0.y, fFma(currPos.y, cw1.y, cw3.y))),
+                fFma(currPos.z, cw2.z, fFma(currPos.x, cw0.z, fFma(currPos.y, cw1.z, cw3.z)))
+            );
+            vec3 vel = vec3(
+                fFma(-pw2.x, prevPos.z, fSub(fFma(-pw1.x, prevPos.y, fFma(-pw0.x, prevPos.x, wc.x)), pw3.x)),
+                fFma(-pw2.y, prevPos.z, fSub(fFma(-pw1.y, prevPos.y, fFma(-pw0.y, prevPos.x, wc.y)), pw3.y)),
+                fFma(-pw2.z, prevPos.z, fSub(fFma(-pw1.z, prevPos.y, fFma(-pw0.z, prevPos.x, wc.z)), pw3.z))
+            );
+
+#ifndef PED_NATIVE_TYPED
+            float cy = med3F32(abs(vel.y), 0.0, uintBitsToFloat(0x477f8000u));
+            float cx = med3F32(abs(vel.x), 0.0, uintBitsToFloat(0x477f8000u));
+            float cz = med3F32(abs(vel.z), 0.0, uintBitsToFloat(0x477f8000u));
+#else
+            vec3 mag = mix(min(abs(vel), vec3(uintBitsToFloat(0x477f8000u))), vec3(0.0), isnan(vel));
+            float cx = mag.x;
+            float cy = mag.y;
+            float cz = mag.z;
+#endif
+            uint sx = fNle(0.0, vel.x) ? 1u : 0u;
+            uint sy = fLe(0.0, vel.y) ? 0u : 0x200u;
+            uint sz = fLe(0.0, vel.z) ? 0u : 0x40000u;
+            uint signs = sz | sx | sy;
+
+#ifndef PED_NATIVE_TYPED
+            float maxV = nmaxF32(nmaxF32(nmaxF32(uintBitsToFloat(0x37800000u), cy), cx), cz);
+#else
+            float maxV = max(max(max(uintBitsToFloat(0x37800000u), cy), cx), cz);
+#endif
+            uint expU = (floatBitsToUint(maxV) + 0x07804000u) & 0x7f800000u;
+            float expF = uintBitsToFloat(expU);
+            uint mx = floatBitsToUint(fAdd(expF, cx));
+            uint my = floatBitsToUint(fAdd(expF, cy));
+            uint mz = floatBitsToUint(fAdd(expF, cz));
+            uint baseBits = (expU << 4u) + 0x10000000u;
+            velWord = ((mx & 0x000001feu) | signs) | (((((my << 9u) | ((mz << 18u) | baseBits))) & 0xfffbfc00u));
+        }
+        formattedStore(outUavDesc, outIdx + 1u, uvec4(velWord), unskinned);
+    }
+        break;
+    }
+}

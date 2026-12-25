@@ -1,0 +1,560 @@
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -322,6 +322,11 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 		getparam->value = (u64)ttm_resource_manager_usage(vram_mgr);
+ 		break;
+ 	}
++	case NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE:
++		getparam->value = cli->drm->ttm.move &&
++			nouveau_gem_can_place(nouveau_cli_uvmm_locked(cli)) ?
++			NOUVEAU_GEM_PLACE_VERSION : 0;
++		break;
+ 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
+ 		getparam->value = 1;
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -364,6 +364,8 @@ nouveau_bo_init(struct nouveau_bo *nvbo, u64 size, int align, u32 domain,
+ 		return ret;
+ 	}
+
++	if (nvbo->bo.resource)
++		WRITE_ONCE(nvbo->resident, nvbo->bo.resource->mem_type);
+ 	if (!robj)
+ 		ttm_bo_unreserve(&nvbo->bo);
+
+@@ -942,6 +944,7 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	struct nouveau_channel *chan = drm->ttm.chan;
+ 	struct nouveau_cli *cli = chan->cli;
+ 	struct nouveau_fence *fence;
++	bool placing = !evict && bo->destroy == nouveau_bo_del_ttm && nouveau_bo(bo)->placing;
+ 	int ret;
+
+ 	/* create temporary vmas for the transfer and attach them to the
+@@ -959,17 +962,27 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	else
+ 		mutex_lock_nested(&cli->mutex, SINGLE_DEPTH_NESTING);
+
+-	ret = nouveau_fence_sync(nouveau_bo(bo), chan, true, ctx->interruptible);
++	if (!placing) {
++		ret = nouveau_fence_sync(nouveau_bo(bo), chan, true, ctx->interruptible);
++		if (ret)
++			goto out_unlock;
++	}
++
++	ret = nouveau_fence_create(&fence, chan);
+ 	if (ret)
+ 		goto out_unlock;
+-
+ 	ret = drm->ttm.move(chan, bo, bo->resource, new_reg);
+-	if (ret)
++	if (ret) {
++		kfree(fence);
+ 		goto out_unlock;
++	}
+
+-	ret = nouveau_fence_new(&fence, chan);
+-	if (ret)
++	ret = nouveau_fence_emit(fence);
++	if (ret) {
++		nouveau_fence_unref(&fence);
++		nouveau_channel_idle(chan);
+ 		goto out_unlock;
++	}
+
+ 	/* TODO: figure out a better solution here
+ 	 *
+@@ -979,13 +992,22 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	 * Without this the operation can timeout and we'll fallback to a
+ 	 * software copy, which might take several minutes to finish.
+ 	 */
+-	nouveau_fence_wait(fence, false, false);
++	if (!placing)
++		nouveau_fence_wait(fence, false, false);
+ 	ret = ttm_bo_move_accel_cleanup(bo, &fence->base, evict, false,
+ 					new_reg);
++	if (ret && placing)
++		dma_fence_wait(&fence->base, false);
+ 	nouveau_fence_unref(&fence);
+
+ out_unlock:
+ 	mutex_unlock(&cli->mutex);
++	if (ret && placing) {
++		struct nouveau_mem *mem = nouveau_mem(bo->resource);
++
++		nvif_vmm_put(&drm->client.vmm.vmm, &mem->vma[1]);
++		nvif_vmm_put(&drm->client.vmm.vmm, &mem->vma[0]);
++	}
+ 	return ret;
+ }
+
+@@ -1151,6 +1173,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	struct nouveau_bo *nvbo = nouveau_bo(bo);
+ 	struct drm_gem_object *obj = &bo->base;
+ 	struct ttm_resource *old_reg = bo->resource;
++	bool placing = !evict && bo->destroy == nouveau_bo_del_ttm && nvbo->placing;
+ 	struct nouveau_drm_tile *new_tile = NULL;
+ 	int ret = 0;
+
+@@ -1160,11 +1183,30 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 			return ret;
+ 	}
+
++	/* Let whatever still uses the old memory finish before its mappings
++	 * change below: a running job would fault on them.
++	 */
++	if (!old_reg) {
++		/* Nothing uses a new BO yet, but a NO_SHARE one carries the
++		 * fences of every job in its VM. Only wait for pending moves,
++		 * which may still be copying out of the memory it was given.
++		 * That holds for one placed without waiting as well.
++		 */
++		long left = dma_resv_wait_timeout(bo->base.resv,
++						  DMA_RESV_USAGE_KERNEL,
++						  ctx->interruptible,
++						  ctx->no_wait_gpu ? 0 : 15 * HZ);
++
++		if (left <= 0)
++			return left ? left : -EBUSY;
++	} else if (!placing) {
++		ret = ttm_bo_wait_ctx(bo, ctx);
++		if (ret)
++			return ret;
++	}
++
+ 	drm_gpuvm_bo_gem_evict(obj, evict);
+ 	nouveau_bo_move_ntfy(bo, new_reg);
+-	ret = ttm_bo_wait_ctx(bo, ctx);
+-	if (ret)
+-		goto out_ntfy;
+
+ 	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {
+ 		ret = nouveau_bo_vm_bind(bo, new_reg, &new_tile);
+@@ -1210,7 +1252,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	} else
+ 		ret = -ENODEV;
+
+-	if (ret) {
++	if (ret && !placing) {
+ 		/* Fallback to software copy. */
+ 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
+ 	}
+@@ -1226,6 +1268,8 @@ out_ntfy:
+ 	if (ret) {
+ 		nouveau_bo_move_ntfy(bo, bo->resource);
+ 		drm_gpuvm_bo_gem_evict(obj, !evict);
++	} else if (bo->destroy == nouveau_bo_del_ttm) {
++		WRITE_ONCE(nvbo->resident, bo->resource->mem_type);
+ 	}
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -32,6 +32,10 @@ struct nouveau_bo {
+ 	 */
+ 	struct drm_gem_object *r_obj;
+ 	bool no_share;
++	bool migratable;
++	bool gpu_visible;
++	bool placing;
++	u8 resident;
+
+ 	/* GPU address space is independent of CPU word size */
+ 	uint64_t offset;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -34,6 +34,8 @@
+
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_fbdev_ttm.h>
+ #include <drm/drm_gem_ttm_helper.h>
+ #include <drm/drm_ioctl.h>
+@@ -1327,6 +1329,7 @@ nouveau_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PUSHBUF, nouveau_gem_ioctl_pushbuf, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_PREP, nouveau_gem_ioctl_cpu_prep, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_FINI, nouveau_gem_ioctl_cpu_fini, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PLACE, nouveau_gem_ioctl_place, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_INFO, nouveau_gem_ioctl_info, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_VM_INIT, nouveau_uvmm_ioctl_vm_init, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(NOUVEAU_VM_BIND, nouveau_uvmm_ioctl_vm_bind, DRM_RENDER_ALLOW),
+@@ -1360,10 +1363,57 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	return ret;
+ }
+
++static void
++nouveau_show_fdinfo(struct drm_printer *p, struct drm_file *file)
++{
++	struct nouveau_drm *drm = nouveau_drm(file->minor->dev);
++	struct ttm_resource_manager *vram, *gart;
++	struct drm_gem_object *obj;
++	u64 local = 0, mapped = 0, system = 0, evicted = 0;
++	int id;
++
++	vram = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
++	gart = ttm_manager_type(&drm->ttm.bdev, TTM_PL_TT);
++	if (!vram || !gart)
++		return;
++
++	spin_lock(&file->table_lock);
++	idr_for_each_entry(&file->object_idr, obj, id) {
++		struct nouveau_bo *bo;
++		u8 resident;
++
++		if (obj->funcs != &nouveau_gem_object_funcs)
++			continue;
++		bo = nouveau_gem_object(obj);
++		resident = READ_ONCE(bo->resident);
++		if (resident == TTM_PL_VRAM) {
++			local += obj->size;
++			continue;
++		}
++		if (resident == TTM_PL_TT)
++			mapped += obj->size;
++		else
++			system += obj->size;
++		if (READ_ONCE(bo->valid_domains) == NOUVEAU_GEM_DOMAIN_VRAM)
++			evicted += obj->size;
++	}
++	spin_unlock(&file->table_lock);
++
++	drm_printf(p, "drm-memory-vram:\t%llu KiB\n", local >> 10);
++	drm_printf(p, "drm-memory-gtt:\t%llu KiB\n", mapped >> 10);
++	drm_printf(p, "drm-memory-cpu:\t%llu KiB\n", system >> 10);
++	drm_printf(p, "nouveau-evicted-vram:\t%llu KiB\n", evicted >> 10);
++	drm_printf(p, "nouveau-vram-used:\t%llu KiB\n", (u64)ttm_resource_manager_usage(vram) >> 10);
++	drm_printf(p, "nouveau-vram-total:\t%llu KiB\n", (u64)vram->size << (PAGE_SHIFT - 10));
++	drm_printf(p, "nouveau-gtt-used:\t%llu KiB\n", (u64)ttm_resource_manager_usage(gart) >> 10);
++	drm_printf(p, "nouveau-gtt-total:\t%llu KiB\n", (u64)gart->size << (PAGE_SHIFT - 10));
++}
++
+ static const struct file_operations
+ nouveau_driver_fops = {
+ 	.owner = THIS_MODULE,
+ 	.open = drm_open,
++	.show_fdinfo = drm_show_fdinfo,
+ 	.release = drm_release,
+ 	.unlocked_ioctl = nouveau_drm_ioctl,
+ 	.mmap = drm_gem_mmap,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -108,6 +108,10 @@ nouveau_exec_job_submit(struct nouveau_job *job,
+ 	nouveau_uvmm_unlock(uvmm);
+
+ 	ret = drm_gpuvm_exec_validate(vme);
++	if (!ret && uvmm->placements)
++		ret = drm_sched_job_add_resv_dependencies(&job->base,
++						drm_gpuvm_resv(&uvmm->base),
++						DMA_RESV_USAGE_KERNEL);
+ 	if (ret) {
+ 		drm_gpuvm_exec_unlock(vme);
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -237,8 +237,20 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
+ 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
+ 	struct dma_resv *resv = NULL;
+ 	struct nouveau_bo *nvbo;
++	u32 pages = domain;
+ 	int ret;
+
++	if (domain & NOUVEAU_GEM_DOMAIN_MIGRATABLE) {
++		u32 domains = NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART;
++
++		if (!(domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) ||
++		    !nouveau_gem_can_place(uvmm) || !is_power_of_2(domain & domains) ||
++		    (domain & NOUVEAU_GEM_DOMAIN_CPU) || tile_mode || tile_flags ||
++		    !size || !IS_ALIGNED(size, PAGE_SIZE))
++			return -EINVAL;
++		pages |= domains;
++	}
++
+ 	if (domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) {
+ 		if (unlikely(!uvmm))
+ 			return -EINVAL;
+@@ -249,13 +261,18 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
+ 	if (!(domain & (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)))
+ 		domain |= NOUVEAU_GEM_DOMAIN_CPU;
+
+-	nvbo = nouveau_bo_alloc(cli, &size, &align, domain, tile_mode,
++	nvbo = nouveau_bo_alloc(cli, &size, &align, pages, tile_mode,
+ 				tile_flags, false);
+ 	if (IS_ERR(nvbo))
+ 		return PTR_ERR(nvbo);
+
+ 	nvbo->bo.base.funcs = &nouveau_gem_object_funcs;
+ 	nvbo->no_share = domain & NOUVEAU_GEM_DOMAIN_NO_SHARE;
++	nvbo->migratable = domain & NOUVEAU_GEM_DOMAIN_MIGRATABLE;
++	if (nvbo->migratable && nvbo->page != PAGE_SHIFT) {
++		kfree(nvbo);
++		return -EOPNOTSUPP;
++	}
+
+ 	/* Initialize the embedded gem-object. We return a single gem-reference
+ 	 * to the caller, instead of a normal nouveau_bo ttm reference. */
+@@ -304,6 +321,8 @@ nouveau_gem_info(struct drm_file *file_priv, struct drm_gem_object *gem,
+ 	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
+ 	struct nouveau_vma *vma;
+
++	if (nvbo->no_share)
++		dma_resv_lock(gem->resv, NULL);
+ 	if (is_power_of_2(nvbo->valid_domains))
+ 		rep->domain = nvbo->valid_domains;
+ 	else if (nvbo->bo.resource->mem_type == TTM_PL_TT)
+@@ -311,6 +330,8 @@ nouveau_gem_info(struct drm_file *file_priv, struct drm_gem_object *gem,
+ 	else
+ 		rep->domain = NOUVEAU_GEM_DOMAIN_VRAM;
+ 	rep->offset = nvbo->offset;
++	if (nvbo->no_share)
++		dma_resv_unlock(gem->resv);
+ 	if (vmm->vmm.object.oclass >= NVIF_CLASS_VMM_NV50 &&
+ 	    !nouveau_cli_uvmm(cli)) {
+ 		int ret;
+@@ -1038,6 +1059,133 @@ nouveau_gem_ioctl_cpu_fini(struct drm_device *dev, void *data,
+ 	return 0;
+ }
+
++bool
++nouveau_gem_can_place(struct nouveau_uvmm *uvmm)
++{
++	struct nvif_vmm *vmm;
++	int i;
++
++	if (!uvmm)
++		return false;
++
++	vmm = &uvmm->vmm.vmm;
++	for (i = 0; i < vmm->page_nr; i++) {
++		if (vmm->page[i].shift == PAGE_SHIFT &&
++		    vmm->page[i].host && vmm->page[i].vram)
++			return true;
++	}
++	return false;
++}
++
++static int
++nouveau_gem_place_one(struct nouveau_bo *nvbo, u32 domain)
++{
++	int ret = 0;
++
++	if (nvbo->bo.pin_count || !nvbo->bo.resource)
++		return -EBUSY;
++
++	nouveau_bo_placement_set(nvbo, domain, 0);
++	if (nvbo->bo.resource->mem_type != nvbo->placements[0].mem_type) {
++		nvbo->placements[0].flags |= TTM_PL_FLAG_DESIRED;
++		nvbo->placing = true;
++		ret = nouveau_bo_validate(nvbo, true, true);
++		nvbo->placing = false;
++		if (!ret && nvbo->bo.resource->mem_type != nvbo->placements[0].mem_type)
++			ret = -ENOSPC;
++	}
++	if (!ret)
++		WRITE_ONCE(nvbo->valid_domains, domain);
++	nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
++	return ret;
++}
++
++static struct nouveau_bo *
++nouveau_gem_placement_bo(struct nouveau_uvmm *uvmm, struct drm_gem_object *gem)
++{
++	struct nouveau_bo *nvbo;
++
++	if (gem->funcs != &nouveau_gem_object_funcs || drm_gem_is_imported(gem) ||
++	    gem->resv != drm_gpuvm_resv(&uvmm->base))
++		return NULL;
++
++	nvbo = nouveau_gem_object(gem);
++	if (!nvbo->migratable || !nvbo->no_share ||
++	    nvbo->r_obj != drm_gpuvm_resv_obj(&uvmm->base) ||
++	    nvbo->bo.type != ttm_bo_type_device || nvbo->page != PAGE_SHIFT ||
++	    nvbo->kind || nvbo->mode || nvbo->comp)
++		return NULL;
++	return nvbo;
++}
++
++int
++nouveau_gem_ioctl_place(struct drm_device *dev, void *data,
++			struct drm_file *file_priv)
++{
++	struct drm_nouveau_gem_place *req = data;
++	struct nouveau_cli *cli = nouveau_cli(file_priv);
++	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
++	struct drm_gem_object *objects[NOUVEAU_GEM_PLACE_MAX] = {};
++	struct nouveau_bo *bos[NOUVEAU_GEM_PLACE_MAX] = {};
++	enum dma_resv_usage usage = DMA_RESV_USAGE_KERNEL;
++	struct dma_resv *resv;
++	unsigned int i, j;
++	long left;
++	int ret;
++
++	if (!nouveau_gem_can_place(uvmm) || !cli->drm->ttm.move)
++		return -EOPNOTSUPP;
++	if (!req->count || req->count > ARRAY_SIZE(bos) || req->flags)
++		return -EINVAL;
++
++	for (i = 0; i < req->count; i++) {
++		struct drm_nouveau_gem_placement *p = &req->entries[i];
++
++		p->result = -EINVAL;
++		if (p->domain != NOUVEAU_GEM_DOMAIN_VRAM &&
++		    p->domain != NOUVEAU_GEM_DOMAIN_GART)
++			continue;
++		objects[i] = drm_gem_object_lookup(file_priv, p->handle);
++		if (!objects[i]) {
++			p->result = -ENOENT;
++			continue;
++		}
++		for (j = 0; j < i; j++)
++			if (objects[j] == objects[i])
++				break;
++		if (j == i)
++			bos[i] = nouveau_gem_placement_bo(uvmm, objects[i]);
++	}
++
++	resv = drm_gpuvm_resv(&uvmm->base);
++	ret = dma_resv_lock_interruptible(resv, NULL);
++	if (ret)
++		goto put;
++	for (i = 0; i < req->count; i++)
++		if (bos[i] && bos[i]->gpu_visible)
++			usage = DMA_RESV_USAGE_BOOKKEEP;
++
++	left = dma_resv_wait_timeout(resv, usage, true, msecs_to_jiffies(32));
++	if (left <= 0) {
++		ret = left ? left : -EBUSY;
++		goto unlock;
++	}
++
++	uvmm->placements = true;
++	for (i = 0; i < req->count; i++) {
++		struct drm_nouveau_gem_placement *p = &req->entries[i];
++
++		if (bos[i])
++			p->result = nouveau_gem_place_one(bos[i], p->domain);
++	}
++unlock:
++	dma_resv_unlock(resv);
++put:
++	for (i = 0; i < req->count; i++)
++		drm_gem_object_put(objects[i]);
++	return ret;
++}
++
+ int
+ nouveau_gem_ioctl_info(struct drm_device *dev, void *data,
+ 		       struct drm_file *file_priv)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.h b/drivers/gpu/drm/nouveau/nouveau_gem.h
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.h
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.h
+@@ -29,6 +29,8 @@ extern int nouveau_gem_ioctl_cpu_prep(struct drm_device *, void *,
+ 				      struct drm_file *);
+ extern int nouveau_gem_ioctl_cpu_fini(struct drm_device *, void *,
+ 				      struct drm_file *);
++bool nouveau_gem_can_place(struct nouveau_uvmm *);
++int nouveau_gem_ioctl_place(struct drm_device *, void *, struct drm_file *);
+ extern int nouveau_gem_ioctl_info(struct drm_device *, void *,
+ 				  struct drm_file *);
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -1251,6 +1251,8 @@ bind_lock_validate(struct nouveau_job *job, struct drm_exec *exec,
+ 				continue;
+
+ 			nvbo = nouveau_gem_object(obj);
++			if (nvbo->migratable)
++				nvbo->gpu_visible = true;
+ 			if (!(nvbo->valid_domains &
+ 			      (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)))
+ 				return -EINVAL;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -12,6 +12,7 @@ struct nouveau_uvmm {
+ 	struct nouveau_vmm vmm;
+ 	struct maple_tree region_mt;
+ 	struct mutex mutex;
++	bool placements;
+ };
+
+ struct nouveau_uvma_region {
+diff --git a/drivers/gpu/drm/nouveau/nvif/chan.c b/drivers/gpu/drm/nouveau/nvif/chan.c
+--- a/drivers/gpu/drm/nouveau/nvif/chan.c
++++ b/drivers/gpu/drm/nouveau/nvif/chan.c
+@@ -152,8 +152,8 @@ nvif_chan_dma_wait(struct nvif_chan *chan, u32 nr)
+ 		}
+ 	} while (free < nr);
+
+-	push->bgn = (u32 *)push->mem.object.map.ptr + cur;
+-	push->cur = push->bgn;
+-	push->end = push->bgn + free - chan->func->gpfifo.post_size;
++	if (!cur)
++		push->bgn = push->cur = push->mem.object.map.ptr;
++	push->end = push->cur + free - chan->func->gpfifo.post_size;
+ 	return 0;
+ }
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -74,6 +74,9 @@ extern "C" {
+  * Query whether tile mode and PTE kind are accepted with VM allocs or not.
+  */
+ #define NOUVEAU_GETPARAM_HAS_VMA_TILEMODE 20
++#define NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE 0x50564701
++#define NOUVEAU_GEM_PLACE_VERSION 3
++#define NOUVEAU_GEM_PLACE_MAX 32
+
+ struct drm_nouveau_getparam {
+ 	__u64 param;
+@@ -132,6 +135,7 @@ struct drm_nouveau_gpuobj_free {
+ #define NOUVEAU_GEM_DOMAIN_COHERENT  (1 << 4)
+ /* The BO will never be shared via import or export. */
+ #define NOUVEAU_GEM_DOMAIN_NO_SHARE  (1 << 5)
++#define NOUVEAU_GEM_DOMAIN_MIGRATABLE (1 << 6)
+
+ #define NOUVEAU_GEM_TILE_COMP        0x00030000 /* nv50-only */
+ #define NOUVEAU_GEM_TILE_LAYOUT_MASK 0x0000ff00
+@@ -140,6 +144,18 @@ struct drm_nouveau_gpuobj_free {
+ #define NOUVEAU_GEM_TILE_ZETA        0x00000004
+ #define NOUVEAU_GEM_TILE_NONCONTIG   0x00000008
+
++struct drm_nouveau_gem_placement {
++	__u32 handle;
++	__u32 domain;
++	__s32 result;
++};
++
++struct drm_nouveau_gem_place {
++	__u32 count;
++	__u32 flags;
++	struct drm_nouveau_gem_placement entries[NOUVEAU_GEM_PLACE_MAX];
++};
++
+ struct drm_nouveau_gem_info {
+ 	__u32 handle;
+ 	__u32 domain;
+@@ -515,6 +531,7 @@ struct drm_nouveau_get_zcull_info {
+ #define DRM_NOUVEAU_GEM_CPU_PREP       0x42
+ #define DRM_NOUVEAU_GEM_CPU_FINI       0x43
+ #define DRM_NOUVEAU_GEM_INFO           0x44
++#define DRM_NOUVEAU_GEM_PLACE          0x5f
+
+ struct drm_nouveau_svm_init {
+ 	__u64 unmanaged_addr;
+@@ -573,6 +590,7 @@ struct drm_nouveau_svm_bind {
+ #define DRM_IOCTL_NOUVEAU_GEM_PUSHBUF        DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PUSHBUF, struct drm_nouveau_gem_pushbuf)
+ #define DRM_IOCTL_NOUVEAU_GEM_CPU_PREP       DRM_IOW (DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_PREP, struct drm_nouveau_gem_cpu_prep)
+ #define DRM_IOCTL_NOUVEAU_GEM_CPU_FINI       DRM_IOW (DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_FINI, struct drm_nouveau_gem_cpu_fini)
++#define DRM_IOCTL_NOUVEAU_GEM_PLACE          DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PLACE, struct drm_nouveau_gem_place)
+ #define DRM_IOCTL_NOUVEAU_GEM_INFO           DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_INFO, struct drm_nouveau_gem_info)
+
+ #define DRM_IOCTL_NOUVEAU_VM_INIT            DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_VM_INIT, struct drm_nouveau_vm_init)

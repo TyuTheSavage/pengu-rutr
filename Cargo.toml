@@ -1,0 +1,152 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "apps/*",
+    "mods/cheat-menu",
+    "mods/radio-volume",
+    "mods/spotify-radio",
+    "mods/sdk",
+    "mods/villain-wear",
+    "mods/villain-wear/cac-menu/*",
+    "mods/vise-bridge",
+    "mods/wasted-extender",
+]
+# Fixtures are standalone crates built on demand by integration tests;
+# the example mods stay standalone to demonstrate out-of-tree native mod builds.
+exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app"]
+
+[workspace.package]
+version = "0.3.2"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
+# Internal crates
+pengvin-link = { path = "crates/pengvin-link", default-features = false }
+pengvin-experiments = { path = "crates/pengvin-experiments" }
+pengvin-canvas = { path = "crates/pengvin-canvas" }
+pengvin-core = { path = "crates/pengvin-core" }
+pengvin-pe = { path = "crates/pengvin-pe" }
+pengvin-loader = { path = "crates/pengvin-loader" }
+pengvin-runtime = { path = "crates/pengvin-runtime" }
+pengvin-mod = { path = "crates/pengvin-mod" }
+pengvin-hle = { path = "crates/pengvin-hle" }
+pengvin-gpu = { path = "crates/pengvin-gpu" }
+pengvin-vk = { path = "crates/pengvin-vk" }
+pengvin-shader = { path = "crates/pengvin-shader" }
+pengvin-formats = { path = "crates/pengvin-formats" }
+pengvin-game = { path = "crates/pengvin-game" }
+pengvin-win32 = { path = "crates/pengvin-win32" }
+pengvin-linux = { path = "crates/pengvin-linux" }
+rico = { path = "crates/rico" }
+pengvin-probe = { path = "crates/pengvin-probe" }
+pengvin-profile = { path = "crates/pengvin-profile", default-features = false }
+pengvin-gui = { path = "crates/pengvin-gui", default-features = false }
+
+# External crates
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff"] }
+# Pure-Rust font outlines for the DirectWrite slice's text rasterization
+# (pengvin-win32); already transitive via the GUI stack.
+ab_glyph = "0.2"
+bytemuck = { version = "1.25", features = ["derive"] }
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = { version = "0.1.44", features = ["release_max_level_info"] }
+tracing-subscriber = "0.3.23"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+# config.toml is the player's file: an edit keeps its comments and order.
+toml_edit = "0.25.21"
+serde_json = "1.0.154"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+blake3 = "1.8.7"
+memchr = "2.8.3"
+smallvec = "1.16.6"
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (C, MIT; Rust bindings Apache-2.0), pinned: whole-buffer inflate for
+# DirectStorage's zlib streams. Its build script only compiles libdeflate's C
+# files with cc (no network, no processes).
+libdeflater = "=1.26.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# BC1, BC2, BC3 and BC7 blocks to pixels (MIT), no dependencies.
+bcdec_rs = "0.2.1"
+# BCPack, AVX2 with a scalar fallback (MIT OR Apache-2.0). Its output must stay the decoder's own.
+fast-bcpack = "=0.2.0"
+# The splash logo; text and raster images off, it is paths only.
+resvg = { version = "0.49", default-features = false }
+walkdir = "2.5.1"
+# Native Linux memory, threads and files (pengvin-win32, the no-wine track).
+libc = "0.2.191"
+# Reading .eh_frame to walk our own frames in a stack dump (#1196 `N25a`): read only.
+gimli = { version = "0.34.0", default-features = false, features = ["read"] }
+# Rust symbol names in a recording's stacks (MIT OR Apache-2.0, no dependencies).
+rustc-demangle = "0.1.28"
+tempfile = "3.27.0"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
+kodecs-opus = "0.2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
+# this fork's newer GPU code still lack one.
+undocumented_unsafe_blocks = "allow"
+mem_forget = "warn"
+lossy_float_literal = "warn"
+unchecked_time_subtraction = "warn"
+map_err_ignore = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+let_underscore_future = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths when chewing through
+# gigabytes of game data; keep them fast even in debug builds.
+opt-level = 2
+debug = false
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.release.package."*"]
+codegen-units = 1
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 1
+
+[profile.release.package.pengvin-experiments]
+opt-level = 1
+
+[profile.release.package.pengvin-gui]
+opt-level = "s"
+debug = false
+
+[profile.release.package.pengvin-link]
+opt-level = 1
+
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true
+
+[profile.quick.package.pengvin-gui]
+opt-level = 1
+
+# The profiling build: release code generation plus the probes
+# (`cargo profiling run --profiling`), in its own folder.
+[profile.profiling]
+inherits = "release"

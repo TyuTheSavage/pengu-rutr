@@ -1,0 +1,820 @@
+#![allow(non_snake_case)]
+
+use std::ffi::{CStr, c_char, c_void};
+
+use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
+
+/// `GetModuleHandleW(NULL)` must return the title's image, not our exe.
+pub(crate) extern "win64" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
+    if name.is_null() {
+        return runtime::main_image().unwrap_or(0) as *mut c_void;
+    }
+    find_module(&wide(name), false).unwrap_or_else(|| host::get_module_handle_w(name))
+}
+
+pub(crate) extern "win64" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
+    if name.is_null() {
+        return runtime::main_image().unwrap_or(0) as *mut c_void;
+    }
+    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+}
+
+fn narrow(text: *const u8) -> String {
+    // SAFETY: the title passes a NUL-terminated string.
+    unsafe { CStr::from_ptr(text.cast()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn wide(text: *const u16) -> String {
+    // SAFETY: the title passes a NUL-terminated string.
+    unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    }
+}
+
+pub(crate) extern "win64" fn GetModuleFileNameW(
+    module: *mut c_void,
+    out: *mut u16,
+    size: u32,
+) -> u32 {
+    let written = match title_path(module) {
+        Some(path) => {
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            copy_truncated(&wide, title_buffer(out, size))
+        }
+        None => host::get_module_file_name_w(module, out, size),
+    };
+    if written == 0 && !out.is_null() && size > 0 {
+        // Leave an empty string rather than untouched garbage for callers
+        // that ignore the return value (Windows leaves it undefined).
+        // SAFETY: the caller's buffer holds `size` elements.
+        unsafe { *out = 0 };
+    }
+    written
+}
+
+pub(crate) extern "win64" fn GetModuleFileNameA(
+    module: *mut c_void,
+    out: *mut u8,
+    size: u32,
+) -> u32 {
+    let written = match title_path(module) {
+        Some(path) => copy_truncated(path.as_bytes(), title_buffer(out, size)),
+        None => host::get_module_file_name_a(module, out, size),
+    };
+    if written == 0 && !out.is_null() && size > 0 {
+        // SAFETY: the caller's buffer holds `size` bytes; see W above.
+        unsafe { *out = 0 };
+    }
+    written
+}
+
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() {
+        return &mut [];
+    }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
+}
+
+fn title_path(module: *mut c_void) -> Option<String> {
+    let base = if module.is_null() {
+        runtime::main_image()?
+    } else {
+        module as usize
+    };
+    let path = runtime::image_path(base)
+        .or_else(|| pengvin_win32::loader::module_path(base))?;
+    Some(pengvin_win32::fs::host_to_win_path(&path))
+}
+
+fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
+    let Some(room) = out.len().checked_sub(1) else {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    };
+    let n = text.len().min(room);
+    out[..n].copy_from_slice(&text[..n]);
+    out[n] = T::default();
+    if n < text.len() {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return out.len() as u32;
+    }
+    n as u32
+}
+
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+pub(crate) extern "win64" fn LoadLibraryExA(
+    name: *const u8,
+    file: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    if !name.is_null()
+        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+    {
+        return handle;
+    }
+    host::load_library_ex_a(name, file, flags)
+}
+
+pub(crate) extern "win64" fn LoadLibraryExW(
+    name: *const u16,
+    file: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    if !name.is_null()
+        && let Some(handle) = find_module(&wide(name), runs_code(flags))
+    {
+        return handle;
+    }
+    host::load_library_ex_w(name, file, flags)
+}
+
+fn runs_code(flags: u32) -> bool {
+    flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
+}
+
+pub(crate) extern "win64" fn LoadLibraryA(name: *const u8) -> *mut c_void {
+    LoadLibraryExA(name, std::ptr::null_mut(), 0)
+}
+
+pub(crate) extern "win64" fn LoadLibraryW(name: *const u16) -> *mut c_void {
+    LoadLibraryExW(name, std::ptr::null_mut(), 0)
+}
+
+pub(crate) extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
+    let module = if module.is_null() {
+        runtime::main_image().unwrap_or(0) as *mut c_void
+    } else {
+        module
+    };
+    let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+    };
+    // Values below 0x10000 are ordinals; we export by name only.
+    if (name as usize) < 0x1_0000 {
+        tracing::warn!(
+            module = m.name,
+            ordinal = name as usize,
+            "GetProcAddress by ordinal"
+        );
+        host::set_last_error(ERROR_PROC_NOT_FOUND);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+    let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
+    match m.exports.iter().find(|e| e.name == name) {
+        Some(e) => e.address as *mut c_void,
+        None => {
+            tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            host::set_last_error(ERROR_PROC_NOT_FOUND);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Overrides win at import binding: a title that looks a function up by name must not get past the network guard or path rewriting.
+fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
+    if module.is_null() || runtime::image_path(module as usize).is_some() {
+        return None;
+    }
+    let symbol = if (name as usize) < 0x1_0000 {
+        format!("#{}", name as usize)
+    } else {
+        narrow(name)
+    };
+    let mut path = [0u16; 260];
+    let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let file = path.rsplit('\\').next()?;
+    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+}
+
+/// Pseudo modules and title images stay loaded: `LoadLibrary` took no reference, so the host's count must not drop.
+pub(crate) extern "win64" fn FreeLibrary(module: *mut c_void) -> i32 {
+    if registry().iter().any(|m| handle(m) == module)
+        || runtime::image_path(module as usize).is_some()
+    {
+        return 1;
+    }
+    host::free_library(module)
+}
+
+pub(crate) extern "win64" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
+    host::disable_thread_library_calls(module)
+}
+
+pub(crate) extern "win64" fn OutputDebugStringA(text: *const u8) {
+    if !text.is_null() {
+        let text = narrow(text);
+        host::note_title_output(text.trim());
+        tracing::info!(target: "title", "{}", text.trim_end());
+    }
+}
+
+pub(crate) extern "win64" fn OutputDebugStringW(text: *const u16) {
+    if !text.is_null() {
+        let text = wide(text);
+        host::note_title_output(text.trim());
+        tracing::info!(target: "title", "{}", text.trim_end());
+    }
+}
+
+pub(crate) extern "win64" fn exit(code: i32) -> ! {
+    tracing::warn!(code, from = %host::callers(), "title exits");
+    host::exit(code)
+}
+
+pub(crate) extern "win64" fn abort() -> ! {
+    tracing::error!(from = %host::callers(), "title aborts");
+    host::abort()
+}
+
+pub(crate) extern "win64" fn terminate() -> ! {
+    tracing::error!(from = %host::callers(), "title calls terminate");
+    host::abort()
+}
+
+pub(crate) extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    host::abort()
+}
+
+static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
+    host::set_unhandled_exception_filter(report_unhandled);
+    TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
+}
+
+extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+    host::report_unhandled(info);
+    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+        0 => 0,
+        filter => {
+            type Filter = extern "win64" fn(*const c_void) -> i32;
+            // SAFETY: the title registered this filter.
+            let filter: Filter = unsafe { std::mem::transmute(filter) };
+            filter(info)
+        }
+    }
+}
+
+pub(crate) extern "win64" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
+    if process as isize == -1 {
+        tracing::warn!(code, from = %host::callers(), "title terminates the process");
+    }
+    host::terminate_process(process, code)
+}
+
+/// The pseudo handle of one of our modules: its address, never a real image.
+fn handle(m: &HleModule) -> *mut c_void {
+    m as *const HleModule as *mut c_void
+}
+
+fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let file = if file.contains('.') {
+        file.to_owned()
+    } else {
+        format!("{file}.dll")
+    };
+    // Loads go through the title DLL loader first: it waits for a DLL that
+    // another thread is still initialising, as the Windows loader lock does.
+    if load {
+        match runtime::load_title_dll(&file) {
+            Ok(Some(base)) => return Some(base as *mut c_void),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(dll = file, %error, "mapping a title DLL failed");
+                host::set_last_error(ERROR_MOD_NOT_FOUND);
+                return Some(std::ptr::null_mut());
+            }
+        }
+    }
+    if let Some(base) = runtime::image_named(&file) {
+        return Some(base as *mut c_void);
+    }
+    let host_dll = HostPolicy::default().allows(&file)
+        || (file.eq_ignore_ascii_case("vulkan-1.dll")
+            && (super::fidelityfx::xess::requested() || pengvin_gpu::vk::dlssg::apex::available()));
+    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
+        if load {
+            tracing::info!(dll = file, "loaded as a pseudo module");
+        }
+        return Some(handle(m));
+    }
+    if host_dll {
+        return None;
+    }
+    refuse(&file);
+    host::set_last_error(ERROR_MOD_NOT_FOUND);
+    Some(std::ptr::null_mut())
+}
+
+fn refuse(file: &str) {
+    static REFUSED: pengvin_probe::Mutex<Vec<String>> = pengvin_probe::Mutex::new(Vec::new());
+    let file = file.to_ascii_lowercase();
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if !refused.contains(&file) {
+        tracing::warn!(dll = file, "a host DLL outside the host policy: refused");
+        refused.push(file);
+    }
+}
+
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_INVALID_HANDLE: u32 = 6;
+
+struct TitleArgv {
+    count: std::cell::UnsafeCell<i32>,
+    list: std::cell::UnsafeCell<*mut *mut c_char>,
+}
+
+// SAFETY: never written here after it was made; the title's C runtime start
+// reads it once, on one thread.
+unsafe impl Send for TitleArgv {}
+// SAFETY: as above.
+unsafe impl Sync for TitleArgv {}
+
+fn title_argv(program: &str, args: &[String]) -> TitleArgv {
+    let list: Vec<*mut c_char> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .map(std::ffi::CString::into_raw)
+        .collect();
+    let count = list.len() as i32;
+    let list: Box<[*mut c_char]> = list.into_iter().chain(Some(std::ptr::null_mut())).collect();
+    TitleArgv {
+        count: count.into(),
+        list: Box::leak(list).as_mut_ptr().into(),
+    }
+}
+
+fn argv() -> &'static TitleArgv {
+    static ARGV: std::sync::OnceLock<TitleArgv> = std::sync::OnceLock::new();
+    ARGV.get_or_init(|| {
+        let program = std::env::args_os().next().unwrap_or_default();
+        let args = runtime::title_args();
+        tracing::info!(?args, "the title's arguments");
+        title_argv(&program.to_string_lossy(), args)
+    })
+}
+
+pub(crate) extern "win64" fn __p___argc() -> *mut i32 {
+    argv().count.get()
+}
+
+pub(crate) extern "win64" fn __p___argv() -> *mut *mut *mut c_char {
+    argv().list.get()
+}
+
+pub(crate) extern "win64" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    host::set_thread_priority(thread, priority)
+}
+
+const FIRST_COMPLEX: usize = 0x00ff;
+const SECOND_COMPLEX: usize = 0xff00;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Sim,
+    Render,
+}
+
+fn side_of(mask: usize) -> Side {
+    if mask & FIRST_COMPLEX == 0 && mask & SECOND_COMPLEX != 0 {
+        Side::Render
+    } else {
+        Side::Sim
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sides {
+    sim: Option<&'static pengvin_linux::cpu::CpuSet>,
+    render: Option<&'static pengvin_linux::cpu::CpuSet>,
+}
+
+impl Sides {
+    fn cpus(&self, side: Side) -> Option<&'static pengvin_linux::cpu::CpuSet> {
+        match side {
+            Side::Sim => self.sim,
+            Side::Render => self.render,
+        }
+    }
+}
+
+fn sides_from(plan: &'static pengvin_gpu::topology::Plan) -> Sides {
+    Sides {
+        sim: plan.sim.as_ref(),
+        render: plan.render.as_ref(),
+    }
+}
+
+fn sides() -> Sides {
+    static SIDES: std::sync::OnceLock<Sides> = std::sync::OnceLock::new();
+    *SIDES.get_or_init(|| {
+        let plan = pengvin_gpu::topology::plan();
+        tracing::info!("title.affinity: {plan}");
+        sides_from(plan)
+    })
+}
+
+mod affinity_asks {
+    use pengvin_probe::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) const KEPT: usize = 16;
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    pub(super) fn note(call: &str, mask: u64, side: super::Side, cpus: Option<&pengvin_linux::cpu::CpuSet>) {
+        let total = TOTAL.fetch_add(1, Relaxed) + 1;
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let new = match seen.iter().position(|&(m, _)| m == mask) {
+            Some(i) => {
+                seen[i].1 += 1;
+                false
+            }
+            None if seen.len() < KEPT => {
+                seen.push((mask, 1));
+                true
+            }
+            None => false,
+        };
+        if new {
+            tracing::info!(
+                call,
+                mask = format_args!("{mask:#x}"),
+                ?side,
+                cpus = %cpus.map_or_else(|| "unpinned".to_string(), |cpus| cpus.to_string()),
+                total,
+                "title.affinity: a thread core mask the title asked for"
+            );
+        }
+        if cfg!(feature = "diagnostics") && total.is_power_of_two() && total >= 8 {
+            tracing::info!(
+                total,
+                "title.affinity: thread core masks asked for so far: {}",
+                summary(&seen)
+            );
+        }
+    }
+
+    fn summary(seen: &[(u64, u64)]) -> String {
+        seen.iter()
+            .map(|(m, n)| format!("{m:#x} x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupAffinity {
+    pub mask: usize,
+    pub group: u16,
+    pub reserved: [u16; 3],
+}
+
+pub extern "win64" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    set_thread_group_affinity(sides(), thread, affinity, previous)
+}
+
+fn set_thread_group_affinity(
+    sides: Sides,
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    if affinity.is_null() {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the title passes a GROUP_AFFINITY.
+    let asked = unsafe { affinity.read_unaligned() };
+    let Some(had) = move_to_side(sides, "SetThreadGroupAffinity", thread, asked.mask) else {
+        return 0;
+    };
+    if !previous.is_null() {
+        // SAFETY: the title passes room for a GROUP_AFFINITY.
+        unsafe { previous.write_unaligned(had) };
+    }
+    1
+}
+
+mod free_threads;
+pub use free_threads::{Awaited, set_awaited};
+
+fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
+    let mut had = GroupAffinity::default();
+    if host::get_thread_group_affinity(thread, &mut had) == 0 {
+        return None;
+    }
+    if free_threads::awaited(thread) {
+        host::prefer_latency(thread);
+    }
+    let free = free_threads::asked(mask);
+    let side = if free { free_threads::side() } else { side_of(mask) };
+    let cpus = sides.cpus(side);
+    if cpus.is_some_and(|cpus| !host::set_thread_cpus(thread, cpus, free)) {
+        return None;
+    }
+    affinity_asks::note(call, mask as u64, side, cpus);
+    Some(had)
+}
+
+pub extern "win64" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    set_thread_affinity_mask(sides(), thread, mask)
+}
+
+fn set_thread_affinity_mask(sides: Sides, thread: *mut c_void, mask: usize) -> usize {
+    move_to_side(sides, "SetThreadAffinityMask", thread, mask).map_or(0, |had| had.mask)
+}
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+pub(crate) fn module() -> HleModule {
+    HleModule {
+        name: "kernel",
+        dlls: &[
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-libraryloader-*",
+            "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
+            "api-ms-win-core-debug-*",
+            "api-ms-win-core-errorhandling-*",
+            "api-ms-win-crt-runtime-*",
+        ],
+        exports: vec![
+            hle_export!(__p___argc),
+            hle_export!(__p___argv),
+            hle_export!(GetModuleHandleW),
+            hle_export!(GetModuleHandleA),
+            hle_export!(GetModuleFileNameW),
+            hle_export!(GetModuleFileNameA),
+            hle_export!(LoadLibraryExA),
+            hle_export!(LoadLibraryExW),
+            hle_export!(LoadLibraryA),
+            hle_export!(LoadLibraryW),
+            hle_export!(GetProcAddress),
+            hle_export!(FreeLibrary),
+            hle_export!(DisableThreadLibraryCalls),
+            hle_export!(OutputDebugStringA),
+            hle_export!(OutputDebugStringW),
+            hle_export!(exit),
+            hle_export!(abort),
+            hle_export!(terminate),
+            hle_export!(_invalid_parameter_noinfo_noreturn),
+            hle_export!(TerminateProcess),
+            hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+        ],
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn callers() -> String {
+    host::callers()
+}
+
+mod host {
+    use std::ffi::{CStr, c_void};
+
+    fn system_module(path: &str) -> *mut c_void {
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        let file = if file.contains('.') {
+            file.to_owned()
+        } else {
+            format!("{file}.dll")
+        };
+        pengvin_loader::system_module(&file).map_or(std::ptr::null_mut(), |h| h as *mut c_void)
+    }
+
+    fn system_path(module: *mut c_void) -> Option<String> {
+        let path = pengvin_loader::system_module_name(module as usize).map(|n| format!("C:\\Windows\\System32\\{n}"));
+        if path.is_none() {
+            set_last_error(super::ERROR_MOD_NOT_FOUND);
+        }
+        path
+    }
+
+    pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
+        load_system_module(&super::wide(name))
+    }
+
+    pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
+        load_system_module(&super::narrow(name))
+    }
+
+    fn load_system_module(path: &str) -> *mut c_void {
+        let handle = system_module(path);
+        if handle.is_null() {
+            set_last_error(super::ERROR_MOD_NOT_FOUND);
+        }
+        handle
+    }
+
+    pub(super) fn load_library_ex_a(name: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
+        if name.is_null() {
+            return no_name();
+        }
+        load_system_module(&super::narrow(name))
+    }
+
+    fn no_name() -> *mut c_void {
+        set_last_error(super::ERROR_INVALID_PARAMETER);
+        std::ptr::null_mut()
+    }
+
+    pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+        let Some(path) = system_path(module) else {
+            return 0;
+        };
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        super::copy_truncated(&wide, super::title_buffer(out, size))
+    }
+
+    pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+        let Some(path) = system_path(module) else {
+            return 0;
+        };
+        super::copy_truncated(path.as_bytes(), super::title_buffer(out, size))
+    }
+
+    pub(super) fn set_last_error(code: u32) {
+        pengvin_win32::thread::set_last_error(code);
+    }
+
+    // `GroupAffinity` has `GROUP_AFFINITY`'s layout.
+
+    pub(super) fn get_thread_group_affinity(
+        thread: *mut c_void,
+        affinity: &mut super::GroupAffinity,
+    ) -> i32 {
+        let mut out = pengvin_win32::thread::GROUP_AFFINITY {
+            Mask: 0,
+            Group: 0,
+            Reserved: [0; 3],
+        };
+        // SAFETY: `out` is a local writable `GROUP_AFFINITY`.
+        let ok = unsafe { pengvin_win32::thread::GetThreadGroupAffinity(thread, &raw mut out) };
+        if ok != 0 {
+            *affinity = super::GroupAffinity {
+                mask: out.Mask,
+                group: out.Group,
+                reserved: out.Reserved,
+            };
+        }
+        ok
+    }
+
+    pub(super) fn set_thread_cpus(thread: *mut c_void, cpus: &pengvin_linux::cpu::CpuSet, free: bool) -> bool {
+        let Some(tid) = pengvin_win32::thread::linux_tid(thread) else {
+            set_last_error(super::ERROR_INVALID_HANDLE);
+            return false;
+        };
+        let tid = if tid == 0 { pengvin_linux::sys::tid() as i32 } else { tid };
+        let pinned = if free {
+            pengvin_gpu::topology::pin_free_thread(tid, cpus)
+        } else {
+            pengvin_gpu::topology::pin_title_thread(tid, cpus)
+        };
+        if pinned.is_err() {
+            set_last_error(super::ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn prefer_latency(thread: *mut c_void) {
+        match pengvin_win32::thread::linux_tid(thread) {
+            Some(0) => pengvin_linux::thread::prefer_latency(),
+            Some(tid) => pengvin_linux::thread::prefer_latency_of(tid as u32),
+            None => {}
+        }
+    }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        pengvin_win32::thread::SetThreadPriority(thread, priority)
+    }
+
+    pub(super) fn load_library_ex_w(name: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
+        if name.is_null() {
+            return no_name();
+        }
+        load_system_module(&super::wide(name))
+    }
+
+    pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
+        let symbol = if (name as usize) < 0x1_0000 {
+            format!("#{}", name as usize)
+        } else {
+            // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+            unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned()
+        };
+        let first = |dll: &str, symbol: &str| crate::registry::lookup(dll, symbol);
+        if let Some(address) = pengvin_loader::proc_address(module as usize, &symbol, &first) {
+            return address as *mut c_void;
+        }
+        let dll = pengvin_loader::system_module_name(module as usize)
+            .or_else(|| pengvin_loader::module_at(module as usize).map(|(name, _)| name))
+            .unwrap_or_else(|| format!("{module:p}"));
+        static MISSED: pengvin_probe::Mutex<Vec<(String, String)>> = pengvin_probe::Mutex::new(Vec::new());
+        let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        if !missed.iter().any(|(d, n)| *d == dll && *n == symbol) {
+            tracing::warn!(%dll, %symbol, "GetProcAddress: nothing answers it natively");
+            missed.push((dll, symbol));
+        }
+        set_last_error(super::ERROR_PROC_NOT_FOUND);
+        std::ptr::null_mut()
+    }
+
+    pub(super) fn free_library(module: *mut c_void) -> i32 {
+        if pengvin_loader::system_module_name(module as usize).is_some() {
+            return 1;
+        }
+        set_last_error(super::ERROR_INVALID_HANDLE);
+        0
+    }
+
+    pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
+        pengvin_loader::quiet_thread_calls(module as usize).map_or(1, i32::from)
+    }
+
+    pub(super) fn exit(code: i32) -> ! {
+        crate::modules::audio::census::log();
+        std::process::exit(code)
+    }
+
+    pub(super) fn abort() -> ! {
+        pengvin_linux::sys::abort_now()
+    }
+
+    pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
+        crate::modules::audio::census::log();
+        std::process::exit(code as i32)
+    }
+
+    pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
+        pengvin_loader::set_unhandled_exception_filter(filter);
+    }
+
+    pub(super) fn report_unhandled(info: *const c_void) {
+        // SAFETY: the exception pointers the native dispatch passes to the filter.
+        unsafe { pengvin_loader::report_unhandled(info) };
+    }
+
+    pub(super) fn note_title_output(line: &str) {
+        pengvin_loader::note_title_output(line);
+    }
+
+    pub(super) fn callers() -> String {
+        pengvin_loader::title_callers(12)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    #[test]
+    fn title_dlls_and_pseudo_modules_are_found_by_name() {
+        let base = 0x7100_0000_0000usize;
+        runtime::set_image_path(base, std::path::Path::new("/title/Mapped.dll"));
+        runtime::set_title_dll_loader(Box::new(|file| match file {
+            "late.dll" => Ok(Some(0x7200_0000_0000)),
+            "broken.dll" => Err("bad image".into()),
+            _ => Ok(None),
+        }));
+        let mapped = base as *mut c_void;
+        assert_eq!(GetModuleHandleW(w("MAPPED").as_ptr()), mapped);
+        assert_eq!(GetModuleHandleA(c"sub\\mapped.dll".as_ptr().cast()), mapped);
+        assert_eq!(LoadLibraryW(w("mapped.dll").as_ptr()), mapped);
+        assert_eq!(FreeLibrary(mapped), 1, "title images stay loaded");
+
+        assert!(GetModuleHandleW(w("late.dll").as_ptr()).is_null());
+        assert_eq!(LoadLibraryA(c"late".as_ptr().cast()) as usize, 0x7200_0000_0000);
+        assert!(LoadLibraryA(c"broken.dll".as_ptr().cast()).is_null());
+        assert!(LoadLibraryExW(w("late.dll").as_ptr(), std::ptr::null_mut(), 0x2).is_null());
+
+        let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
+        assert!(!runtime.is_null());
+        assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
+    }
+}

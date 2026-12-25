@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_quad : require
+layout(local_size_x = 16, local_size_y = 4) in;
+// What the network keeps for the next frame, and this frame's light over what is left of the last one.
+layout(binding = 0) writeonly uniform image2D trusts;
+layout(binding = 1) writeonly uniform image2D kept[2];
+layout(binding = 2) uniform texture2D light;
+layout(binding = 3) uniform texture2D known;
+layout(binding = 4, rgba16f) uniform image2D colors[8];
+layout(binding = 5) writeonly uniform image2D held;
+layout(binding = 6, std430) readonly buffer Tiles { uvec2 tiles[]; };
+layout(binding = 7, std430) readonly buffer Maps { uint maps[]; };
+layout(binding = 8, std140) uniform Frame { vec4 frame[87]; };
+#include "step.glsl"
+
+void main() {
+    uvec2 lane = uvec2(gl_LocalInvocationID.x & 1u | gl_LocalInvocationID.x >> 2 << 1, gl_LocalInvocationID.x >> 1 & 1u | gl_LocalInvocationID.y << 1);
+    uvec2 p = gl_WorkGroupID.xy * 8u + lane;
+    uint skip = uint(skipped(p));
+    if ((skip & subgroupQuadSwapHorizontal(skip) & subgroupQuadSwapVertical(skip) & subgroupQuadSwapDiagonal(skip)) != 0u) return;
+    uvec3 shape = floatBitsToUint(frame[86].xyz);
+    uvec4 words = uvec4(0u);
+    if (all(lessThan(p, shape.xy))) {
+        uint at = (shape.z + 16u * (p.x + 1u + (shape.x + 34u) * (p.y + 1u))) >> 2;
+        words = uvec4(maps[at], maps[at + 1u], maps[at + 2u], maps[at + 3u]);
+    }
+    vec2 wish = vec2(decode(words.y).yz);
+    wish.x += max(0.0, frame[57].y - 0.5);
+    vec2 share = min(vec2(0.9700000286102294921875), (wish * inversesqrt(wish * wish + 1.0) + 1.0) * 0.5);
+    float most = max(max(share.x, subgroupQuadSwapHorizontal(share.x)), max(subgroupQuadSwapVertical(share.x), subgroupQuadSwapDiagonal(share.x)));
+    if (skip != 0u) return;
+
+    ivec2 q = ivec2(p);
+    vec3 now = texelFetch(light, q, 0).rgb;
+    vec4 old = imageLoad(colors[current() ^ 4u], q);
+    float trust = texelFetch(known, q, 0).x;
+    now = max(now, vec3(LEAST));
+    float spread = 0.0;
+    if (!restarted()) {
+        float weight = trust * max(share.y * 0.25, share.x * frame[57].y), before = dot(old.rgb, LUMINANCE);
+        now += weight * (old.rgb - now);
+        float after = dot(now, LUMINANCE);
+        spread = abs((old.a - after * after + before * before) * weight);
+    }
+    imageStore(colors[current()], q, nearest(vec4(now, spread)));
+    imageStore(held, q, vec4(trust * most));
+    imageStore(trusts, q, vec4(max(0.00999999977648258209228515625, float(squash(decode(words.x)).w) * 0.5 + 0.5)));
+    imageStore(kept[0], q, vec4(squash(decode(words.z))));
+    imageStore(kept[1], q, vec4(squash(decode(words.w))));
+}

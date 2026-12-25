@@ -1,0 +1,42 @@
+# owner-given names (owner 12-10 run 11; 12-11 furry/mascot list, image 15). columns: item category name (empty category keeps the game's). Wins over Menyoo numbered names.
+# 12-11: items no catalog lists get a category here (they are added with it; core Catalog::set_owner_names); listed ones keep theirs (empty column)
+7fe398da	Tails	Tail (Mascot costume, colour 7)
+5424b945	Tails	Tail (costume, tan)
+ae55c064	Animal Suits	Animal onesie (costume)
+83350801	Animal Suits	Animal onesie (costume, colour 2)
+6515cecd	Animal Suits	Animal suit (Mascot costume, pink)
+408405aa	Animal Suits	Animal suit (Mascot costume, orange)
+1a63cd8e	Animal Suits	Animal bodysuit (costume)
+d33c31b3	Gloves	Novelty gloves (costume, colour 1)
+23a0040f	Gloves	Novelty gloves (Mascot costume, colour 6)
+31e1a092	Gloves	Novelty gloves (Mascot costume, colour 7)
+5275975e	Hats & Caps	Antlers (costume)
+04912531		Rabbit mask (costume)
+f253ef95		Cat mascot head (costume)
+c69879c5		Fox Mask
+ed18ae9d	Masks	Animal head mask (costume)
+07e75ff4	Shoes	Novelty shoes (costume, colour 1)
+8c896b7a	Shoes	Novelty shoes (Mascot costume, colour 6)
+a839d1ac	Shoes	Novelty shoes (costume, model 3)
+918a3c27	Tails	Tail (Mascot costume, colour 6)
+6df7e091	Animal Suits	Animal suit (Mascot costume, colour 6)
+ecd49679		Novelty gloves (Mascot costume, colour 2)
+b6f2da7a	Masks	Fox Mask (Dark)
+37d14207		Novelty shoes (Mascot costume, colour 7)
+# found 12-11 (agent B): fur twins share one name (one card, both rigs); female-rig pieces marked in villain-wear-furry.tsv
+54a60902		Rabbit mask (plain)
+4b7b1777		Rabbit mask (plain)
+5255520e		Rabbit mask B
+74629077		Rabbit mask B
+69267fb0		Rabbit mask C
+e708f5c2		Rabbit mask C
+a0446deb		Rabbit mask D
+d1ce4b4d		Rabbit mask D
+696f8cd4	Animal Suits	Animal onesie (Peewees x Mr Enigma)
+ad37e894	Animal Suits	Animal onesie (Peewees x Mr Enigma)
+c620dae0	Animal Suits	Animal onesie (Peewees x Mr Enigma, plain)
+f8d36144	Animal Suits	Animal suit (Blue fursuit body)
+5e569f2f	Masks	Animal head mask (costume, tintable)
+86d1eaad	Masks	Fox Mask (Custom Eyes)
+e97fe5f6	Masks	Cat Mask (Custom Eyes)
+73a62cb1	Masks	German Shepherd Mask

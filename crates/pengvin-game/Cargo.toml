@@ -1,0 +1,32 @@
+[package]
+name = "pengvin-game"
+description = "Everything specific to the title: its containers, build identities, patches."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iced-x86.workspace = true
+pengvin-core.workspace = true
+pengvin-loader.workspace = true
+pengvin-mod.workspace = true
+pengvin-probe.workspace = true
+pengvin-pe.workspace = true
+pengvin-win32.workspace = true
+pengvin-linux.workspace = true
+rico.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+libc.workspace = true
+
+[features]
+# `table_copies::testing`: a title thread and its table writer for other crates' tests.
+testing = []
+
+[lints]
+workspace = true

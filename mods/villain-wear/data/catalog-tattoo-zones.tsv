@@ -1,0 +1,832 @@
+# catalog-tattoo-zones.new.tsv, made by tools/gen_tattoo_zones.py; see findings/BZ-tattoo-zones.md section 6
+# columns: item zone conf evidence. zone: left_arm right_arm torso back left_leg right_leg back_left_leg back_right_leg neck head_or_neck unknown
+# conf: owner = item labelled in the parlor calibration; group = shared metaped +0x18 hash with labelled items (all agree); group-majority = labelled items disagree, majority;
+#   uvset = fallback (uvset 3 -> back; uvset 5 -> leg by footprint tile u>=1 left, no back-of-leg split); none = unknown
+# evidence: grp = metaped record +0x18 hash (109 groups, = parlor slot key), uvset = placement block +0xdc u32 (2..5),
+# fp = decal footprint centre (u,v) from the 3x3 matrix at block +0xe0/+0xf0/+0x100; blocks = placement blocks of the decal
+014e455e	unknown	none	grp=4f5cffdc blocks=2 [uvset=4 fp=0.45,0.28] [uvset=4 fp=0.43,0.28]
+0274b368	torso	group	grp=69dabb8b no-placement-block
+0366c929	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.49,0.41]
+06efa773	back	uvset	grp=13090c0c blocks=2 [uvset=3 fp=0.50,0.51] [uvset=3 fp=0.50,0.46]
+09e8ad42	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.59]
+0de8325e	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.49,0.57]
+0fe089e9	left_leg	group	grp=63e686b7 blocks=2 [uvset=2 fp=0.68,1.31] [uvset=4 fp=1.49,0.29]
+10dd7bdb	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.50,0.61]
+137f69c0	unknown	none	grp=4f5cffdc blocks=2 [uvset=4 fp=0.45,0.28] [uvset=4 fp=0.43,0.28]
+216ded8c	right_arm	group	grp=b249c93b blocks=2 [uvset=5 fp=0.68,-0.50] [uvset=5 fp=0.68,-0.49]
+2a2657a0	unknown	none	grp=24235ca1 blocks=2 [uvset=4 fp=0.44,0.48] [uvset=4 fp=0.44,0.48]
+2b721dd4	right_leg	group	grp=b0ea2a38 blocks=2 [uvset=4 fp=0.49,0.27] [uvset=4 fp=0.49,0.27]
+2de69034	unknown	none	grp=3e31b83c blocks=2 [uvset=2 fp=0.66,0.25] [uvset=2 fp=0.34,0.25]
+312ffbf3	back	uvset	grp=13090c0c blocks=2 [uvset=3 fp=0.50,0.51] [uvset=3 fp=0.50,0.46]
+3a811293	unknown	none	grp=13090c0c no-placement-block
+3d0f4686	right_leg	uvset	grp=764d8a26 blocks=1 [uvset=5 fp=0.45,0.43]
+3ec75579	torso	group	grp=16af092e blocks=2 [uvset=2 fp=0.62,0.36] [uvset=2 fp=0.63,0.37]
+421fea33	torso	owner	grp=16af092e blocks=1 [uvset=2 fp=0.62,0.36]
+44ad5a70	back_left_leg	group-majority	grp=6594d21d no-placement-block
+4971d02c	right_arm	group	grp=b249c93b blocks=2 [uvset=4 fp=0.44,0.18] [uvset=4 fp=0.44,0.18]
+4d2bed10	unknown	none	blocks=2 [uvset=2 fp=0.62,0.36] [uvset=2 fp=0.63,0.37]
+4d7df343	right_leg	uvset	blocks=2 [uvset=5 fp=0.68,-0.50] [uvset=5 fp=0.68,-0.49]
+4da591ec	unknown	none	grp=9410e79c no-placement-block
+4f94b655	unknown	none	grp=5cfb929b blocks=1 [uvset=2 fp=0.50,0.84]
+51bb49e0	unknown	none	blocks=2 [uvset=2 fp=0.68,1.31] [uvset=4 fp=1.49,0.29]
+52d75c2e	unknown	none	no-placement-block
+555b89ff	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.50,0.59]
+575131f5	unknown	none	grp=24235ca1 blocks=2 [uvset=4 fp=0.44,0.48] [uvset=4 fp=0.44,0.48]
+5b2ab04d	right_arm	group	grp=b249c93b blocks=2 [uvset=4 fp=0.44,0.19] [uvset=4 fp=0.43,0.19]
+5b2cbd63	left_arm	group	grp=006fabe3 blocks=2 [uvset=4 fp=1.29,0.51] [uvset=4 fp=1.28,0.52]
+5fe874fe	unknown	none	no-placement-block
+6104ee28	unknown	none	no-placement-block
+63d05de5	right_arm	group	grp=4c328051 blocks=2 [uvset=4 fp=0.46,0.29] [uvset=4 fp=0.48,0.30]
+64e9ce3f	right_arm	group	grp=4c328051 blocks=2 [uvset=4 fp=0.41,0.25] [uvset=4 fp=0.44,0.27]
+651074d4	right_arm	group	grp=b249c93b blocks=2 [uvset=5 fp=0.68,-0.50] [uvset=5 fp=0.68,-0.49]
+677c9aaf	right_arm	group	grp=86cc072b blocks=2 [uvset=4 fp=0.45,0.59] [uvset=4 fp=0.44,0.56]
+6895e868	unknown	none	blocks=2 [uvset=4 fp=0.49,0.27] [uvset=4 fp=0.49,0.27]
+68fbd901	left_arm	group	grp=006fabe3 blocks=2 [uvset=4 fp=1.29,0.51] [uvset=4 fp=1.28,0.52]
+69a2f0d6	unknown	none	grp=13090c0c no-placement-block
+69ac77aa	unknown	none	no-placement-block
+6ae0cfb9	right_arm	group	grp=b249c93b blocks=2 [uvset=4 fp=0.44,0.19] [uvset=4 fp=0.43,0.19]
+73981147	unknown	none	blocks=2 [uvset=2 fp=0.38,0.37] [uvset=2 fp=0.38,0.38]
+743b7d7d	unknown	none	no-placement-block
+77ec6679	unknown	none	grp=9410e79c no-placement-block
+7c3bcebb	torso	group	grp=69dabb8b blocks=2 [uvset=2 fp=0.50,0.42] [uvset=2 fp=0.50,0.50]
+7d48d20f	unknown	none	no-placement-block
+7de32023	unknown	none	no-placement-block
+7f7d4848	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.43,0.25]
+83faae71	right_arm	group	grp=17c09418 no-placement-block
+85b1037c	unknown	none	no-placement-block
+85e73362	left_arm	group	grp=bba335b4 blocks=2 [uvset=4 fp=1.48,0.54] [uvset=4 fp=1.54,0.53]
+861082fa	unknown	none	no-placement-block
+862f3499	unknown	none	no-placement-block
+88926a60	unknown	none	no-placement-block
+8b696d16	torso	group	grp=69dabb8b blocks=2 [uvset=2 fp=0.50,0.42] [uvset=2 fp=0.50,0.50]
+8da6a7f3	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.44,0.25]
+90075cfa	unknown	none	grp=b9339a05 blocks=2 [uvset=4 fp=1.56,0.30] [uvset=4 fp=1.56,0.29]
+914a067e	unknown	none	grp=d24982fd blocks=2 [uvset=3 fp=0.50,0.08] [uvset=4 fp=0.51,0.72]
+936684b4	unknown	none	no-placement-block
+94b1d0f7	left_arm	group	grp=bba335b4 blocks=2 [uvset=4 fp=1.48,0.54] [uvset=4 fp=1.54,0.53]
+97aff64e	right_leg	group	grp=b0ea2a38 blocks=2 [uvset=4 fp=0.49,0.27] [uvset=4 fp=0.49,0.27]
+986ac71d	right_arm	group	grp=4c328051 blocks=2 [uvset=4 fp=0.46,0.29] [uvset=4 fp=0.48,0.30]
+98a6483a	unknown	none	blocks=2 [uvset=4 fp=0.44,0.19] [uvset=4 fp=0.43,0.19]
+98ca1281	unknown	none	grp=51e00d73 blocks=2 [uvset=4 fp=0.44,0.35] [uvset=4 fp=0.44,0.35]
+9c22c26c	right_arm	group	grp=17c09418 blocks=1 [uvset=4 fp=0.20,0.32]
+9c3008dc	unknown	none	grp=b9339a05 no-placement-block
+9d3bdec8	unknown	none	no-placement-block
+9ec0a5e8	unknown	none	no-placement-block
+9ee734db	left_leg	group	grp=63e686b7 no-placement-block
+9f890bf4	unknown	none	grp=0c401bc2 no-placement-block
+a2b2adc3	unknown	none	no-placement-block
+a57bcf66	right_arm	group	grp=4c328051 blocks=2 [uvset=4 fp=0.41,0.25] [uvset=4 fp=0.44,0.27]
+aafb7a47	unknown	none	no-placement-block
+ab53b5d7	unknown	none	grp=b9339a05 blocks=2 [uvset=4 fp=1.57,0.30] [uvset=4 fp=1.58,0.30]
+abbb2458	unknown	none	grp=0c401bc2 no-placement-block
+aca8d05e	left_leg	group	grp=63e686b7 no-placement-block
+ad25f996	unknown	none	grp=e8e4417b blocks=2 [uvset=4 fp=0.47,0.60] [uvset=4 fp=0.48,0.61]
+addbd1ab	torso	group	grp=69dabb8b no-placement-block
+b15da55d	neck	group	grp=12926679 blocks=2 [uvset=3 fp=0.50,0.08] [uvset=4 fp=0.51,0.72]
+b43b1d65	right_arm	group	grp=b249c93b blocks=2 [uvset=4 fp=0.40,0.19] [uvset=5 fp=0.69,-0.50]
+b7134f13	unknown	none	grp=51e00d73 blocks=2 [uvset=4 fp=0.44,0.35] [uvset=4 fp=0.44,0.35]
+b9105150	unknown	none	grp=b9339a05 blocks=2 [uvset=4 fp=1.57,0.30] [uvset=4 fp=1.58,0.30]
+bc4aaff7	unknown	none	no-placement-block
+bee973c6	torso	group	grp=69dabb8b no-placement-block
+bf2b17c7	torso	group	grp=68a2bd50 blocks=2 [uvset=2 fp=0.38,0.37] [uvset=2 fp=0.38,0.38]
+c0e7ad57	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.77,0.54]
+c1393f5d	unknown	none	grp=b9339a05 blocks=2 [uvset=4 fp=1.56,0.30] [uvset=4 fp=1.56,0.29]
+c2c3ba76	right_arm	group	grp=b249c93b blocks=2 [uvset=4 fp=0.40,0.19] [uvset=5 fp=0.69,-0.50]
+c89f26f9	unknown	none	no-placement-block
+cbbf8833	unknown	none	no-placement-block
+ce36d9c4	right_arm	group	grp=b249c93b blocks=2 [uvset=4 fp=0.44,0.18] [uvset=4 fp=0.44,0.18]
+cf4cfa33	unknown	none	grp=aa6996b4 no-placement-block
+d244d2a1	unknown	none	blocks=2 [uvset=4 fp=1.29,0.51] [uvset=4 fp=1.28,0.52]
+d3e4ce11	unknown	none	no-placement-block
+d443bae2	back_right_leg	group-majority	grp=bef4a1e0 no-placement-block
+d4444e29	left_arm	group	grp=006fabe3 blocks=2 [uvset=4 fp=1.25,0.50] [uvset=4 fp=1.25,0.50]
+d558e750	unknown	none	grp=ba509595 no-placement-block
+d60e4b04	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.53,0.57]
+d74b5511	right_arm	group	grp=17c09418 no-placement-block
+d96b5023	unknown	none	blocks=2 [uvset=4 fp=0.40,0.19] [uvset=5 fp=0.69,-0.50]
+d9eb8871	back_left_leg	group-majority	grp=6594d21d no-placement-block
+d9fa7d43	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.45,0.28]
+da04d90d	unknown	none	no-placement-block
+da90546a	unknown	none	grp=e8e4417b blocks=2 [uvset=4 fp=0.47,0.60] [uvset=4 fp=0.48,0.61]
+dcc5a958	unknown	none	grp=aa6996b4 no-placement-block
+dce7f460	unknown	none	no-placement-block
+de8a62b5	left_arm	group	grp=006fabe3 blocks=2 [uvset=4 fp=1.25,0.50] [uvset=4 fp=1.25,0.50]
+e35d71b3	unknown	none	no-placement-block
+e7efba04	left_leg	group	grp=63e686b7 blocks=2 [uvset=2 fp=0.68,1.31] [uvset=4 fp=1.49,0.29]
+e9a61f04	right_arm	group	grp=86cc072b blocks=2 [uvset=4 fp=0.45,0.59] [uvset=4 fp=0.44,0.56]
+ec322cfe	back_left_leg	group-majority	grp=6594d21d no-placement-block
+f4fb41e2	torso	group	grp=16af092e blocks=2 [uvset=2 fp=0.62,0.36] [uvset=2 fp=0.63,0.37]
+f6e605b1	unknown	none	no-placement-block
+f7a709f8	unknown	none	blocks=2 [uvset=4 fp=1.48,0.54] [uvset=4 fp=1.54,0.53]
+f80a9e94	torso	group	grp=69dabb8b no-placement-block
+f95b8c2f	torso	group	grp=68a2bd50 blocks=2 [uvset=2 fp=0.38,0.37] [uvset=2 fp=0.38,0.38]
+f95e0b23	unknown	none	no-placement-block
+fc49f8a5	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.42,0.30]
+fe87a162	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.76,0.49]
+67a18b64	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.48,0.49]
+b18cfc9a	head_or_neck	group	grp=8cf610fc blocks=1 [uvset=4 fp=0.31,0.45]
+da40d3d4	unknown	none	grp=99ad9136 blocks=2 [uvset=4 fp=1.57,0.43] [uvset=4 fp=1.11,0.43]
+e5713183	unknown	none	grp=012a53de no-placement-block
+8c19cf91	right_arm	group	grp=b28d1f1a no-placement-block
+095f2de5	back	uvset	grp=2efc9cdc blocks=2 [uvset=3 fp=0.38,0.37] [uvset=3 fp=0.38,0.36]
+2b8f7245	back	uvset	grp=2efc9cdc blocks=2 [uvset=3 fp=0.38,0.37] [uvset=3 fp=0.38,0.36]
+322d7907	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.48,0.23]
+4a6c9347	unknown	none	grp=d5cf893b blocks=1 [uvset=2 fp=0.27,0.73]
+57581772	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.50,0.58]
+63c5f467	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.54]
+bbf59fd3	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.81,0.29]
+7bb27b5b	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.41,0.28]
+a7a72c36	left_arm	group	grp=fc7d53d9 blocks=2 [uvset=4 fp=1.03,0.69] [uvset=4 fp=2.03,0.69]
+573121bc	unknown	none	grp=04d172f6 blocks=2 [uvset=4 fp=0.96,0.66] [uvset=4 fp=-0.04,0.66]
+e86dccee	head_or_neck	group	grp=082cae2b blocks=1 [uvset=4 fp=0.26,0.58]
+b36f0089	unknown	none	no-placement-block
+df069d18	torso	group	grp=d37f7931 no-placement-block
+53055ef5	back	group	grp=0d1f1b4d blocks=1 [uvset=1 fp=0.49,0.51]
+e759d275	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.42,0.26]
+cc7416b3	torso	group	grp=68a2bd50 no-placement-block
+fdb554f1	right_leg	group	grp=c671acaf blocks=1 [uvset=4 fp=0.39,0.74]
+95ba96a9	unknown	none	grp=18c93acd blocks=2 [uvset=5 fp=1.62,0.24] [uvset=5 fp=0.44,0.17]
+8c74f558	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.50,0.27]
+471b5c4c	right_arm	group	grp=4a151301 blocks=1 [uvset=5 fp=0.26,-0.55]
+944852e3	unknown	none	grp=cdd20c03 no-placement-block
+c117b038	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.57]
+3690f1f2	left_leg	owner	grp=ab86a011 blocks=1 [uvset=4 fp=1.55,0.65]
+4ea24b17	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.58,0.27]
+91600f0f	unknown	none	grp=9410e79c no-placement-block
+b371015e	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.50,0.64]
+35e91cde	unknown	none	grp=9410e79c blocks=1 [uvset=4 fp=0.45,0.44]
+3aef1ea1	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.41,0.28]
+d53ea8f9	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.50]
+8d2634f2	right_leg	group	grp=5939ffe0 no-placement-block
+7a742763	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.69,-0.49]
+7e3a4969	back	group	grp=2b32474f blocks=1 [uvset=3 fp=0.50,0.53]
+0e9bf06c	left_leg	group	grp=d5b7625f no-placement-block
+9b42fc5f	unknown	none	grp=28286d14 blocks=1 [uvset=2 fp=0.50,0.38]
+fcefeebf	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.76,0.61]
+04ed641e	unknown	none	grp=d53acc89 blocks=2 [uvset=4 fp=1.43,0.16] [uvset=4 fp=0.57,0.32]
+438b13dd	right_arm	group	grp=4c328051 no-placement-block
+76e451a0	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.50,0.62]
+074691bc	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.34]
+18a6b84d	back	group	grp=2b32474f blocks=1 [uvset=3 fp=0.51,0.56]
+ba4562e9	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.64]
+50d1a0cb	torso	group	grp=d37f7931 no-placement-block
+c167de84	unknown	none	grp=ad666f11 no-placement-block
+f1ab0542	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.17,0.32]
+5c7ebe78	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.56,0.58]
+756a3f01	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.51,0.76]
+6f408173	back	group	grp=0d1f1b4d blocks=3 [uvset=3 fp=0.51,0.56] [uvset=3 fp=0.51,0.56] [uvset=3 fp=0.51,0.56]
+47b76859	right_arm	group	grp=b249c93b no-placement-block
+01b8431e	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.49,0.57]
+9f14879f	left_leg	group	grp=63e686b7 no-placement-block
+b107985e	left_arm	group	grp=fc7d53d9 blocks=1 [uvset=4 fp=1.08,0.68]
+9ffa34c3	left_arm	group	grp=fc7d53d9 no-placement-block
+3b03e6c3	unknown	none	grp=b3024c9f blocks=4 [uvset=4 fp=0.96,0.56] [uvset=4 fp=0.96,0.56] [uvset=4 fp=-0.04,0.56] [uvset=4 fp=-0.04,0.56]
+7bb74b14	torso	group	grp=16af092e blocks=1 [uvset=2 fp=0.61,0.36]
+c3226a49	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.40,0.56]
+e428623e	right_arm	group	grp=4c328051 no-placement-block
+a8397fad	torso	group	grp=16af092e blocks=1 [uvset=2 fp=0.60,0.35]
+e18cd810	back_left_leg	owner	grp=6594d21d blocks=1 [uvset=5 fp=1.52,0.57]
+7e57313a	back	group	grp=0d1f1b4d blocks=2 [uvset=3 fp=0.50,0.58] [uvset=3 fp=0.50,0.58]
+c30edd03	back	group	grp=0d1f1b4d blocks=2 [uvset=3 fp=0.50,0.58] [uvset=3 fp=0.50,0.58]
+a31bdf47	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.50,0.58]
+1626f86a	right_leg	group	grp=b0ea2a38 no-placement-block
+90b10c00	right_leg	group	grp=f4a6aca1 no-placement-block
+e1f7c868	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.53,0.64]
+49a42592	right_arm	group	grp=50c96f0a blocks=1 [uvset=4 fp=0.47,0.43]
+f6d91d40	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.71,0.62]
+964e87c0	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.68,0.70]
+07d29494	head_or_neck	owner	grp=37ade687 no-placement-block
+4096ef86	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.55]
+5255f792	torso	group	grp=302a6ad5 blocks=1 [uvset=2 fp=0.29,0.60]
+68c6d000	left_arm	group	grp=97d58b97 blocks=1 [uvset=4 fp=1.58,0.72]
+76561be0	right_arm	group	grp=17c09418 blocks=1 [uvset=4 fp=0.19,0.34]
+68e9182d	unknown	none	grp=4ac1b72a blocks=1 [uvset=4 fp=0.61,0.60]
+3b95c06b	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.27,0.41]
+4185261f	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.89,0.42]
+f05b36e5	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.91,0.36]
+6e086a46	unknown	none	grp=28286d14 blocks=1 [uvset=2 fp=0.50,0.40]
+22f3ec5e	unknown	none	grp=04d172f6 blocks=1 [uvset=4 fp=1.01,0.68]
+c59e596a	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.72,-0.45]
+0e5568f5	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.75,0.49]
+5c7532c3	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.44,0.16]
+e80d5518	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+443cd0c1	torso	group	grp=a87a2e0f blocks=2 [uvset=2 fp=0.71,0.78] [uvset=2 fp=0.71,0.78]
+d5bda4aa	unknown	none	grp=d069da5a blocks=1 [uvset=2 fp=0.03,0.28]
+19393658	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.39,0.35]
+b28e41a5	head_or_neck	group	grp=375cd11a blocks=1 [uvset=4 fp=0.73,0.56]
+80c18d95	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.88,0.40]
+70120709	right_leg	uvset	grp=ebd570e3 blocks=1 [uvset=5 fp=0.36,0.76]
+2fdc6715	head_or_neck	group	grp=8cf610fc blocks=1 [uvset=4 fp=0.31,0.44]
+76568a8f	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.43,0.35]
+fe17f8a4	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.75,0.47]
+d874be51	torso	owner	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.36]
+629ecf2a	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.55,0.56]
+9be5ebcd	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.48,0.58]
+a0f0d879	unknown	none	grp=9410e79c blocks=1 [uvset=4 fp=0.43,0.18]
+dc474397	unknown	none	grp=f13cc158 blocks=1 [uvset=4 fp=1.49,0.85]
+6a260e5d	back	uvset	grp=0d9b4bc4 blocks=1 [uvset=3 fp=0.49,0.48]
+285ef9cc	unknown	none	grp=70c99fc5 blocks=1 [uvset=2 fp=0.90,0.61]
+5f0f2930	unknown	none	grp=7fea21f5 blocks=1 [uvset=4 fp=0.50,0.60]
+ae661bc6	torso	owner	grp=a87a2e0f blocks=2 [uvset=3 fp=0.20,0.82] [uvset=3 fp=0.20,0.82]
+213ff7c6	unknown	none	grp=8111acbd blocks=1 [uvset=2 fp=0.82,0.07]
+539303b2	left_arm	group	grp=fc7d53d9 blocks=1 [uvset=4 fp=1.03,0.65]
+e0674b77	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.90,0.34]
+76c3156a	back_left_leg	owner	grp=dbd8d6c2 blocks=1 [uvset=5 fp=1.53,0.73]
+009af4d0	left_arm	group	grp=fd866d63 blocks=1 [uvset=2 fp=0.71,0.52]
+5b396320	right_arm	owner	grp=a4782c36 no-placement-block
+16977595	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.44,0.32]
+515b6e97	back_right_leg	owner	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.49,0.57]
+a4ab9d36	back_left_leg	owner	grp=6594d21d blocks=1 [uvset=5 fp=1.52,0.56]
+b7795155	neck	group	grp=12926679 blocks=2 [uvset=2 fp=0.50,0.21] [uvset=2 fp=0.50,0.21]
+e25d1c79	left_leg	owner	grp=6594d21d blocks=1 [uvset=4 fp=1.59,0.62]
+318c5a7d	left_leg	owner	grp=75eb5122 blocks=1 [uvset=4 fp=1.49,0.45]
+957580f5	unknown	none	grp=ec45046e blocks=1 [uvset=4 fp=0.63,0.36]
+a0af7e08	head_or_neck	group	grp=375cd11a blocks=1 [uvset=4 fp=0.75,0.64]
+023cb8c1	head_or_neck	owner	grp=082cae2b blocks=1 [uvset=4 fp=0.24,0.55]
+b796b8cc	back	uvset	grp=980c20e1 blocks=1 [uvset=3 fp=0.50,0.30]
+7fbee292	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.40,0.23]
+075eb3a2	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.76,0.33]
+b316b30f	unknown	none	grp=d75a045f no-placement-block
+d7d5e850	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.72,0.45]
+f420be98	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.74]
+7ef9c3a4	left_leg	group	grp=256a3a62 blocks=1 [uvset=5 fp=1.42,0.77]
+73bf50cd	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.97,0.53]
+ffc3f843	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.91,0.50]
+26738173	right_leg	owner	grp=c671acaf blocks=1 [uvset=5 fp=0.60,0.73]
+1b4b89d4	left_leg	owner	grp=256a3a62 blocks=1 [uvset=5 fp=1.44,0.78]
+c8639692	back	uvset	grp=2efc9cdc blocks=1 [uvset=3 fp=0.38,0.44]
+8a9290c3	back	group	grp=0d1f1b4d no-placement-block
+16aa589b	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.40,0.54]
+bf476e82	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.29,0.68]
+fb7850e1	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.28,0.66]
+cdf66351	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.52,0.53]
+05d775b1	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.73,0.48]
+03025214	left_arm	group	grp=fd866d63 blocks=1 [uvset=2 fp=0.75,0.52]
+7d5eaa53	unknown	none	grp=1f5890a9 no-placement-block
+2de7915b	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.75,0.65]
+f19bcdc8	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.50,0.52]
+36d983ed	neck	group	grp=fcc0c531 blocks=1 [uvset=2 fp=0.67,1.55]
+14491965	left_arm	group	grp=3a344dd0 no-placement-block
+dc6cd1fc	left_leg	owner	grp=63e686b7 blocks=1 [uvset=2 fp=0.69,1.27]
+66c6c720	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.29,0.39]
+a3f2cca3	right_leg	owner	grp=c671acaf blocks=1 [uvset=5 fp=0.60,0.71]
+0ea92d24	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.76,0.33]
+7c124c61	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.49,0.43]
+36a492f0	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.49,0.59]
+635a4b4c	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.78,0.52]
+a28fbbb7	unknown	none	grp=e232c2d2 blocks=1 [uvset=2 fp=1.67,0.38]
+77043472	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+774d4c53	unknown	none	grp=980c20e1 no-placement-block
+980baafb	unknown	none	grp=399a9c28 blocks=2 [uvset=2 fp=0.63,0.88] [uvset=2 fp=0.37,0.88]
+4bfee705	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.71,0.66]
+2dca0e79	torso	owner	grp=d37f7931 blocks=1 [uvset=2 fp=0.50,0.64]
+ff9b207a	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.56,-0.48]
+535f0bed	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.89]
+3b22eb37	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.69]
+98ac8891	left_arm	group	grp=1527e13c no-placement-block
+debc90af	back	uvset	grp=d24982fd blocks=1 [uvset=3 fp=0.53,0.13]
+933eb7b1	right_leg	owner	grp=5939ffe0 blocks=1 [uvset=5 fp=0.62,0.56]
+f2fb1fc8	neck	group	grp=12926679 no-placement-block
+a26fb44d	right_leg	group	grp=5939ffe0 no-placement-block
+7090a260	right_leg	uvset	grp=d775abe6 blocks=1 [uvset=5 fp=0.52,0.51]
+84fbd745	unknown	none	grp=413da039 no-placement-block
+c1b71f78	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.84]
+6def4e28	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.52,0.57]
+3b162313	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.29,0.35]
+1d164075	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.53,0.59]
+28636d7e	unknown	none	grp=089b9d09 blocks=2 [uvset=4 fp=0.37,0.41] [uvset=4 fp=1.37,0.41]
+b096b24c	right_arm	group	grp=4a151301 blocks=1 [uvset=4 fp=0.23,0.66]
+46d9a389	unknown	none	grp=822a4d8c blocks=1 [uvset=4 fp=1.56,0.23]
+fc4fc011	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.73,0.38]
+8468e81d	unknown	none	grp=e1251173 blocks=1 [uvset=4 fp=1.81,0.52]
+2fd7bd5d	back	group	grp=0d1f1b4d blocks=2 [uvset=3 fp=0.50,0.52] [uvset=3 fp=0.50,0.52]
+0378e43c	right_leg	uvset	grp=aa6996b4 blocks=1 [uvset=5 fp=0.47,0.44]
+48631fe8	back	group	grp=7054a1bb no-placement-block
+845c2242	left_leg	uvset	grp=99ad9136 blocks=1 [uvset=5 fp=1.47,0.45]
+e9091b32	left_leg	group	grp=d5b7625f no-placement-block
+601d0426	unknown	none	grp=2e3ff261 no-placement-block
+ada8e5b6	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.53,0.56]
+6928e685	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.55]
+40883edd	right_arm	group	grp=b28d1f1a no-placement-block
+7c3754ae	unknown	none	grp=b9339a05 no-placement-block
+905dcb44	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.57]
+ba599bd4	left_leg	group	grp=63e686b7 blocks=1 [uvset=4 fp=1.55,0.26]
+2b0c88a7	right_leg	uvset	grp=822a4d8c blocks=1 [uvset=5 fp=0.28,0.49]
+b73c7141	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.43,0.41]
+468d2a45	left_leg	group	grp=d5b7625f blocks=4 [uvset=2 fp=0.69,1.58] [uvset=4 fp=1.48,0.47] [uvset=4 fp=1.46,0.37] [uvset=2 fp=0.68,1.57]
+f2cb395b	torso	owner	grp=a87a2e0f blocks=1 [uvset=2 fp=0.75,0.65]
+a6a32fa2	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.58]
+2f55fe3e	unknown	none	grp=8111acbd no-placement-block
+3b980bda	torso	group	grp=69dabb8b no-placement-block
+213e2d8d	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.51,0.60]
+72fa96f0	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.55,0.62]
+c96e3df0	left_arm	group	grp=bba335b4 blocks=2 [uvset=4 fp=1.55,0.59] [uvset=4 fp=1.56,0.59]
+f82b5bf7	left_arm	group	grp=bba335b4 blocks=2 [uvset=4 fp=1.55,0.59] [uvset=4 fp=1.56,0.59]
+3967f6ca	right_arm	group	grp=b249c93b no-placement-block
+4403b1d5	torso	group	grp=16af092e no-placement-block
+7f72b2a2	left_arm	group	grp=bba335b4 no-placement-block
+ca82b5a5	left_leg	owner	grp=d5b7625f blocks=1 [uvset=4 fp=1.49,0.45]
+7b5df603	back	uvset	grp=2efc9cdc blocks=1 [uvset=3 fp=0.35,0.37]
+75ad0958	back	group	grp=7054a1bb blocks=1 [uvset=3 fp=0.63,0.37]
+cbb7f24f	neck	owner	grp=44eb5200 no-placement-block
+c8dc5a8b	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.48,0.57]
+80d2dc0e	right_arm	group	grp=b249c93b no-placement-block
+89963f0c	left_arm	group	grp=006fabe3 blocks=1 [uvset=4 fp=1.38,0.54]
+2b8c91bb	left_arm	group	grp=fc7d53d9 blocks=2 [uvset=4 fp=1.06,0.68] [uvset=4 fp=2.06,0.68]
+a8ab46f2	left_leg	group	grp=75eb5122 no-placement-block
+156e44d1	unknown	none	grp=47a5d9db no-placement-block
+dcddcfee	back	uvset	grp=980c20e1 blocks=1 [uvset=3 fp=0.50,0.36]
+06c55c6c	left_arm	group	grp=fc7d53d9 blocks=1 [uvset=4 fp=1.03,0.67]
+2d36f97e	torso	group	grp=16af092e blocks=1 [uvset=2 fp=0.61,0.38]
+8cfed095	back	uvset	grp=980c20e1 blocks=1 [uvset=3 fp=0.50,0.25]
+f9551eb8	unknown	none	grp=d53acc89 no-placement-block
+e38a4011	unknown	none	grp=2e3ff261 blocks=1 [uvset=4 fp=1.52,0.43]
+14013af3	left_leg	group	grp=6594d21d blocks=2 [uvset=5 fp=1.52,0.57] [uvset=4 fp=1.50,0.24]
+e8519fec	left_leg	group	grp=63e686b7 blocks=2 [uvset=5 fp=1.52,0.57] [uvset=4 fp=1.50,0.24]
+8208f109	right_arm	group	grp=86cc072b no-placement-block
+abaab0c7	back	group	grp=7054a1bb blocks=1 [uvset=3 fp=0.63,0.41]
+7e6631cb	right_leg	group	grp=c671acaf blocks=1 [uvset=4 fp=0.38,0.77]
+63d9c43e	right_arm	group	grp=86cc072b no-placement-block
+eb8021cf	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.49,0.57]
+c993d742	right_arm	owner	grp=4c328051 blocks=2 [uvset=4 fp=0.36,0.40] [uvset=4 fp=1.36,0.40]
+dbbbc476	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.59]
+b0d11d55	torso	group	grp=a87a2e0f no-placement-block
+71e06a98	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.59,0.26]
+90b4a3bf	unknown	none	grp=d53acc89 no-placement-block
+6a2b793f	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.68,-0.51]
+2c5831d5	unknown	none	grp=42266c96 no-placement-block
+7c6853b2	right_arm	group	grp=86cc072b no-placement-block
+1a63fce2	back	uvset	grp=60b531c3 blocks=1 [uvset=3 fp=0.70,0.28]
+20eeff4c	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.47,0.56]
+75a2b66e	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.72,-0.52]
+42a59ae2	back	uvset	grp=e0bb7418 blocks=1 [uvset=3 fp=0.39,0.51]
+2883b2c5	right_leg	group	grp=f4a6aca1 blocks=2 [uvset=4 fp=0.51,0.47] [uvset=4 fp=0.97,0.47]
+cc33657f	unknown	none	grp=7fea21f5 blocks=2 [uvset=4 fp=0.35,0.56] [uvset=4 fp=1.35,0.56]
+aa25dc02	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.63,0.55]
+fded40bf	unknown	none	grp=089b9d09 no-placement-block
+9c36603a	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.47,0.58]
+a88efffb	unknown	none	grp=012a53de blocks=1 [uvset=4 fp=0.51,0.47]
+fb5fc5c0	unknown	none	grp=17cafac2 blocks=2 [uvset=2 fp=0.19,1.01] [uvset=2 fp=0.19,1.01]
+bb83f027	right_leg	group	grp=b0ea2a38 blocks=2 [uvset=5 fp=0.67,0.30] [uvset=5 fp=0.20,0.30]
+0ed5fde4	unknown	none	grp=d75a045f blocks=1 [uvset=2 fp=0.18,0.11]
+41236719	unknown	none	grp=2e3ff261 no-placement-block
+2b753a33	right_leg	owner	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.49,0.62]
+102e3dbe	back	owner	grp=7054a1bb blocks=2 [uvset=3 fp=0.62,0.37] [uvset=3 fp=0.63,0.37]
+dddd591d	back	group	grp=7054a1bb blocks=2 [uvset=3 fp=0.62,0.37] [uvset=3 fp=0.63,0.37]
+88824bb6	right_arm	group	grp=86cc072b no-placement-block
+f819595b	right_arm	group	grp=50c96f0a no-placement-block
+eba8fa2b	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.50,0.51]
+a6b8af97	unknown	none	grp=089b9d09 no-placement-block
+b52f4773	back	group	grp=0d1f1b4d no-placement-block
+1db2e362	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.52]
+b9b7b35b	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.53,0.62]
+21219c0d	unknown	none	grp=d75a045f blocks=1 [uvset=2 fp=0.27,0.17]
+bd7b1352	right_leg	group	grp=f4a6aca1 blocks=1 [uvset=4 fp=0.52,0.45]
+1650852d	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.54,0.55]
+e6789d36	right_arm	group	grp=4a151301 no-placement-block
+95e2f56a	unknown	none	grp=509345d4 blocks=1 [uvset=4 fp=0.51,0.58]
+d1e8e599	back	owner	grp=2b32474f no-placement-block
+9910906e	right_arm	owner	grp=50c96f0a no-placement-block
+00694392	unknown	none	grp=99ad9136 blocks=1 [uvset=2 fp=0.77,1.22]
+d6291c7b	right_arm	owner	grp=86cc072b blocks=1 [uvset=4 fp=0.47,0.56]
+7aa5cee6	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.51,0.62]
+e11afee6	left_arm	owner	grp=bba335b4 blocks=1 [uvset=4 fp=1.50,0.59]
+41cdf75c	right_arm	group	grp=86cc072b no-placement-block
+0b405a7c	back	group	grp=2b32474f no-placement-block
+1d4dfe97	unknown	none	grp=13090c0c no-placement-block
+7dac9887	unknown	none	no-placement-block
+ec72ce08	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.51,0.59]
+3cb1306e	right_leg	owner	grp=f4a6aca1 no-placement-block
+941db31f	unknown	none	grp=9410e79c blocks=2 [uvset=4 fp=0.45,0.44] [uvset=4 fp=0.91,0.44]
+c324feba	back	uvset	grp=57989f8a blocks=1 [uvset=3 fp=0.64,0.22]
+2e85dbf0	left_leg	group	grp=256a3a62 no-placement-block
+28318d32	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.58,0.25]
+c00b0b62	back	group	grp=2b32474f blocks=1 [uvset=3 fp=0.50,0.69]
+71fdcf1b	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.50,0.12]
+b03cd2dd	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.64,0.28]
+7e562568	unknown	none	grp=65cdc12b blocks=1 [uvset=4 fp=0.27,0.68]
+9b415f3e	left_arm	group	grp=fd866d63 no-placement-block
+051361f0	torso	group	grp=68a2bd50 blocks=1 [uvset=2 fp=0.39,0.38]
+af20c631	unknown	none	grp=99ad9136 no-placement-block
+77d07d9a	right_leg	group	grp=f4a6aca1 blocks=1 [uvset=4 fp=0.52,0.45]
+32bc030e	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.51,0.57]
+42d1e071	unknown	none	grp=99ad9136 blocks=1 [uvset=4 fp=1.56,0.44]
+2155045d	unknown	none	grp=1f5890a9 blocks=2 [uvset=2 fp=0.67,0.87] [uvset=2 fp=0.67,0.87]
+984d8fe6	right_arm	group	grp=4a151301 blocks=1 [uvset=4 fp=0.16,0.50]
+0d478648	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.45,0.45]
+2937fa56	right_arm	owner	grp=17c09418 no-placement-block
+940c1071	right_arm	group	grp=4c328051 no-placement-block
+abf688fb	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.53,0.55]
+876b0142	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.73,0.58]
+48d1df6b	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.52,0.43]
+33a89ae9	right_leg	group	grp=f4a6aca1 blocks=1 [uvset=4 fp=0.51,0.45]
+791fe57e	torso	group	grp=68a2bd50 blocks=1 [uvset=2 fp=0.41,0.34]
+84e32938	left_arm	group	grp=fc7d53d9 blocks=2 [uvset=4 fp=1.07,0.66] [uvset=4 fp=2.07,0.66]
+f36c145d	head_or_neck	group	grp=082cae2b blocks=1 [uvset=4 fp=0.25,0.59]
+c2580147	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.49,0.51]
+cf36961f	right_arm	group	grp=50c96f0a blocks=1 [uvset=4 fp=0.45,0.41]
+b201a774	left_leg	group	grp=256a3a62 no-placement-block
+51043721	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.29,0.66]
+894ec6f9	back	uvset	grp=2efc9cdc blocks=1 [uvset=3 fp=0.30,0.32]
+4567fe18	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.55,0.49]
+97fb82bd	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.49,0.39]
+2bf2cd45	back	owner	grp=2b32474f blocks=1 [uvset=3 fp=0.50,0.47]
+1086a4e8	unknown	none	grp=cdd20c03 no-placement-block
+ea34756c	unknown	none	grp=cdd20c03 no-placement-block
+fedc4781	right_arm	group	grp=b249c93b no-placement-block
+a38ee84f	unknown	none	grp=e1251173 blocks=2 [uvset=4 fp=1.84,0.57] [uvset=4 fp=0.84,0.57]
+ea218cf3	right_arm	group	grp=17c09418 no-placement-block
+3c8df840	right_arm	group	grp=17c09418 blocks=1 [uvset=4 fp=0.19,0.36]
+09b5d153	right_arm	group	grp=4c328051 no-placement-block
+8ee7147f	unknown	none	grp=089b9d09 no-placement-block
+9a27e503	right_leg	uvset	grp=b3a919f8 blocks=1 [uvset=5 fp=0.19,0.42]
+643d2700	unknown	none	grp=04d172f6 blocks=1 [uvset=4 fp=-0.03,0.68]
+4c22f5f4	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+bda7cd33	unknown	none	grp=822a4d8c blocks=1 [uvset=4 fp=1.59,0.14]
+6e3313db	unknown	none	grp=089b9d09 no-placement-block
+081dde99	left_arm	group	grp=006fabe3 blocks=2 [uvset=4 fp=1.17,0.58] [uvset=4 fp=2.17,0.58]
+3245c896	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.51,0.57]
+9744fa41	left_leg	group	grp=63e686b7 blocks=1 [uvset=4 fp=1.50,0.26]
+fd092e82	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.38]
+13852c62	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=2 fp=0.32,1.20]
+66cce573	torso	group	grp=16af092e blocks=1 [uvset=2 fp=0.61,0.40]
+6147da6f	left_arm	group	grp=fc7d53d9 blocks=1 [uvset=4 fp=2.03,0.70]
+f8c949ec	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.20,0.37]
+9eb4ba41	left_arm	group	grp=bba335b4 blocks=2 [uvset=4 fp=1.67,0.59] [uvset=4 fp=0.67,0.59]
+7973293d	unknown	none	grp=ba509595 no-placement-block
+ed4842ea	unknown	none	no-placement-block
+16ee21d2	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.50]
+07c20c0b	left_arm	group	grp=006fabe3 blocks=1 [uvset=4 fp=1.23,0.55]
+f3187c1c	unknown	none	grp=04d172f6 blocks=2 [uvset=4 fp=0.99,0.69] [uvset=4 fp=1.02,0.70]
+0e26986b	unknown	none	no-placement-block
+2aa95170	unknown	none	no-placement-block
+3c67f4ed	unknown	none	no-placement-block
+29220527	unknown	none	grp=012a53de no-placement-block
+33b35372	unknown	none	grp=822a4d8c blocks=1 [uvset=4 fp=1.59,0.23]
+24d1f165	right_leg	owner	grp=b0ea2a38 blocks=1 [uvset=2 fp=0.28,1.30]
+a5acb241	left_leg	group	grp=256a3a62 blocks=2 [uvset=5 fp=1.43,0.73] [uvset=5 fp=0.58,0.72]
+dfab263d	right_leg	owner	grp=c671acaf blocks=2 [uvset=5 fp=1.43,0.73] [uvset=5 fp=0.58,0.72]
+6273de8a	neck	group	grp=44eb5200 no-placement-block
+0539d7b1	right_arm	group	grp=b28d1f1a blocks=2 [uvset=2 fp=0.30,0.39] [uvset=2 fp=0.07,0.34]
+0499cce3	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.53]
+1d2561b9	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.43,0.34]
+77971a2f	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.38]
+86c2b547	torso	group	grp=a87a2e0f no-placement-block
+73b05467	right_arm	group	grp=b249c93b no-placement-block
+45d359af	right_arm	group	grp=4c328051 no-placement-block
+04465ce7	left_arm	group	grp=006fabe3 blocks=1 [uvset=4 fp=1.23,0.53]
+8501b4cc	left_arm	group	grp=006fabe3 blocks=1 [uvset=4 fp=1.15,0.59]
+d52e8e5e	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.49,0.57]
+39612bbd	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.49,0.46]
+e56ea1ae	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.46,0.58]
+2b57bba7	unknown	none	no-placement-block
+a49ecd22	back	group	grp=0d1f1b4d blocks=2 [uvset=3 fp=0.49,0.52] [uvset=3 fp=0.49,0.52]
+95d3204a	unknown	none	grp=67c224c3 no-placement-block
+1e7733b6	unknown	none	no-placement-block
+45557246	unknown	none	grp=cdd20c03 no-placement-block
+4ce3bfe6	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.40,0.55]
+4c20a301	left_arm	group	grp=1509eaff no-placement-block
+e58902fb	left_leg	group	grp=75eb5122 no-placement-block
+739e29a9	unknown	none	grp=42266c96 blocks=1 [uvset=2 fp=0.49,0.32]
+ec8c860d	unknown	none	grp=28286d14 blocks=1 [uvset=2 fp=0.50,0.46]
+c6c596f5	left_arm	owner	grp=1509eaff blocks=1 [uvset=2 fp=0.73,0.44]
+3e7d1109	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.52,0.56]
+77841355	unknown	none	grp=089b9d09 no-placement-block
+38379935	right_arm	group	grp=4c328051 no-placement-block
+e77a393f	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.51,0.44]
+6ad448ae	left_leg	group	grp=63e686b7 blocks=2 [uvset=4 fp=1.48,0.25] [uvset=4 fp=1.48,0.25]
+792e6562	left_leg	group	grp=63e686b7 blocks=2 [uvset=4 fp=1.48,0.25] [uvset=4 fp=1.48,0.25]
+fe99d855	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.68,0.70]
+1e61ab1c	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.55]
+862d8acd	left_arm	owner	grp=97d58b97 blocks=1 [uvset=4 fp=1.58,0.72]
+ece9acbb	torso	group	grp=302a6ad5 blocks=1 [uvset=2 fp=0.29,0.60]
+487e402d	right_arm	group	grp=17c09418 blocks=1 [uvset=4 fp=0.19,0.34]
+8b1e5c97	unknown	none	grp=4ac1b72a blocks=1 [uvset=4 fp=0.61,0.60]
+28191972	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.27,0.41]
+2d1e7d52	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.89,0.42]
+d5e901f5	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.91,0.36]
+3a818339	unknown	none	grp=28286d14 blocks=1 [uvset=2 fp=0.50,0.40]
+08683747	unknown	none	grp=04d172f6 blocks=1 [uvset=4 fp=1.01,0.68]
+e11a1061	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.72,-0.45]
+2cb625ba	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.75,0.49]
+7800e9da	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.44,0.16]
+2780d3fa	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+babe3dba	torso	group	grp=a87a2e0f blocks=2 [uvset=2 fp=0.71,0.78] [uvset=2 fp=0.71,0.78]
+8bef110e	unknown	none	grp=d069da5a blocks=1 [uvset=2 fp=0.03,0.28]
+355feea5	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.39,0.35]
+9f099a9c	head_or_neck	owner	grp=375cd11a blocks=1 [uvset=4 fp=0.73,0.56]
+34f8bfde	unknown	none	grp=b9339a05 blocks=1 [uvset=4 fp=1.58,0.28]
+67215a51	left_arm	owner	grp=1509eaff blocks=1 [uvset=2 fp=0.88,0.40]
+916cc9be	right_leg	uvset	grp=ebd570e3 blocks=1 [uvset=5 fp=0.36,0.76]
+db3f3ddc	head_or_neck	group	grp=8cf610fc blocks=1 [uvset=4 fp=0.31,0.44]
+52e0c3a4	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.43,0.35]
+8c5c952b	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.75,0.47]
+1d0ac77c	torso	owner	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.36]
+47f299d2	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.55,0.56]
+7d551142	unknown	none	grp=9410e79c blocks=1 [uvset=4 fp=0.43,0.18]
+a66a80e2	back	owner	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.48,0.58]
+7cc9849d	unknown	none	grp=f13cc158 blocks=1 [uvset=4 fp=1.49,0.85]
+c6cb47b6	back	uvset	grp=0d9b4bc4 blocks=1 [uvset=3 fp=0.49,0.48]
+7535b8e4	neck	group	grp=44eb5200 blocks=1 [uvset=5 fp=0.74,0.67]
+037e300b	unknown	none	grp=70c99fc5 blocks=1 [uvset=2 fp=0.90,0.61]
+bc7563fb	unknown	none	grp=7fea21f5 blocks=1 [uvset=4 fp=0.50,0.60]
+8919512d	torso	group	grp=a87a2e0f blocks=2 [uvset=3 fp=0.20,0.82] [uvset=3 fp=0.20,0.82]
+04db3efd	unknown	none	grp=8111acbd blocks=1 [uvset=2 fp=0.82,0.07]
+3f335b1b	left_arm	owner	grp=fc7d53d9 blocks=1 [uvset=4 fp=1.03,0.65]
+440392ae	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.90,0.34]
+9b18de15	back_left_leg	group	grp=dbd8d6c2 blocks=1 [uvset=5 fp=1.53,0.73]
+dfb9b30e	left_arm	group	grp=fd866d63 blocks=1 [uvset=2 fp=0.71,0.52]
+2eec8a83	right_arm	group	grp=a4782c36 no-placement-block
+7cce4201	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.44,0.32]
+ec4b2478	back_right_leg	owner	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.49,0.57]
+c08754ed	back_left_leg	owner	grp=6594d21d blocks=1 [uvset=5 fp=1.52,0.56]
+9bb799ea	neck	group	grp=12926679 blocks=2 [uvset=2 fp=0.50,0.21] [uvset=2 fp=0.50,0.21]
+c8d4e969	left_leg	group	grp=6594d21d blocks=1 [uvset=4 fp=1.59,0.62]
+faf7ed59	left_leg	owner	grp=75eb5122 blocks=1 [uvset=4 fp=1.49,0.45]
+8726645b	unknown	none	grp=ec45046e blocks=1 [uvset=4 fp=0.63,0.36]
+7c24b4f3	head_or_neck	group	grp=375cd11a blocks=1 [uvset=4 fp=0.75,0.64]
+f837bf7b	right_arm	group	grp=4a151301 blocks=1 [uvset=4 fp=0.21,0.59]
+db0bffb6	back	uvset	grp=980c20e1 blocks=1 [uvset=3 fp=0.50,0.30]
+6c4b3bab	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.40,0.23]
+34058d07	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.76,0.33]
+af0fc2f3	head_or_neck	owner	grp=8cf610fc blocks=1 [uvset=4 fp=0.33,0.46]
+e4aaae20	left_leg	owner	grp=d5b7625f blocks=1 [uvset=4 fp=1.49,0.44]
+d6997a14	unknown	none	grp=d75a045f no-placement-block
+745aa15b	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.72,0.45]
+36b1c3b5	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.74]
+226e8a8f	left_leg	group	grp=256a3a62 blocks=1 [uvset=5 fp=1.42,0.77]
+7959dbfe	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.97,0.53]
+9de7b48c	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.91,0.50]
+4b104aac	right_leg	group	grp=c671acaf blocks=1 [uvset=5 fp=0.60,0.73]
+71cab6d5	left_leg	group	grp=256a3a62 blocks=1 [uvset=5 fp=1.44,0.78]
+ecad5f25	back	uvset	grp=2efc9cdc blocks=1 [uvset=3 fp=0.38,0.44]
+32efe17b	back	group	grp=0d1f1b4d no-placement-block
+ab3501b2	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.40,0.54]
+fd639d5a	unknown	none	grp=ba509595 blocks=5 [uvset=2 fp=0.50,0.92] [uvset=2 fp=0.50,0.92] [uvset=2 fp=0.50,0.92] [uvset=2 fp=0.50,0.92] [uvset=4 fp=0.72,0.48]
+0925823d	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.29,0.68]
+d4d80399	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.28,0.66]
+78593818	left_arm	owner	grp=bba335b4 blocks=1 [uvset=4 fp=1.52,0.53]
+b459d2f3	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.73,0.48]
+3b72c2f0	left_arm	owner	grp=fd866d63 blocks=1 [uvset=2 fp=0.75,0.52]
+1681dc8f	unknown	none	grp=1f5890a9 no-placement-block
+1af9a087	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.50,0.52]
+516a5860	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.75,0.65]
+748b7f50	neck	owner	grp=fcc0c531 blocks=1 [uvset=2 fp=0.67,1.55]
+860afceb	left_arm	owner	grp=3a344dd0 no-placement-block
+6fe778ef	left_leg	group	grp=63e686b7 blocks=1 [uvset=2 fp=0.69,1.27]
+4a020d97	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.29,0.39]
+7743f346	right_leg	group	grp=c671acaf blocks=1 [uvset=5 fp=0.60,0.71]
+7d85fb29	unknown	none	grp=ebd570e3 blocks=1 [uvset=4 fp=0.63,0.75]
+1828048e	left_arm	owner	grp=1509eaff blocks=1 [uvset=2 fp=0.49,0.43]
+3253f479	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.76,0.33]
+8cd09e38	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.78,0.52]
+a4fdef91	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.49,0.59]
+b56b616e	unknown	none	grp=e232c2d2 blocks=1 [uvset=2 fp=1.67,0.38]
+6d7538a3	unknown	none	grp=980c20e1 no-placement-block
+97baf5df	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+1ae720c5	right_arm	group	grp=50c96f0a blocks=2 [uvset=0 fp=0.10,0.89] [uvset=4 fp=0.20,0.42]
+27cfca85	unknown	none	grp=399a9c28 blocks=2 [uvset=2 fp=0.63,0.88] [uvset=2 fp=0.37,0.88]
+20989039	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.71,0.66]
+c8f2381a	unknown	none	grp=e1251173 no-placement-block
+4a2ec742	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.50,0.64]
+e293e674	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.56,-0.48]
+7c015d31	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.89]
+cf57939e	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.69]
+b5b742a6	left_arm	owner	grp=1527e13c no-placement-block
+3c18cb66	back	uvset	grp=d24982fd blocks=1 [uvset=3 fp=0.53,0.13]
+b6cd7ece	right_leg	owner	grp=5939ffe0 blocks=1 [uvset=5 fp=0.62,0.56]
+331e200d	neck	group	grp=12926679 blocks=2 [uvset=2 fp=0.50,0.22] [uvset=2 fp=0.50,0.22]
+384ff72e	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.24,0.63]
+4bdca910	unknown	none	grp=012a53de no-placement-block
+8626443f	unknown	none	grp=ba509595 no-placement-block
+5d2eadac	right_leg	uvset	grp=d24982fd blocks=2 [uvset=5 fp=0.50,-0.63] [uvset=5 fp=0.50,-0.63]
+f783db3c	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.73,0.72]
+10f874c7	torso	group	grp=16af092e no-placement-block
+f53b04b7	left_leg	group	grp=75eb5122 blocks=2 [uvset=4 fp=1.62,0.42] [uvset=4 fp=1.16,0.42]
+4d17a931	right_leg	uvset	grp=764d8a26 blocks=1 [uvset=5 fp=0.49,0.42]
+56583771	back	uvset	grp=b3a919f8 blocks=1 [uvset=3 fp=0.30,0.26]
+871d1c92	unknown	none	grp=012a53de no-placement-block
+4ae56c89	back_right_leg	owner	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.50,0.51]
+f8012577	unknown	none	blocks=2 [uvset=4 fp=1.57,0.30] [uvset=4 fp=1.58,0.30]
+858c48d5	right_leg	group	grp=5939ffe0 blocks=1 [uvset=5 fp=0.60,0.58]
+2fa07e25	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.45,0.43]
+087f0169	torso	group	grp=69dabb8b no-placement-block
+6e12f920	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.51,0.59]
+2348b0df	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.43,0.27]
+9a709b8d	left_leg	group	grp=d5b7625f blocks=1 [uvset=4 fp=1.50,0.58]
+27aeeb44	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.51,0.59]
+84b421ff	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.52]
+67071aa5	back	group	grp=0d1f1b4d blocks=2 [uvset=3 fp=0.50,0.66] [uvset=3 fp=0.50,0.66]
+46b9ddb4	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.41]
+09384329	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.46,0.23]
+4d3a1317	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.51,0.54]
+b1d1228d	right_arm	group	grp=b249c93b no-placement-block
+9379c715	unknown	none	grp=4ac1b72a blocks=1 [uvset=4 fp=0.63,0.55]
+7cb638d3	left_leg	group	grp=63e686b7 blocks=1 [uvset=4 fp=1.50,0.24]
+763e5d73	unknown	none	grp=089b9d09 blocks=2 [uvset=4 fp=0.47,0.43] [uvset=4 fp=1.47,0.43]
+d5d5ef33	torso	group	grp=d37f7931 no-placement-block
+c8d1e2aa	back	group	grp=7054a1bb blocks=1 [uvset=3 fp=0.72,0.32]
+2179cf81	back	group	grp=0d1f1b4d blocks=2 [uvset=3 fp=0.51,0.59] [uvset=3 fp=0.51,0.59]
+bfa01cb4	back	group	grp=0d1f1b4d no-placement-block
+c4400756	left_arm	group	grp=bba335b4 no-placement-block
+35be83ca	right_arm	group	grp=4a151301 blocks=1 [uvset=4 fp=0.25,0.56]
+b56ae761	unknown	none	grp=e1251173 blocks=1 [uvset=4 fp=1.79,0.55]
+dcd36259	left_leg	group	grp=d5b7625f blocks=1 [uvset=2 fp=0.76,1.39]
+b906f9f2	back	group	grp=0d1f1b4d no-placement-block
+8191ad9e	left_leg	group	grp=63e686b7 blocks=1 [uvset=4 fp=1.49,0.26]
+ac42753e	unknown	none	grp=ba509595 no-placement-block
+b0cebcc0	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.68,0.70]
+2e594b0b	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.55]
+4024532f	torso	group	grp=302a6ad5 blocks=1 [uvset=2 fp=0.29,0.60]
+5f17bca2	left_arm	group	grp=97d58b97 blocks=1 [uvset=4 fp=1.58,0.72]
+66ba7ca5	right_arm	group	grp=17c09418 blocks=1 [uvset=4 fp=0.19,0.34]
+7b2abcb0	unknown	none	grp=4ac1b72a blocks=1 [uvset=4 fp=0.61,0.60]
+95caf4d4	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.27,0.41]
+fb5899c7	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.89,0.42]
+47216470	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.91,0.36]
+2b05e43e	unknown	none	grp=28286d14 blocks=1 [uvset=2 fp=0.50,0.40]
+f64192fa	unknown	none	grp=04d172f6 blocks=1 [uvset=4 fp=1.01,0.68]
+d3e475f6	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.72,-0.45]
+566d7928	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.75,0.49]
+4e39964c	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.44,0.16]
+d9d2389e	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+35fd3442	torso	group	grp=a87a2e0f blocks=2 [uvset=2 fp=0.71,0.78] [uvset=2 fp=0.71,0.78]
+9e99b663	unknown	none	grp=d069da5a blocks=1 [uvset=2 fp=0.03,0.28]
+eaa1d92a	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.39,0.35]
+e8e8ae61	head_or_neck	group	grp=375cd11a blocks=1 [uvset=4 fp=0.73,0.56]
+9511b635	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.88,0.40]
+a2a76c33	right_leg	uvset	grp=ebd570e3 blocks=1 [uvset=5 fp=0.36,0.76]
+1e1dc398	head_or_neck	group	grp=8cf610fc blocks=1 [uvset=4 fp=0.31,0.44]
+a82b6e38	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.43,0.35]
+d34fa314	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.75,0.47]
+c34a93fd	torso	owner	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.36]
+b9c3fd77	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.55,0.56]
+89afc761	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.48,0.58]
+932a3cec	unknown	none	grp=9410e79c blocks=1 [uvset=4 fp=0.43,0.18]
+b208ef1b	unknown	none	grp=f13cc158 blocks=1 [uvset=4 fp=1.49,0.85]
+78d8abc2	back	uvset	grp=0d9b4bc4 blocks=1 [uvset=3 fp=0.49,0.48]
+b9d49cb9	unknown	none	grp=70c99fc5 blocks=1 [uvset=2 fp=0.90,0.61]
+acb2c476	unknown	none	grp=7fea21f5 blocks=1 [uvset=4 fp=0.50,0.60]
+9c22f740	torso	group	grp=a87a2e0f blocks=2 [uvset=3 fp=0.20,0.82] [uvset=3 fp=0.20,0.82]
+ba972a76	unknown	none	grp=8111acbd blocks=1 [uvset=2 fp=0.82,0.07]
+517fffb4	left_arm	group	grp=fc7d53d9 blocks=1 [uvset=4 fp=1.03,0.65]
+90ab2c00	unknown	none	grp=e3a17fe7 blocks=1 [uvset=4 fp=0.90,0.34]
+886638b0	back_left_leg	group	grp=dbd8d6c2 blocks=1 [uvset=5 fp=1.53,0.73]
+d1fc1793	left_arm	group	grp=fd866d63 blocks=1 [uvset=2 fp=0.71,0.52]
+40cb2e40	right_arm	group	grp=a4782c36 no-placement-block
+a4541110	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.44,0.32]
+230011e1	back_right_leg	owner	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.49,0.57]
+ee273028	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.52,0.56]
+ac0e3a97	neck	group	grp=12926679 blocks=2 [uvset=2 fp=0.50,0.21] [uvset=2 fp=0.50,0.21]
+f045b84a	left_leg	group	grp=6594d21d blocks=1 [uvset=4 fp=1.59,0.62]
+438efe82	left_leg	owner	grp=75eb5122 blocks=1 [uvset=4 fp=1.49,0.45]
+0703e410	unknown	none	grp=ec45046e blocks=3 [uvset=5 fp=0.77,-0.43] [uvset=5 fp=0.81,-0.30] [uvset=4 fp=0.63,0.36]
+8f06dab7	head_or_neck	group	grp=375cd11a blocks=1 [uvset=4 fp=0.75,0.64]
+0d7d648c	back	uvset	grp=980c20e1 blocks=1 [uvset=3 fp=0.50,0.30]
+5d789e06	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.40,0.23]
+5645d187	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.76,0.33]
+d3800bd3	head_or_neck	group	grp=8cf610fc blocks=1 [uvset=4 fp=0.33,0.46]
+5632912e	left_leg	group	grp=d5b7625f blocks=2 [uvset=4 fp=1.48,0.44] [uvset=4 fp=1.49,0.44]
+a3bf1460	unknown	none	grp=d75a045f no-placement-block
+869c45de	left_arm	group	grp=1509eaff blocks=3 [uvset=5 fp=0.49,-0.36] [uvset=4 fp=1.55,0.66] [uvset=2 fp=0.72,0.45]
+47f36638	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.74]
+90d5675b	left_leg	group	grp=256a3a62 blocks=1 [uvset=5 fp=1.42,0.77]
+8531f3b2	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.97,0.53]
+8baa1011	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.91,0.50]
+f15a973e	right_leg	group	grp=c671acaf blocks=1 [uvset=5 fp=0.60,0.73]
+638c9a59	left_leg	group	grp=256a3a62 blocks=1 [uvset=5 fp=1.44,0.78]
+d3bbad42	back	uvset	grp=2efc9cdc blocks=1 [uvset=3 fp=0.38,0.44]
+24f54586	back	group	grp=0d1f1b4d no-placement-block
+e05f6c06	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.40,0.54]
+02a95f3b	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.28,0.66]
+f76b5ecd	unknown	none	grp=399fb475 blocks=3 [uvset=5 fp=0.78,-0.35] [uvset=4 fp=1.57,0.80] [uvset=4 fp=0.29,0.68]
+8ac4dcef	left_arm	group	grp=bba335b4 blocks=1 [uvset=4 fp=1.52,0.53]
+f79c593b	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.73,0.48]
+1537f67f	left_arm	group	grp=fd866d63 blocks=1 [uvset=2 fp=0.75,0.52]
+012eb1e9	unknown	none	grp=1f5890a9 no-placement-block
+63b8fcfd	torso	group	grp=a87a2e0f blocks=1 [uvset=2 fp=0.75,0.65]
+ff5b6947	right_arm	group	grp=86cc072b blocks=1 [uvset=4 fp=0.50,0.52]
+44fc2032	neck	group	grp=fcc0c531 blocks=1 [uvset=2 fp=0.67,1.55]
+93c4985e	left_arm	group	grp=3a344dd0 no-placement-block
+5d725405	left_leg	group	grp=63e686b7 blocks=1 [uvset=2 fp=0.69,1.27]
+11071ba2	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.29,0.39]
+499917f1	right_leg	group	grp=c671acaf blocks=1 [uvset=5 fp=0.60,0.71]
+8fd09fbe	unknown	none	grp=ebd570e3 blocks=1 [uvset=4 fp=0.63,0.75]
+217152b4	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.76,0.33]
+29ea2812	left_arm	group	grp=1509eaff blocks=1 [uvset=2 fp=0.49,0.43]
+092396e0	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.78,0.52]
+92534a3c	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.49,0.59]
+a7bdc613	unknown	none	grp=e232c2d2 blocks=5 [uvset=5 fp=0.76,-0.51] [uvset=5 fp=0.74,-0.58] [uvset=5 fp=0.71,-0.38] [uvset=5 fp=0.69,-0.64] [uvset=2 fp=1.67,0.38]
+3f365c26	unknown	none	grp=980c20e1 no-placement-block
+82b54bd4	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.73]
+7e4e6756	right_arm	group	grp=50c96f0a blocks=1 [uvset=4 fp=0.20,0.42]
+86488775	unknown	none	grp=399a9c28 blocks=2 [uvset=2 fp=0.63,0.88] [uvset=2 fp=0.37,0.88]
+3e49cb9b	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.71,0.66]
+74470ec5	unknown	none	grp=e1251173 no-placement-block
+5c0ceafe	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.50,0.64]
+dd56dbfa	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.56,-0.48]
+2a323994	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.89]
+2d6d4fcc	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.50,0.69]
+d4507fd8	left_arm	group	grp=1527e13c no-placement-block
+1102753a	back	uvset	grp=d24982fd blocks=1 [uvset=3 fp=0.53,0.13]
+a490da55	right_leg	group	grp=5939ffe0 blocks=1 [uvset=5 fp=0.62,0.56]
+444bc268	neck	group	grp=12926679 blocks=2 [uvset=2 fp=0.50,0.22] [uvset=2 fp=0.50,0.22]
+7d20ee66	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.50,0.43]
+768488cf	back	group	grp=2b32474f blocks=1 [uvset=3 fp=0.50,0.52]
+a542e5e3	unknown	none	grp=9410e79c blocks=1 [uvset=2 fp=0.17,1.55]
+125e4a37	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.12,0.37]
+2d1479a3	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.13,0.37]
+1f3c29c6	torso	group	grp=68a2bd50 blocks=1 [uvset=2 fp=0.38,0.37]
+55f6c1fa	back	group	grp=0d1f1b4d no-placement-block
+1da20708	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.51,0.61]
+13636eb5	right_arm	group	grp=4a151301 blocks=1 [uvset=4 fp=0.22,0.59]
+4c031fe1	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.75,0.61]
+418a3d5d	back	group	grp=0d1f1b4d blocks=3 [uvset=3 fp=0.50,0.58] [uvset=3 fp=0.50,0.58] [uvset=3 fp=0.50,0.58]
+90bf6de5	right_leg	group	grp=f4a6aca1 blocks=1 [uvset=4 fp=0.50,0.46]
+ab43d35a	torso	owner	grp=68a2bd50 no-placement-block
+c84d8134	torso	group	grp=d37f7931 blocks=1 [uvset=2 fp=0.50,0.68]
+16e7626d	left_leg	group	grp=63e686b7 blocks=1 [uvset=4 fp=1.52,0.16]
+94586107	unknown	none	grp=399fb475 blocks=1 [uvset=4 fp=0.26,0.66]
+f854f529	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.58]
+d9093af3	back	uvset	grp=e534fd0f blocks=1 [uvset=3 fp=0.34,0.38]
+fdfa2c18	right_leg	uvset	grp=2e3ff261 blocks=1 [uvset=5 fp=0.52,0.50]
+332c06ce	unknown	none	grp=e1251173 no-placement-block
+a868059d	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.49,0.23]
+094e8ca1	torso	group	grp=d37f7931 no-placement-block
+5fbf244f	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.56,0.53]
+5c15b969	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.74,0.49]
+fc4a2a23	left_arm	owner	grp=bba335b4 blocks=1 [uvset=4 fp=1.56,0.58]
+eb4066b3	back	uvset	grp=25c3fbe2 blocks=2 [uvset=3 fp=0.50,0.88] [uvset=3 fp=0.50,0.88]
+cfaac22b	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.38]
+5a59f5d0	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.51,0.59]
+51825b06	unknown	none	grp=012a53de blocks=1 [uvset=4 fp=0.50,0.44]
+62712d77	unknown	none	grp=2e3ff261 blocks=1 [uvset=4 fp=1.50,0.47]
+f07a91be	back_right_leg	group-majority	grp=bef4a1e0 blocks=1 [uvset=5 fp=0.49,0.61]
+371a0c42	left_arm	owner	grp=006fabe3 no-placement-block
+229a0ef7	torso	owner	grp=302a6ad5 blocks=1 [uvset=2 fp=0.33,0.67]
+9737c966	unknown	none	no-placement-block
+864f729f	right_arm	owner	grp=b249c93b blocks=1 [uvset=4 fp=0.46,0.21]
+24988d7d	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.49,0.25]
+bedcd90f	back	uvset	grp=13090c0c blocks=1 [uvset=3 fp=0.50,0.36]
+90fb728b	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.72,0.34]
+dc982951	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.43,0.24]
+78d27e7b	right_leg	group	grp=b0ea2a38 blocks=1 [uvset=4 fp=0.52,0.25]
+e610a955	unknown	none	grp=cdd20c03 no-placement-block
+34f32b70	right_arm	group	grp=b249c93b blocks=1 [uvset=5 fp=0.62,-0.50]
+da111edc	left_leg	uvset	grp=eb636bb7 blocks=1 [uvset=5 fp=1.52,0.26]
+a7470e81	back_left_leg	group-majority	grp=6594d21d no-placement-block
+8b7fc647	unknown	none	grp=28286d14 no-placement-block
+a516645a	right_arm	group	grp=17c09418 no-placement-block
+f776a66c	unknown	none	grp=aef4908b no-placement-block
+c4fc08bf	right_arm	owner	grp=4a151301 blocks=1 [uvset=4 fp=0.20,0.54]
+2ec820b7	right_arm	group	grp=b249c93b blocks=1 [uvset=4 fp=0.41,0.21]
+7b31831f	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.38]
+5f9a46c5	left_arm	group	grp=fc7d53d9 blocks=2 [uvset=4 fp=0.98,0.71] [uvset=4 fp=1.98,0.71]
+151818ed	back_left_leg	group	grp=6594d21d blocks=1 [uvset=5 fp=1.54,0.70]
+cc7dbd8c	torso	group	grp=16af092e blocks=1 [uvset=2 fp=0.63,0.41]
+e6cd04cd	back	uvset	grp=13090c0c blocks=2 [uvset=3 fp=0.51,0.60] [uvset=3 fp=0.51,0.60]
+7ecf579f	unknown	none	grp=9410e79c blocks=1 [uvset=2 fp=0.22,1.20]
+f71e3ea2	right_leg	uvset	grp=40520ccd blocks=1 [uvset=5 fp=0.51,0.46]
+b232c401	unknown	none	no-placement-block
+ea4dd1a5	unknown	none	grp=399a9c28 blocks=1 [uvset=2 fp=0.50,0.79]
+888e462e	neck	group	grp=44eb5200 blocks=1 [uvset=4 fp=0.71,0.69]
+e50e0de3	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.41]
+95fdd20a	right_leg	uvset	grp=b9339a05 blocks=1 [uvset=5 fp=0.39,0.46]
+072d35cc	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.51,0.41]
+ab9ef338	unknown	none	grp=399a9c28 no-placement-block
+6d38d6eb	torso	group	grp=69dabb8b blocks=1 [uvset=2 fp=0.50,0.35]
+74ecfd11	back	uvset	grp=d24982fd blocks=1 [uvset=3 fp=0.50,0.09]
+00875c50	torso	group	grp=16af092e blocks=1 [uvset=2 fp=0.60,0.37]
+887b2913	left_arm	group	grp=bba335b4 no-placement-block
+02c0568e	unknown	none	grp=d775abe6 no-placement-block
+bc077d0c	right_arm	owner	grp=b28d1f1a no-placement-block
+f9297892	right_arm	group	grp=4c328051 blocks=1 [uvset=4 fp=0.41,0.25]
+b7001402	unknown	none	grp=51e00d73 blocks=1 [uvset=4 fp=0.42,0.34]
+2fdfe664	unknown	none	grp=764d8a26 blocks=1 [uvset=4 fp=1.80,0.28]
+cf1cbbcf	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.54]
+e7e644ec	right_arm	owner	grp=86cc072b blocks=1 [uvset=4 fp=0.40,0.58]
+4c5656c4	back	uvset	grp=57989f8a blocks=1 [uvset=3 fp=0.64,0.22]
+daf5130d	back	uvset	grp=0c401bc2 blocks=1 [uvset=3 fp=0.51,0.88]
+5e207e49	unknown	none	grp=d53acc89 blocks=2 [uvset=4 fp=0.51,0.29] [uvset=4 fp=1.50,0.21]
+b247ea02	unknown	none	grp=4214a25d no-placement-block
+6b442b6a	back_right_leg	group-majority	grp=bef4a1e0 no-placement-block
+6e2c5813	unknown	none	grp=ba509595 blocks=1 [uvset=4 fp=0.74,0.46]
+803dea88	unknown	none	grp=7bb43cd5 blocks=7 [uvset=4 fp=0.36,0.35] [uvset=4 fp=1.48,0.60] [uvset=4 fp=1.47,0.47] [uvset=4 fp=0.45,0.49] [uvset=4 fp=0.45,0.62] [uvset=4 fp=0.96,0.70] [uvset=4 fp=0.45,0.30]
+630f688d	right_arm	group	grp=50c96f0a blocks=1 [uvset=4 fp=0.22,0.43]
+2001a770	left_leg	group	grp=ab86a011 no-placement-block
+b618dbd1	left_leg	group	grp=75eb5122 no-placement-block
+3b903c98	torso	group	grp=302a6ad5 blocks=1 [uvset=2 fp=0.26,0.73]
+cc1648a1	back	uvset	grp=2efc9cdc blocks=1 [uvset=3 fp=0.35,0.32]
+50f1a066	right_arm	group	grp=b28d1f1a blocks=1 [uvset=2 fp=0.29,0.37]
+245b35bb	neck	owner	grp=12926679 no-placement-block
+7828990f	unknown	none	grp=99ad9136 no-placement-block
+c62659dd	back	group	grp=2b32474f blocks=1 [uvset=3 fp=0.50,0.53]
+f559ff05	back	group	grp=0d1f1b4d blocks=1 [uvset=3 fp=0.50,0.58]
+468ece47	torso	group	grp=69dabb8b no-placement-block
+f1e7bb75	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.70]
+26fbdecd	right_leg	uvset	grp=b9339a05 blocks=1 [uvset=5 fp=0.44,0.56]
+5e9126df	neck	group	grp=12926679 blocks=1 [uvset=4 fp=0.50,0.72]
+5a9f2a16	right_arm	group	grp=50c96f0a blocks=2 [uvset=4 fp=0.23,0.42] [uvset=4 fp=1.23,0.42]
+8ed2ddd0	back	uvset	grp=2eedce35 blocks=1 [uvset=3 fp=0.68,0.39]
+64db3894	unknown	none	grp=9410e79c blocks=1 [uvset=2 fp=0.20,1.24]
+50c622ca	unknown	none	no-placement-block

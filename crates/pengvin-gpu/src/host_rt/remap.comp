@@ -1,0 +1,122 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Instance {
+    uvec4 x;
+    uvec4 y;
+    uvec4 z;
+    uvec4 info;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Row { uvec4 entry; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Stats { uint word[]; };
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    uint64_t dst;
+    uint64_t table;
+    uint64_t stats;
+    uint count;
+    uint mask;
+    uint passthrough;
+    uint nearRadius;
+} pc;
+
+bool lookup(uvec2 address, out uvec2 mapped) {
+    if (pc.table == 0ul || address == uvec2(0)) return false;
+    uint h = address.x ^ (address.y * 0x9e3779b9u);
+    h = (h ^ (h >> 16)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+    h ^= h >> 16;
+    for (uint i = 0; i < REMAP_PROBES; ++i) {
+        uint slot = (h + i) & pc.mask;
+        uvec4 row = Row(pc.table + 16ul * slot).entry;
+        if (row.xy == uvec2(0)) break;
+        if (row.xy == address) {
+            mapped = row.zw;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool finiteRow(uvec4 v) {
+    return all(notEqual(v & 0x7f800000u, uvec4(0x7f800000u)));
+}
+
+bool invertible(vec3 a, vec3 b, vec3 c) {
+    float d = a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
+            + a.z * (b.x * c.y - b.y * c.x);
+    uint bits = floatBitsToUint(d) & 0x7fffffffu;
+    return bits != 0u && bits < 0x7f800000u;
+}
+
+bool culled(uint flags, vec4 x, vec4 y, vec4 z) {
+    if (pc.nearRadius == 0u) return false;
+    if ((flags & REMAP_ROW_RAM) != 0u) return true;
+    uint code = (flags & REMAP_ROW_FLAGS) >> REMAP_ROW_REACH_SHIFT;
+    if (code == 0u) return false;
+    uint step = code - 1u;
+    const uvec4 fraction = uvec4(0u, 0x1837f1u, 0x3504f4u, 0x5744fdu);
+    float reach = uintBitsToFloat((((step >> 2) + 127u) << 23) | fraction[step & 3u]);
+    vec4 squared = x * x + y * y + z * z;
+    float scale = (1.0 + max(max(squared.x, squared.y), squared.z)) * 0.5;
+    float limit = uintBitsToFloat(pc.nearRadius) + reach * scale;
+    return squared.w > limit * limit;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.count) return;
+    Instance src = Instance(pc.src + 64ul * index);
+    Instance dst = Instance(pc.dst + 64ul * index);
+    uvec4 x = src.x, y = src.y, z = src.z, info = src.info;
+    vec4 a = uintBitsToFloat(x), b = uintBitsToFloat(y), c = uintBitsToFloat(z);
+    Stats stats = Stats(pc.stats);
+    bool track = pc.stats != 0ul;
+    bool named = info.x >> 24 != 0u;
+    bool available = false;
+    uvec2 mapped;
+    if (!(finiteRow(x) && finiteRow(y) && finiteRow(z) && invertible(a.xyz, b.xyz, c.xyz))) {
+        x = floatBitsToUint(vec4(1, 0, 0, 0));
+        y = floatBitsToUint(vec4(0, 1, 0, 0));
+        z = floatBitsToUint(vec4(0, 0, 1, 0));
+        if (track) atomicAdd(stats.word[REMAP_STAT_SANITIZED], 1u);
+    } else if (lookup(info.zw, mapped)) {
+        if (track) {
+#ifdef COUNT_RESOLVED
+            atomicAdd(stats.word[REMAP_STAT_RESOLVED], 1u);
+#endif
+            if (named && (mapped.x & REMAP_ROW_LEFT) != 0u) atomicAdd(stats.word[REMAP_STAT_LEFT_NAMED], 1u);
+        }
+        available = !culled(mapped.x, a, b, c);
+        info.zw = uvec2(mapped.x & ~REMAP_ROW_FLAGS, mapped.y);
+    } else if (info.zw != uvec2(0)) {
+        if (pc.passthrough != 0u) {
+            available = true;
+#ifdef COUNT_RESOLVED
+            if (track) atomicAdd(stats.word[REMAP_STAT_RESOLVED], 1u);
+#endif
+        } else if (track) {
+            atomicAdd(stats.word[REMAP_STAT_MISSES], 1u);
+            if (named && atomicAdd(stats.word[REMAP_STAT_MISSING], 1u) == 0u) {
+                stats.word[REMAP_STAT_FIRST_INDEX] = index;
+                stats.word[REMAP_STAT_FIRST_BLAS_LO] = info.z;
+                stats.word[REMAP_STAT_FIRST_BLAS_HI] = info.w;
+            }
+        }
+    }
+    if (!available) {
+        info.x &= 0xffffffu;
+        info.zw = uvec2(0);
+    }
+    // Keep only the D3D12-defined instance flags (bits 24..27 of the SBT-offset/flags word, which
+    // map 1:1 onto VkGeometryInstanceFlagBitsKHR). The console title can leave Xbox-only bits such
+    // as 0xC0 in the flags byte; on Vulkan bits 28..29 would mean FORCE_OPACITY_MICROMAP_2_STATE /
+    // DISABLE_OPACITY_MICROMAPS and the rest are undefined.
+    info.y &= 0x0FFFFFFFu;
+    dst.x = x;
+    dst.y = y;
+    dst.z = z;
+    dst.info = info;
+}

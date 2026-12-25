@@ -1,0 +1,38 @@
+# Villain Wear on PengVIn: clean release defaults
+# Author: Villain (https://github.com/Villain-GH), GPL-3.0-or-later
+mode = canvas
+frame_hook = on
+# live studio dressing uses the VISE native script host (profiles/natives.1.0.2.1.json), not frame_work;
+# frame_work stays off (legacy vicky-swap frame-hook path only)
+probe_scene = on
+probe_capture = off
+probe_takeover = on
+preview_copy = on
+model_swap = on
+section_cam = on
+noon = off
+body_shape = on
+face_sculpt = off
+jiggle = off
+skin_tone = on
+furry_aggro = off
+add_items = on
+# hides items that do not load for the body (written to villain-wear-dropped.tsv in the data folder)
+auto_hide = on
+# no look is forced on Lucia at start (code default is lucia:vicki#0); looks picked in the menu still apply
+appearance = off
+# card pictures are made locally; switch on to let Villain Wear take them
+card_capture = off
+card_capture_session = off
+world_freeze = capture
+world_freeze_time_scale = 1.0
+character_hooks = off
+fur_capture = off
+native_trace = off
+shop_cam_log = off
+recolor_test = off
+# features the owner plays with (live config 12-13): fur mask texture zones and eye colours, strand colour zones
+texture_override = on
+eye_tint_scope = lead
+mesh_patch_strands = on
+anim_wheel = on

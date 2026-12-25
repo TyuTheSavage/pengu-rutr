@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "records.glsl"
+
+layout(local_size_x = 256) in;
+
+const uint64_t GIVEN = 1ul;
+
+struct Job {
+    uint64_t pairs;
+    uint64_t destination;
+    uint64_t stats;
+    uint64_t words;
+    uint64_t copy;
+    uint rows;
+    uint most;
+};
+struct Row { uvec4 part[4]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs { Job job[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Ends {
+    uvec4 launch;
+    uvec4 pad[3];
+    uint tops[16];
+    uint ends[256];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Lines { Row row[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Copy { Row row[]; };
+layout(push_constant, std430) uniform Input { Jobs jobs; } pc;
+
+shared uint counts[256];
+shared uint sums[256];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint first = lane & ~15u;
+    Job job = pc.jobs.job[gl_WorkGroupID.x];
+    if (job.rows == 0u) {
+        return;
+    }
+    uint n = 0u;
+    if (lane < job.rows) {
+        Record draw;
+        draw.stats = job.stats;
+        draw.most = job.most;
+        u64vec2 row = Pairs(job.pairs).pair[lane];
+        n = row.y == GIVEN ? uint(row.x) : groups(row, 0u, draw);
+        Copy(job.copy).row[lane] = Lines(job.words).row[lane];
+    }
+    counts[lane] = n;
+    barrier();
+    uint sum = 0u;
+    for (uint i = first; i <= lane; ++i) {
+        sum += counts[i];
+    }
+    sums[lane] = sum;
+    barrier();
+    for (uint i = 15u; i < first; i += 16u) {
+        sum += sums[i];
+    }
+    Ends dst = Ends(job.destination);
+    if (first < job.rows) {
+        dst.ends[lane] = sum;
+    }
+    if (lane == first + 15u) {
+        dst.tops[lane >> 4u] = sum;
+    }
+    if (lane == 255u) {
+        uint y = max(1u, (sum + job.most - 1u) / job.most);
+        uint x = y == 1u ? sum : (sum - 1u) / y + 1u;
+        dst.launch = uvec4(x, y, 1u, 0u);
+    }
+}

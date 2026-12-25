@@ -1,0 +1,6 @@
+name = "Wasted Extender"
+version = "1.10.0"
+author = "Wasted Extender contributors"
+description = "Holds the title's Wasted death camera/ragdoll, keeps a smoothed rubber-band orbit camera locked to the ragdoll through the title's camera transitions, hides the WASTED title throughout, ramps slow motion from 0.3× to 0.5× and holds it for the 30 s hold, and skips silently with A/Space."
+library = "libwasted_extender.so"
+enabled = false

@@ -1,0 +1,707 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+
+#ifdef REBASED
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#endif
+#include "buffer_format.glsl"
+#ifdef REBASED
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+spirv_execution_mode(capabilities = [4466], 4461, 16);
+#include "turns.glsl"
+
+float16_t mulAddHalf(float a, float b, float c) {
+    // All addends are -0. Round the product to odd before narrowing so a
+    // rounded f32 midpoint cannot change which half is nearest.
+    precise float p = fma(a, b, c);
+    precise float error = fma(a, b, -p);
+    uint bits = floatBitsToUint(p);
+    if ((bits & 1u) == 0 && error != 0. && !isnan(error)) {
+        bits += ((floatBitsToUint(error) ^ bits) >> 31) == 0 ? 1u : ~0u;
+    }
+    return float16_t(uintBitsToFloat(bits));
+}
+
+spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
+
+uint saturateToUint(float n) {
+    return n >= 4294967296. ? 0xffffffffu : uint(nclamp(n, 0., uintBitsToFloat(0x4f7fffffu)));
+}
+#else
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint load1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 load2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 load3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 load4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+spirv_instruction(set = "RADV.alu", id = 1) float sine(float turns);
+spirv_instruction(set = "RADV.alu", id = 2) float cosine(float turns);
+spirv_instruction(set = "RADV.alu", id = 3) float16_t mulAddHalf(float a, float b, float c);
+spirv_instruction(set = "RADV.alu", id = 8) uint saturateToUint(float n);
+#endif
+
+layout(local_size_x = 128) in;
+layout(triangles, max_vertices = 128, max_primitives = 128) out;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+#ifndef REBASED
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vectors {
+    uvec4 q[];
+};
+#endif
+
+out gl_MeshPerVertexEXT {
+    vec4 gl_Position;
+} gl_MeshVerticesEXT[];
+
+perprimitiveEXT out gl_MeshPerPrimitiveEXT {
+    bool gl_CullPrimitiveEXT;
+} gl_MeshPrimitivesEXT[];
+
+#ifdef REBASED
+#define HALVES vec4
+#else
+#define HALVES f16vec4
+#endif
+layout(location = 0) out vec4 maps01[];
+layout(location = 1) out vec4 maps23[];
+layout(location = 2) out vec4 localMotion[];
+layout(location = 3) out vec4 previousYW[];
+layout(location = 4) out vec4 paint[];
+#ifdef PENGVIN_NO_DEFORM
+layout(location = 9) out HALVES colorLow[];
+layout(location = 10) out HALVES colorHigh[];
+layout(location = 11) out HALVES basisLow[];
+layout(location = 12) out HALVES basisHigh[];
+layout(location = 13) out HALVES frameLow[];
+layout(location = 14) out HALVES frameHigh[];
+layout(location = 15) out HALVES frame2Low[];
+layout(location = 16) out HALVES frame2High[];
+#else
+layout(location = 8) out HALVES colorLow[];
+layout(location = 9) out HALVES colorHigh[];
+layout(location = 10) out HALVES basisLow[];
+layout(location = 11) out HALVES basisHigh[];
+layout(location = 12) out HALVES frameLow[];
+layout(location = 13) out HALVES frameHigh[];
+#endif
+
+const uint sceneTable = 8, modelTable = 9, uniformTable = 10, streamsLow = 11, streamsHigh = 12, drawMode = 13,
+           indexTable = 15;
+#ifdef REBASED
+#include "mesh_buffers.glsl"
+
+uint word(uvec4 d, uint off) {
+    return rawWord(raw(d), off & ~3u);
+}
+
+vec4 readRow(Span b, uint off) {
+    if ((uint(b.start) & 3u) == 0 && off <= b.bytes && b.bytes - off >= 16) {
+        return quad(b.start + off);
+    }
+    return tail(b, off);
+}
+
+vec4 row(uvec4 d, uint off) {
+    return readRow(raw(d), off);
+}
+
+uint uniformWord(uvec4 d, uint off) {
+    return word(scalar(d), off);
+}
+
+vec4 uniformRow(uvec4 d, uint off) {
+    return readRow(scalar(d), off);
+}
+#else
+#ifdef PENGVIN_GFX103
+const uint raw32 = 0x31016facu, unorm8x4 = 0x31038facu, snorm16x2 = 0x31018facu, unorm1010102 = 0x31032facu,
+           oobBase = 0x31000000u;
+#else
+const uint raw32 = 0x30016facu, unorm8x4 = 0x3002afacu, snorm16x2 = 0x30018facu, unorm1010102 = 0x30024facu,
+           oobBase = 0x30000000u;
+#endif
+const uint raw = 9u, scalar = 0x80009u, typed = 0x100009u;
+
+uvec4 descriptor(uint slot, uint offset) {
+    return Vectors(uint64_t(root.p[slot] & ~3u) + offset).q[0];
+}
+
+uvec4 table(uint slot, uint offset) {
+    uvec4 d = descriptor(slot, offset);
+    return uvec4(d.x, d.y & 65535u, d.z * max(1u, bitfieldExtract(d.y, 16, 14)), raw32);
+}
+
+uint word(uvec4 b, uint off) {
+    return load1(raw, b, off & ~3u, 0, 0, 0);
+}
+
+vec4 row(uvec4 b, uint off) {
+    return uintBitsToFloat(load4(raw, b, off, 0, 0, 0));
+}
+
+uint uniformWord(uvec4 b, uint off) {
+    return load1(scalar, b, 0, off, 0, 0);
+}
+
+vec4 uniformRow(uvec4 b, uint off) {
+    return uintBitsToFloat(load4(scalar, b, 0, off, 0, 0));
+}
+#endif
+
+#if defined(REBASED) || defined(PENGVIN_SKIN4) || defined(PENGVIN_NO_DEFORM)
+vec4 normDivide(vec4 v, float mx, float inv) {
+    precise vec4 q = v * inv;
+    precise vec4 r = fma(-q, vec4(mx), v);
+    return fma(r, vec4(inv), q);
+}
+
+vec3 normDivide(vec3 v, float mx, float inv) {
+    precise vec3 q = v * inv;
+    precise vec3 r = fma(-q, vec3(mx), v);
+    return fma(r, vec3(inv), q);
+}
+
+vec2 normDivide(vec2 v, float mx, float inv) {
+    precise vec2 q = v * inv;
+    precise vec2 r = fma(-q, vec2(mx), v);
+    return fma(r, vec2(inv), q);
+}
+#endif
+
+vec4 colorAt(uvec4 b, uint off) {
+#ifndef REBASED
+    if ((b.x & 3u) != 0)
+#endif
+    {
+#if defined(REBASED) || defined(PENGVIN_SKIN4) || defined(PENGVIN_NO_DEFORM)
+        uint bits = word(b, off);
+        return normDivide(vec4(uvec4(bits, bits >> 8, bits >> 16, bits >> 24) & 255u), 255., 1. / 255.);
+#else
+        return unpackUnorm4x8(word(b, off));
+#endif
+    }
+#ifndef REBASED
+    b.w = unorm8x4;
+    return uintBitsToFloat(load4(typed, b, off, 0, 0, 0));
+#endif
+}
+
+uint stream(uvec4 v, uint at, uint index) {
+    uint d = uniformWord(v, at);
+    return ((d >> 7) & 0x1fffffcu) + index * ((d >> 3) & 60u);
+}
+
+vec3 position(uvec4 v, uint index) {
+    uint off = stream(v, 0, index), a = word(v, off), b = word(v, off + 4);
+    vec3 quantized = vec3(a >> 8, ((b & 65535) << 8) | (a & 255), b >> 16);
+    vec4 bias = uniformRow(v, 96);
+    precise vec3 pos = quantized * uniformRow(v, 112).xyz + bias.xyz;
+#ifdef REBASED
+    // The fourth bias word is an integer axis selector, including 1 (an f32 subnormal).
+    uint axis = uniformWord(v, 108);
+#else
+    uint axis = floatBitsToUint(bias.w);
+#endif
+    return axis == 0 ? pos.zyx : axis == 1 ? pos.yzx : pos;
+}
+
+vec2 uv(uvec4 v, uint at, uint index, float scale) {
+    uint offset = stream(v, at, index);
+    uint first = word(v, offset);
+    if ((uniformWord(v, at) & 15) == 2) {
+        return uintBitsToFloat(uvec2(first, word(v, offset + 4)));
+    }
+#ifndef REBASED
+    if ((v.x & 3u) != 0)
+#endif
+    {
+#if defined(REBASED) || defined(PENGVIN_SKIN4) || defined(PENGVIN_NO_DEFORM)
+        vec2 raw = vec2(bitfieldExtract(int(first), 0, 16), bitfieldExtract(int(first), 16, 16));
+        return max(normDivide(raw, 32767., 1. / 32767.), vec2(-1.)) * scale;
+#else
+        return unpackSnorm2x16(first) * scale;
+#endif
+    }
+#ifndef REBASED
+    v.w = snorm16x2;
+    return uintBitsToFloat(load2(typed, v, offset, 0, 0, 0)) * scale;
+#endif
+}
+
+vec2 mapUV(vec2 tc, vec3 a, vec3 b, vec2 weights) {
+    precise vec2 r = fma(vec2(a.x, b.x), tc.xx, fma(vec2(a.y, b.y), tc.yy, vec2(a.z, b.z) * weights));
+    return r;
+}
+
+vec3 octahedral(vec2 xy) {
+    precise float z = 1. - abs(xy.x) - abs(xy.y);
+    float fold = clamp(-z, 0., 1.);
+    return vec3(xy + mix(vec2(fold), vec2(-fold), greaterThanEqual(xy, vec2(0))), z);
+}
+
+vec3 unitVector(vec3 v) {
+    precise float m = fma(v.x, v.x, fma(v.z, v.z, v.y * v.y));
+    precise vec3 q = v * inversesqrt(m);
+    return q;
+}
+
+f16vec3 unitHalf(vec3 v) {
+    precise float m = fma(v.x, v.x, fma(v.z, v.z, v.y * v.y));
+    float f = inversesqrt(m);
+    return f16vec3(mulAddHalf(f, v.x, -0.), mulAddHalf(f, v.y, -0.), mulAddHalf(f, v.z, -0.));
+}
+
+void decodeFrame(uint code, out vec3 normal, out vec3 tangent) {
+    bool rotated = (code >> 31) != 0;
+    uvec2 pair = rotated ? uvec2(code, code >> 10) & 1023u : uvec2(code, code >> 8) & 255u;
+    precise vec2 xy = vec2(pair) * (rotated ? uintBitsToFloat(0x3a802008) : uintBitsToFloat(0x3b808081)) * 2. - 1.;
+    precise vec3 n = octahedral(xy);
+    precise float m = fma(n.z, n.z, fma(n.y, n.y, n.x * n.x));
+    n *= inversesqrt(m);
+    normal = n;
+    if (rotated) {
+        precise float turns =
+            fma(uintBitsToFloat(0x3bc9422c), float(bitfieldExtract(code, 20, 10)), uintBitsToFloat(0xc0490fdb)) *
+            uintBitsToFloat(0x3e22f983);
+#ifdef REBASED
+        precise float s = turns_trig(turns, false), c = turns_trig(turns, true);
+#else
+        precise float s = sine(turns), c = cosine(turns);
+#endif
+        float signZ = n.z >= 0. ? 1. : -1.;
+        precise float inv = 1. / (n.z + signZ);
+        precise float k = n.y * inv * n.x;
+        precise vec3 ac = vec3(fma(inv * n.x, signZ * n.x, -1.), signZ * k, signZ * n.x);
+        precise vec3 bs = vec3(k, fma(n.y * inv, n.y, -signZ), n.y);
+        precise vec3 p = fma(ac, vec3(c), -bs * s);
+        tangent = p;
+    } else {
+        vec2 packed = vec2(uvec2(code >> 16, code >> 23) & 127u);
+        tangent = unitVector(octahedral(fma(packed, vec2(uintBitsToFloat(0x3c810204)), vec2(-1.))));
+    }
+}
+
+mat4 matrix(uvec4 m, uint at) {
+    return mat4(uniformRow(m, at), uniformRow(m, at + 16), uniformRow(m, at + 32), uniformRow(m, at + 48));
+}
+
+mat3x4 bone(uvec4 m, uint i) {
+    uint at = i * 48;
+    return mat3x4(row(m, at), row(m, at + 16), row(m, at + 32));
+}
+
+vec3 rotateBone(mat3x4 b, vec3 v) {
+    precise vec3 r = fma(vec3(b[0].z, b[1].z, b[2].z), v.zzz,
+                         fma(vec3(b[0].y, b[1].y, b[2].y), v.yyy, vec3(b[0].x, b[1].x, b[2].x) * v.x));
+    return r;
+}
+
+vec3 rotateWorld(mat4 m, vec3 v) {
+    precise vec3 r = fma(m[2].xyz, v.zzz, fma(m[1].xyz, v.yyy, m[0].xyz * v.x));
+    return r;
+}
+
+vec4 project(mat4 m, vec3 v) {
+    precise vec4 r = m[3] + (m[2] * v.z + (m[1] * v.y + m[0] * v.x));
+    return r;
+}
+
+vec3 transformPoint(mat3x4 b, vec3 v) {
+    precise vec3 r =
+        vec3(b[0].w, b[1].w, b[2].w) + (vec3(b[0].z, b[1].z, b[2].z) * v.z +
+                                        (vec3(b[0].y, b[1].y, b[2].y) * v.y + vec3(b[0].x, b[1].x, b[2].x) * v.x));
+    return r;
+}
+
+vec4 previousPosition(mat3x4 b, mat4 m, mat4 vp, vec3 v) {
+    precise vec3 q = fma(vec3(b[0].z, b[1].z, b[2].z), v.zzz,
+                         fma(vec3(b[0].y, b[1].y, b[2].y), v.yyy,
+                             fma(vec3(b[0].x, b[1].x, b[2].x), v.xxx, vec3(b[0].w, b[1].w, b[2].w))));
+    precise vec4 h = fma(m[2], q.zzzz, fma(m[1], q.yyyy, fma(m[0], q.xxxx, m[3])));
+    precise vec4 t = fma(vp[2], h.zzzz, fma(vp[1], h.yyyy, vp[0] * h.x));
+    return fma(vp[3], h.wwww, t);
+}
+
+vec3 perpendicular(vec3 t, vec3 n, float hand) {
+    precise vec3 r = fma(-t.zxy, n.yzx, t.yzx * n.zxy) * hand;
+    return r;
+}
+
+float16_t tangentAngle(vec3 guide, vec3 t, vec3 b) {
+    precise float x = fma(guide.x, t.x, fma(guide.y, t.y, guide.z * t.z));
+    precise float y = fma(guide.x, b.x, fma(guide.y, b.y, guide.z * b.z));
+    if (x == 0.) {
+        return float16_t(y < 0. ? -.5 : .5);
+    }
+    precise float ratio = y * (1. / x);
+    bool small = abs(ratio) <= 1.;
+    float u = small ? ratio : 1. / ratio;
+    float r = u * u;
+    float poly = fma(uintBitsToFloat(0xbc46c6a5), r, uintBitsToFloat(0x3d5be101));
+    poly = fma(poly, r, uintBitsToFloat(0xbdf0555d));
+    poly = fma(poly, r, uintBitsToFloat(0x3e468bc1));
+    poly = fma(poly, r, uintBitsToFloat(0xbeaa5476));
+    poly = fma(poly, r, uintBitsToFloat(0x3f7ffea5));
+    float a = fma(abs(u), poly, small ? 0. : uintBitsToFloat(0xbfc90fdb));
+    a = uintBitsToFloat((floatBitsToUint(a) & 0x7fffffffu) | (floatBitsToUint(ratio) & 0x80000000u));
+    if (x < 0.) {
+        a += y < 0. ? -3.14159265359 : 3.14159265359;
+    }
+    return mulAddHalf(uintBitsToFloat(0x3ea2f983), a, -0.);
+}
+
+vec3 flushHalfSubnormals(f16vec3 v) {
+    uvec3 u = uvec3(float16BitsToUint16(v));
+    return vec3(uint16BitsToFloat16(u16vec3(mix(u, uvec3(0), equal(u & 0x7c00u, uvec3(0))))));
+}
+
+#ifdef PENGVIN_SKIN4
+uint remapBone(uvec4 remap, uint mapBase, uint baseKey, uint slot) {
+    uint key = slot + baseKey;
+    uint mask = word(remap, mapBase + ((key >> 2) & 1020u));
+    uint bit = 1u << (key & 15u);
+    return (mask & bit) != 0u ? 1u + (mask >> 16) + bitCount(mask & (bit - 1u)) : 0u;
+}
+
+mat3x4 scaleBone(mat3x4 b, float w) {
+    precise vec4 r0 = b[0] * w;
+    precise vec4 r1 = b[1] * w;
+    precise vec4 r2 = b[2] * w;
+    return mat3x4(r0, r1, r2);
+}
+
+mat3x4 addScaledBone(mat3x4 acc, mat3x4 b, float w) {
+    precise vec4 s0 = b[0] * w, s1 = b[1] * w, s2 = b[2] * w;
+    precise vec4 r0 = acc[0] + s0, r1 = acc[1] + s1, r2 = acc[2] + s2;
+    return mat3x4(r0, r1, r2);
+}
+
+mat3x4 fmaScaledBone(mat3x4 acc, mat3x4 b, float w) {
+    precise vec4 r0 = fma(b[0], vec4(w), acc[0]);
+    precise vec4 r1 = fma(b[1], vec4(w), acc[1]);
+    precise vec4 r2 = fma(b[2], vec4(w), acc[2]);
+    return mat3x4(r0, r1, r2);
+}
+#else
+uint paletteIndex(uvec4 v, uint header, uint index) {
+    uint format = header >> 17;
+    uint slot = format & 4095;
+    if ((header & 0x60000000u) != 0x60000000u) {
+        uint off = ((uniformWord(v, 32) >> 7) & 0x1fffffcu) + (index << (format & 31));
+        slot = (word(v, off) >> ((off & 3) * 8)) & (slot == 0 ? 255u : 65535u);
+    }
+    uvec4 skeleton = table(modelTable, 0);
+    uint map = uniformWord(skeleton, 116);
+    if (map != 0xffffffffu) {
+        uint key = slot + uniformWord(skeleton, 84);
+        uint mask = word(table(sceneTable, 2752), (map & ~3u) + ((key >> 2) & 1020));
+        uint bit = 1u << (key & 15);
+        slot = (mask & bit) != 0 ? 1u + (mask >> 16) + bitCount(mask & (bit - 1)) : 0u;
+    }
+    return slot & 4095;
+}
+#endif
+
+#ifdef PENGVIN_NO_DEFORM
+vec4 direction4At(uvec4 data, uint offset) {
+#ifndef REBASED
+    if ((data.x & 3u) != 0)
+#endif
+    {
+        uint bits = word(data, offset);
+        return vec4(normDivide(vec3(uvec3(bits, bits >> 10, bits >> 20) & 1023u), 1023., 1. / 1023.),
+                    float(bits >> 30) * (1. / 3.));
+    }
+#ifndef REBASED
+    data.w = unorm1010102;
+    return uintBitsToFloat(load4(typed, data, offset, 0, 0, 0));
+#endif
+}
+#else
+vec3 directionAt(uvec4 data, uint offset) {
+#ifndef REBASED
+    if ((data.x & 3u) != 0)
+#endif
+    {
+        uint bits = word(data, offset);
+#if defined(REBASED) || defined(PENGVIN_SKIN4)
+        return normDivide(vec3(uvec3(bits, bits >> 10, bits >> 20) & 1023u), 1023., 1. / 1023.);
+#else
+        return vec3(uvec3(bits, bits >> 10, bits >> 20) & 1023u) * (1. / 1023.);
+#endif
+    }
+#ifndef REBASED
+    data.w = unorm1010102;
+    return uintBitsToFloat(load3(typed, data, offset, 0, 0, 0));
+#endif
+}
+#endif
+
+void vertex(uint lane, uint index, uint header) {
+#ifdef REBASED
+    uvec4 data = uvec4(root.p[streamsLow], root.p[streamsHigh] & 65535, invalid, 0u);
+#else
+    uvec4 data = uvec4(root.p[streamsLow], root.p[streamsHigh] & 65535, 0xffffffffu, raw32);
+#endif
+    uvec4 instance = table(modelTable, 0);
+    uvec4 geometry = table(sceneTable, 160);
+    uvec4 objects = table(sceneTable, 2848);
+    uvec4 variants = table(sceneTable, 2560);
+    uvec4 parts = table(modelTable, 256);
+    uvec4 uniforms = table(uniformTable, 0);
+
+    uint object = uniformWord(table(modelTable, 64), 20) * 48;
+    uint style = uniformWord(objects, object + 36) >> 16;
+    uint transform = uniformWord(objects, object + 4) >> 16;
+    uint mode = uniformWord(variants, style * 1580 + 944);
+#ifdef PENGVIN_SKIN4
+    vec4 weights = colorAt(data, stream(data, 24, index));
+    uint boneDesc = uniformWord(data, 32);
+    uint boneOff = ((boneDesc >> 7) & 0x1fffffcu) + index * ((boneDesc >> 3) & 60u);
+    bool boneU8 = (boneDesc & 15u) == 5u;
+    uint boneW0 = word(data, boneOff);
+    uint rawX = boneU8 ? (boneW0 & 255u) : (boneW0 & 65535u);
+    uint map = uniformWord(instance, 116);
+    bool hasMap = map != 0xffffffffu;
+    uint mapBase = map & ~3u;
+    uint baseKey = hasMap ? uniformWord(instance, 84) : 0u;
+    uvec4 remap = hasMap ? table(sceneTable, 2752) : uvec4(0u);
+    uint baseNow = uniformWord(instance, 48);
+    uint basePrev = uniformWord(instance, 52);
+
+    uint b0 = (hasMap ? remapBone(remap, mapBase, baseKey, rawX) : rawX) & 4095u;
+    mat3x4 now = scaleBone(bone(geometry, baseNow + b0), weights.x);
+    mat3x4 prev = scaleBone(bone(geometry, basePrev + b0), weights.x);
+    if (weights.y != 0.) {
+        uint rawY = boneU8 ? ((boneW0 >> 8) & 255u) : (boneW0 >> 16);
+        uint b1 = (hasMap ? remapBone(remap, mapBase, baseKey, rawY) : rawY) & 4095u;
+        now = addScaledBone(now, bone(geometry, baseNow + b1), weights.y);
+        prev = fmaScaledBone(prev, bone(geometry, basePrev + b1), weights.y);
+        if (weights.z != 0.) {
+            uint boneW1 = boneU8 ? boneW0 : word(data, boneOff + 4u);
+            uint rawZ = boneU8 ? ((boneW1 >> 16) & 255u) : (boneW1 & 65535u);
+            uint b2 = (hasMap ? remapBone(remap, mapBase, baseKey, rawZ) : rawZ) & 4095u;
+            now = addScaledBone(now, bone(geometry, baseNow + b2), weights.z);
+            prev = fmaScaledBone(prev, bone(geometry, basePrev + b2), weights.z);
+            if (weights.w != 0.) {
+                uint rawW = boneU8 ? (boneW1 >> 24) : (boneW1 >> 16);
+                uint b3 = (hasMap ? remapBone(remap, mapBase, baseKey, rawW) : rawW) & 4095u;
+                now = addScaledBone(now, bone(geometry, baseNow + b3), weights.w);
+                prev = fmaScaledBone(prev, bone(geometry, basePrev + b3), weights.w);
+            }
+        }
+    }
+    vec3 pos = position(data, index);
+    vec4 history =
+        previousPosition(prev, matrix(table(modelTable, 224), 64), matrix(table(modelTable, 288), 416), pos);
+    vec2 screen =
+        uintBitsToFloat(uvec2(uniformWord(table(modelTable, 192), 68), uniformWord(table(modelTable, 192), 72)));
+    precise vec2 motion = vec2(.5, -.5) * history.xy * screen;
+    localMotion[lane] = vec4(pos, motion.x);
+    previousYW[lane].xy = vec2(motion.y, history.w);
+    mat4 world = matrix(table(modelTable, 224), 0);
+    mat4 view = matrix(table(modelTable, 288), 352);
+    vec3 model = transformPoint(now, pos);
+    vec3 worldPos = project(world, model).xyz;
+    gl_MeshVerticesEXT[lane].gl_Position = project(view, worldPos);
+#else
+    uint skin = paletteIndex(data, header, index);
+    mat3x4 now = bone(geometry, uniformWord(instance, 48) + skin);
+    mat3x4 prev = bone(geometry, uniformWord(instance, 52) + skin);
+    vec3 pos = position(data, index);
+    mat4 world = matrix(table(modelTable, 224), 0);
+    mat4 view = matrix(table(modelTable, 288), 352);
+    vec3 model = transformPoint(now, pos);
+    vec3 worldPos = project(world, model).xyz;
+    gl_MeshVerticesEXT[lane].gl_Position = project(view, worldPos);
+
+    vec4 history =
+        previousPosition(prev, matrix(table(modelTable, 224), 64), matrix(table(modelTable, 288), 416), pos);
+    vec2 screen =
+        uintBitsToFloat(uvec2(uniformWord(table(modelTable, 192), 68), uniformWord(table(modelTable, 192), 72)));
+    precise vec2 motion = vec2(.5, -.5) * history.xy * screen;
+    localMotion[lane] = vec4(pos, motion.x);
+    previousYW[lane].xy = vec2(motion.y, history.w);
+#endif
+
+    float scale = uintBitsToFloat(uniformWord(data, 124));
+    vec2 u = uv(data, 12, index, scale), v = uv(data, 16, index, scale), w = uv(data, 56, index, scale);
+    vec3 a = vec3(1, 0, 0), b = vec3(0, 1, 0);
+    vec4 mapping = uniformRow(uniforms, 176);
+    if (mapping.y >= 0.) {
+        uvec4 transforms = table(sceneTable, 1536);
+        uint offset = transform * 96 + saturateToUint(mapping.y) * 12;
+        a = uniformRow(transforms, offset).xyz;
+        b = uniformRow(transforms, offset + 48).xyz;
+    }
+    maps01[lane] = vec4(mapUV(u, a, b, mapping.zw), mapUV(v, a, b, mapping.zw));
+    maps23[lane] = vec4(mapUV(w, a, b, mapping.zw), uv(data, 60, index, scale));
+
+    uint code = word(data, stream(data, 8, index));
+    vec3 n, t;
+    decodeFrame(code, n, t);
+    vec3 N = rotateBone(now, n), T = rotateBone(now, t);
+    float hand = (code & 0x40000000) != 0 ? -1. : 1.;
+    vec3 crossAxis = perpendicular(T, N, hand);
+#ifdef PENGVIN_NO_DEFORM
+    vec4 dir4 = direction4At(data, stream(data, 44, index));
+    vec3 guide = fma(dir4.xyz, vec3(2), vec3(-1));
+    vec3 G = rotateBone(now, guide);
+    float16_t angle = tangentAngle(G, T, crossAxis);
+    f16vec3 norm = unitHalf(rotateWorld(world, N));
+    f16vec3 tang = unitHalf(rotateWorld(world, T));
+    vec3 normF = flushHalfSubnormals(norm);
+    f16vec3 bitan = unitHalf(perpendicular(flushHalfSubnormals(tang), normF, hand));
+    f16vec3 tang2 = unitHalf(rotateWorld(world, G));
+    precise float hand2 = fma(2., dir4.w, -1.);
+    f16vec3 bitan2 = unitHalf(perpendicular(flushHalfSubnormals(tang2), normF, hand2));
+    basisLow[lane] = f16vec4(worldPos.y, norm.x, norm.z, n.y);
+    basisHigh[lane] = f16vec4(worldPos.z, norm.y, n.x, n.z);
+    frameLow[lane] = f16vec4(tang.x, tang.z, bitan.x, bitan.z);
+    frameHigh[lane] = f16vec4(tang.y, hand, bitan.y, angle);
+    frame2Low[lane].xyz = f16vec3(tang2.x, tang2.z, bitan2.y);
+    frame2High[lane].xyz = f16vec3(tang2.y, bitan2.x, bitan2.z);
+#else
+    vec3 guide = fma(directionAt(data, stream(data, 44, index)), vec3(2), vec3(-1));
+    float16_t angle = tangentAngle(rotateBone(now, guide), T, crossAxis);
+    f16vec3 norm = unitHalf(rotateWorld(world, N));
+    f16vec3 tang = unitHalf(rotateWorld(world, T));
+    f16vec3 bitan = unitHalf(perpendicular(flushHalfSubnormals(tang), flushHalfSubnormals(norm), hand));
+    basisLow[lane] = f16vec4(worldPos.y, norm.x, norm.z, tang.y);
+    basisHigh[lane] = f16vec4(worldPos.z, norm.y, tang.x, tang.z);
+    frameLow[lane].xyz = f16vec3(hand, bitan.y, angle);
+    frameHigh[lane].xy = f16vec2(bitan.x, bitan.z);
+#endif
+
+    uint offset = stream(data, 4, index);
+    vec4 first = (uniformWord(data, 4) & 15) == 6 ? colorAt(data, offset) : row(data, offset);
+    vec4 second = colorAt(data, stream(data, 48, index));
+    vec3 third = colorAt(data, stream(data, 52, index)).xyz;
+    uint layer = saturateToUint(first.w * 255.), secondary = saturateToUint(second.w * 255.);
+    uint part = word(parts, 4 * layer);
+    if (part > 255) {
+        part = 0;
+    }
+    bool hidden = (word(variants, style * 1580 + 876 + 4 * (layer >> 5)) & (1u << (layer & 31))) != 0;
+    uint detail = hidden ? 0 : word(table(modelTable, 96), 16 * secondary + 12);
+    uint tags = part | (secondary << 8) | (((detail - 1) & 255) << 24) | ((((detail >> 8) - 1) & 255) << 16);
+    paint[lane].x = uintBitsToFloat(tags);
+    uint bias = word(table(sceneTable, 2720), 100 * (part + uniformWord(parts, 1024)) + 52);
+    float alpha = clamp(unpackHalf2x16(bias).y + clamp(n.z, 0., 1.), 0., 1.);
+    vec4 color = mode == 0 ? first : mode == 1 ? second : vec4(mode == 2 ? third : first.xyz, alpha);
+    colorLow[lane] = f16vec4(color.x, color.z, second.x, second.z);
+    colorHigh[lane] = f16vec4(color.y, color.w, second.y, worldPos.x);
+}
+
+#ifndef REBASED
+uint hostFormat(uint format) {
+#ifdef PENGVIN_GFX103
+    return format <= 77 ? format : 0;
+#else
+    if (format <= 29) {
+        return format;
+    }
+    if (format == 36) {
+        return 30;
+    }
+    if (format == 43) {
+        return 31;
+    }
+    if (format == 44 || format == 45) {
+        return format - 12;
+    }
+    if (format >= 48 && format <= 77) {
+        return format - 14;
+    }
+    return 0;
+#endif
+}
+
+uint meshletIndex(uint mode, uint group) {
+    uvec4 d = descriptor(indexTable, (mode & 1023) * 32);
+    uint index = ((mode >> 6) & 0x1ffff0u) + group;
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint format = bufferFormat(d.w);
+    uint bytes = format <= 6 ? 1 : format <= 19 ? 2 : format <= 61 ? 4 : format <= 71 ? 8 : format <= 74 ? 12 : 16;
+    uint bounds = bitfieldExtract(d.w, 28, 2);
+    if (d.z == 0 || (bounds < 2 && index >= d.z) || (bounds == 0 && stride < bytes)) {
+        return 0;
+    }
+    uint64_t offset = uint64_t(index) * stride;
+#ifdef PENGVIN_GFX103
+    if (offset + bytes > 0x7ffffff0u || (bounds == 3 && offset + bytes > d.z)) {
+        return 0;
+    }
+#else
+    // buffer_load_format_x idxen has zero byte offset. Mode 3 checks the
+    // element size. The indexed address must still fit the aligned raw view.
+    if ((bounds == 3 && bytes > d.z) || offset + (d.x & 15u) + bytes > 0x7ffffff0u) {
+        return 0;
+    }
+#endif
+    uint host = hostFormat(format);
+    if (host == 0) {
+        return 0;
+    }
+    uint at = uint(offset) + (d.x & 15u);
+    uvec4 b = uvec4(d.x & ~15u, d.y & 65535, 0x7ffffff0u, oobBase | (host << 12) | (d.w & 7));
+    if ((at & (min(bytes, 4u) - 1u)) != 0) {
+#ifdef PENGVIN_GFX103
+        if (format < 20 || format > 22 || (d.w & 7) != 4) {
+            return 0;
+        }
+        b.w = raw32;
+        return load1(raw, b, at, 0, 0, 0) & 65535;
+#else
+        // The translated index-only load rejects misaligned addresses.
+        return 0;
+#endif
+    }
+    return load1(typed, b, at, 0, 0, 0) & 65535;
+}
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
+    uvec4 mesh = table(modelTable, 160);
+    uint header = uniformWord(mesh, 0);
+    uint count = header & 0x1ffffu;
+    uint mode = root.p[drawMode];
+    group &= 0x1ffffffu;
+    if ((mode & (1u << 28)) != 0) {
+        group = meshletIndex(mode, group);
+    } else if (group >= count) {
+        group = 0;
+    }
+
+    uint info = word(mesh, 12 + group * 16), starts = word(mesh, 16 + group * 16);
+    uint vertices = (info & 127) + 1, triangles = ((info >> 7) & 127) + 1;
+    SetMeshOutputsEXT(vertices, triangles);
+
+    uint base = 12 + count * 16;
+    if (lane < triangles) {
+        uint first = (starts >> 16) | ((info << 1) & 65536u);
+        uint packed = word(mesh, base + 4 * (first + lane));
+        gl_PrimitiveTriangleIndicesEXT[lane] =
+            min(uvec3(packed, packed >> 7, packed >> 14) & 127u, uvec3(vertices - 1));
+        gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT = false;
+    }
+    if (lane < vertices) {
+        uint first = (starts & 65535) | ((info << 2) & 65536u);
+        uint offset = base + uniformWord(mesh, 4) * 4 + 2 * (first + lane);
+        uint index = (word(mesh, offset & 0x7ffffffcu) >> ((offset & 2) * 8)) & 65535;
+        vertex(lane, index, header);
+    }
+}

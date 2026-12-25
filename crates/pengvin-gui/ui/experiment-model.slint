@@ -1,0 +1,150 @@
+import { RunFact, FrameBand } from "details.slint";
+import { Locale } from "kit.slint";
+
+export struct StudyShot { label: string, picture: image, difference: image, compared: bool }
+export struct StudyFrame { ordinal: int, at: float, ms: float, cpu: float, gpu: float, queue: float, acquire: float, ram: float, vram: float, urgent: float, links: float, shader: string, dispatch: float }
+export struct ExperimentGraph { frames: [StudyFrame], worst: int, label: string, bands: [FrameBand], scale: string, peak: string }
+export struct ExperimentMetric { label: string, variant: string, reading: string, level: float }
+export struct FrameStatus {
+    active: bool, done: int, advanced: int, expected: int, permille: int, route-advanced: int,
+}
+export struct ActivityRow {
+    machine: string, gpu: string, experiment: string, title: string, stage: string, pass: string, resolution: string,
+    elapsed: int, since: int, observed: bool, seen: int, advanced: int, step: int, phases: [string], frames: FrameStatus, shaders: string, shader-stats: [RunFact], fraction: float, online: bool, running: bool,
+    // What `pass` and `shaders`, English, put in place of their placeholders.
+    pass-number: int, pass-total: int, shaders-done: int, shaders-total: int,
+}
+export struct Comparison { reading: string, change: string, absolute: string }
+export struct AdminRun {
+    revision: string,
+    mismatch: string, key: string, experiment: string, title: string, at: string, duration: string, reading: string, gpu: string, measurements: [Comparison], detail: string, metric-count: int, values: [float], cpu: string, driver: string, failed: bool, counted: bool, machine: string, search: string,
+}
+export struct StudyPass { graph-index: int, setup: string, role: string, initial: bool, reading: string, tail: string, duration: string, compiled: string, cached: string, failed: string, ram: string, reused: bool }
+export struct RunOffer {
+    launches-title: bool,
+    key: string, title: string, purpose: string, blocked: string, estimate: string, facts: [RunFact], search: string,
+    // The card it runs on.
+    gpu: string,
+}
+export struct StudioMachine {
+    key: string, title: string, state: string, cpu: string, facts: [RunFact], search: string,
+    activity: ActivityRow, eligible: [RunFact], recent: [AdminRun],
+}
+export struct RunResult {
+    record: string, title: string, gpu: string, finished: string, state: string, note: string, search: string, review: bool,
+    variants: int, passes: string, reading: string, duration: string, mismatch: string,
+    facts: [RunFact], highlights: [RunFact], conditions: [RunFact],
+    shader-study: bool, trial-tail: string, trial-title: string, repeated: bool, draws: bool, trial-duration: bool, trial-reading: bool, trials: [StudyPass],
+    shots: [StudyShot], metrics: [ExperimentMetric], graphs: [ExperimentGraph],
+}
+export struct RunStatus {
+    running: bool, automatic: bool, title: string, status: string, until: string, seconds: int, can-pause: bool, held: bool, stopping: bool,
+}
+export struct RunSteps {
+    phases: [string], step: int, fraction: float, pass: string, count: string, eta: string,
+    frames: FrameStatus, stage-start: int, last-advance: int, shader-stats: [RunFact],
+    // What `pass`, `count` and `eta`, English, put in place of their placeholders.
+    pass-number: int, pass-total: int, count-done: int, count-total: int, eta-time: string,
+}
+
+export struct AdminExperiment {
+    earlier: [AdminRun],
+    activity: [ActivityRow], disconnected: [ActivityRow], reason: string, available: [ActivityRow], reserved: int,
+    metrics: [string], indices: [int], units: [string], device: bool, shaders: bool, samples: int, medians: [RunFact], summary: [RunFact],
+    above: string, below: string,
+    key: string, title: string, state: string, priority: string, plan: string, open: bool,
+    done: int, target: int, running: int, choices: [string], variants: int, failed: int,
+    search: string, facts: [RunFact], runs: [AdminRun],
+}
+export struct Destination { machine: bool, key: string, title: string }
+// `state`, `note` and `failures` are English, each with its count in place of {count}.
+export struct IndexRow { destination: Destination, state: string, state-count: int, note: string, note-count: int, active: bool, failures: string, failure-count: int, priority: bool }
+
+
+export global ExperimentViews {
+    pure callback clock(int) -> string;
+    // How long ago, here so it follows the language the window shows.
+    public pure function age(seconds: int) -> string {
+        if seconds < 1 { return Locale.t("just now"); }
+        if seconds < 60 { return Locale.fill(Locale.t("{count}s ago"), "count", seconds); }
+        if seconds < 3600 { return Locale.fill(Locale.t("{count}m ago"), "count", floor(seconds / 60)); }
+        if seconds < 86400 {
+            return Locale.fill(Locale.fill(Locale.t("{hours}h {minutes}m ago"), "hours", floor(seconds / 3600)), "minutes", mod(floor(seconds / 60), 60));
+        }
+        return Locale.fill(Locale.t("{count}d ago"), "count", floor(seconds / 86400));
+    }
+
+
+    pure callback estimate(int) -> string;
+    pure callback filter-offers([RunOffer], string) -> [RunOffer];
+    pure callback filter-results([RunResult], string) -> [RunResult];
+    pure callback run-filter([AdminRun], string) -> [AdminRun];
+    pure callback offer-pick([RunOffer], string) -> RunOffer;
+    pure callback studio-pick([AdminExperiment], string, int, int, int) -> AdminExperiment;
+    pure callback machine-pick([StudioMachine], string) -> StudioMachine;
+    pure callback pick([IndexRow], string) -> Destination;
+    pure callback index([AdminExperiment], [StudioMachine], int, string, int) -> [IndexRow];
+}
+
+export global Lab {
+    in property <bool> intro;
+    callback browse();
+    in property <bool> profile-confirmed;
+    callback confirm-profile() -> bool;
+    in property <bool> review-screenshots;
+    callback set-review-screenshots(bool);
+    in property <[RunOffer]> experiments;
+    in property <[RunResult]> history;
+    in property <string> gpu;
+    // "All cards" and then each card, when there are several.
+    in property <[string]> cards;
+    in property <int> card;
+    callback pick-card(int);
+    in property <bool> ready;
+    in property <bool> checking;
+    in property <bool> starting;
+    in property <string> blocker;
+    in property <string> error;
+    in property <string> unavailable-reason;
+    in property <RunStatus> session;
+    in property <RunSteps> steps;
+    in property <RunOffer> active;
+    in property <string> receipt;
+    in property <string> cache-status;
+    in property <bool> cache-busy;
+    in property <bool> cache-present;
+    out property <bool> working: root.session.running || root.session.automatic;
+    callback command(string, string);
+}
+
+export global Dashboard {
+    in property <[AdminExperiment]> queue;
+    in property <[StudioMachine]> machines;
+    in property <bool> available;
+    in property <bool> busy;
+    in property <int> running;
+    in property <int> online;
+    in-out property <int> now;
+    in property <string> error;
+    callback command(string, string, string);
+}
+
+export enum ExperimentDetail { none, source, result }
+
+export global ExperimentNav {
+    in property <int> tab;
+    in property <ExperimentDetail> detail;
+    in property <RunResult> result;
+    in property <string> source-title;
+    in property <string> source;
+    in property <string> pending;
+    in property <string> detail-error;
+    in property <[Destination]> trail;
+    callback switch-tab(int);
+    callback preview(RunOffer);
+    callback open-result(RunResult);
+    callback open-run(string);
+    callback visit(Destination, Destination);
+    callback reset();
+    callback back();
+}

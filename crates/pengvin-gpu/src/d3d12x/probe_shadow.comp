@@ -1,0 +1,100 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "probe_trace.glsl"
+
+layout(local_size_x = 32) in;
+
+bool occluded(uint slot, uint culling, vec3 origin, vec3 direction, float extent) {
+    if (!(extent > 0.0)) return false;
+    uint64_t va = structureAt(slot);
+    if (va == 0ul) return false;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | culling,
+                          0x40u, origin, 0.0, direction, extent);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT && rayQueryGetIntersectionTEXT(q, true) < extent;
+}
+
+uint halfVisibility(uint format) {
+    switch (format) {
+        case 23u: return 0x80008000u;
+        case 24u: return 0x40004000u;
+        case 25u: case 26u: return 0u;
+        case 27u: case 28u: return 0u;
+        case 29u: return 0x38003800u;
+        case 30u: return 0x80200400u;
+        case 31u: return 0x40100200u;
+        case 36u: return (14u << 27) | (14u << 17) | (14u << 6);
+        case 37u: return 0x80100200u;
+        case 38u: return 0x40080100u;
+        case 43u: return (14u << 26) | (14u << 16) | (14u << 5);
+        case 44u: return 0x80200802u;
+        case 45u: return 0x40100400u;
+        case 50u: return 0xa0080200u;
+        case 51u: return 0x10040100u;
+        case 56u: return 0x80808080u;
+        case 57u: return 0x40404040u;
+        case 20u: case 21u: case 22u: return 0x3f000000u;
+        default: return 0u;
+    }
+}
+
+void storeVisibility(uvec4 d, uint id, bool visible) {
+    uint fmt = bitfieldExtract(d.w, 12, 7);
+    if (fmt == 0u || fmt > 77u) return;
+    uint width = fmt <= 6u ? 1u : fmt <= 19u ? 2u : fmt <= 61u ? 4u : fmt <= 71u ? 8u : fmt <= 74u ? 12u : 16u;
+    uint64_t addr = recordAt(d, id, width);
+    if (addr == 0ul) return;
+    uint value = 0u;
+    if (visible) {
+        if (fmt == 1u) value = 0x80u;
+        else if (fmt == 2u) value = 0x40u;
+        else if (fmt == 7u) value = 0x8000u;
+        else if (fmt == 8u) value = 0x4000u;
+        else if (fmt == 13u) value = 0x3800u;
+        else if (fmt == 14u) value = 0x8080u;
+        else if (fmt == 15u) value = 0x4040u;
+        else if (fmt < 62u) value = halfVisibility(fmt);
+        else if (fmt == 65u) value = 0x80008000u;
+        else if (fmt == 66u) value = 0x40004000u;
+        else if (fmt == 71u) value = 0x38003800u;
+        else if (fmt < 65u || fmt >= 72u) value = 0x3f000000u;
+    }
+    if (width < 4u) {
+        storeNarrow(addr, width, value);
+        return;
+    }
+    ProbeWords dst = ProbeWords(addr);
+    dst.words[0] = value;
+    if (width >= 8u) dst.words[1] = value;
+    if (width >= 12u) dst.words[2] = value;
+    if (width >= 16u) dst.words[3] = value;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint mode = root.sgpr[6];
+    if (tid >= recordWord(pass(64u), mode)) return;
+    uvec4 params = pass(224u);
+    uint bricks = max(cbvLoad1(params, 0x14u), 1u);
+    uint index = recordWord(pass(mode == 16u ? 160u : 0u), tid);
+    uint cascade = mode == 16u ? index / bricks : index >> 29;
+    uint probe = mode == 16u ? index % bricks : index & 0xfffffffu;
+    uvec4 grid = scene(640u);
+    uvec2 cells = max(rawBufLoad2(PROBE_RAW_BUF, grid, 0x58cu, 0u, 0u, 0u), uvec2(1u));
+    uint xy = probe / cells.y;
+    uvec3 cell = uvec3(xy / cells.x, xy % cells.x, probe % cells.y);
+    vec3 local = (vec3(cell) + 0.5) / vec3(cells.xxy) * 2.0 - 1.0;
+    vec4 brick = vectorAt(grid, 0x594u + cascade * 16u);
+    vec3 extent = vec3(brick.ww, scalarAt(grid, 0x5f0u + cascade * 16u));
+    vec3 origin = fma(local, extent, brick.xyz);
+    vec3 direction = -pointAt(pass(32u), 0x110u);
+    float limit = uintBitsToFloat(cbvLoad1(params, 0x44u));
+    bool hit = occluded(128u, 0u, origin, direction, limit);
+    if (!hit) {
+        float start = exitSphere(origin, direction, 0.7 * scalarAt(grid, 0x7c8u));
+        hit = occluded(96u, gl_RayFlagsCullFrontFacingTrianglesEXT, fma(direction, vec3(start), origin), direction, limit - start);
+    }
+    uvec4 outputDesc = pass(192u);
+    storeVisibility(outputDesc, cascade * bricks + probe, !hit);
+}

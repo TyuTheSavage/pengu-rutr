@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "recall.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint TRACED = 0x40000000u;
+
+vec3 direction(uint request) {
+    vec2 uv = vec2(uvec2(request, request >> 13u) & 8191u) * (2.0 / 8191.0) - 1.0;
+    float z = 1.0 - abs(uv.x) - abs(uv.y);
+    float r = 1.0 - abs(z);
+    float turn = r == 0.0 ? 0.0 : ((abs(uv.y) - abs(uv.x)) / r + 1.0) * 0.78539816;
+    vec2 xy = vec2(cos(turn), sin(turn)) * r * sqrt(2.0 - r * r);
+    vec3 d = vec3(xy, 1.0 - r * r);
+    return mix(d, -d, lessThan(vec3(uv, z), vec3(0.0)));
+}
+
+bool find(uint ray, uvec2 objects, out Learnt found, out uint material, out float reach, out uint light) {
+    material = uint(frame.materials.at[ray]);
+    if (material >= min(frame.binCount, SPECIAL)) return false;
+    uint request = frame.requests.at[ray];
+    uvec3 hit;
+    if (request >= TRACED || !landed(ray, hit)) return false;
+    reach = distanceTo(hit);
+    vec3 d = direction(request);
+    uint probe = (ray >> 7u) * 3u;
+    uint xy = frame.probes.at[probe];
+    vec3 from = unproject(uvec2(xy, xy >> 13u) & 8191u) * uintBitsToFloat(frame.probes.at[probe + 1u]);
+    found.ray = ray;
+    uint turns;
+    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, true, found, turns);
+    light = UNLIT;
+    if (slot != ~0u && skips(ray, material, frame.bins.at[material], turns)) {
+        light = packLight(frame.cells.at[slot].light * frame.exposure.at[1]);
+    }
+    return true;
+}
+
+void main() {
+    uint ray = gl_WorkGroupID.x * 128u + gl_WorkGroupID.y * 64u + gl_LocalInvocationIndex;
+    begin();
+    Learnt found;
+    uint material;
+    float reach;
+    uint light;
+    uvec2 radiance = uvec2(frame.radiance);
+    uvec2 objects = frame.objects;
+    bool shown = radiance != uvec2(0u) && objects != uvec2(0u);
+    bool valid = shown && find(ray, objects, found, material, reach, light);
+    bool kept = valid && light != UNLIT;
+    uint at = append(valid && !kept, false);
+    if (kept) {
+        Words(radiance).at[ray] = light;
+        frame.distances.at[ray] = uint16_t(packHalf2x16(vec2(reach, 0.0)));
+        frame.materials.at[ray] = uint16_t(NONE);
+        uncount(material);
+    } else if (valid) {
+        enqueue(at, found);
+    }
+}

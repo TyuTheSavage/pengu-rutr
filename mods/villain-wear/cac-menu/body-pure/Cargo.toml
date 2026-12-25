@@ -1,0 +1,13 @@
+[package]
+name = "cac-body-pure"
+version = "0.1.0"
+edition.workspace = true
+authors = ["Villain <https://github.com/Villain-GH>"]
+description = "Villain Wear body shape, the pure part: DOF control table, slider maths, adults-only clamps, per-character file format, hold / let-go rule, size matrix rule, load gate, state shared by the UI and the DLL. Host-tested."
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

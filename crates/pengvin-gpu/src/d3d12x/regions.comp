@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "records.glsl"
+
+layout(local_size_x = REGION_ROWS) in;
+struct Region {
+    uint64_t source;
+    uint64_t destination;
+    uint64_t count;
+    uint64_t stats;
+    uint index;
+    uint vertices;
+    uint groupBytes;
+    uint indexRecords;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Batch { Region row[]; };
+#ifdef QUEUED
+#include "queued.glsl"
+layout(push_constant, std430) uniform Input { Jobs jobs; Commands commands; uint rows; uint size; Batch batch; } pc;
+shared uint slot[REGION_ROWS];
+#else
+layout(push_constant, std430) uniform Input { Batch batch; uint rows; uint size; } pc;
+#endif
+shared uint count[REGION_ROWS];
+shared uint place[REGION_ROWS];
+#ifdef PARALLEL
+shared uint factor[REGION_ROWS];
+shared uint room[REGION_ROWS];
+#endif
+
+void placeDraws(Stats stats) {
+    uint used = 0, dropped = 0, wanted = 0;
+#ifdef QUEUED
+    uint live = 0;
+#endif
+    for (uint row = 0; row < pc.rows; ++row) {
+        uint bytes = place[row];
+#ifdef PARALLEL
+        uint first, low;
+        umulExtended(used, factor[row], first, low);
+        first += uint(first * bytes < used);
+        uint capacity = room[row];
+#else
+        uint first = (used + bytes - 1u) / bytes;
+        uint capacity = pc.size / bytes;
+#endif
+        uint requested = count[row];
+        place[row] = first;
+        uint end = first + requested;
+        if (end > capacity) {
+            dropped += requested;
+            count[row] = 0;
+        } else if (requested != 0u) {
+            used = end * bytes;
+#ifdef QUEUED
+            slot[row] = live++;
+#endif
+        }
+        uint pieces = ((bytes + 255u) >> 8) * requested;
+        const uint unit = WANTED_UNIT >> 8;
+        wanted += (pieces + unit - 1u) / unit;
+    }
+#ifdef QUEUED
+    pc.commands.count = uvec4(live, 0, 0, 0);
+#endif
+    if (dropped != 0u) atomicAdd(stats.word[DROPPED], dropped);
+    if (wanted != 0u) atomicMax(stats.word[WANTED], wanted);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    Region row;
+    if (i < pc.rows) {
+        row = pc.batch.row[i];
+        place[i] = row.groupBytes;
+#ifdef PARALLEL
+        factor[i] = ~0u / row.groupBytes + 1u;
+        room[i] = pc.size / row.groupBytes;
+#endif
+        count[i] = counted(row.source, row.count, row.index) ? work(row.source, row.stats, MESH_GROUPS).x : 0u;
+    }
+    barrier();
+    if (i == 0u && pc.rows != 0u) placeDraws(Stats(row.stats));
+    barrier();
+    if (i >= pc.rows) return;
+    stream(row.destination, count[i], row.vertices, place[i]);
+#ifdef QUEUED
+    if (count[i] != 0u) enqueue(pc.jobs, pc.commands, i, slot[i], uvec3(count[i], 1, 1));
+#endif
+    if (row.indexRecords != 0u) {
+        uint words = row.groupBytes >> 2;
+        uint indices = (row.vertices + 3u) & ~3u;
+        indexedStream(row.destination + row.indexRecords, count[i], row.vertices, place[i],
+                      place[i] * words, words - indices);
+    }
+}

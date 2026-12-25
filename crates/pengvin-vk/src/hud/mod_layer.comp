@@ -1,0 +1,554 @@
+#version 460
+// Paints the mods' overlay panel: pengvin-canvas's `DrawList`, encoded by `pengvin_canvas::gpu` (its module
+// docs give the words read here). The pixels must equal `DrawList::rasterize`'s, bit for bit, so every step
+// below repeats the CPU's, in its order:
+// - blending is integer arithmetic, as `paint::Canvas::blend`;
+// - every float step is `precise` (no fused multiply-add, no reordering) and rounds to nearest even
+//   (RoundingModeRTE); infinities, NaN and signed zeros are kept (SignedZeroInfNanPreserve);
+// - divisions and square roots, which a card need not round correctly, are rounded here by checking candidates
+//   with exact arithmetic (`div255` in `f32`, outside its common range and in `distance_rn` in `double`); any
+//   other division was done on the CPU;
+// - `f32` values that could fall below 2^-125 are flushed to +0, as the CPU flushes them (`flush`), so a card's
+//   own handling of denormals never shows.
+// Rust's `round` (half away from zero), `clamp` (NaN passes through) and `as` (saturating, NaN to 0) are spelled
+// out, since GLSL's differ.
+#extension GL_EXT_spirv_intrinsics : require
+
+// RoundingModeRTE (4462) and SignedZeroInfNanPreserve (4461) for 16, 32 and 64 bits: RADV sets 16- and 64-bit
+// controls together (`..._INDEPENDENCE_32_BIT_ONLY`), so both are declared for every width. The HUD uses this
+// shader only where the device supports all six.
+spirv_execution_mode(capabilities = [4467], 4462, 16);
+spirv_execution_mode(capabilities = [4467], 4462, 32);
+spirv_execution_mode(capabilities = [4467], 4462, 64);
+spirv_execution_mode(capabilities = [4466], 4461, 16);
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+spirv_execution_mode(capabilities = [4466], 4461, 64);
+
+#define TILE 16
+layout(local_size_x = TILE, local_size_y = TILE) in;
+
+layout(binding = 0, r32ui) uniform writeonly uimage2D panel;
+layout(std430, binding = 1) readonly buffer Scene { uint scene[]; };
+layout(std430, binding = 2) readonly buffer Tiles { uint tiles[]; };
+layout(std430, binding = 3) readonly buffer Texels { uint texels[]; };
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    uint tiles_x;
+} pc;
+
+#define FILL 1u
+#define BOX 2u
+#define GLYPH 3u
+#define ICON 4u
+#define ICON_ADD 5u
+#define CIRCLE 6u
+#define TRIANGLE 7u
+#define MESH 8u
+#define GRADIENT 9u
+#define RING 1u
+
+// The pixel's colour and how much background still shows (`Canvas::surface`), as the CPU keeps them.
+uvec3 rgb = uvec3(0u);
+uint surface = 255u;
+
+void blend(uvec4 c, uint coverage) {
+    uint a = c.a * coverage / 255u;
+    rgb = (c.rgb * a + rgb * (255u - a) + 127u) / 255u;
+    surface = (surface * (255u - a) + 127u) / 255u;
+}
+
+void blend_add(uvec3 add) {
+    rgb = min(rgb + add, uvec3(255u));
+    uint add_a = min(max(add.r, max(add.g, add.b)), 255u);
+    surface = surface > add_a ? surface - add_a : 0u;
+}
+
+uvec4 unpack(uint c) {
+    return uvec4(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24);
+}
+
+float word_f(uint at) {
+    return uintBitsToFloat(scene[at]);
+}
+
+int word_i(uint at) {
+    return int(scene[at]);
+}
+
+uint texel_byte(uint at) {
+    return (texels[at >> 2] >> ((at & 3u) * 8u)) & 0xFFu;
+}
+
+bool is_nan(float x) {
+    return (floatBitsToUint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+bool is_finite(float x) {
+    return (floatBitsToUint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+// `overlay::flush`: +0 below 2^-125 (biased exponent 0 or 1).
+float flush(float x) {
+    return (floatBitsToUint(x) & 0x7F800000u) <= 0x00800000u ? 0.0 : x;
+}
+
+// `f32::clamp`: NaN passes through.
+float rclamp(float x, float lo, float hi) {
+    if (is_nan(x)) {
+        return x;
+    }
+    if (x < lo) {
+        x = lo;
+    }
+    if (x > hi) {
+        x = hi;
+    }
+    return x;
+}
+
+// `f32::round`: half away from zero. `x - trunc(x)` is exact.
+float rround(float x) {
+    if (!is_finite(x)) {
+        return x;
+    }
+    precise float t = trunc(x);
+    precise float d = x - t;
+    if (abs(d) >= 0.5) {
+        t = t + (x < 0.0 ? -1.0 : 1.0);
+    }
+    return t;
+}
+
+// `x as u32` for an integral (or NaN, or infinite) `x`, saturating at `top`: `as u8` and `as u16` too.
+uint to_uint(float x, uint top) {
+    if (is_nan(x) || x <= 0.0) {
+        return 0u;
+    }
+    if (x >= float(top)) {
+        return top;
+    }
+    return uint(x);
+}
+
+// `x / 255.0` for finite `x >= 0`, rounded to nearest: the candidate `c` nearest `x / 255` is the one with the
+// least `|x - 255 c|`, which `double` holds exactly (`255 c` has 32 bits, `x` 24, a step apart at most). No two
+// candidates tie: `x = 255 m` for a midpoint `m` would need more than 24 bits.
+float div255_wide(float x) {
+    precise double wide = double(x);
+    float best = float(wide / 255.0lf);
+    precise double best_off = abs(wide - 255.0lf * double(best));
+    uint bits = floatBitsToUint(best);
+    for (int k = -2; k <= 2; k++) {
+        float c = uintBitsToFloat(uint(int(bits) + k));
+        precise double off = abs(wide - 255.0lf * double(c));
+        if (off < best_off) {
+            best_off = off;
+            best = c;
+        }
+    }
+    return best;
+}
+
+// `255 c - x`, exactly, in `f32`, for `2^-80 <= x < 2^100` and `c` within a few steps of `x / 255`. `c` is split
+// (Veltkamp, by 2^12 + 1) into `hi`, its top 12 bits, and `lo`, the rest; `255 hi` and `255 lo` have at most 20
+// bits, so are exact. `x` is a multiple of `2^7 ulp(c)` (`x` is about `255 c`), as is `255 hi`; their difference is
+// about `-255 lo`, under `2^20 ulp(c)`, so it has at most 13 bits and is exact. Adding `255 lo` gives `255 c - x`,
+// a multiple of `ulp(c)` under `2^11 ulp(c)`: representable, so exact too. Every value stays far from overflow and
+// from denormals in this range, and add, subtract and multiply round correctly (to nearest), unfused (`precise`).
+float residual255(float c, float x) {
+    precise float scaled = c * 4097.0;
+    precise float hi = scaled - (scaled - c);
+    precise float lo = c - hi;
+    precise float apart = 255.0 * hi - x;
+    precise float residual = apart + 255.0 * lo;
+    return residual;
+}
+
+// `x / 255.0` for finite `x >= 0`, rounded to nearest. In `2^-80 <= x < 2^100` (biased exponents 47 to 226): from
+// an estimate, step to the `f32` whose exact `255 c - x` is least in size. That residual grows with `c`, so the
+// nearest is where it changes sign; no two candidates tie (see `div255_wide`). Elsewhere `div255_wide`.
+float div255(float x) {
+    if (x == 0.0) {
+        return x;
+    }
+    uint exponent = (floatBitsToUint(x) >> 23) & 0xFFu;
+    if (x < 0.0 || exponent < 47u || exponent > 226u) {
+        return div255_wide(x);
+    }
+    precise float estimate = x * (1.0 / 255.0);
+    uint bits = floatBitsToUint(estimate);
+    float residual = residual255(estimate, x);
+    for (int k = 0; k < 8 && residual > 0.0; k++) {
+        float below = residual255(uintBitsToFloat(bits - 1u), x);
+        if (below < 0.0) {
+            if (-below < residual) {
+                bits -= 1u;
+            }
+            return uintBitsToFloat(bits);
+        }
+        bits -= 1u;
+        residual = below;
+    }
+    for (int k = 0; k < 8 && residual < 0.0; k++) {
+        float above = residual255(uintBitsToFloat(bits + 1u), x);
+        if (above > 0.0) {
+            if (above < -residual) {
+                bits += 1u;
+            }
+            return uintBitsToFloat(bits);
+        }
+        bits += 1u;
+        residual = above;
+    }
+    return uintBitsToFloat(bits);
+}
+
+// An `f32`'s value in `double`; the bits after the largest finite one (infinity) stand for 2^128.
+double value(uint bits) {
+    return bits >= 0x7F800000u ? ldexp(1.0lf, 128) : double(uintBitsToFloat(bits));
+}
+
+// `overlay::distance`: `sqrt(dx² + dy²)` in `double`, rounded to `double`, then to `f32`. The square root is found
+// without trusting the card's: `f` is the `f32` nearest `r = sqrt(s)` when `r` lies between the midpoints `lo`
+// and `hi` around it (their squares are exact: 25-bit values). Rounding `r` to `double` first changes the `f32`
+// only when it lands on a midpoint `M`; that happens when `-2Mh < s - M² <= 2Mh`, with `h` half a `double` step
+// at `M` (`s - M²` is exact, and only a multiple of `s`'s step, so the `h²` terms can't matter), and a tie then
+// goes to the even neighbour.
+float distance_rn(float dx, float dy) {
+    precise double s = double(dx) * double(dx) + double(dy) * double(dy);
+    if (s == 0.0lf) {
+        return 0.0;
+    }
+    uint bits = floatBitsToUint(float(sqrt(s)));
+    precise double lo;
+    precise double hi;
+    for (int k = 0; k < 8; k++) {
+        precise double v = value(bits);
+        lo = (value(bits - 1u) + v) * 0.5lf;
+        hi = bits >= 0x7F800000u ? ldexp(1.0lf, 1024 - 1) : (v + value(bits + 1u)) * 0.5lf;
+        if (s < lo * lo) {
+            bits -= 1u;
+        } else if (bits < 0x7F800000u && s > hi * hi) {
+            bits += 1u;
+        } else {
+            break;
+        }
+    }
+    precise double v = value(bits);
+    bool up = s >= v * v;
+    if (up && bits >= 0x7F800000u) {
+        return uintBitsToFloat(bits);
+    }
+    precise double m = up ? hi : lo;
+    uint other = up ? bits + 1u : bits - 1u;
+    int e;
+    frexp(m, e);
+    precise double reach = ldexp(m, e - 53);
+    precise double off = s - m * m;
+    if (-reach < off && off <= reach) {
+        return uintBitsToFloat((bits & 1u) == 0u ? bits : other);
+    }
+    return uintBitsToFloat(bits);
+}
+
+// `overlay::edge`.
+float edge(vec2 a, vec2 b, vec2 p) {
+    precise float e = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    return e;
+}
+
+bool side(float e, uint flags, uint edge_index) {
+    return e > 0.0 || (e == 0.0 && ((flags >> edge_index) & 1u) != 0u);
+}
+
+// `overlay::colour`'s channel.
+uint channel(float n) {
+    if (!is_finite(n)) {
+        return 0u;
+    }
+    precise float scaled = rclamp(n, 0.0, 1.0) * 255.0;
+    return to_uint(rround(scaled), 255u);
+}
+
+uvec4 texel_rgba(uint at) {
+    return unpack(texels[at]);
+}
+
+// `overlay::sample_bilinear`.
+vec4 sample_bilinear(uint base, uint w, uint h, float u, float v) {
+    u = is_finite(u) ? rclamp(u, 0.0, 1.0) : 0.0;
+    v = is_finite(v) ? rclamp(v, 0.0, 1.0) : 0.0;
+    precise float ux = u * float(w) - 0.5;
+    precise float vy = v * float(h) - 0.5;
+    float fx = rclamp(ux, 0.0, float(w - 1u));
+    float fy = rclamp(vy, 0.0, float(h - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    precise float tx = fx - float(x0);
+    precise float ty = fy - float(y0);
+    vec4 p00 = vec4(texel_rgba(base + y0 * w + x0));
+    vec4 p10 = vec4(texel_rgba(base + y0 * w + x1));
+    vec4 p01 = vec4(texel_rgba(base + y1 * w + x0));
+    vec4 p11 = vec4(texel_rgba(base + y1 * w + x1));
+    vec4 result;
+    for (int c = 0; c < 4; c++) {
+        precise float top = p00[c] + (p10[c] - p00[c]) * tx;
+        precise float bot = p01[c] + (p11[c] - p01[c]) * tx;
+        precise float mixed = top + (bot - top) * ty;
+        result[c] = div255(mixed);
+    }
+    return result;
+}
+
+void box_item(uint at, ivec2 p, uvec4 c) {
+    int ax = word_i(at + 6u);
+    int ay = word_i(at + 7u);
+    int w = word_i(at + 8u);
+    int h = word_i(at + 9u);
+    int radius = word_i(at + 10u);
+    int thick = word_i(at + 11u);
+    int col = p.x - ax;
+    int row = p.y - ay;
+    int edge_x = min(col, w - col - 1);
+    int edge_y = min(row, h - row - 1);
+    int dx = max(radius - edge_x, 0);
+    int dy = max(radius - edge_y, 0);
+    // The CPU's i32 sum, which can't wrap: sides are at most 32768 (`px`), so `radius`, `dx` and `dy` are at most
+    // 16384 and `d` at most 2^29.
+    int d = dx * dx + dy * dy;
+    int hole = max(radius - thick, 0);
+    if (d > radius * radius || (thick > 0 && edge_x >= thick && edge_y >= thick && d <= hole * hole)) {
+        return;
+    }
+    blend(c, 255u);
+}
+
+void glyph_item(uint at, ivec2 p, uvec4 c) {
+    int left = word_i(at + 6u);
+    int top = word_i(at + 7u);
+    uint stride = scene[at + 8u];
+    uint base = scene[at + 9u];
+    uint coverage = texel_byte(base + uint(p.y - top) * stride + uint(p.x - left));
+    if (coverage > 0u) {
+        blend(c, coverage);
+    }
+}
+
+// The texel an icon shows at `p`: `col * iw / w`, `row * ih / h`. The CPU takes the products in 64 bits; here they
+// fit 32: `col` is below the side (at most 32768, `px`) and an image's side is at most 4096 (decoded) or 8192 (a
+// canvas), so each product is at most 2^28.
+uvec4 icon_texel(uint at, ivec2 p) {
+    uint col = uint(p.x - word_i(at + 6u));
+    uint row = uint(p.y - word_i(at + 7u));
+    uint w = scene[at + 8u];
+    uint h = scene[at + 9u];
+    uint iw = scene[at + 10u];
+    uint ih = scene[at + 11u];
+    uint base = scene[at + 12u];
+    uint sx = col * iw / w;
+    uint sy = row * ih / h;
+    return texel_rgba(base + sy * iw + sx);
+}
+
+void icon_item(uint at, ivec2 p, uvec4 c) {
+    uvec4 src = icon_texel(at, p);
+    blend((src * c + 127u) / 255u, 255u);
+}
+
+// `overlay::additive`.
+void icon_add_item(uint at, ivec2 p) {
+    uvec4 src = icon_texel(at, p);
+    vec4 tint = vec4(word_f(at + 13u), word_f(at + 14u), word_f(at + 15u), word_f(at + 16u));
+    precise float alpha_raw = div255(float(src.a)) * tint.a;
+    float alpha = flush(alpha_raw);
+    if (alpha <= 0.0) {
+        return;
+    }
+    uvec3 add;
+    for (int k = 0; k < 3; k++) {
+        precise float scaled = float(src[k]) * tint[k];
+        precise float weighted = flush(scaled) * alpha;
+        add[k] = to_uint(rclamp(rround(flush(weighted)), 0.0, 255.0), 0xFFFFu);
+    }
+    blend_add(add);
+}
+
+// `CircleSetup::coverage`.
+void circle_item(uint at, uint flags, ivec2 p, uvec4 c) {
+    float cx = word_f(at + 6u);
+    float cy = word_f(at + 7u);
+    float outer_edge = word_f(at + 8u);
+    float inner_edge = word_f(at + 9u);
+    precise float dy = float(p.y) + 0.5 - cy;
+    precise float dx = float(p.x) + 0.5 - cx;
+    float dist = distance_rn(dx, dy);
+    precise float outer_gap = outer_edge - dist;
+    float outer_cov = rclamp(outer_gap, 0.0, 1.0);
+    float cov = outer_cov;
+    if ((flags & RING) != 0u) {
+        precise float inner_gap = inner_edge - dist;
+        float inner_cov = rclamp(inner_gap, 0.0, 1.0);
+        precise float ring = outer_cov - inner_cov;
+        cov = rclamp(ring, 0.0, 1.0);
+    }
+    precise float scaled = cov * 255.0;
+    uint coverage = to_uint(rround(scaled), 0xFFFFFFFFu);
+    if (coverage > 0u) {
+        blend(c, coverage);
+    }
+}
+
+vec2 centre(ivec2 p) {
+    precise vec2 centre = vec2(float(p.x) + 0.5, float(p.y) + 0.5);
+    return centre;
+}
+
+// `TriangleSetup::inside`; the edge values when inside.
+bool inside(vec2 p0, vec2 p1, vec2 p2, uint flags, ivec2 p, out vec3 e) {
+    vec2 pt = centre(p);
+    e = vec3(edge(p1, p2, pt), edge(p2, p0, pt), edge(p0, p1, pt));
+    return side(e.x, flags, 0u) && side(e.y, flags, 1u) && side(e.z, flags, 2u);
+}
+
+void triangle_item(uint at, uint flags, ivec2 p, uvec4 c) {
+    vec2 p0 = vec2(word_f(at + 6u), word_f(at + 7u));
+    vec2 p1 = vec2(word_f(at + 8u), word_f(at + 9u));
+    vec2 p2 = vec2(word_f(at + 10u), word_f(at + 11u));
+    vec3 e;
+    if (inside(p0, p1, p2, flags, p, e)) {
+        blend(c, 255u);
+    }
+}
+
+// `MeshTriangle::shade`'s weighted sum.
+float mix3(vec3 b, float k0, float k1, float k2) {
+    precise float w0 = b.x * k0;
+    precise float w1 = b.y * k1;
+    precise float w2 = b.z * k2;
+    precise float first = flush(w0) + flush(w1);
+    precise float sum = flush(first) + flush(w2);
+    return flush(sum);
+}
+
+void mesh_item(uint at, uint flags, ivec2 p) {
+    uint v0 = scene[at + 6u];
+    uint v1 = scene[at + 7u];
+    uint v2 = scene[at + 8u];
+    float inv_area = word_f(at + 9u);
+    uint iw = scene[at + 10u];
+    uint ih = scene[at + 11u];
+    uint base = scene[at + 12u];
+    vec3 e;
+    if (!inside(vec2(word_f(v0), word_f(v0 + 1u)), vec2(word_f(v1), word_f(v1 + 1u)),
+            vec2(word_f(v2), word_f(v2 + 1u)), flags, p, e)) {
+        return;
+    }
+    precise vec3 raw = e * inv_area;
+    vec3 b = vec3(flush(raw.x), flush(raw.y), flush(raw.z));
+    vec4 rgba;
+    for (uint k = 0u; k < 4u; k++) {
+        rgba[k] = mix3(b, word_f(v0 + 4u + k), word_f(v1 + 4u + k), word_f(v2 + 4u + k));
+    }
+    if (iw != 0u) {
+        float u = mix3(b, word_f(v0 + 2u), word_f(v1 + 2u), word_f(v2 + 2u));
+        float v = mix3(b, word_f(v0 + 3u), word_f(v1 + 3u), word_f(v2 + 3u));
+        vec4 sampled = sample_bilinear(base, iw, ih, u, v);
+        for (int k = 0; k < 4; k++) {
+            precise float product = rgba[k] * sampled[k];
+            rgba[k] = flush(product);
+        }
+    }
+    uvec4 pixel = uvec4(channel(rgba.r), channel(rgba.g), channel(rgba.b), channel(rgba.a));
+    if (pixel.a > 0u) {
+        blend(pixel, 255u);
+    }
+}
+
+// `GradientSetup::colour`.
+void gradient_item(uint at, ivec2 p) {
+    int ax = word_i(at + 6u);
+    int ay = word_i(at + 7u);
+    float inv_w = word_f(at + 8u);
+    float inv_h = word_f(at + 9u);
+    precise float v_raw = float(p.y - ay) * inv_h;
+    precise float u_raw = float(p.x - ax) * inv_w;
+    float v = flush(v_raw);
+    float u = flush(u_raw);
+    uvec4 pixel;
+    for (uint k = 0u; k < 4u; k++) {
+        float tl = word_f(at + 10u + k);
+        float tr = word_f(at + 14u + k);
+        float br = word_f(at + 18u + k);
+        float bl = word_f(at + 22u + k);
+        // `top = tl + (tr - tl) * u`, every step flushed, as `GradientSetup::colour`.
+        precise float top_span = tr - tl;
+        precise float top_step = flush(top_span) * u;
+        precise float top_sum = tl + flush(top_step);
+        float top = flush(top_sum);
+        precise float bot_span = br - bl;
+        precise float bot_step = flush(bot_span) * u;
+        precise float bot_sum = bl + flush(bot_step);
+        float bot = flush(bot_sum);
+        precise float span = bot - top;
+        precise float step = flush(span) * v;
+        precise float val_sum = top + flush(step);
+        float val = flush(val_sum);
+        precise float scaled = rclamp(val, 0.0, 1.0) * 255.0;
+        pixel[k] = to_uint(rround(scaled), 255u);
+    }
+    if (pixel.a > 0u) {
+        blend(pixel, 255u);
+    }
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (uint(p.x) >= pc.width || uint(p.y) >= pc.height) {
+        return;
+    }
+    uint tiles_y = (pc.height + TILE - 1u) / TILE;
+    uint entries = pc.tiles_x * tiles_y + 1u;
+    uint tile = gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x;
+    for (uint k = tiles[tile]; k < tiles[tile + 1u]; k++) {
+        uint at = tiles[entries + k];
+        if (p.x < word_i(at + 1u) || p.y < word_i(at + 2u) || p.x >= word_i(at + 3u) || p.y >= word_i(at + 4u)) {
+            continue;
+        }
+        uint kind = scene[at] & 0xFFu;
+        uint flags = scene[at] >> 8;
+        uvec4 c = unpack(scene[at + 5u]);
+        switch (kind) {
+        case FILL:
+            blend(c, 255u);
+            break;
+        case BOX:
+            box_item(at, p, c);
+            break;
+        case GLYPH:
+            glyph_item(at, p, c);
+            break;
+        case ICON:
+            icon_item(at, p, c);
+            break;
+        case ICON_ADD:
+            icon_add_item(at, p);
+            break;
+        case CIRCLE:
+            circle_item(at, flags, p, c);
+            break;
+        case TRIANGLE:
+            triangle_item(at, flags, p, c);
+            break;
+        case MESH:
+            mesh_item(at, flags, p);
+            break;
+        case GRADIENT:
+            gradient_item(at, p);
+            break;
+        }
+    }
+    imageStore(panel, p, uvec4(rgb.r | rgb.g << 8 | rgb.b << 16 | (255u - surface) << 24));
+}

@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// The title draws rain into its depth and motion vectors: lines a pixel or two wide that say the
+// picture moved tens of pixels there. Frame generation spreads them over what is behind, which did
+// not. Gives those pixels the depth and motion beside them.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D depthIn;
+layout(binding = 1) uniform texture2D motionIn;
+layout(binding = 2, r32f) uniform writeonly image2D depthOut;
+layout(binding = 3, rg16f) uniform writeonly image2D motionOut;
+layout(push_constant) uniform Params {
+    mat4 toPrevious; // clip space to the previous frame's
+    vec4 up;         // the world's up in the previous frame's clip space
+    vec2 scale;      // motion vectors to pixels
+    ivec2 size;      // the part rendered; zero: copy
+} pc;
+
+float depth(ivec2 p) { return texelFetch(depthIn, p, 0).r; }
+vec2 motion(ivec2 p) { return texelFetch(motionIn, p, 0).xy * pc.scale; }
+
+// The point moved on its own, and down the world: it was higher in the frame before.
+bool falls(ivec2 p) {
+    float d = depth(p);
+    if (!(d > 0.0)) return false;
+    vec2 toPixels = vec2(pc.size) * vec2(0.5, -0.5);
+    vec2 here = (vec2(p) + 0.5) * vec2(2.0, -2.0) / vec2(pc.size) + vec2(-1.0, 1.0);
+    vec4 was = pc.toPrevious * vec4(here, d, 1.0);
+    if (!(was.w > 0.0)) return false;
+    vec2 at = was.xy / was.w;
+    vec2 own = motion(p) - (at - here) * toPixels;
+    vec2 up = (pc.up.xy - at * pc.up.w) * toPixels;
+    float moved = length(own);
+    return moved > 2.0 && dot(own, up) > 0.7 * moved * length(up);
+}
+
+// Little around it moves alike at its distance, as the rest of a car or a person would.
+bool thin(ivec2 p) {
+    float d = depth(p);
+    vec2 m = motion(p);
+    float near = 0.15 * max(abs(m.x), abs(m.y)) + 0.5;
+    int alike = 0;
+    for (int y = -8; y <= 8; y += 2) {
+        for (int x = -8; x <= 8; x += 2) {
+            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), pc.size - 1);
+            alike += int(all(lessThan(abs(motion(q) - m), vec2(near))) && abs(depth(q) / d - 1.0) < 0.05);
+        }
+    }
+    return alike <= 16;
+}
+
+ivec2 behind(ivec2 p) {
+    for (int away = 1; away <= 6; ++away) {
+        ivec2 found = p;
+        float farthest = depth(p);
+        for (int side = -1; side <= 1; side += 2) {
+            ivec2 q = p + ivec2(side * away, 0);
+            if (q.x < 0 || q.x >= pc.size.x || falls(q)) continue;
+            float d = depth(q);
+            if (d <= farthest) {
+                found = q;
+                farthest = d;
+            }
+        }
+        if (found != p) return found;
+    }
+    return p;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 from = all(lessThan(p, pc.size)) && falls(p) && thin(p) ? behind(p) : p;
+    imageStore(depthOut, p, texelFetch(depthIn, from, 0));
+    imageStore(motionOut, p, texelFetch(motionIn, from, 0));
+}

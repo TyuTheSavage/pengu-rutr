@@ -1,0 +1,22 @@
+[package]
+name = "spotify-radio"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+publish.workspace = true
+
+[lib]
+name = "spotify_radio"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The ABI 2.5 adapter uses the host's compatibility layer, not the current SDK.
+pengvin-mod = { package = "spotify-radio-legacy-sdk", path = "vendor/pengvin-mod" }
+
+[build-dependencies]
+cc = { version = "1.11.3", features = ["parallel"] }
+pkg-config = "0.3.34"
+
+[lints]
+workspace = true

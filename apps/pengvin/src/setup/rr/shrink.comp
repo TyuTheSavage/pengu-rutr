@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "network.glsl"
+
+const uint SHARE = OUTPUTS / 16 / PARTS, CELLS = COLUMNS * ROWS;
+
+shared uvec4 tile[CELLS * WORDS * 8];
+
+void main() {
+    const uint part = gl_SubgroupID % PARTS;
+    uvec4 source = shapes[SOURCE], target = shapes[SOURCE + 1];
+    uvec2 pixel[LINES];
+    uint own[LINES];
+    [[unroll]] for (uint line = 0; line < LINES; ++line) {
+        uvec2 here = cell(line);
+        pixel[line] = gl_WorkGroupID.xy * uvec2(COLUMNS, ROWS) + here;
+        own[line] = here.y * COLUMNS + here.x;
+        [[unroll]] for (uint word = part; word < WORDS * 4; word += PARTS) {
+            uint corner = word / WORDS;
+            read(line, at(source, pixel[line] * 2 + uvec2(corner % 2, corner / 2), INPUTS) + word % WORDS);
+            [[unroll]] for (uint k = 0; k < 2; ++k)
+                tile[(word * 2 + k) * CELLS + own[line]] = pack(signal[line], k * 4);
+        }
+    }
+    if (PARTS > 1) barrier();
+
+    [[unroll]] for (uint share = 0; share < SHARE; ++share) {
+        uint word = part * SHARE + share;
+        begin(16, BASE + INPUTS * OUTPUTS * 4 + word * 64);
+        [[dont_unroll]] for (uint from = 0; from < WORDS * 4; ++from) {
+            [[unroll]] for (uint line = 0; line < LINES; ++line)
+                signal[line] = unpack(tile[from * 2 * CELLS + own[line]], tile[(from * 2 + 1) * CELLS + own[line]]);
+            multiply(16, BASE + ((from / WORDS * OUTPUTS + word * 16) * WORDS + from % WORDS) * 16, INPUTS);
+        }
+        [[unroll]] for (uint line = 0; line < LINES; ++line)
+            if (covered(target, pixel[line], 16)) write(line, 0, at(target, pixel[line], OUTPUTS) + word);
+    }
+}

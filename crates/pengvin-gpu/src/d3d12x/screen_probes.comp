@@ -1,0 +1,301 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#include "probe_trace.glsl"
+#ifndef PROBE_TRACE_RAW
+#include "turns.glsl"
+#endif
+
+layout(local_size_x = 32) in;
+
+struct Volumes {
+    float sheet;
+    float layer;
+    float boundary;
+    float water;
+    uint boundaryId;
+    uint waterId;
+    uint layerId;
+};
+
+const float bias = 0.0001;
+const uint empty = 0xffffffffu;
+
+uvec4 parameters;
+
+uint param(uint off) { return cbvLoad1(parameters, off); }
+float value(uint off) { return uintBitsToFloat(param(off)); }
+uint materialFlags(uint index) { return word(scene(608u), index * 116u); }
+
+bool closest(vec3 origin, vec3 direction, float extent, uint phase, inout Volumes volumes, inout Surface surface) {
+    uint64_t va = structureAt(phase == 1u ? 96u : 32u);
+    if (va == 0ul) return false;
+    rayQueryEXT q;
+#ifdef SCREEN_PROBES_FAST
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va),
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                          0xdau, origin, 0.0, direction, extent);
+    while (rayQueryProceedEXT(q)) {}
+#else
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT,
+                          0xdau, origin, 0.0, direction, extent);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        float t = rayQueryGetIntersectionTEXT(q, false);
+        float end = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT ? rayQueryGetIntersectionTEXT(q, true) : extent;
+        if (t < 0.0 || t >= end) continue;
+        uint record = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false) + rayQueryGetIntersectionGeometryIndexEXT(q, false);
+        uint flags = materialFlags(record);
+        uint id = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false) & 1023u;
+        if ((flags & 0x1000u) != 0u) {
+            if (phase != 0u) volumes.sheet = min(volumes.sheet, t);
+        } else if ((flags & 0x800u) != 0u) {
+            if (phase != 0u && t < volumes.boundary) {
+                volumes.boundary = t;
+                volumes.boundaryId = id + 1u;
+            }
+        } else if ((flags & 0x3c000u) != 0u) {
+            if (phase == 1u) {
+                volumes.layerId |= (flags & 0x20000u) << 14;
+                if (t < volumes.layer && (flags & 0x20000u) == 0u) {
+                    uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, false);
+                    volumes.layerId = (volumes.layerId & 0x80000000u) | record | ((prim & 65535u) << 15) | 0x4000u;
+                }
+            }
+            if (phase != 0u) volumes.layer = min(volumes.layer, t);
+        } else if ((flags & 0x200u) != 0u) {
+            if (phase != 2u && t < volumes.water) {
+                volumes.waterId = id;
+                volumes.water = t;
+            }
+        } else {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+#endif
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
+    surface.distance = rayQueryGetIntersectionTEXT(q, true);
+    surface.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
+    surface.material = surface.geometry + rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true);
+    surface.instance = rayQueryGetIntersectionInstanceIdEXT(q, true) & 65535u;
+    surface.primitive = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    surface.uv = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    surface.front = rayQueryGetIntersectionFrontFaceEXT(q, true);
+    surface.distant = phase != 1u;
+    return true;
+}
+
+bool visibility(vec3 origin, vec3 direction, float distance, out bool inside) {
+    inside = false;
+    uint64_t va = structureAt(192u);
+    if (va == 0ul) return false;
+    rayQueryEXT q;
+#ifdef SCREEN_PROBES_FAST
+    float maxT = min(10000.0, distance + 10.0);
+#else
+    float maxT = 10000.0;
+#endif
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT, 255u, origin, 0.0, direction, maxT);
+    float front = maxT;
+    float back = maxT;
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        float t = rayQueryGetIntersectionTEXT(q, false);
+        if (t < 0.0 || t >= back) continue;
+        if (rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+            front = min(front, t);
+        } else {
+            back = t;
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    if (back == maxT) return false;
+    float delta = value(0x1ccu);
+    inside = back >= distance - value(0x1ecu);
+    return (front < distance + delta && back > distance - delta) || (back < front && inside);
+}
+
+vec3 projectProbe(uint coords, float depth) {
+    uvec4 camera = pass(160u);
+    vec2 center = vec2(coords & 8191u, bitfieldExtract(coords, 13, 13)) + 0.5;
+    vec2 scale = uintBitsToFloat(rawBufLoad2(PROBE_RAW_BUF, camera, 0x4cu, 0u, 0u, 0u));
+    vec2 ndc = fma(center, scale * vec2(2.0, -2.0), vec2(-1.0, 1.0));
+    vec3 position;
+    for (uint i = 0u; i < 3u; ++i) {
+        vec3 row = pointAt(camera, 16u + 12u * i);
+        position[i] = fma(ndc.x, row.x, fma(ndc.y, row.y, row.z));
+    }
+    return position * depth;
+}
+
+vec3 directionOf(uint code) {
+    vec2 xy = fma(vec2(code & 8191u, bitfieldExtract(code, 13, 13)), vec2(uintBitsToFloat(0x39800400u)), vec2(-1.0));
+    float z = 1.0 - abs(xy.x) - abs(xy.y);
+    float r = 1.0 - abs(z);
+    float phi = r == 0.0 ? 0.0 : fma(abs(xy.y) - abs(xy.x), 1.0 / r, 1.0) * uintBitsToFloat(0x3f490fdbu);
+    float rev = uintBitsToFloat(0x3e22f983u);
+    float turns = fma(phi, rev, -trunc(phi * rev));
+#ifdef PROBE_TRACE_RAW
+    vec2 circle = vec2(cosine_turns(turns), sine_turns(turns));
+#else
+    vec2 circle = vec2(turns_trig(turns, true), turns_trig(turns, false));
+#endif
+    vec3 magnitude = abs(vec3(circle * (sqrt(fma(-r, r, 2.0)) * r), fma(-r, r, 1.0)));
+    return mix(magnitude, -magnitude, lessThan(vec3(xy, z), vec3(0.0)));
+}
+
+void markCells(vec3 p, vec3 dir, bool coarse) {
+    uint level;
+    vec3 coord = cascadeCoord(p, coarse, level);
+    if (any(greaterThan(abs(coord), vec3(1.0)))) return;
+    uvec3 size = rawBufLoad2(PROBE_RAW_BUF, grid, coarse ? 0x58cu : 0x408u, 0u, 0u, 0u).xxy;
+    vec3 uvw = fma(coord, vec3(0.5), vec3(0.5));
+    ivec3 low = ivec3(fma(uvw, vec3(size), vec3(-0.5)));
+    vec3 delta = vec3(0.5) - uvw * vec3(size);
+    float best = 0.0;
+    uint chosen = empty;
+    for (uint i = 0u; i < 8u; ++i) {
+        uvec3 cell = uvec3(low) + ((uvec3(i) >> uvec3(2u, 1u, 0u)) & 1u);
+        if (any(greaterThanEqual(cell, size))) continue;
+        vec3 to = delta + vec3(cell);
+        float score = dot(normalize(to), -dir);
+        if (!(score > best)) continue;
+        uint index = cell.z + size.z * (cell.y + size.y * (cell.x + size.x * level));
+        if (coarse) {
+            chosen = index;
+            best = min(score, 1.0);
+        } else {
+            putScalar(scene(3776u), index, param(0x74u));
+        }
+    }
+    if (coarse && chosen != empty) putScalar(pass(288u), chosen, 64u);
+}
+
+float reach(vec3 origin, uint flags) {
+    if ((flags & 8u) != 0u) {
+        uint level;
+        vec3 c = cascadeCoord(origin, false, level);
+        if (all(lessThanEqual(abs(c), vec3(1.0)))) {
+            return uintBitsToFloat(0x405db3d7u) * value(0xa0u) * scalarAt(grid, 0x41cu + 16u * level) / float(word(grid, 0x408u));
+        }
+    }
+    return value(0xa4u);
+}
+
+uint emitRay(uint probe, uint ray) {
+    uint id = probe * 128u + ray;
+    uint64_t addr = recordAt(pass(224u), probe, 12u);
+    uvec3 info = addr == 0ul ? uvec3(0u) : uvec3(ReadWords(addr).w[0], ReadWords(addr).w[1], ReadWords(addr).w[2]);
+    uint code = recordWord(scene(224u), id);
+    float depth = uintBitsToFloat(info.y);
+    Surface h = Surface(-1.0, empty, empty, empty, empty, vec2(0.0), false, false);
+    bool hit = false;
+    bool visible = false;
+    bool sheet = false;
+    uint bin = 65535u;
+    uint water = 31u;
+    uint boundary = 0u;
+    uint layer = 0u;
+    if (depth >= 0.0 && code <= 0x3fffffffu) {
+        uint flags = info.x >> 26;
+        vec3 p = projectProbe(info.x, depth);
+        vec3 dir = directionOf(code);
+        bool check = (flags & 4u) == 0u;
+        bool partial = (info.z & 0x7000000u) == 0x3000000u && check;
+        float offset = 0.0;
+        if (ray > 119u && (flags & 1u) != 0u) {
+            offset = partial ? 0.08 : 0.02;
+        } else if (partial) {
+            float x = uintBitsToFloat(fmtLoad1(pass(128u), id));
+            vec4 ramp = uintBitsToFloat(cbvLoad4(parameters, 0x110u));
+            offset = min(x, fma(ramp.y - ramp.x, nclamp(fma(x, ramp.z, ramp.w), 0.0, 1.0), ramp.x));
+        }
+        vec3 origin = offset == 0.0 ? p - normalize(p) * value(0x64u) : fma(dir, vec3(offset), p);
+        float tmax = reach(origin, flags);
+        if (!(tmax >= 0.0)) tmax = 10000.0;
+#ifdef SCREEN_PROBES_FAST
+        tmax = min(tmax, 16.0);
+#endif
+        float radius = scalarAt(grid, 0x7c8u);
+        bool outside = length(origin) > abs(radius);
+        bool finite = !any(isnan(origin)) && !any(isinf(origin)) && !any(isnan(dir)) && !any(isinf(dir));
+        vec3 start = fma(dir, vec3(bias), origin);
+        Volumes side = Volumes(10000.0, 10000.0, 10000.0, 10000.0, 0u, 31u, 0u);
+        if (finite) {
+            hit = closest(start, dir, tmax, outside ? 0u : 1u, side, h);
+            float extent = hit ? h.distance : tmax;
+            if (side.water <= extent) water = side.waterId;
+            float stepT = 0.0;
+            if (!outside) {
+                if (side.layer < extent) layer = side.layerId;
+#ifndef SCREEN_PROBES_FAST
+                if (!hit) {
+                    stepT = radius > 0.0 ? exitSphere(start, dir, radius) : 0.0;
+                    if (tmax > stepT) {
+                        hit = closest(fma(dir, vec3(stepT), start), dir, tmax - stepT, 2u, side, h);
+                        extent = hit ? h.distance : tmax - stepT;
+                    }
+                }
+#endif
+                sheet = side.sheet <= extent;
+                if (hit && side.boundary <= extent) boundary = side.boundaryId;
+            }
+            if (hit) h.distance += stepT + bias;
+        }
+#ifdef SCREEN_PROBES_FAST
+        if (finite && check && !h.distant && hit && h.distance < 12.0 && depth < 16.0) {
+            bool inside;
+            visible = visibility(origin, dir, h.distance, inside);
+        }
+#else
+        if (finite && check && !h.distant) {
+            bool inside;
+            visible = visibility(origin, dir, hit ? h.distance : 0.001, inside);
+            if (!hit) sheet = visible && inside;
+        }
+#endif
+        if (!hit) {
+            bin = param(0x4cu);
+        } else {
+            uint index = h.material & 0x3fffu;
+            if (materialFlags(index) < 0xffc00000u) bin = index;
+            vec3 impact = fma(dir, vec3(h.distance), origin);
+            markCells(fma(dir, vec3(-0.25), impact), dir, true);
+            h.distance += offset;
+#ifdef SCREEN_PROBES_FAST
+            if (depth < 20.0 && h.distance <= min(value(0xa0u), 14.0)) markCells(impact, dir, false);
+#else
+            if (depth < 32.0 && h.distance <= value(0xa0u)) markCells(impact, dir, false);
+#endif
+        }
+    }
+    uvec2 uv = uvec2(h.uv * 2047.0);
+    uint a = (water << 27) | (uv.y << 16) | (uint(sheet) << 15) | (packHalf2x16(vec2(h.distance, 0.0)) & 0x7fffu);
+    uint b = (h.instance << 17) | ((boundary & 127u) << 10) | (h.geometry & 1023u);
+    uint c = (uint(hit) << 31) | (uint(h.front) << 30) | (uint(h.distant) << 29) | (uint(visible) << 28) | ((h.primitive & 0x1ffffu) << 11) | uv.x;
+    uvec4 records = pass(352u);
+    writeWord(records, 3u * id, a);
+    writeWord(records, 3u * id + 1u, b);
+    writeWord(records, 3u * id + 2u, c);
+    writeWord(pass(384u), id, layer);
+    if (bin != 65535u) putScalar(pass(320u), id, bin);
+    return bin;
+}
+
+void main() {
+    uint header = recordWord(pass(64u), gl_WorkGroupID.x);
+    uint lane = gl_LocalInvocationIndex;
+    if (lane > (header >> 27) - 1u) return;
+    uint slot = recordWord(pass(0u), (header & 0x7ffffffu) + lane);
+    parameters = pass(448u);
+    grid = scene(896u);
+    uint bin = emitRay(slot & 65535u, slot >> 16);
+    if (bin == 65535u) return;
+    uint64_t dst = recordAt(pass(256u), bin, 4u);
+    if (dst == 0ul) return;
+    uint first = subgroupBroadcastFirst(bin);
+    uvec4 same = subgroupBallot(bin == first);
+    if (bin != first) atomicAdd(ProbeWords(dst).words[0], 1u);
+    else if (subgroupBallotFindLSB(same) == gl_SubgroupInvocationID) atomicAdd(ProbeWords(dst).words[0], subgroupBallotBitCount(same));
+}

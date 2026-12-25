@@ -1,0 +1,119 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+const float SURE = 13.0;
+const float UNSURE = 5.0;
+
+void vote(bool compared, bool apart) {
+    uint all = subgroupBallotBitCount(subgroupBallot(compared));
+    uint far = subgroupBallotBitCount(subgroupBallot(apart));
+    if (all != 0u && subgroupElect()) {
+        atomicAdd(frame.counters.compared, all);
+        atomicAdd(frame.counters.apart, far);
+    }
+}
+
+float surprise(inout Past past, uint sides, uint count) {
+    vec2 rates = vec2(uvec2(past.rates, past.rates >> 16u) & 0xffffu) / 256.0;
+    uvec2 runs = uvec2(past.runs, past.runs >> 16u) & 0xffffu;
+    uvec2 hits = uvec2(sides, sides >> 16u) & 0xffffu;
+    bvec2 unbroken = greaterThanEqual(hits, uvec2(count));
+    rates += mix(vec2(runs + hits), vec2(0.0), unbroken);
+    runs = mix(uvec2(0u), min(runs + count, uvec2(4095u)), unbroken);
+    past.seen += float(count);
+    float window = min(1.0, float(MOST) / past.seen);
+    rates *= window;
+    past.seen *= window;
+    uvec2 fixedRates = uvec2(rates * 256.0 + 0.5);
+    past.rates = fixedRates.x | fixedRates.y << 16u;
+    past.runs = runs.x | runs.y << 16u;
+    vec2 usual = (rates + 1.0) / (max(past.seen - vec2(runs), rates) + 2.0);
+    vec2 bits = vec2(runs) * -log2(usual);
+    return max(bits.x, bits.y);
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    if (n >= min(frame.counters.touched, frame.touchedLength)) return;
+    uint slot = frame.touched.at[n];
+    uvec4 sum = frame.sums.at[slot];
+    frame.sums.at[slot] = uvec4(0u);
+    uint count = min(sum.w & COUNT, FULL);
+    if (count == 0u) return;
+    Cell cell = frame.cells.at[slot];
+    Past past = frame.pasts.at[slot];
+    uint sides = frame.sides.at[slot];
+    frame.sides.at[slot] = 0u;
+    vec3 light = vec3(sum.xyz) / (UNIT * float(count)) * frame.exposure.at[0];
+    uint region = frame.slots.at[slot].y >> 16u;
+    uint age = (frame.now - (cell.state >> 16u)) & 0xffffu;
+    uint changed = max(frame.regions.at[region].changed, frame.regions.at[frame.regionMask + 1u].changed);
+    if ((sum.w & NEW) != 0u || age > FORGOTTEN || frame.now - changed <= age) {
+        cell = Cell(light, 0u);
+        past = Past(1.0, 0u, 0u, 0.0);
+    }
+    uint samples = cell.state & SAMPLES;
+    uint doubted = 0u;
+    float before = luma(cell.light);
+    float after = luma(light);
+    float scale = frame.exposure.at[1];
+    float dark = darkness();
+    bool compared = samples >= TRUSTED;
+    float ratio = (max(after, before) + dark) / (min(after, before) + dark);
+    bool apart = compared && ratio > 4.0;
+    vote(compared, apart);
+    uvec4 regionDelta = uvec4(0u);
+    if (compared) {
+        float weight = min(float(count), 16.0) * 16.0;
+        regionDelta = uvec4(
+            uint(min(after * scale, 1024.0) * weight),
+            uint(min(before * scale, 1024.0) * weight),
+            min(count, 16u),
+            1u
+        );
+        float margin = (4.0 * past.spread / sqrt(float(count)) + 0.2) * before + dark;
+        bool jumped = abs(after - before) > margin;
+        float bits = surprise(past, sides, count);
+        if (jumped) {
+            samples = ratio > 16.0 ? 0u : 1u;
+        } else if (bits >= SURE) {
+            samples = 0u;
+            regionDelta.w += 0x10000u;
+        } else if (bits >= UNSURE) {
+            doubted = DOUBTED;
+        }
+    }
+    if (compared) {
+        for (;;) {
+            uint first = subgroupBroadcastFirst(region);
+            if (first == region) {
+                uvec4 sumRegion = subgroupAdd(regionDelta);
+                if (subgroupElect()) {
+                    if (sumRegion.x != 0u) atomicAdd(frame.regions.at[region].sums.x, sumRegion.x);
+                    if (sumRegion.y != 0u) atomicAdd(frame.regions.at[region].sums.y, sumRegion.y);
+                    atomicAdd(frame.regions.at[region].sums.z, sumRegion.z);
+                    atomicAdd(frame.regions.at[region].sums.w, sumRegion.w);
+                }
+                break;
+            }
+        }
+    }
+    if (samples <= 1u) {
+        past.rates = 0u;
+        past.runs = 0u;
+        past.seen = 0.0;
+    }
+    float away = abs(after - before) / max(before, dark);
+    past.spread = samples == 0u ? 1.0 : mix(past.spread, min(away * sqrt(float(count)), 3.9), 1.0 / float(min(samples, 16u)));
+    float weight = float(count) / float(samples + count);
+    samples = min(samples + count, MOST);
+    cell.light = mix(cell.light, light, weight);
+    if ((sum.w & BRIGHT) != 0u) samples = 0u;
+    cell.state = frame.now << 16u | doubted | samples;
+    frame.cells.at[slot] = cell;
+    frame.pasts.at[slot] = past;
+}

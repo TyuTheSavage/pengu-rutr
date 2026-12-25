@@ -1,0 +1,7 @@
+name = "Radio volume"
+version = "0.1.1"
+abi = "1.6"
+author = "PengVIn"
+description = "G, or Y on a controller, in the radio wheel sets the volume of the car radio and the headphones."
+library = "libradio_volume.so"
+enabled = false

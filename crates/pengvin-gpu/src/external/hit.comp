@@ -1,0 +1,50 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D hit;
+layout(binding = 1) uniform utexture2D rays;
+layout(binding = 2) uniform texture2D depth;
+layout(binding = 3, r16f) uniform writeonly image2D distanceOut;
+const uint untraced = 1u << 29;
+
+vec2 octNormal(uint ray) {
+    return vec2(ray & 4095u, (ray >> 12) & 4095u) / 4095.0;
+}
+
+ivec2 sourcePixel(ivec2 p, uint ray, float z) {
+    if ((ray & untraced) == 0u || ray == 0xffffffffu) return p;
+    const ivec2 offsets[] = ivec2[](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    ivec2 best = ivec2(-1);
+    float error = 0.02;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = clamp(p + offsets[i], ivec2(0), textureSize(rays, 0) - 1);
+        uint candidate = texelFetch(rays, q, 0).x;
+        if ((candidate & untraced) != 0u) continue;
+        float delta = abs(texelFetch(depth, q, 0).x - z) / max(z, 0.01);
+        vec2 diff = octNormal(candidate) - octNormal(ray);
+        float score = delta + dot(diff, diff);
+        if (score < error) {
+            error = score;
+            best = q;
+        }
+    }
+    return best;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, textureSize(rays, 0)))) return;
+    uint ray = texelFetch(rays, p, 0).x;
+    float z = texelFetch(depth, p, 0).x;
+    ivec2 src = sourcePixel(p, ray, z);
+    float d = 0.0;
+    if (ray != 0xffffffffu && src.x >= 0 && z > 0.01 && z < 5000.0) {
+        float t = texelFetch(hit, src, 0).x;
+        d = t >= 0.0 && t < 65504.0 ? t : 65504.0;
+    }
+    ivec2 q = p * 2;
+    imageStore(distanceOut, q, vec4(d));
+    imageStore(distanceOut, q + ivec2(1, 0), vec4(d));
+    imageStore(distanceOut, q + ivec2(0, 1), vec4(d));
+    imageStore(distanceOut, q + ivec2(1), vec4(d));
+}

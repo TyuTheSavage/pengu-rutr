@@ -1,0 +1,36 @@
+import { Ink, Locale, Action, ActionKind, SectionTitle, BodyText } from "kit.slint";
+import { Privacy } from "privacy.slint";
+import { Lab } from "experiment-model.slint";
+
+export component ExperimentsIntro inherits Rectangle {
+    callback privacy();
+    // Back to the Play page without accepting.
+    callback refuse();
+    HorizontalLayout { alignment: center;
+        VerticalLayout { width: min(580px, root.width - 2 * Ink.page-padding); alignment: center; spacing: Ink.space-6;
+            if Privacy.blocked: VerticalLayout { spacing: Ink.space-4;
+                SectionTitle { text: Locale.t("Iroh connections are blocked"); font-size: 30px; }
+                BodyText { text: Locale.t("Experiments, diagnostic sharing and problem reports are paused."); font-size: 17px; }
+                HorizontalLayout { alignment: start;
+                    Action { label: Locale.t("Privacy settings"); icon: "shield"; activate => { root.privacy(); } }
+                }
+            }
+            if !Privacy.blocked: VerticalLayout { spacing: Ink.space-3;
+                SectionTitle { text: Locale.t("Test PengVIn on this PC"); font-size: 30px; }
+                BodyText { text: Locale.t("Experiments measure how changes to PengVIn affect frame rates, shader compilation and memory use. A run can use all of your CPU and GPU, and you can stop it at any time."); color: Ink.muted; }
+            }
+            if !Privacy.blocked: Rectangle {
+                background: Ink.raised; border-radius: Ink.card-radius;
+                height: share.preferred-height;
+                share := VerticalLayout { padding: Ink.space-5; spacing: Ink.space-2;
+                    SectionTitle { text: Locale.t("What you share"); }
+                    BodyText { text: Locale.t("Each run sends your installation ID, hardware, driver, settings, progress and results to PengVIn, sometimes with screenshots of the test scene and memory use by category."); color: Ink.muted; }
+                }
+            }
+            if !Privacy.blocked: HorizontalLayout { alignment: start; spacing: Ink.space-3;
+                Action { label: Locale.t("Accept and continue"); kind: ActionKind.primary; icon: "arrow-right"; icon-after: true; activate => { Lab.browse(); } }
+                Action { label: Locale.t("Refuse"); activate => { root.refuse(); } }
+            }
+        }
+    }
+}

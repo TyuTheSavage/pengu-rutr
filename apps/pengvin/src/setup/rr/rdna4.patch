@@ -1,0 +1,29 @@
+--- a/opcodes/dxil/dxil_ags.cpp
++++ b/opcodes/dxil/dxil_ags.cpp
+@@ -1629,1 +1629,12 @@
+-	auto out_use = convert_matrix_use(output_use);
++	auto out_use = convert_matrix_use(output_use);
++
++	if (impl.options.wmma_fp8)
++	{
++		constexpr auto acc = AmdExtD3DShaderIntrinsicsWaveMatrixType_Accumulator;
++		constexpr auto b = AmdExtD3DShaderIntrinsicsWaveMatrixType_B;
++		constexpr auto fp8 = AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8;
++		constexpr auto fp32 = AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32;
++		if ((input_use == acc && output_use == b && input_fmt == fp32 && output_fmt == fp8 && saturating) ||
++		    (input_use == b && output_use == acc && input_fmt == fp8 && output_fmt == fp32))
++			return emit_coopmat_transfer(impl, coopmat, type_imm, output_immediate);
++	}
+--- a/spirv_module.cpp
++++ b/spirv_module.cpp
+@@ -2839,1 +2839,9 @@
+-		load->addIdOperand(input_chain->getResultId());
++		load->addIdOperand(input_chain->getResultId());
++		if (builder.getContainedTypeId(input_type) != builder.getContainedTypeId(output_type))
++		{
++			auto *convert = builder.addInstruction(builder.getContainedTypeId(output_type), spv::OpFConvert);
++			convert->addIdOperand(load->getResultId());
++			if (builder.getContainedTypeId(output_type) != builder.makeFloatType(32))
++				builder.addDecoration(convert->getResultId(), spv::DecorationSaturatedToLargestFloat8NormalConversionEXT);
++			load = convert;
++		}

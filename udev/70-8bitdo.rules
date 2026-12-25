@@ -1,0 +1,17 @@
+# udev rules for 8BitDo Ultimate 2 controllers.
+# Allows non-root users to write the hidraw device, required for rumble over
+# USB (2.4G receiver) and Bluetooth when evdev exposes no EV_FF.
+#
+# Install:
+#   sudo cp udev/70-8bitdo.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+# Then unplug/replug (USB) or reconnect (Bluetooth) the controller.
+
+# 8BitDo Ultimate 2 — USB / 2.4G receiver
+KERNEL=="hidraw*", ATTRS{idVendor}=="2dc8", ATTRS{idProduct}=="6011", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2dc8", ATTRS{idProduct}=="6012", MODE="0660", TAG+="uaccess"
+
+# 8BitDo Ultimate 2 — Bluetooth (matched via HID bus id)
+KERNEL=="hidraw*", KERNELS=="0005:2DC8:6011.*", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="0005:2DC8:6012.*", MODE="0660", TAG+="uaccess"

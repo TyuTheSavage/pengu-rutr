@@ -1,0 +1,13 @@
+[package]
+name = "cac-core"
+version = "0.1.0"
+edition.workspace = true
+description = "Villain Wear core: catalog, outfit model, save slots. No title access, no dependencies."
+authors = ["Villain <https://github.com/Villain-GH>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,133 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "reflection.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D radiance;
+layout(binding = 1) uniform utexture2D rays;
+layout(binding = 2) uniform texture2D distances;
+layout(binding = 3) uniform texture2D exposure;
+#if GLASS
+layout(binding = 4) uniform utexture2D surfaces;
+#else
+layout(binding = 4) uniform texture2D surfaces;
+#endif
+#if WATER
+layout(binding = 5) uniform texture2D depths;
+#endif
+layout(binding = 6, r32ui) uniform writeonly uimage2D lit;
+layout(binding = 7, rgba32ui) uniform writeonly uimage2D guide;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Value { float value; float next; };
+layout(push_constant) uniform Push {
+    Value scale;
+    Value weight;
+} push;
+
+const uint UNTRACED = 1u << 29;
+const uint NONE = 0xffffffffu;
+const float FAR = 65504.0;
+// A water or glass sample above this is dimmed to it, so that a single one cannot flash.
+const float BRIGHTEST = 48.0;
+const int REACH = 4;
+const int SIDE = 8 + 2 * REACH;
+
+shared float brightness[SIDE * SIDE];
+shared vec4 facing[SIDE * SIDE];
+
+vec3 light(ivec2 p) {
+    vec3 c = texelFetch(radiance, p, 0).rgb;
+    return any(isnan(c)) || any(isinf(c)) ? vec3(0.0) : max(c, vec3(0.0));
+}
+
+// The title scales the light it reads by the first and the light it writes by the second.
+float scaled() {
+    float s = push.scale.value * push.scale.next;
+    return s > 0.0 && s < 1e30 ? s : 1.0;
+}
+
+uint surface(ivec2 p, out float depth) {
+#if GLASS
+    uvec2 layer = texelFetch(surfaces, p, 0).xy;
+    depth = uintBitsToFloat(layer.y);
+    return (layer.x & 0xffffffu) == 0u ? 0u
+        : (layer.x & 0xffffffu) | (uint(round(float((layer.x >> 24) & 31u) * (255.0 / 31.0))) << 24);
+#elif WATER
+    vec4 water = texelFetch(surfaces, p, 0);
+    uint rough = uint(round(water.a * 255.0)) & 63u;
+    depth = texelFetch(depths, p, 0).x;
+    return bytes(water.rgb) == 0u || rough == 0u ? 0u : bytes(water.rgb) | (uint(round(float(rough) * (255.0 / 63.0))) << 24);
+#else
+    vec4 material = texelFetch(surfaces, p, 0);
+    depth = 0.0;
+    return bytes(material.gba) | (uint(round((1.0 - material.r) * 255.0)) << 24);
+#endif
+}
+
+uint rgb9e5(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(65408.0));
+    float peak = max(uintBitsToFloat(0x37800000u), max(c.r, max(c.g, c.b)));
+    uint bias = (floatBitsToUint(peak) + 0x07804000u) & 0x7f800000u;
+    precise vec3 mantissa = c + uintBitsToFloat(bias);
+    uvec3 m = floatBitsToUint(mantissa) & 511u;
+    return m.r | (m.g << 9) | (m.b << 18) | ((bias << 4) + 0x10000000u);
+}
+
+bool traced(uint ray) {
+    return ray != NONE && (ray & UNTRACED) == 0u;
+}
+
+void main() {
+    ivec2 size = textureSize(rays, 0);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    bool inside = all(lessThan(p, size));
+    uint ray = inside ? texelFetch(rays, p, 0).x : NONE;
+    float depth = 0.0;
+    uint own = inside ? surface(p, depth) : 0u;
+
+#if GLASS || WATER
+    if (!inside) return;
+    float d = texelFetch(distances, p, 0).x;
+    bool seen = own != 0u && ray != NONE && depth > 0.0;
+    imageStore(guide, p, seen ? uvec4(own, floatBitsToUint(depth), floatBitsToUint(d > 0.0 && d < FAR ? d : FAR), 0u) : uvec4(0u));
+    // Without a layer the title writes 0 as well.
+    vec3 c = light(p);
+    c *= min(1.0, BRIGHTEST / max(max(c.r, c.g), max(c.b, 1e-6)));
+    imageStore(lit, p, uvec4(traced(ray) ? rgb9e5(c * scaled()) : 0u));
+#else
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
+    for (uint i = gl_LocalInvocationIndex; i < uint(SIDE * SIDE); i += 64u) {
+        ivec2 q = corner + ivec2(int(i) % SIDE, int(i) / SIDE);
+        bool hit = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)) && traced(texelFetch(rays, q, 0).x);
+        float unused;
+        uint word = hit ? surface(q, unused) : 0u;
+        brightness[i] = hit ? dot(light(q), vec3(0.2126, 0.7152, 0.0722)) : -1.0;
+        facing[i] = hit ? vec4(octahedral(word), float(word >> 24) / 255.0) : vec4(0.0);
+    }
+    barrier();
+    if (!inside) return;
+    float distance = 0.0;
+    vec3 c = ray != NONE && !traced(ray) ? vec3(0.0) : light(p);
+    if (traced(ray)) {
+        float t = texelFetch(distances, p, 0).x;
+        distance = t > 0.0 && t < FAR ? t : FAR;
+        float k = push.weight.value * push.scale.value * texelFetch(exposure, ivec2(0), 0).x;
+        k = k > 0.0 && k < 1e30 ? k : 0.0;
+        ivec2 at = ivec2(gl_LocalInvocationID.xy) + REACH;
+        vec4 self = facing[at.y * SIDE + at.x];
+        float total = 0.0;
+        float count = 0.0;
+        for (int y = -REACH; y <= REACH; ++y) {
+            for (int x = -REACH; x <= REACH; ++x) {
+                int i = (at.y + y) * SIDE + at.x + x;
+                if (brightness[i] < 0.0 || dot(facing[i].xyz, self.xyz) < 0.9 || abs(facing[i].w - self.w) > 0.1) continue;
+                total += 1.0 / (1.0 + k * brightness[i]);
+                count += 1.0;
+            }
+        }
+        c *= scaled() * count / (total * (1.0 + k * brightness[at.y * SIDE + at.x]));
+    }
+    imageStore(lit, p, uvec4(rgb9e5(c)));
+    imageStore(guide, p, uvec4(own, 0u, floatBitsToUint(distance), 0u));
+#endif
+}

@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.16)
+project(pengvin_rr LANGUAGES C CXX)
+set(DXIL_SPIRV_CLI OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_subdirectory(dxil-spirv EXCLUDE_FROM_ALL)
+find_package(Vulkan REQUIRED)
+foreach(shader pick halved panes enlarge whole unveil rays water glass mark dull wavy spread list reflection diffuse relight shadow visibility block shrink grow matrix tiles encode blend soften blur last)
+    add_custom_command(OUTPUT ${shader}.h
+        COMMAND glslangValidator -V --target-env vulkan1.2 --vn ${shader}_spv -o ${shader}.h ${CMAKE_CURRENT_SOURCE_DIR}/${shader}.comp
+        DEPENDS ${shader}.comp halved.glsl enlarge.glsl pane.glsl light.glsl glare.glsl traced.glsl geometry.glsl travel.glsl surface.glsl mask.glsl mark.glsl layer.glsl reflectance.glsl coat.glsl network.glsl squares.glsl packable.glsl step.glsl blur.glsl VERBATIM)
+    list(APPEND shaders ${shader}.h)
+endforeach()
+add_library(pengvin_rr SHARED denoiser.cpp ${shaders})
+target_compile_features(pengvin_rr PRIVATE cxx_std_20)
+target_include_directories(pengvin_rr PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(pengvin_rr PRIVATE dxil-spirv-c-static Vulkan::Vulkan)
+target_link_options(pengvin_rr PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)

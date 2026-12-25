@@ -1,0 +1,18 @@
+# Minimal native Linux mod example (ABI v1): demonstrates declare_mod!, typed configs,
+# a hotkey action, host toasts, an overlay badge, and script ticks.
+# Not a workspace member; build standalone:
+#   cargo build --release --manifest-path mods/example-mod/Cargo.toml
+[package]
+name = "example-mod"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+
+[workspace]

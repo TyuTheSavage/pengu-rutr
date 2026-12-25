@@ -1,0 +1,84 @@
+[package]
+name = "pengvin"
+description = "Command-line front end: run the title, and the tools around it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+schemars = "1"
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+zstd = { version = "0.13", default-features = false }
+pengvin-link = { workspace = true, features = ["ring"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "fs"] }
+base64 = "0.22"
+pengvin-core.workspace = true
+pengvin-pe.workspace = true
+pengvin-loader.workspace = true
+pengvin-runtime.workspace = true
+pengvin-hle.workspace = true
+pengvin-shader.workspace = true
+pengvin-gpu.workspace = true
+pengvin-game.workspace = true
+pengvin-win32.workspace = true
+pengvin-linux.workspace = true
+pengvin-probe.workspace = true
+pengvin-profile.workspace = true
+pengvin-gui = { workspace = true, optional = true }
+pengvin-experiments = { workspace = true, optional = true }
+anyhow.workspace = true
+blake3.workspace = true
+object = { workspace = true, features = ["elf"] }
+rustix = { version = "1", features = ["fs"] }
+# A mod's README on the Mods page.
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+clap.workspace = true
+walkdir.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+memchr.workspace = true
+libdeflater.workspace = true
+rustc-demangle = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+rico.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+toml.workspace = true
+blake3.workspace = true
+walkdir.workspace = true
+
+[features]
+default = ["launcher", "interpreted"]
+launcher = ["dep:pengvin-gui", "dep:pengvin-experiments", "dep:pulldown-cmark", "frame-work"]
+interpreted = ["pengvin-gui?/interpreted"]
+frame-work = ["dep:rustc-demangle", "pengvin-gpu/frame-work"]
+# The debugging switches (frame capture, stack dumps, the host debug layer).
+# Off in a plain release build.
+diagnostics = [
+    "frame-work",
+    "pengvin-gpu/diagnostics",
+    "pengvin-hle/diagnostics",
+    "pengvin-loader/diagnostics",
+]
+# The probes `pengvin run --profiling` records from, and the recorder itself.
+profiling = [
+    "pengvin-probe/profiling",
+    "pengvin-profile/read",
+    "pengvin-profile/record",
+]
+
+[lints]
+workspace = true

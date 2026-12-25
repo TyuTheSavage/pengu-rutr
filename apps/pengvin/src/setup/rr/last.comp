@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The widest step, and what it gives over the last frame's picture. Its own light is the picture to show as well.
+layout(binding = 0) uniform texture2D depths;
+layout(binding = 1) uniform texture2D normals;
+layout(binding = 2) uniform texture2D trusts;
+layout(binding = 3) uniform texture2D held;
+layout(binding = 4) uniform texture2D shares;
+layout(binding = 5) uniform texture2D known;
+layout(binding = 6, rgba16f) uniform image2D colors[8];
+layout(binding = 7, std430) readonly buffer Tiles { uvec2 tiles[]; };
+layout(binding = 8, std430) readonly buffer Maps { uint maps[]; };
+layout(binding = 9, std140) uniform Frame { vec4 frame[87]; };
+layout(binding = 10) uniform sampler smoothed;
+const int STEP = 16;
+#include "blur.glsl"
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    ivec2 q = ivec2(p);
+    if (skipped(p)) {
+        imageStore(colors[current() ^ 4u], q, vec4(0.0));
+        return;
+    }
+    vec4 color = imageLoad(colors[current()], q);
+    blur(p, color);
+    if (!restarted()) {
+        vec4 old = imageLoad(colors[current() ^ 4u], q);
+        float weight = texelFetch(held, q, 0).x * texelFetch(known, q, 0).x, before = dot(old.rgb, LUMINANCE);
+        color.rgb += weight * (old.rgb - color.rgb);
+        float after = dot(color.rgb, LUMINANCE);
+        color.a = abs(color.a + (before * before + old.a - after * after - color.a) * weight);
+    }
+    imageStore(colors[current() ^ 4u], q, nearest(color));
+}

@@ -1,0 +1,24 @@
+[package]
+name = "villain-wear"
+version = "0.2.1"
+edition.workspace = true
+authors = ["Villain <https://github.com/Villain-GH>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arc-swap = "1"
+cac-core = { path = "cac-menu/core" }
+cac-render = { path = "cac-menu/render" }
+cac-ui = { path = "cac-menu/ui" }
+cac-input-pure = { path = "cac-menu/input-pure" }
+cac-body-pure = { path = "cac-menu/body-pure" }
+pengvin-mod = { path = "../../crates/pengvin-mod" }
+libc.workspace = true
+miniz_oxide = "=0.8.9"
+
+[lints]
+workspace = true

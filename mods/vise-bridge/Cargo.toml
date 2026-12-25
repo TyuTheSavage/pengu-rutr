@@ -1,0 +1,21 @@
+# Cross-mod bridge crate (`src/`) is licensed under MIT (see `LICENSE`).
+# Vendored VISE ABI 1.7 and clean-room compatibility headers under `sdk/` originate from
+# https://github.com/letilav0/VISE (MIT license, see `sdk/LICENSE` and `THIRD-PARTY.md`).
+[package]
+name = "vise-bridge"
+description = "Cross-mod bridge connecting native PengVIn ABI v1 mods to the native VISE host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+pengvin-mod.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

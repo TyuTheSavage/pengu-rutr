@@ -1,0 +1,118 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#ifdef AHEAD
+#extension GL_EXT_control_flow_attributes : require
+#endif
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "typed_buffer_gfx12.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
+
+spirv_instruction(set = "RADV.raw_desc", id = 7) uint loadKey(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base);
+spirv_instruction(set = "RADV.raw_desc", id = 8) void storeKey(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base, uvec4 value);
+
+uint laneBias(uvec4 view) {
+    return bitfieldExtract(view.w, 23, 1) * gl_SubgroupInvocationID;
+}
+
+uint readKey(TypedBuf buf, uint i) {
+    uint offset = recordOffset(buf, i);
+    uint key = loadKey(0x100009u, buf.desc, offset, 0, 0, 0);
+    return buf.fillW && offset == 0x80000000u ? 0u : key;
+}
+
+shared uint bucket[256];
+shared uint prefix[8];
+
+#ifdef AHEAD
+bool dense(TypedBuf buf, uint count) {
+    uint hi, lo;
+    umulExtended(count, buf.stride, hi, lo);
+    return buf.enabled && (buf.unindexed || count <= buf.records)
+        && (hi | ((buf.stride | buf.bias) & buf.alignMask)) == 0u && lo <= buf.last;
+}
+
+void readAhead(TypedBuf buf, uint first, uint count, out uint keys[AHEAD]) {
+    [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+        uint i = first + 256u * k;
+        keys[k] = loadKey(0x100009u, buf.desc, i < count ? i * buf.stride + buf.bias : 0x80000000u, 0, 0, 0);
+    }
+}
+#endif
+
+void main() {
+    if (gl_WorkGroupID.x != 0u) return;
+    Table table = Table(uint64_t(root.word[5] & ~3u));
+    uvec4 counter = table.data[4];
+    uint count = readKey(typedBuf(counter, false), root.word[6] + laneBias(counter));
+    uint tid = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    bucket[tid] = 0u;
+    barrier();
+    uvec4 source = table.data[0];
+    TypedBuf inputKeys = typedBuf(source, false);
+    uint bias = laneBias(source);
+#ifdef AHEAD
+    count = subgroupBroadcastFirst(count);
+    uvec4 destination = table.data[2];
+    TypedBuf outputKeys = typedBuf(destination, true);
+    bool ahead = bitfieldExtract(source.w | destination.w, 23, 1) == 0u && dense(inputKeys, count) && dense(outputKeys, count);
+    uint keys[AHEAD];
+    if (ahead) {
+        for (uint i = tid; i < count; i += 256u * AHEAD) {
+            readAhead(inputKeys, i, count, keys);
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                if (i + 256u * k < count) atomicAdd(bucket[keys[k] >> 24u], 1u);
+            }
+        }
+    } else
+#endif
+    for (uint i = tid; i < count; i += 256u) {
+        uint key = readKey(inputKeys, i + bias);
+        atomicAdd(bucket[key >> 24u], 1u);
+    }
+    barrier();
+
+    uint n = bucket[tid];
+    uint local = subgroupExclusiveAdd(n);
+    if (gl_SubgroupInvocationID == 31u) prefix[gl_SubgroupID] = local + n;
+    barrier();
+    uint lane = gl_SubgroupInvocationID;
+    uint total = lane < 8u ? prefix[lane] : 0u;
+    uint start = subgroupExclusiveAdd(total);
+    bucket[tid] = local + subgroupBroadcast(start, gl_SubgroupID);
+    barrier();
+
+#ifdef AHEAD
+    if (ahead) {
+        uint slots[AHEAD];
+        for (uint i = tid; i < count; i += 256u * AHEAD) {
+            if (count > 256u * AHEAD) readAhead(inputKeys, i, count, keys);
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                if (i + 256u * k < count) slots[k] = atomicAdd(bucket[keys[k] >> 24u], 1u);
+            }
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                if (i + 256u * k < count) {
+                    storeKey(0x100009u, outputKeys.desc, slots[k] * outputKeys.stride + outputKeys.bias, 0, 0, 0, uvec4(keys[k]));
+                }
+            }
+        }
+        return;
+    }
+#else
+    uvec4 destination = table.data[2];
+    TypedBuf outputKeys = typedBuf(destination, true);
+#endif
+    for (uint i = tid; i < count; i += 256u) {
+        uint key = readKey(inputKeys, i + bias);
+        uint slot = atomicAdd(bucket[key >> 24u], 1u);
+        uint offset = recordOffset(outputKeys, slot + laneBias(destination));
+        storeKey(0x100009u, outputKeys.desc, offset, 0, 0, 0, uvec4(key));
+    }
+}

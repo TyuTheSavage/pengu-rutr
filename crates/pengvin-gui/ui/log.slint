@@ -1,0 +1,90 @@
+import { Ink, Locale, Glyph, MonoText, Action, ActionKind, ScrollView } from "kit.slint";
+
+export component LogPane inherits Rectangle {
+    in property <string> name;
+    in property <string> text;
+    in property <string> empty;
+    in property <int> source;
+    property <bool> copied;
+    property <string> shown;
+    property <bool> holding: body.has-selection;
+    property <length> cursor-y;
+    function take(follow: bool) {
+        if root.shown == root.text { return; }
+        let at-end = log.content-y <= log.visible-height - log.content-height + 1px;
+        root.shown = root.text;
+        if !follow {
+            log.last-height = log.content-height;
+            return;
+        }
+        let top = log.content-height - log.visible-height - body.y;
+        if at-end && body.has-focus && !body.has-selection && root.cursor-y < top {
+            body.select-all(); body.clear-selection();
+        }
+    }
+    init => { root.take(true); }
+    changed text => { if !root.holding { root.take(true); } }
+    changed holding => { if !root.holding { root.take(false); } }
+    changed source => { body.clear-selection(); root.take(true); }
+    border-radius: Ink.card-radius; background: Ink.well; clip: true;
+    Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
+    VerticalLayout {
+        HorizontalLayout {
+            height: Ink.control-height; padding-left: Ink.space-4; padding-right: Ink.space-2; spacing: Ink.space-2;
+            VerticalLayout { alignment: center; Glyph { name: "list"; colour: Ink.muted; } }
+            if root.name == "": MonoText { text: root.empty; color: Ink.muted; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            if root.name != "": Rectangle { horizontal-stretch: 1; clip: true;
+                TextInput {
+                    x: 0; width: max(parent.width, self.preferred-width); height: parent.height;
+                    text: root.name; read-only: true; single-line: true; vertical-alignment: center;
+                    color: Ink.muted; font-size: Ink.mono-size; font-family: Ink.mono-family;
+                    selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+                    text-cursor-width: 0px;
+                }
+            }
+            VerticalLayout { alignment: center;
+                Action {
+                    label: root.copied ? Locale.t("Copied") : Locale.t("Copy"); icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
+                    target-height: 32px; enabled: root.text != "";
+                    activate => {
+                        root.take(false);
+                        body.select-all(); body.copy(); body.clear-selection();
+                        root.copied = true;
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        log := ScrollView { vertical-stretch: 1;
+            content-width: max(self.visible-width, body.preferred-width + Ink.space-4 * 2);
+            content-height: max(self.visible-height, body.preferred-height + Ink.space-4 * 2);
+            property <length> last-height;
+            property <length> last-visible;
+            init => {
+                self.content-y = min(0px, self.visible-height - self.content-height);
+                self.last-height = self.content-height;
+                self.last-visible = self.visible-height;
+            }
+            function follow-end() {
+                let was-at-end = log.content-y <= log.last-visible - log.last-height + 1px;
+                if log.content-height < log.last-height || was-at-end {
+                    log.content-y = min(0px, log.visible-height - log.content-height);
+                }
+                log.last-height = log.content-height;
+                log.last-visible = log.visible-height;
+            }
+            changed content-height => { self.follow-end(); }
+            changed visible-height => { self.follow-end(); }
+            body := TextInput {
+                x: Ink.space-4; y: Ink.space-4;
+                width: max(self.preferred-width, log.visible-width - Ink.space-4 * 2); height: self.preferred-height;
+                text: root.shown; read-only: true; single-line: false; wrap: no-wrap;
+                cursor-position-changed(point) => { root.cursor-y = point.y; }
+                color: Ink.muted; font-size: Ink.mono-size; font-family: Ink.mono-family;
+                selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
+                text-cursor-width: 0px;
+                page-height: log.visible-height;
+            }
+        }
+    }
+}

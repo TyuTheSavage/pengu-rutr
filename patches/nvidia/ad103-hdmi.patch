@@ -1,0 +1,1303 @@
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+index c34a42e..68ff5a2 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -12,6 +12,7 @@ struct nv50_atom {
+ 	struct list_head outp;
+ 	bool lock_core;
+ 	bool flush_disable;
++	struct nouveau_encoder *hdmi_change;
+ };
+
+ #define nv50_head_atom(p) container_of((p), struct nv50_head_atom, state)
+@@ -34,6 +35,10 @@ struct nv50_head_atom {
+
+ 	struct nv50_head_mode {
+ 		bool interlace;
++		bool yuv420;
++		bool pq420;
++		bool rgb10;
++		bool vrr_capable;
+ 		u32 clock;
+ 		struct {
+ 			u16 active;
+@@ -141,6 +146,7 @@ struct nv50_head_atom {
+ 			bool ovly:1;
+ 			bool dither:1;
+ 			bool procamp:1;
++			bool vrr:1;
+ 			bool crc:1;
+ 			bool or:1;
+ 		};
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 2c66e48..96700cc 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -22,6 +22,7 @@
+  * Authors: Ben Skeggs
+  */
+ #include "disp.h"
++#include <engine/disp.h>
+ #include "atom.h"
+ #include "core.h"
+ #include "head.h"
+@@ -36,6 +37,7 @@
+
+ #include <drm/display/drm_dp_helper.h>
+ #include <drm/display/drm_scdc_helper.h>
++#include <drm/display/drm_hdmi_helper.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_edid.h>
+@@ -403,6 +405,31 @@ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *c
+ 	}
+ }
+
++/* CTA-861 Colorimetry Data Block, extended tag 5, BT.2020 cYCC/YCC/RGB
++ * are separate capabilities. The TMDS conversion needs non-constant YCC.
++ */
++static bool ad103_bt2020(const u8 *edid, size_t len, bool rgb10)
++{
++	unsigned int i, end;
++
++	if (len < 256 || edid[126] != 1 || edid[128] != 2 || edid[129] < 3)
++		return false;
++	end = edid[130];
++	if (end < 4 || end > 127)
++		return false;
++	for (i = 132; i < 128 + end;) {
++		const u8 *db = edid + i;
++		unsigned int n = db[0] & 31;
++
++		i += 1 + n;
++		if (i > 128 + end)
++			return false;
++		if (db[0] >> 5 == 7 && n >= 3 && db[1] == 5)
++			return (db[2] & BIT(6)) && (!rgb10 || (db[2] & BIT(7)));
++	}
++	return false;
++}
++
+ static int
+ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 		       struct drm_crtc_state *crtc_state,
+@@ -421,6 +448,33 @@ nv50_outp_atomic_check(struct drm_encoder *encoder,
+ 	if (crtc_state->mode_changed || crtc_state->connectors_changed)
+ 		asyh->or.bpc = connector->display_info.bpc;
+
++	asyh->mode.rgb10 = false;
++	if (conn_state->hdr_output_metadata &&
++	    connector->connector_type == DRM_MODE_CONNECTOR_HDMIA && nouveau_ad103_hdmi(connector->dev)) {
++		const struct drm_display_info *info = &connector->display_info;
++		const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
++		const struct drm_property_blob *blob = connector->edid_blob_ptr;
++		const bool rgb10 = nouveau_hdmi_rgb10();
++		struct hdmi_drm_infoframe hdr;
++
++		if (!connector->max_bpc_property || !nouveau_hdmi_420(connector, mode) ||
++		    !info->hdmi.scdc.supported || !blob ||
++		    !ad103_bt2020(blob->data, blob->length, rgb10) ||
++		    !(info->hdr_sink_metadata.hdmi_type1.eotf & BIT(HDMI_EOTF_SMPTE_ST2084)) ||
++		    drm_hdmi_infoframe_set_hdr_metadata(&hdr, conn_state) ||
++		    hdr.eotf != HDMI_EOTF_SMPTE_ST2084 || hdr.metadata_type)
++			return -EINVAL;
++
++		/* nv50_audio_enable sends the GCP unmute through the HDA path. */
++		if (rgb10 && (!info->has_audio || conn_state->max_requested_bpc < 10 || info->hdmi.max_lanes != 4 ||
++			      info->hdmi.max_frl_rate_per_lane != 12 ||
++			      !(info->edid_hdmi_rgb444_dc_modes & DRM_EDID_HDMI_DC_30)))
++			return -EINVAL;
++
++		asyh->mode.rgb10 = rgb10;
++		asyh->or.bpc = rgb10 ? 10 : 8;
++	}
++
+ 	/* We might have to reduce the bpc */
+ 	nv50_outp_atomic_fix_depth(encoder, crtc_state);
+
+@@ -774,28 +828,113 @@ nv50_audio_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ /******************************************************************************
+  * HDMI
+  *****************************************************************************/
++static int ad103_frl_rate(struct nouveau_encoder *encoder, u8 rate)
++{
++	return nvif_mthd(&encoder->outp.object, NVIF_OUTP_V0_HDMI_FRL, &rate, sizeof(rate));
++}
++
++static bool ad103_frl_enable(struct nouveau_encoder *encoder,
++			     struct drm_connector_state *conn,
++			     const struct drm_display_mode *mode)
++{
++	struct nouveau_drm *drm = nouveau_drm(conn->connector->dev);
++	struct hdmi_drm_infoframe hdr;
++	struct hdmi_avi_infoframe avi;
++	int ret;
++
++	if (drm_hdmi_infoframe_set_hdr_metadata(&hdr, conn) ||
++	    drm_hdmi_avi_infoframe_from_display_mode(&avi, conn->connector, mode))
++		return false;
++	avi.colorspace = HDMI_COLORSPACE_RGB;
++	avi.colorimetry = HDMI_COLORIMETRY_EXTENDED;
++	avi.extended_colorimetry = HDMI_EXTENDED_COLORIMETRY_BT2020;
++	drm_hdmi_avi_infoframe_quant_range(&avi, conn->connector, mode,
++					   HDMI_QUANTIZATION_RANGE_FULL);
++	if (hdmi_avi_infoframe_pack(&avi, encoder->hdmi.avi, 17) != 17 ||
++	    hdmi_drm_infoframe_pack(&hdr, encoder->hdmi.hdr, 30) != 30)
++		return false;
++
++	/* NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_FRL_CONFIG rate 5 is four 10 Gbit/s lanes. */
++	ret = ad103_frl_rate(encoder, 5);
++	if (!ret)
++		return true;
++
++	if (ad103_frl_rate(encoder, 0))
++		NV_ERROR(drm, "Failed to clear HDMI FRL after training error %d\n", ret);
++	return false;
++}
++
++/* NVIDIA 570.144 nvkms-modeset.c calls nvUpdateInfoFrames after the
++ * display UPDATE, before nvHdmiDpEnableDisableAudio sends GCP unmute.
++ */
++static int ad103_frl_packets(struct nouveau_encoder *encoder, int head)
++{
++	DEFINE_RAW_FLEX(struct nvif_outp_infoframe_v0, args, data, 30);
++	int ret;
++
++	args->version = 0;
++	args->head = head;
++	memcpy(args->data, encoder->hdmi.avi, 17);
++	ret = nvif_outp_infoframe(&encoder->outp, NVIF_OUTP_INFOFRAME_V0_AVI, args, 17);
++	if (ret)
++		return ret;
++	memcpy(args->data, encoder->hdmi.hdr, 30);
++	return nvif_outp_infoframe(&encoder->outp, NVIF_OUTP_INFOFRAME_V0_VSI, args, 30);
++}
++
++static bool nv50_hdmi_vtem(struct nouveau_encoder *encoder, struct nv50_head *head, bool enable)
++{
++	DEFINE_RAW_FLEX(struct nvif_outp_infoframe_v0, args, data, 1);
++
++	args->version = 0;
++	args->head = head->base.index;
++	args->data[0] = enable;
++	return !nvif_outp_infoframe(&encoder->outp, NVIF_OUTP_INFOFRAME_V0_VTEM, args, 1);
++}
++
+ static void
+ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 		 struct nouveau_connector *nv_connector, struct drm_atomic_commit *state,
+-		 struct drm_display_mode *mode, bool hda)
++		 struct drm_display_mode *mode, struct nv50_head_atom *asyh)
+ {
+ 	struct nouveau_drm *drm = nouveau_drm(encoder->dev);
+ 	struct nouveau_encoder *nv_encoder = nouveau_encoder(encoder);
+ 	struct drm_hdmi_info *hdmi = &nv_connector->base.display_info.hdmi;
+ 	union hdmi_infoframe infoframe = { 0 };
+ 	const u8 rekey = 56; /* binary driver, and tegra, constant */
++	const bool yuv420 = asyh->mode.yuv420;
++	const u32 tmds = yuv420 ? DIV_ROUND_UP(mode->clock, 2) : mode->clock;
+ 	u32 max_ac_packet;
+-	DEFINE_RAW_FLEX(struct nvif_outp_infoframe_v0, args, data, 17);
++	DEFINE_RAW_FLEX(struct nvif_outp_infoframe_v0, args, data, 30);
+ 	const u8 data_len = __member_size(args->data);
++	struct nv50_head *output = nv50_head(&nv_crtc->base);
++	struct drm_connector_state *conn = drm_atomic_get_new_connector_state(state, &nv_connector->base);
++	const bool pq420 = yuv420 && conn && conn->hdr_output_metadata;
+ 	int ret, size;
+
++	if (asyh->mode.rgb10 && conn && conn->hdr_output_metadata) {
++		output->frl = ad103_frl_enable(nv_encoder, conn, mode);
++		if (output->frl)
++			goto enabled;
++		NV_ERROR(drm, "HDMI FRL unavailable, reverting to TMDS\n");
++		asyh->mode.rgb10 = false;
++		asyh->mode.pq420 = true;
++		asyh->or.bpc = 8;
++		asyh->dither.enable = 1;
++		asyh->dither.bits = 1;
++		asyh->dither.mode = 2;
++		asyh->set.dither = true;
++	}
++
+ 	max_ac_packet  = mode->htotal - mode->hdisplay;
++	if (yuv420)
++		max_ac_packet /= 2;
+ 	max_ac_packet -= rekey;
+ 	max_ac_packet -= 18; /* constant from tegra */
+ 	max_ac_packet /= 32;
+
+ 	if (nv_encoder->i2c && hdmi->scdc.scrambling.supported) {
+-		const bool high_tmds_clock_ratio = mode->clock > 340000;
++		const bool high_tmds_clock_ratio = tmds > 340000;
+ 		u8 scdc;
+
+ 		ret = drm_scdc_readb(nv_encoder->i2c, SCDC_TMDS_CONFIG, &scdc);
+@@ -817,7 +956,7 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 	}
+
+ 	ret = nvif_outp_hdmi(&nv_encoder->outp, nv_crtc->index, true, max_ac_packet, rekey,
+-			     mode->clock, hdmi->scdc.supported, hdmi->scdc.scrambling.supported,
++			     tmds, hdmi->scdc.supported, hdmi->scdc.scrambling.supported,
+ 			     hdmi->scdc.scrambling.low_rates);
+ 	if (ret)
+ 		return;
+@@ -827,8 +966,17 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+ 	args->head = nv_crtc->index;
+
+ 	if (!drm_hdmi_avi_infoframe_from_display_mode(&infoframe.avi, &nv_connector->base, mode)) {
+-		drm_hdmi_avi_infoframe_quant_range(&infoframe.avi, &nv_connector->base, mode,
+-						   HDMI_QUANTIZATION_RANGE_FULL);
++		if (yuv420) {
++			infoframe.avi.colorspace = HDMI_COLORSPACE_YUV420;
++			infoframe.avi.colorimetry = pq420 ? HDMI_COLORIMETRY_EXTENDED :
++							    HDMI_COLORIMETRY_ITU_709;
++			if (pq420)
++				infoframe.avi.extended_colorimetry = HDMI_EXTENDED_COLORIMETRY_BT2020;
++			infoframe.avi.ycc_quantization_range = HDMI_YCC_QUANTIZATION_RANGE_LIMITED;
++		} else {
++			drm_hdmi_avi_infoframe_quant_range(&infoframe.avi, &nv_connector->base,
++							   mode, HDMI_QUANTIZATION_RANGE_FULL);
++		}
+
+ 		size = hdmi_infoframe_pack(&infoframe, args->data, data_len);
+ 	} else {
+@@ -839,14 +987,26 @@ nv50_hdmi_enable(struct drm_encoder *encoder, struct nouveau_crtc *nv_crtc,
+
+ 	/* Vendor InfoFrame. */
+ 	memset(args->data, 0, data_len);
+-	if (!drm_hdmi_vendor_infoframe_from_display_mode(&infoframe.vendor.hdmi,
+-							 &nv_connector->base, mode))
++	if (pq420) {
++		struct hdmi_drm_infoframe hdr;
++
++		size = drm_hdmi_infoframe_set_hdr_metadata(&hdr, conn) ? 0 :
++			hdmi_drm_infoframe_pack(&hdr, args->data, data_len);
++		if (size != 30) {
++			NV_ERROR(drm, "HDMI HDR metadata packing failed\n");
++			size = 0;
++		}
++	} else if (!drm_hdmi_vendor_infoframe_from_display_mode(&infoframe.vendor.hdmi,
++								&nv_connector->base, mode))
+ 		size = hdmi_infoframe_pack(&infoframe, args->data, data_len);
+ 	else
+ 		size = 0;
+
+-	nvif_outp_infoframe(&nv_encoder->outp, NVIF_OUTP_INFOFRAME_V0_VSI, args, size);
++	ret = nvif_outp_infoframe(&nv_encoder->outp, NVIF_OUTP_INFOFRAME_V0_VSI, args, size);
++	if (pq420 && ret)
++		NV_ERROR(drm, "HDMI HDR metadata update failed: %d\n", ret);
+
++enabled:
+ 	nv_encoder->hdmi.enabled = true;
+ }
+
+@@ -1582,6 +1742,14 @@ nv50_sor_atomic_disable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ #endif
+
+ 	if (nv_encoder->dcb->type == DCB_OUTPUT_TMDS && nv_encoder->hdmi.enabled) {
++		if (head->frl) {
++			nv_encoder->hdmi.clear_frl = true;
++			head->frl = false;
++		}
++		if (head->vtem) {
++			nv50_hdmi_vtem(nv_encoder, head, false);
++			head->vtem = false;
++		}
+ 		nvif_outp_hdmi(&nv_encoder->outp, head->base.index,
+ 			       false, 0, 0, 0, false, false, false);
+ 		nv_encoder->hdmi.enabled = false;
+@@ -1594,6 +1762,10 @@ nv50_sor_atomic_disable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 		head->func->display_id(head, 0);
+
+ 	nv_encoder->update(nv_encoder, head->base.index, NULL, 0, 0);
++	if (nv_encoder->dcb->type == DCB_OUTPUT_TMDS &&
++	    nouveau_ad103_hdmi(encoder->dev) &&
++	    nv50_head_atom(drm_atomic_get_old_crtc_state(state, nv_encoder->crtc))->mode.yuv420)
++		headc57d_clear_420(head);
+ 	nv50_audio_disable(encoder, &head->base);
+ 	nv_encoder->crtc = NULL;
+ }
+@@ -1778,9 +1950,13 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 	case DCB_OUTPUT_TMDS:
+ 		if (disp->disp->object.oclass != NV50_DISP &&
+ 		    nv_connector->base.display_info.is_hdmi)
+-			nv50_hdmi_enable(encoder, nv_crtc, nv_connector, state, mode, hda);
++			nv50_hdmi_enable(encoder, nv_crtc, nv_connector, state, mode, asyh);
+
+-		if (nv_encoder->outp.or.link & 1) {
++		if (head->frl) {
++			/* clc77d.h SOR_SET_CONTROL_PROTOCOL_HDMI_FRL and headc57d_or(). */
++			proto = 0x0c;
++			depth = NV837D_SOR_SET_CONTROL_PIXEL_DEPTH_BPP_30_444;
++		} else if (nv_encoder->outp.or.link & 1) {
+ 			proto = NV507D_SOR_SET_CONTROL_PROTOCOL_SINGLE_TMDS_A;
+ 			/* Only enable dual-link if:
+ 			 *  - Need to (i.e. rate > 165MHz)
+@@ -2136,12 +2312,33 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock)
+ 			struct nouveau_encoder *nv_encoder = nouveau_encoder(outp->encoder);
+
+ 			if (outp->enabled) {
++				if (nv_encoder->crtc && nv_encoder->dcb->type == DCB_OUTPUT_TMDS &&
++				    nv50_head(nv_encoder->crtc)->frl) {
++					int ret = ad103_frl_packets(nv_encoder,
++							nouveau_crtc(nv_encoder->crtc)->index);
++
++					if (ret)
++						NV_ERROR(drm, "HDMI FRL metadata update failed: %d\n", ret);
++				}
+ 				nv50_audio_enable(outp->encoder, nouveau_crtc(nv_encoder->crtc),
+ 						  nv_encoder->conn, NULL, NULL);
+ 				outp->enabled = outp->disabled = false;
+ 			} else {
+ 				if (outp->disabled) {
+-					nvif_outp_release(&nv_encoder->outp);
++					/* nvHdmiFrlClearConfig in 570.144 nvkms-modeset.c
++					 * clears the link after disabling the head.
++					 */
++					if (nv_encoder->dcb->type == DCB_OUTPUT_TMDS &&
++					    nv_encoder->hdmi.clear_frl) {
++						if (ad103_frl_rate(nv_encoder, 0))
++							drm_err(state->dev, "HDMI FRL clear failed\n");
++						nv_encoder->hdmi.clear_frl = false;
++					}
++					/* r535_outp_release drops the SOR assignment covered
++					 * by the pending DISPLAY_CHANGE notification.
++					 */
++					if (atom->hdmi_change != nv_encoder)
++						nvif_outp_release(&nv_encoder->outp);
+ 					outp->disabled = false;
+ 				}
+ 			}
+@@ -2193,6 +2390,27 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	if (atom->lock_core)
+ 		mutex_lock(&disp->mutex);
+
++	if (atom->lock_core && atom->flush_disable && list_is_singular(&atom->outp) &&
++	    nouveau_ad103_hdmi(drm->dev)) {
++		outp = list_first_entry(&atom->outp, struct nv50_outp_atom, head);
++		if (outp->set.ctrl && outp->clr.ctrl &&
++		    outp->encoder->encoder_type == DRM_MODE_ENCODER_TMDS) {
++			struct nouveau_encoder *enc = nouveau_encoder(outp->encoder);
++			struct drm_crtc_state *cs = enc->crtc ?
++				drm_atomic_get_new_crtc_state(state, enc->crtc) : NULL;
++
++			if (cs && cs->active && enc->dcb->type == DCB_OUTPUT_TMDS &&
++			    nvif_outp_acquired(&enc->outp) &&
++			    (nv50_head_atom(cs)->mode.rgb10 || nv50_head(enc->crtc)->frl)) {
++				int ret = ad103_disp_change(nvxx_device(drm)->disp, enc->outp.id,
++							    enc->outp.or.id, true);
++
++				if (!ret)
++					atom->hdmi_change = enc;
++			}
++		}
++	}
++
+ 	/* Disable head(s). */
+ 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+ 		struct nv50_head_atom *asyh = nv50_head_atom(new_crtc_state);
+@@ -2284,6 +2502,18 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		NV_ATOMIC(drm, "%s: set %04x (clr %04x)\n", crtc->name,
+ 			  asyh->set.mask, asyh->clr.mask);
+
++		/* nvHdmiSetVRR requires VTEM before stretching blanking. The Philips
++		 * switches to VRR as soon as it sees that packet, even at fixed 120.
++		 */
++		if (asyh->set.vrr && new_crtc_state->vrr_enabled && !head->vtem) {
++			struct drm_encoder *enc = nv50_head_atom_get_encoder(asyh);
++
++			if (enc && enc->encoder_type == DRM_MODE_ENCODER_TMDS &&
++			    nouveau_encoder(enc)->hdmi.enabled)
++				head->vtem = nv50_hdmi_vtem(nouveau_encoder(enc), head, true);
++			if (!head->vtem)
++				NV_ERROR(drm, "VTEM failed, retaining fixed refresh\n");
++		}
+ 		if (asyh->set.mask) {
+ 			nv50_head_flush_set(head, asyh);
+ 			interlock[NV50_DISP_INTERLOCK_CORE] = 1;
+@@ -2368,6 +2598,26 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 			disp->core->func->update(disp->core, interlock, false);
+ 	}
+
++	/* End the HDMI VRR stream after the fixed-rate update lands. */
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
++		struct nv50_head_atom *asyh = nv50_head_atom(new_crtc_state);
++		struct nv50_head *head = nv50_head(crtc);
++
++		if (asyh->set.vrr && !new_crtc_state->vrr_enabled && head->vtem) {
++			struct drm_encoder *enc = nv50_head_atom_get_encoder(asyh);
++
++			if (enc && nv50_hdmi_vtem(nouveau_encoder(enc), head, false))
++				head->vtem = false;
++		}
++	}
++	if (atom->hdmi_change) {
++		struct nvif_outp *port = &atom->hdmi_change->outp;
++		int ret = ad103_disp_change(nvxx_device(drm)->disp, port->id, port->or.id, false);
++
++		if (ret)
++			NV_ERROR(drm, "HDMI display change end failed: %d\n", ret);
++		atom->hdmi_change = NULL;
++	}
+ 	if (atom->lock_core)
+ 		mutex_unlock(&disp->mutex);
+
+@@ -2525,7 +2775,10 @@ nv50_disp_outp_atomic_check_clr(struct nv50_atom *atom,
+ 			return PTR_ERR(outp);
+
+ 		if (outp->encoder->encoder_type == DRM_MODE_ENCODER_DPMST ||
+-		    nouveau_encoder(outp->encoder)->dcb->type == DCB_OUTPUT_DP)
++		    nouveau_encoder(outp->encoder)->dcb->type == DCB_OUTPUT_DP ||
++		    (nouveau_ad103_hdmi(old_connector_state->connector->dev) &&
++		     old_connector_state->connector->connector_type == DRM_MODE_CONNECTOR_HDMIA &&
++		     old_connector_state->connector->max_bpc_property))
+ 			atom->flush_disable = true;
+ 		outp->clr.ctrl = true;
+ 		atom->lock_core = true;
+@@ -2585,6 +2838,22 @@ nv50_disp_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ 		}
+ 	}
+
++	for_each_oldnew_connector_in_state(state, connector, old_connector_state, new_connector_state, i) {
++		struct drm_connector_state *cs = new_connector_state;
++
++		if (!nouveau_ad103_hdmi(dev) || !connector->max_bpc_property ||
++		    connector->connector_type != DRM_MODE_CONNECTOR_HDMIA || !cs->crtc)
++			continue;
++		if (drm_connector_atomic_hdr_metadata_equal(old_connector_state, cs) &&
++		    old_connector_state->colorspace == cs->colorspace &&
++		    old_connector_state->max_requested_bpc == cs->max_requested_bpc)
++			continue;
++		new_crtc_state = drm_atomic_get_crtc_state(state, cs->crtc);
++		if (IS_ERR(new_crtc_state))
++			return PTR_ERR(new_crtc_state);
++		new_crtc_state->mode_changed = true;
++	}
++
+ 	/* We need to handle colour management on a per-plane basis. */
+ 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+ 		if (new_crtc_state->color_mgmt_changed) {
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+index 1affa03..06fb320 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -46,6 +46,8 @@ nv50_head_flush_clr(struct nv50_head *head,
+
+ 	lockdep_assert_held(&head->disp->mutex);
+
++	if (asyh->clr.vrr && head->vtem)
++		headc57d_vrr(head, false);
+ 	if (clr.crc)  nv50_crc_atomic_clr(head);
+ 	if (clr.olut) head->func->olut_clr(head);
+ 	if (clr.core) head->func->core_clr(head);
+@@ -79,6 +81,8 @@ nv50_head_flush_set(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	if (asyh->set.procamp) head->func->procamp (head, asyh);
+ 	if (asyh->set.crc    ) nv50_crc_atomic_set (head, asyh);
+ 	if (asyh->set.or     ) head->func->or      (head, asyh);
++	if (asyh->set.vrr && head->vtem)
++		headc57d_vrr(head, asyh->state.vrr_enabled);
+ }
+
+ static void
+@@ -101,7 +105,20 @@ nv50_head_atomic_check_dither(struct nv50_head_atom *armh,
+ {
+ 	u32 mode = 0x00;
+
+-	if (asyc->dither.mode) {
++	/* NV50 base.depth does not describe the modern window scanout.
++	 * headc37d_dither needs an explicit target for a PQ ramp on 8-bit TMDS.
++	 */
++	if (asyh->mode.rgb10) {
++		/* Match the disabled target in 570.144 nvkms-evo3.c:6796-6821 (bug 1729668). */
++		asyh->dither.enable = 0;
++		asyh->dither.bits = 0;
++		asyh->dither.mode = 0;
++		asyh->set.dither = true;
++		return;
++	}
++	if (asyh->mode.pq420) {
++		mode = DITHERING_MODE_DYNAMIC2X2 | DITHERING_DEPTH_8BPC;
++	} else if (asyc->dither.mode) {
+ 		if (asyc->dither.mode == DITHERING_MODE_AUTO) {
+ 			if (asyh->base.depth > asyh->or.bpc * 3)
+ 				mode = DITHERING_MODE_DYNAMIC2X2;
+@@ -377,8 +394,21 @@ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ 			asyh->set.or = head->func->or != NULL;
+ 		}
+
+-		if (asyh->state.mode_changed || asyh->state.connectors_changed)
++		if (asyh->state.mode_changed || asyh->state.connectors_changed) {
+ 			nv50_head_atomic_check_mode(head, asyh);
++			asyh->mode.yuv420 = asyc && nouveau_hdmi_420(conn, &crtc_state->adjusted_mode);
++			asyh->mode.vrr_capable = asyh->mode.yuv420 && nouveau_connector(conn)->hdmi_vrr;
++			asyh->mode.pq420 = asyh->mode.yuv420 && !asyh->mode.rgb10 &&
++					   conns->hdr_output_metadata;
++			if (asyh->mode.yuv420)
++				asyh->or.bpc = asyh->mode.rgb10 ? 10 : 8;
++			if (asyc && (armh->or.bpc != asyh->or.bpc ||
++				     armh->mode.pq420 != asyh->mode.pq420 ||
++				     armh->mode.rgb10 != asyh->mode.rgb10))
++				asyc->set.dither = true;
++			if (asyh->mode.yuv420 || armh->mode.yuv420)
++				asyh->set.procamp = true;
++		}
+
+ 		if (check_lut)
+ 			asyh->olut.visible = asyh->olut.handle != 0;
+@@ -445,6 +475,11 @@ nv50_head_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+ 	if (ret)
+ 		return ret;
+
++	asyh->clr.vrr = armh->state.active && armh->mode.vrr_capable &&
++			armh->state.vrr_enabled && drm_atomic_crtc_needs_modeset(crtc_state);
++	asyh->set.vrr = crtc_state->active && asyh->mode.vrr_capable &&
++			(drm_atomic_crtc_needs_modeset(crtc_state) ||
++			 armh->state.vrr_enabled != crtc_state->vrr_enabled);
+ 	if (asyh->clr.mask || asyh->set.mask)
+ 		nv50_atom(asyh->state.state)->lock_core = true;
+ 	return 0;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.h b/drivers/gpu/drm/nouveau/dispnv50/head.h
+index 8bd2fcb..82a0cf7 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.h
+@@ -19,6 +19,8 @@ struct nv50_head {
+ 	struct nv50_crc crc;
+ 	struct nv50_lut olut;
+ 	struct nv50_msto *msto;
++	bool vtem;
++	bool frl;
+ };
+
+ struct nv50_head *nv50_head_create(struct drm_device *, int index);
+@@ -99,6 +101,8 @@ int headc37d_curs_clr(struct nv50_head *);
+ int headc37d_dither(struct nv50_head *, struct nv50_head_atom *);
+ void headc37d_static_wndw_map(struct nv50_head *, struct nv50_head_atom *);
+
++void headc57d_clear_420(struct nv50_head *head);
++int headc57d_vrr(struct nv50_head *head, bool enable);
+ extern const struct nv50_head_func headc57d;
+ bool headc57d_olut(struct nv50_head *, struct nv50_head_atom *, int size);
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+index 3f8ba49..de006b2 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headc57d.c
+@@ -75,6 +75,26 @@ headc57d_or(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	return 0;
+ }
+
++/* C77D SET_DISPLAY_RATE takes microseconds. The 48 Hz timeout releases
++ * idle frames even when no new flip arrives (nvkms-evo3.c EvoSetDisplayRateC3).
++ */
++int headc57d_vrr(struct nv50_head *head, bool enable)
++{
++	struct nouveau_drm *drm = nouveau_drm(head->base.base.dev);
++	struct nvif_push *push = &nv50_disp(head->base.base.dev)->core->chan.push;
++	const u32 off = head->base.index * 0x400;
++	const u32 timeout = 1000000 / 48;
++	int ret = PUSH_WAIT(push, 4);
++
++	if (ret) {
++		NV_ERROR(drm, "HDMI VRR update failed: %d\n", ret);
++		return ret;
++	}
++	PUSH_NVSQ(push, NVC57D, 0x2034 + off, enable ? 0x1005 : 0x1000);
++	PUSH_NVSQ(push, NVC57D, 0x21a8 + off, enable ? ((timeout << 4) | 5) : 0);
++	return 0;
++}
++
+ static int
+ headc57d_procamp(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -85,11 +105,51 @@ headc57d_procamp(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	if ((ret = PUSH_WAIT(push, 2)))
+ 		return ret;
+
+-	//TODO:
+-	PUSH_MTHD(push, NVC57D, HEAD_SET_PROCAMP(i),
+-		  NVDEF(NVC57D, HEAD_SET_PROCAMP, COLOR_SPACE, RGB) |
+-		  NVDEF(NVC57D, HEAD_SET_PROCAMP, CHROMA_LPF, DISABLE) |
+-		  NVDEF(NVC57D, HEAD_SET_PROCAMP, DYNAMIC_RANGE, VESA));
++	if (asyh->mode.yuv420 && !head->frl) {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_PROCAMP(i),
++			  (asyh->mode.pq420 ?
++			   NVDEF(NVC57D, HEAD_SET_PROCAMP, COLOR_SPACE, YUV_2020) :
++			   NVDEF(NVC57D, HEAD_SET_PROCAMP, COLOR_SPACE, YUV_709)) |
++			  NVDEF(NVC57D, HEAD_SET_PROCAMP, CHROMA_LPF, ENABLE) |
++			  NVDEF(NVC57D, HEAD_SET_PROCAMP, DYNAMIC_RANGE, CEA) | BIT(4));
++	} else {
++		PUSH_MTHD(push, NVC57D, HEAD_SET_PROCAMP(i),
++			  NVDEF(NVC57D, HEAD_SET_PROCAMP, COLOR_SPACE, RGB) |
++			  NVDEF(NVC57D, HEAD_SET_PROCAMP, CHROMA_LPF, DISABLE) |
++			  NVDEF(NVC57D, HEAD_SET_PROCAMP, DYNAMIC_RANGE, VESA));
++	}
++
++	if (asyh->mode.yuv420) {
++		/* Ada needs explicit RGB to limited Cr/Y/Cb conversion before packing.
++		 * See NVIDIA nvkms-evo3.c EvoSetOCsc1C5 and clc77d.h HEAD_SET_CLAMP_RANGE_GREEN.
++		 */
++		/* Match NVIDIA 570.144 nvkms-evo3.c RGBToLimitedRangeYCbCrRec2020Matrix. */
++		static const u32 bt2020[] = {
++			0x7000, 0x1f9900, 0x1ff700, 0x8000,
++			0x3988,   0x947c,    0xcfc, 0x1000,
++		      0x1fe0b8, 0x1faf44,   0x7000, 0x8000,
++		};
++		const u32 *matrix;
++		static const u32 bt709[] = {
++			0x7000, 0x1f9a44, 0x1ff5bc, 0x8000,
++			0x2e90,   0x9ca4,    0xfd0, 0x1000,
++		      0x1fe654, 0x1fa9a8,   0x7000, 0x8000,
++		};
++		const u32 off = i * 0x400;
++		const bool yuv = !head->frl;
++		unsigned int j;
++
++		if ((ret = PUSH_WAIT(push, yuv ? 30 : 6)))
++			return ret;
++		PUSH_NVSQ(push, NVC57D, 0x2238 + off, yuv ? 0x0eb00100 : 0x0fff0000);
++		PUSH_NVSQ(push, NVC57D, 0x223c + off, yuv ? 0x0f000100 : 0x0fff0000);
++		PUSH_NVSQ(push, NVC57D, 0x229c + off, yuv);
++		if (yuv) {
++			matrix = asyh->mode.pq420 ? bt2020 : bt709;
++			for (j = 0; j < ARRAY_SIZE(bt709); j++)
++				PUSH_NVSQ(push, NVC57D, 0x22a0 + off + 4 * j, matrix[j]);
++		}
++	}
+ 	return 0;
+ }
+
+@@ -198,6 +258,23 @@ headc57d_olut(struct nv50_head *head, struct nv50_head_atom *asyh, int size)
+ 	return true;
+ }
+
++/* ApplyProposedModeSetHwStateOneHeadShutDown in NVIDIA 570.144
++ * clears the 4:2:0 packer on the detach UPDATE before retraining.
++ */
++void headc57d_clear_420(struct nv50_head *head)
++{
++	struct nvif_push *push = &nv50_disp(head->base.base.dev)->core->chan.push;
++
++	const u32 off = 0x400 * head->base.index;
++
++	if (!PUSH_WAIT(push, 8)) {
++		PUSH_NVSQ(push, NVC57D, 0x2008 + off, 0);
++		PUSH_NVSQ(push, NVC57D, 0x2238 + off, 0x0fff0000);
++		PUSH_NVSQ(push, NVC57D, 0x223c + off, 0x0fff0000);
++		PUSH_NVSQ(push, NVC57D, 0x229c + off, 0);
++	}
++}
++
+ static int
+ headc57d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -206,9 +283,22 @@ headc57d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 	const int i = head->base.index;
+ 	int ret;
+
+-	if ((ret = PUSH_WAIT(push, 15)))
++	if ((ret = PUSH_WAIT(push, head->frl ? 21 : 15)))
+ 		return ret;
+
++	if (head->frl) {
++		const u32 off = 0x400 * i;
++		u32 leading = m->v.blanke + 1;
++		u32 trailing = m->v.active - m->v.blanks - 1;
++
++		/* nvkms-evo3.c nvComputeMinFrameIdle and clc77d.h require
++		 * the progressive blanking split and normal HDMI timing.
++		 */
++		PUSH_NVSQ(push, NVC57D, 0x2218 + off, (trailing << 16) | leading);
++		PUSH_NVSQ(push, NVC57D, 0x201c + off, 0);
++		PUSH_NVSQ(push, NVC57D, 0x2080 + off, 0);
++	}
++
+ 	PUSH_MTHD(push, NVC57D, HEAD_SET_RASTER_SIZE(i),
+ 		  NVVAL(NVC57D, HEAD_SET_RASTER_SIZE, WIDTH, m->h.active) |
+ 		  NVVAL(NVC57D, HEAD_SET_RASTER_SIZE, HEIGHT, m->v.active),
+@@ -227,7 +317,8 @@ headc57d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+
+ 	//XXX:
+ 	PUSH_NVSQ(push, NVC57D, 0x2074 + (i * 0x400), m->v.blank2e << 16 | m->v.blank2s);
+-	PUSH_NVSQ(push, NVC57D, 0x2008 + (i * 0x400), m->interlace);
++	PUSH_NVSQ(push, NVC57D, 0x2008 + (i * 0x400),
++		  m->interlace | (m->yuv420 && !head->frl ? BIT(3) : 0));
+
+ 	PUSH_MTHD(push, NVC57D, HEAD_SET_PIXEL_CLOCK_FREQUENCY(i),
+ 		  NVVAL(NVC57D, HEAD_SET_PIXEL_CLOCK_FREQUENCY, HERTZ, m->clock * 1000));
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0012.h b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+index bde9bfa..e7c06eb 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0012.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+@@ -56,6 +56,7 @@ union nvif_outp_args {
+ #define NVIF_OUTP_V0_LVDS          0x40
+
+ #define NVIF_OUTP_V0_HDMI          0x50
++#define NVIF_OUTP_V0_HDMI_FRL      0x51
+
+ #define NVIF_OUTP_V0_INFOFRAME     0x60
+ #define NVIF_OUTP_V0_HDA_ELD       0x61
+@@ -184,6 +185,7 @@ union nvif_outp_infoframe_args {
+ 		__u8 version;
+ #define NVIF_OUTP_INFOFRAME_V0_AVI 0
+ #define NVIF_OUTP_INFOFRAME_V0_VSI 1
++#define NVIF_OUTP_INFOFRAME_V0_VTEM 2
+ 		__u8 type;
+ 		__u8 head;
+ 		__u8 pad03[5];
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h b/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h
+index 01145db..620a951 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/engine/disp.h
+@@ -69,6 +69,7 @@ struct nvkm_disp {
+ 	} client;
+ };
+
++int ad103_disp_change(struct nvkm_disp *, u32 id, int sor, bool begin);
+ int nv04_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_disp **);
+ int nv50_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_disp **);
+ int g84_disp_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_disp **);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index 7c4f0a2..0ddd0f2 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -46,6 +46,7 @@
+ #include "nouveau_encoder.h"
+ #include "nouveau_crtc.h"
+
++#include <subdev/gsp.h>
+ #include <nvif/class.h>
+ #include <nvif/if0011.h>
+
+@@ -257,6 +258,15 @@ nouveau_conn_reset(struct drm_connector *connector)
+ 							  connector->state);
+
+ 		__drm_atomic_helper_connector_reset(connector, &asyc->state);
++		/* drm_mode_config_reset runs after attach_max_bpc_property and
++		 * recreates the state. Preserve the advertised HDMI default.
++		 */
++		if (connector->max_bpc_property &&
++		    connector->connector_type == DRM_MODE_CONNECTOR_HDMIA &&
++		    nouveau_ad103_hdmi(connector->dev)) {
++			asyc->state.max_requested_bpc = 10;
++			asyc->state.max_bpc = 10;
++		}
+ 	} else {
+ 		asyc = &nv_connector->properties_state;
+ 	}
+@@ -370,6 +380,28 @@ MODULE_PARM_DESC(duallink, "Allow dual-link TMDS (default: enabled)");
+ int nouveau_duallink = 1;
+ module_param_named(duallink, nouveau_duallink, int, 0400);
+
++static unsigned int hdmi_bpc;
++module_param_named(hdmi_bpc, hdmi_bpc, uint, 0444);
++MODULE_PARM_DESC(hdmi_bpc, "Experimental AD103 4K120 HDR (0=off, 8=TMDS 4:2:0, 10=FRL RGB)");
++
++/* ad102_gsps also lists R535, which lacks the R570 HDMI control layout. */
++bool nouveau_ad103_hdmi(struct drm_device *dev)
++{
++	struct nvkm_device *device;
++
++	if ((hdmi_bpc != 8 && hdmi_bpc != 10) || !drm_drv_uses_atomic_modeset(dev))
++		return false;
++
++	device = nvxx_device(nouveau_drm(dev));
++	return device && device->chipset == 0x193 && nvkm_gsp_rm(device->gsp) &&
++	       device->gsp->rm && device->gsp->rm->api == r570_rm_ga102.api;
++}
++
++bool nouveau_hdmi_rgb10(void)
++{
++	return hdmi_bpc == 10;
++}
++
+ MODULE_PARM_DESC(hdmimhz, "Force a maximum HDMI pixel clock (in MHz)");
+ int nouveau_hdmimhz = 0;
+ module_param_named(hdmimhz, nouveau_hdmimhz, int, 0400);
+@@ -960,6 +992,39 @@ nouveau_connector_early_unregister(struct drm_connector *connector)
+ 	nouveau_backlight_fini(connector);
+ }
+
++/* drm_edid.c in 7.3.9 leaves vrr_cap unset. Only handle the first CTA
++ * extension and HDMI Forum VSDB used by the 48-120 Hz Philips display. From
++ * 7.4 on the EDID can be longer than byte 126 says.
++ */
++static bool nouveau_48_120_vrr(const u8 *edid, size_t len)
++{
++	const u8 *cta;
++	unsigned int i, end;
++
++	if (len < 256 || edid[126] != 1)
++		return false;
++	cta = edid + 128;
++	end = cta[2];
++	if (cta[0] != 2 || cta[1] < 3 || end < 4 || end > 127)
++		return false;
++
++	for (i = 4; i < end;) {
++		const u8 *db = cta + i;
++		unsigned int n = db[0] & 31;
++		unsigned int max_hz;
++
++		i += 1 + n;
++		if (i > end)
++			return false;
++		if (db[0] >> 5 != 3 || n < 10 || db[1] != 0xd8 ||
++		    db[2] != 0x5d || db[3] != 0xc4 || db[4] != 1)
++			continue;
++		max_hz = ((db[9] & 0xc0) << 2) | db[10];
++		return (db[9] & 63) == 48 && (!max_hz || max_hz >= 120);
++	}
++	return false;
++}
++
+ static int
+ nouveau_connector_get_modes(struct drm_connector *connector)
+ {
+@@ -989,6 +1054,24 @@ nouveau_connector_get_modes(struct drm_connector *connector)
+ 		nv_connector->native_mode = drm_mode_duplicate(dev, &mode);
+ 	}
+
++	if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA &&
++	    nouveau_ad103_hdmi(connector->dev) && connector->vrr_capable_property) {
++		const struct drm_property_blob *blob = connector->edid_blob_ptr;
++		struct drm_display_mode *mode;
++		bool capable = false;
++
++		if (blob && nouveau_48_120_vrr(blob->data, blob->length)) {
++			list_for_each_entry(mode, &connector->probed_modes, head) {
++				if (nouveau_hdmi_420(connector, mode)) {
++					capable = true;
++					break;
++				}
++			}
++		}
++		nv_connector->hdmi_vrr = capable;
++		drm_connector_set_vrr_capable_property(connector, capable);
++	}
++
+ 	/* Determine display colour depth for everything except LVDS now,
+ 	 * DP requires this before mode_valid() is called.
+ 	 */
+@@ -1077,6 +1160,21 @@ get_tmds_link_bandwidth(struct drm_connector *connector)
+ 		return 112000 * duallink_scale;
+ }
+
++bool nouveau_hdmi_420(struct drm_connector *connector, const struct drm_display_mode *mode)
++{
++	const struct drm_display_info *info = &connector->display_info;
++
++	/* AD103 can pack CTA 118 into a 594 MHz TMDS link (clc77d.h,
++	 * HEAD_SET_CONTROL_YUV420PACKER). Only use it with an explicit CMDB bit.
++	 */
++	return connector->connector_type == DRM_MODE_CONNECTOR_HDMIA &&
++	       nouveau_ad103_hdmi(connector->dev) && mode->clock == 1188000 &&
++	       info->is_hdmi && info->hdmi.scdc.scrambling.supported &&
++	       info->max_tmds_clock >= 594000 &&
++	       !(mode->flags & DRM_MODE_FLAG_3D_MASK) &&
++	       drm_match_cea_mode(mode) == 118 && drm_mode_is_420_also(info, mode);
++}
++
+ static enum drm_mode_status
+ nouveau_connector_mode_valid(struct drm_connector *connector,
+ 			     const struct drm_display_mode *mode)
+@@ -1098,6 +1196,8 @@ nouveau_connector_mode_valid(struct drm_connector *connector,
+ 		break;
+ 	case DCB_OUTPUT_TMDS:
+ 		max_clock = get_tmds_link_bandwidth(connector);
++		if (nouveau_hdmi_420(connector, mode))
++			clock = DIV_ROUND_UP(clock, 2);
+ 		break;
+ 	case DCB_OUTPUT_ANALOG:
+ 		max_clock = nv_encoder->dcb->crtconf.maxfreq;
+@@ -1392,6 +1492,9 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 	else
+ 		drm_connector_init(dev, connector, &nouveau_connector_funcs, type);
+
++	if (type == DRM_MODE_CONNECTOR_HDMIA && nouveau_ad103_hdmi(dev))
++		drm_connector_attach_vrr_capable_property(connector);
++
+ 	switch (type) {
+ 	case DRM_MODE_CONNECTOR_LVDS:
+ 		ret = nouveau_bios_parse_lvds_table(dev, 0, &dummy, &dummy);
+@@ -1453,6 +1556,12 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 	connector->funcs->reset(connector);
+ 	nouveau_conn_attach_properties(connector);
+
++	if (type == DRM_MODE_CONNECTOR_HDMIA && nouveau_ad103_hdmi(dev) && connector->state &&
++	    !drm_mode_create_hdmi_colorspace_property(connector, BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)) &&
++	    !drm_connector_attach_colorspace_property(connector) &&
++	    !drm_connector_attach_max_bpc_property(connector, 8, 10))
++		drm_connector_attach_hdr_output_metadata_property(connector);
++
+ 	/* Default scaling mode */
+ 	switch (nv_connector->type) {
+ 	case DCB_CONNECTOR_LVDS:
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.h b/drivers/gpu/drm/nouveau/nouveau_connector.h
+index 0608cab..984c40f 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.h
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.h
+@@ -133,6 +133,7 @@ struct nouveau_connector {
+ 	/* The fixed DP encoder for this connector, if there is one */
+ 	struct nouveau_encoder *dp_encoder;
+
++	bool hdmi_vrr;
+ 	int dithering_mode;
+ 	int scaling_mode;
+
+@@ -206,7 +207,9 @@ extern int nouveau_tv_disable;
+ extern int nouveau_ignorelid;
+ extern int nouveau_duallink;
+ extern int nouveau_hdmimhz;
+-
++bool nouveau_ad103_hdmi(struct drm_device *dev);
++bool nouveau_hdmi_rgb10(void);
++bool nouveau_hdmi_420(struct drm_connector *connector, const struct drm_display_mode *mode);
+ void nouveau_conn_attach_properties(struct drm_connector *);
+ void nouveau_conn_reset(struct drm_connector *);
+ struct drm_connector_state *
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index 4422c61..9a09dc9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -72,6 +72,9 @@ struct nouveau_encoder {
+ 	struct {
+ 		struct {
+ 			bool enabled;
++			bool clear_frl;
++			u8 avi[17];
++			u8 hdr[30];
+ 		} hdmi;
+
+ 		struct {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gv100.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gv100.c
+index 0608266..9ac48e7 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gv100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gv100.c
+@@ -103,6 +103,34 @@ gv100_sor_hdmi_infoframe_vsi(struct nvkm_ior *ior, int head, void *data, u32 siz
+ 	struct packed_hdmi_infoframe vsi;
+ 	const u32 hoff = head * 0x400;
+
++	/* NVKMS nvEvo1SendHdmiInfoFrame sends HDR static metadata through
++	 * the VSI slot. pack_hdmi_infoframe only carries two of four subpackets.
++	 */
++	if (device->chipset == 0x193 && size == 30 && ((u8 *)data)[0] == 0x87) {
++		const u8 *bytes = data;
++		const u32 base = 0x6f0100 + hoff;
++		int i, j;
++
++		nvkm_mask(device, base, 1, 0);
++		nvkm_wr32(device, base + 8, bytes[0] | (bytes[1] << 8) | (bytes[2] << 16));
++		for (i = 0; i < 4; i++) {
++			u32 lo = 0, hi = 0;
++
++			for (j = 0; j < 7; j++) {
++				unsigned int k = 3 + 7 * i + j;
++				u32 b = k < size ? bytes[k] : 0;
++
++				if (j < 4)
++					lo |= b << (8 * j);
++				else
++					hi |= b << (8 * (j - 4));
++			}
++			nvkm_wr32(device, base + 12 + 8 * i, lo);
++			nvkm_wr32(device, base + 16 + 8 * i, hi);
++		}
++		nvkm_wr32(device, base, ior->frl_trained ? 0x201 : 1);
++		return;
++	}
+ 	pack_hdmi_infoframe(&vsi, data, size);
+
+ 	nvkm_mask(device, 0x6f0100 + hoff, 0x00010001, 0x00000000);
+@@ -139,7 +167,15 @@ gv100_sor_hdmi_infoframe_avi(struct nvkm_ior *ior, int head, void *data, u32 siz
+ 	nvkm_wr32(device, 0x6f0014 + hoff, avi.subpack1_low);
+ 	nvkm_wr32(device, 0x6f0018 + hoff, avi.subpack1_high);
+
+-	nvkm_mask(device, 0x6f0000 + hoff, 0x00000001, 0x00000001);
++	/* nvhdmipkt_C771.c hdmiWriteAviPacketC771 also clears PB14..17.
++	 * hdmiWritePacketCtrl9171 replaces VIDEO_FMT and SINGLE on enable.
++	 */
++	if (ior->frl_trained) {
++		nvkm_wr32(device, 0x6f001c + hoff, 0);
++		nvkm_wr32(device, 0x6f0000 + hoff, 0x201);
++	} else {
++		nvkm_mask(device, 0x6f0000 + hoff, 0x00000001, 0x00000001);
++	}
+ }
+
+ static void
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h
+index 5d682a7..8ae266a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/ior.h
+@@ -14,6 +14,7 @@ struct nvkm_ior {
+ 	} type;
+ 	int id;
+ 	bool hda;
++	bool frl_trained;
+ 	char name[8];
+
+ 	struct list_head head;
+@@ -70,6 +71,7 @@ struct nvkm_ior_func {
+
+ 	const struct nvkm_ior_func_hdmi {
+ 		void (*ctrl)(struct nvkm_ior *, int head, bool enable, u8 max_ac_packet, u8 rekey);
++		int (*frl)(struct nvkm_ior *, u8 rate);
+ 		void (*scdc)(struct nvkm_ior *, u32 khz, bool support, bool scrambling,
+ 			     bool scrambling_low_rates);
+ 		void (*infoframe_avi)(struct nvkm_ior *, int head, void *data, u32 size);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/tu102.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/tu102.c
+index f6c1630..1cdb0da 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/tu102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/tu102.c
+@@ -39,10 +39,27 @@ tu102_sor_hdmi_gcp(struct nvkm_ior *sor, int head, bool enable)
+ {
+ 	struct nvkm_device *device = sor->disp->engine.subdev.device;
+ 	const u32 hdmi = head * 0x400;
++	u32 sb = enable ? 0x10 : 0x01;
++
++	/* Restrict explicit RGB30 signalling to the armed 4K120 RGB raster.
++	 * nvtiming.h defines GCP SB1 CD=5 for 30 bpp and PP=0 for phase four.
++	 */
++	if (enable && sor->frl_trained && device->chipset == 0x193 &&
++	    (nvkm_rd32(device, 0x68a004 + hdmi) & 0xf0) == 0x50 &&
++	    nvkm_rd32(device, 0x68a008 + hdmi) == 0 &&
++	    nvkm_rd32(device, 0x68a00c + hdmi) == 1188000000 &&
++	    nvkm_rd32(device, 0x68a064 + hdmi) == 0x08ca1130)
++		sb |= 5 << 8;
+
+ 	nvkm_mask(device, 0x6f00c0 + hdmi, 0x00000001, 0x00000000);
+-	nvkm_wr32(device, 0x6f00cc + hdmi, !enable ? 0x00000001 : 0x00000010);
+-	nvkm_mask(device, 0x6f00c0 + hdmi, 0x00000001, 0x00000001);
++	nvkm_wr32(device, 0x6f00cc + hdmi, sb);
++	/* SendHdmiGcp uses ENABLE_EVERY_FRAME, mapped by
++	 * translateTransmitControl9171 to ENABLE | CHKSUM_HW (cl9171.h).
++	 */
++	if (sor->frl_trained)
++		nvkm_wr32(device, 0x6f00c0 + hdmi, 0x201);
++	else
++		nvkm_mask(device, 0x6f00c0 + hdmi, 0x00000001, 0x00000001);
+ }
+
+ void
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+index 9887b38..561f59c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+@@ -213,6 +213,29 @@ nvkm_uoutp_mthd_hda_eld(struct nvkm_outp *outp, void *argv, u32 argc)
+ 	return 0;
+ }
+
++/* Ada uses the generic slot, distinct from AVI and VSI (cl9171.h
++ * SF_HDMI_INFO_IDX_GENERIC_INFOFRAME, nvkms-evo1.c nvEvo1SendHdmiInfoFrame).
++ * CTA 118 uses 8 lines of front porch and 120 Hz. VTEM has no checksum.
++ */
++static int ad103_hdmi_vtem(struct nvkm_ior *ior, int head, bool enable)
++{
++	struct nvkm_device *device = ior->disp->engine.subdev.device;
++	const u32 base = 0x6f0040 + head * 0x400;
++	unsigned int i;
++
++	if (device->chipset != 0x193 || head < 0 || head >= 4)
++		return -EINVAL;
++	nvkm_mask(device, base, 1, 0);
++	nvkm_wr32(device, base + 8, 0x00c07f);
++	nvkm_wr32(device, base + 12, enable ? 0x00010084 : 0x000100c4);
++	nvkm_wr32(device, base + 16, enable ? 0x040001 : 1);
++	nvkm_wr32(device, base + 20, enable ? 0x78000801 : 0);
++	for (i = 24; i <= 40; i += 4)
++		nvkm_wr32(device, base + i, 0);
++	nvkm_wr32(device, base, enable ? 1 : 0x101);
++	return 0;
++}
++
+ static int
+ nvkm_uoutp_mthd_infoframe(struct nvkm_outp *outp, void *argv, u32 argc)
+ {
+@@ -226,6 +249,10 @@ nvkm_uoutp_mthd_infoframe(struct nvkm_outp *outp, void *argv, u32 argc)
+ 		return -EINVAL;
+
+ 	switch (ior->func->hdmi ? args->v0.type : 0xff) {
++	case NVIF_OUTP_INFOFRAME_V0_VTEM:
++		if (outp->info.type != DCB_OUTPUT_TMDS || size != 1 || args->v0.data[0] > 1)
++			return -EINVAL;
++		return ad103_hdmi_vtem(ior, args->v0.head, args->v0.data[0]);
+ 	case NVIF_OUTP_INFOFRAME_V0_AVI:
+ 		ior->func->hdmi->infoframe_avi(ior, args->v0.head, &args->v0.data, size);
+ 		return 0;
+@@ -239,6 +266,22 @@ nvkm_uoutp_mthd_infoframe(struct nvkm_outp *outp, void *argv, u32 argc)
+ 	return -EINVAL;
+ }
+
++static int
++nvkm_uoutp_mthd_frl(struct nvkm_outp *outp, void *argv, u32 argc)
++{
++	struct nvkm_ior *ior = outp->ior;
++	u8 rate;
++
++	if (argc != 1 || outp->info.type != DCB_OUTPUT_TMDS ||
++	    !ior->func->hdmi || !ior->func->hdmi->frl ||
++	    outp->disp->engine.subdev.device->chipset != 0x193)
++		return -EINVAL;
++	rate = *(u8 *)argv;
++	if (rate && rate != 5)
++		return -EINVAL;
++	return ior->func->hdmi->frl(ior, rate);
++}
++
+ static int
+ nvkm_uoutp_mthd_hdmi(struct nvkm_outp *outp, void *argv, u32 argc)
+ {
+@@ -501,6 +544,7 @@ nvkm_uoutp_mthd_acquired(struct nvkm_outp *outp, u32 mthd, void *argv, u32 argc)
+ 	switch (mthd) {
+ 	case NVIF_OUTP_V0_RELEASE      : return nvkm_uoutp_mthd_release      (outp, argv, argc);
+ 	case NVIF_OUTP_V0_LVDS         : return nvkm_uoutp_mthd_lvds         (outp, argv, argc);
++	case NVIF_OUTP_V0_HDMI_FRL     : return nvkm_uoutp_mthd_frl          (outp, argv, argc);
+ 	case NVIF_OUTP_V0_HDMI         : return nvkm_uoutp_mthd_hdmi         (outp, argv, argc);
+ 	case NVIF_OUTP_V0_INFOFRAME    : return nvkm_uoutp_mthd_infoframe    (outp, argv, argc);
+ 	case NVIF_OUTP_V0_HDA_ELD      : return nvkm_uoutp_mthd_hda_eld      (outp, argv, argc);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index f5f2217..ee848af 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -559,11 +559,68 @@ r535_sor_hdmi_ctrl_audio(struct nvkm_outp *outp, bool enable)
+ 	WARN_ON(nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl));
+ }
+
++/* NVKMS 570.144 nvkms-modeset.c brackets link changes with
++ * DISPLAY_CHANGE. Its newDevices mask must include every active output.
++ */
++int
++ad103_disp_change(struct nvkm_disp *disp, u32 id, int sor, bool begin)
++{
++	struct {
++		u32 subdevice, devices, properties, enable;
++	} *ctrl;
++	struct nvkm_gsp_object *obj;
++	int ret;
++
++	static_assert(sizeof(*ctrl) == 16);
++	if (!disp || !disp->rm.objcom.client || id >= 32 || sor < 0 || sor >= 32)
++		return -EINVAL;
++	obj = &disp->rm.objcom;
++	mutex_lock(&disp->super.mutex);
++	if (begin && disp->rm.assigned_sors != BIT(sor)) {
++		ret = -EBUSY;
++		goto done;
++	}
++	ctrl = nvkm_gsp_rm_ctrl_get(obj, 0x7302a4, sizeof(*ctrl));
++	if (IS_ERR(ctrl)) {
++		ret = PTR_ERR(ctrl);
++		goto done;
++	}
++	memset(ctrl, 0, sizeof(*ctrl));
++	ctrl->devices = BIT(id);
++	ctrl->enable = begin;
++	ret = nvkm_gsp_rm_ctrl_wr(obj, ctrl);
++done:
++	mutex_unlock(&disp->super.mutex);
++	return ret;
++}
++
+ static void
+ r535_sor_hdmi_audio(struct nvkm_ior *sor, int head, bool enable)
+ {
+ 	r535_sor_hdmi_ctrl_audio(sor->asy.outp, enable);
+ 	r535_sor_hdmi_ctrl_audio_mute(sor->asy.outp, !enable);
++	/* NVIDIA 570.144 hdmiPacketWrite9171 calls CTRL_HDMI at GCP
++	 * unmute after training. SET_HDMI_ENABLE alone only sets up the sink.
++	 */
++	if (enable && sor->frl_trained) {
++		struct nvkm_gsp_object *obj = &sor->disp->rm.objcom;
++		NV0073_CTRL_SPECIFIC_SET_HDMI_ENABLE_PARAMS *ctrl;
++		int ret;
++
++		/* hdmiPacketWrite9171 disables GCP before CTRL_HDMI unmute. */
++		nvkm_mask(sor->disp->engine.subdev.device, 0x6f00c0 + head * 0x400, 1, 0);
++		ctrl = nvkm_gsp_rm_ctrl_get(obj, 0x730274, sizeof(*ctrl));
++		if (!IS_ERR(ctrl)) {
++			memset(ctrl, 0, sizeof(*ctrl));
++			ctrl->displayId = BIT(sor->asy.outp->index);
++			ctrl->enable = true;
++			ret = nvkm_gsp_rm_ctrl_wr(obj, ctrl);
++		} else {
++			ret = PTR_ERR(ctrl);
++		}
++		if (ret)
++			nvkm_error(&sor->disp->engine.subdev, "HDMI unmute failed: %d\n", ret);
++	}
+ 	sor->disp->func->gsp.hdmi_gcp(sor, head, enable);
+ }
+
+@@ -599,8 +656,72 @@ r535_sor_hdmi_ctrl(struct nvkm_ior *sor, int head, bool enable, u8 max_ac_packet
+ 	WARN_ON(nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl));
+ }
+
++/* AD103 with RM 570.144 uses the 16-byte ctrl0073specific.h layout.
++ * hdmiSetFRLConfigC671 selects 5 for 4x10 Gbit/s and clears with 0.
++ */
++static int ad103_hdmi_frl(struct nvkm_ior *sor, u8 rate)
++{
++	struct nvkm_outp *outp = sor->asy.outp;
++	struct nvkm_gsp_object *obj = &sor->disp->rm.objcom;
++	NV0073_CTRL_SPECIFIC_SET_HDMI_SINK_CAPS_PARAMS *caps;
++	NV0073_CTRL_SPECIFIC_SET_HDMI_ENABLE_PARAMS *enable;
++	struct {
++		u32 subdevice, display_id, rate;
++		u8 fake_lt, skipped, pad[2];
++	} *frl;
++	int ret;
++
++	if (!outp || outp->index >= 32 || sor->disp->engine.subdev.device->chipset != 0x193)
++		return -EINVAL;
++	if (rate && sor->disp->rm.assigned_sors != BIT(sor->id))
++		return -EBUSY;
++
++	sor->frl_trained = false;
++	if (rate) {
++		caps = nvkm_gsp_rm_ctrl_get(obj, NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_SINK_CAPS,
++					    sizeof(*caps));
++		if (IS_ERR(caps))
++			return PTR_ERR(caps);
++		caps->subDeviceInstance = 0;
++		caps->displayId = BIT(outp->index);
++		caps->caps = BIT(0) | BIT(2) | (6 << 3);
++		ret = nvkm_gsp_rm_ctrl_wr(obj, caps);
++		if (ret)
++			return ret;
++
++		enable = nvkm_gsp_rm_ctrl_get(obj, NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE,
++					      sizeof(*enable));
++		if (IS_ERR(enable))
++			return PTR_ERR(enable);
++		enable->subDeviceInstance = 0;
++		enable->displayId = BIT(outp->index);
++		enable->enable = true;
++		ret = nvkm_gsp_rm_ctrl_wr(obj, enable);
++		if (ret)
++			return ret;
++	}
++
++	static_assert(sizeof(*frl) == 16);
++	frl = nvkm_gsp_rm_ctrl_get(obj, 0x73029a, sizeof(*frl));
++	if (IS_ERR(frl))
++		return PTR_ERR(frl);
++	memset(frl, 0, sizeof(*frl));
++	frl->display_id = BIT(outp->index);
++	frl->rate = rate;
++	/* NV_OK with RATE_NONE is a training failure per 570.144
++	 * ctrl0073specific.h NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_FRL_CONFIG.
++	 */
++	ret = nvkm_gsp_rm_ctrl_push(obj, &frl, sizeof(*frl));
++	if (!ret && (!frl || (frl->rate & 7) != rate))
++		ret = -EIO;
++	nvkm_gsp_rm_ctrl_done(obj, frl);
++	sor->frl_trained = !ret && rate;
++	return ret;
++}
++
+ static const struct nvkm_ior_func_hdmi
+ r535_sor_hdmi = {
++	.frl = ad103_hdmi_frl,
+ 	.ctrl = r535_sor_hdmi_ctrl,
+ 	.scdc = r535_sor_hdmi_scdc,
+ 	/*TODO: SF_USER -> KMS. */

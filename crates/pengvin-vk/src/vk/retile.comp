@@ -1,0 +1,268 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pair { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Quad { uvec4 v; };
+
+uvec4 load_texel(uint64_t address) {
+#if BYTES < 4
+    uint word = Words(address & ~3ul).v[0];
+    uint shift = (uint(address) & (4u - BYTES)) * 8u;
+    return uvec4(bitfieldExtract(word, int(shift), BYTES * 8), 0, 0, 0);
+#elif BYTES == 4
+    return uvec4(Words(address).v[0], 0, 0, 0);
+#elif BYTES == 8
+    return uvec4(Pair(address).v, 0, 0);
+#else
+    return Quad(address).v;
+#endif
+}
+
+#if defined(D1) || defined(D1Array)
+layout(local_size_x = 64) in;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+#endif
+
+#ifdef MULTI
+struct Mip { uint offset, extent, pitch_tail, end; };
+layout(push_constant) uniform Batch {
+    uint64_t src;
+    Words flips;
+    uint block_xor, meta;
+    Mip mips[MIPS];
+} pc;
+layout(binding = 0) writeonly uniform uimage2D targets[MIPS];
+#else
+layout(push_constant) uniform Level {
+    uint64_t src, slice_size, offset;
+    Words flips;
+    uint width, height, depth, base_z, pitch;
+    uint block_bits, width_bits, height_bits, depth_bits;
+    uint tail_x, tail_y, block_xor, flags, dst_z;
+} pc;
+layout(binding = 0) writeonly uniform IMAGE target;
+
+void store(uint x, uvec4 value) {
+    uvec3 at = uvec3(x, gl_GlobalInvocationID.y, pc.dst_z + gl_GlobalInvocationID.z);
+#if defined(D1)
+    imageStore(target, int(x), value);
+#elif defined(D1Array)
+    imageStore(target, ivec2(at.xz), value);
+#elif defined(D2)
+    imageStore(target, ivec2(at.xy), value);
+#else
+    imageStore(target, ivec3(at), value);
+#endif
+}
+#endif
+
+uint axis(uint row, uint coord) {
+    const uint mask = (1u << HALF_BITS) - 1u;
+    return pc.flips.v[(row << HALF_BITS) + (coord & mask)]
+         ^ pc.flips.v[((row + 1u) << HALF_BITS) + ((coord >> HALF_BITS) & mask)];
+}
+
+struct Row {
+    uint64_t base;
+    uint blocks, width_bits, block_bits, flip;
+};
+
+uint64_t tiled(Row row, uint tx) {
+    uint block = row.blocks + (tx >> row.width_bits);
+    return row.base + (uint64_t(block) << row.block_bits) + (row.flip ^ axis(0, tx));
+}
+
+void main() {
+#ifdef MULTI
+    uint group = gl_WorkGroupID.x;
+    uint slot = 0, first = 0;
+    [[unroll]] for (uint i = 0; i < MIPS - 1; ++i) {
+        uint end = pc.mips[i].end;
+        slot += uint(group >= end);
+        first = group >= end ? end : first;
+    }
+    Mip mip = pc.mips[slot];
+    uint width = mip.extent & 65535u;
+    uint height = mip.extent >> 16;
+    uint columns = (width + 7u) >> 3;
+    uint local = group - first;
+    uint gy = local / columns;
+    uint x = (local - gy * columns) * 8u + gl_LocalInvocationID.x;
+    uint y = gy * 8u + gl_LocalInvocationID.y;
+    if (x >= width || y >= height) return;
+    uint64_t base = pc.src + mip.offset;
+    uint pitch = mip.pitch_tail & 65535u;
+    uint tail_x = (mip.pitch_tail >> 16) & 255u;
+    uint tail_y = mip.pitch_tail >> 24;
+    uint block_bits = pc.meta & 255u;
+    uint width_bits = (pc.meta >> 8) & 255u;
+    uint height_bits = (pc.meta >> 16) & 255u;
+    bool linear = (pc.meta & (1u << 24)) != 0;
+#else
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+#if !defined(D1) && !defined(D1Array)
+#define STRIP
+    x *= 4u;
+#endif
+    if (x >= pc.width || y >= pc.height || gl_GlobalInvocationID.z >= pc.depth) return;
+    uint z = pc.base_z + gl_GlobalInvocationID.z;
+    bool linear = (pc.flags & 1u) != 0;
+    uint64_t base = pc.src + pc.offset + pc.slice_size * (linear ? z : z >> pc.depth_bits);
+    uint pitch = pc.pitch;
+    uint tail_x = pc.tail_x, tail_y = pc.tail_y;
+    uint block_bits = pc.block_bits, width_bits = pc.width_bits, height_bits = pc.height_bits;
+#endif
+
+    uint64_t a;
+#ifdef STRIP
+    uint64_t b, c, d;
+    bool full = x + 3u < pc.width;
+#endif
+    if (linear) {
+        a = base + uint64_t(y) * pitch + uint64_t(x) * BYTES;
+#ifdef STRIP
+        b = a + BYTES;
+        c = a + 2 * BYTES;
+        d = a + 3 * BYTES;
+#endif
+    } else {
+        uint ty = y + tail_y;
+        uint flip = pc.block_xor;
+#ifndef MULTI
+        flip ^= axis(4, z);
+#endif
+        flip ^= axis(2, ty);
+        Row row = Row(base, (ty >> height_bits) * pitch, width_bits, block_bits, flip);
+        uint tx = x + tail_x;
+#ifdef STRIP
+        if ((tail_x & 3u) == 0u && width_bits >= 2u) {
+            uint64_t blk = row.base + (uint64_t(row.blocks + (tx >> width_bits)) << block_bits);
+            uint off0 = flip ^ axis(0, tx);
+            uint f1 = pc.flips.v[1];
+            uint f2 = pc.flips.v[2];
+            uint f3 = pc.flips.v[3];
+            a = blk + off0;
+            b = blk + (off0 ^ f1);
+            c = blk + (off0 ^ f2);
+            d = blk + (off0 ^ f3);
+        } else {
+            a = tiled(row, tx);
+            b = tiled(row, tx + 1u);
+            c = tiled(row, tx + 2u);
+            d = tiled(row, tx + 3u);
+        }
+#else
+        a = tiled(row, tx);
+#endif
+    }
+
+#ifdef MULTI
+    uvec4 value = load_texel(a);
+    ivec2 at = ivec2(x, y);
+    switch (slot) {
+        case 0: imageStore(targets[0], at, value); break;
+        case 1: imageStore(targets[1], at, value); break;
+        case 2: imageStore(targets[2], at, value); break;
+        case 3: imageStore(targets[3], at, value); break;
+        case 4: imageStore(targets[4], at, value); break;
+        case 5: imageStore(targets[5], at, value); break;
+    }
+#elif defined(STRIP)
+    if (full) {
+#if BYTES == 1
+        if (b == a + 1ul && c == a + 2ul && d == a + 3ul && (uint(a) & 3u) == 0u) {
+            uint w = Words(a).v[0];
+            store(x,      uvec4(w & 0xffu, 0, 0, 0));
+            store(x + 1u, uvec4((w >> 8u) & 0xffu, 0, 0, 0));
+            store(x + 2u, uvec4((w >> 16u) & 0xffu, 0, 0, 0));
+            store(x + 3u, uvec4(w >> 24u, 0, 0, 0));
+        } else {
+            uvec4 first  = load_texel(a);
+            uvec4 second = load_texel(b);
+            uvec4 third  = load_texel(c);
+            uvec4 fourth = load_texel(d);
+            store(x, first);
+            store(x + 1u, second);
+            store(x + 2u, third);
+            store(x + 3u, fourth);
+        }
+#elif BYTES == 2
+        if (b == a + 2ul && c == a + 4ul && d == a + 6ul && (uint(a) & 7u) == 0u) {
+            uvec2 p = Pair(a).v;
+            store(x,      uvec4(p.x & 0xffffu, 0, 0, 0));
+            store(x + 1u, uvec4(p.x >> 16u, 0, 0, 0));
+            store(x + 2u, uvec4(p.y & 0xffffu, 0, 0, 0));
+            store(x + 3u, uvec4(p.y >> 16u, 0, 0, 0));
+        } else {
+            uvec4 first  = load_texel(a);
+            uvec4 second = load_texel(b);
+            uvec4 third  = load_texel(c);
+            uvec4 fourth = load_texel(d);
+            store(x, first);
+            store(x + 1u, second);
+            store(x + 2u, third);
+            store(x + 3u, fourth);
+        }
+#elif BYTES == 4
+        if (b == a + 4ul && c == a + 8ul && d == a + 12ul && (uint(a) & 15u) == 0u) {
+            uvec4 q = Quad(a).v;
+            store(x,      uvec4(q.x, 0, 0, 0));
+            store(x + 1u, uvec4(q.y, 0, 0, 0));
+            store(x + 2u, uvec4(q.z, 0, 0, 0));
+            store(x + 3u, uvec4(q.w, 0, 0, 0));
+        } else {
+            uvec4 first  = load_texel(a);
+            uvec4 second = load_texel(b);
+            uvec4 third  = load_texel(c);
+            uvec4 fourth = load_texel(d);
+            store(x, first);
+            store(x + 1u, second);
+            store(x + 2u, third);
+            store(x + 3u, fourth);
+        }
+#elif BYTES == 8
+        uvec4 first, second, third, fourth;
+        if (b == a + 8ul && (uint(a) & 15u) == 0u) {
+            uvec4 q0 = Quad(a).v;
+            first = uvec4(q0.xy, 0, 0);
+            second = uvec4(q0.zw, 0, 0);
+        } else {
+            first = load_texel(a);
+            second = load_texel(b);
+        }
+        if (d == c + 8ul && (uint(c) & 15u) == 0u) {
+            uvec4 q1 = Quad(c).v;
+            third = uvec4(q1.xy, 0, 0);
+            fourth = uvec4(q1.zw, 0, 0);
+        } else {
+            third = load_texel(c);
+            fourth = load_texel(d);
+        }
+        store(x, first);
+        store(x + 1u, second);
+        store(x + 2u, third);
+        store(x + 3u, fourth);
+#else
+        uvec4 first  = load_texel(a);
+        uvec4 second = load_texel(b);
+        uvec4 third  = load_texel(c);
+        uvec4 fourth = load_texel(d);
+        store(x, first);
+        store(x + 1u, second);
+        store(x + 2u, third);
+        store(x + 3u, fourth);
+#endif
+    } else {
+        store(x, load_texel(a));
+        if (x + 1u < pc.width) store(x + 1u, load_texel(b));
+        if (x + 2u < pc.width) store(x + 2u, load_texel(c));
+    }
+#else
+    store(x, load_texel(a));
+#endif
+}
