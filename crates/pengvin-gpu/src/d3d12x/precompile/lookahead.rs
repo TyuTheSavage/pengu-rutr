@@ -396,8 +396,6 @@ struct Predictions {
     blocked: HashMap<[u8; 32], Outcome>,
     rebuilding: bool,
     loaded: AtomicUsize,
-    imported: AtomicUsize,
-    prior: AtomicUsize,
     recovered: AtomicUsize,
     compiled: AtomicUsize,
     restored: AtomicUsize,
@@ -453,11 +451,9 @@ impl Predictions {
             Ready::Shipped(shipped) => shipped.revalidate(vk, &mut scan),
             Ready::Variant(pso, targets) => pso.revalidate_variant(vk, targets, &mut scan),
             Ready::Compute(cs, counted) => pipeline::revalidate_compute(vk, cs, *counted, &mut scan),
-            Ready::Merged(..) | Ready::Family(_) => false,
+            Ready::Merged(..) => false,
         };
         self.loaded.fetch_add(scan.loaded, Ordering::Relaxed);
-        self.imported.fetch_add(scan.imported, Ordering::Relaxed);
-        self.prior.fetch_add(scan.prior, Ordering::Relaxed);
         self.recovered.fetch_add(scan.recovered, Ordering::Relaxed);
         self.native.shared.fetch_add(scan.shared, Ordering::Relaxed);
         if restored && (scan.recovered != 0 || scan.shared != 0 || predicted)
@@ -788,7 +784,6 @@ fn issue(programs: Arc<Programs>, mut forecast: Forecast, events: first_use::Liv
         continued,
         completed_paths,
         bypassed_paths,
-        sm120_imports = shared.imported.load(Ordering::Relaxed),
         native_builds = shared.native.built.load(Ordering::Relaxed),
         native_shared = shared.native.shared.load(Ordering::Relaxed),
         native_joined = shared.native.joined.load(Ordering::Relaxed),
@@ -804,7 +799,6 @@ fn issue(programs: Arc<Programs>, mut forecast: Forecast, events: first_use::Liv
         large = forecast.started_large,
         bypassed = forecast.bypassed,
         binaries = shared.loaded.load(Ordering::Relaxed),
-        prior_binaries = shared.prior.load(Ordering::Relaxed),
         by_spirv = shared.recovered.load(Ordering::Relaxed),
         compiled = shared.compiled.load(Ordering::Relaxed),
         restored = shared.restored.load(Ordering::Relaxed),

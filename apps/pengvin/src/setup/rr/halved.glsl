@@ -9,7 +9,16 @@
 #include "travel.glsl"
 #define MASK 13
 #include "mask.glsl"
+const int REACH = 2;
+const int SIDE = 8 + 2 * REACH;
+// Apart, or the pixels of a group wait for each other to read them.
+// The first has one over the distance of the hit, or 0 without light.
+shared vec4 lit[SIDE * SIDE], facing[SIDE * SIDE], places[SIDE * SIDE];
+// Their room serves the squares after it.
+#define FACINGS facing
+#define APART lit
 #include "squares.glsl"
+#extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform utexture2D rays;
 layout(binding = 3) uniform texture2D motion;
@@ -40,8 +49,6 @@ const float KEEP = 0.6;
 const vec2 BUMPY = vec2(0.03, 0.07);
 const vec2 SLIDING = vec2(0.5, 4.0);
 const vec2 FOLLOWED = vec2(0.25, 0.40);
-const int REACH = 2;
-const int SIDE = 8 + 2 * REACH;
 
 struct Surface {
     float depth;
@@ -86,7 +93,8 @@ layout(binding = 25) uniform texture2D scene;
 Surface surfaceAt(ivec2 p, ivec2 q) {
     vec4 top = texelFetch(reflecting, q, 0);
     // Where it has no ray, the title leaves what was in the memory before.
-    float z = texelFetch(rays, p, 0).x == NONE ? 0.0 : texelFetch(depth, p, 0).x;
+    float z = texelFetch(depth, p, 0).x;
+    if (texelFetch(rays, p, 0).x == NONE) z = 0.0;
     if (z <= 0.0) {
         float inverse = inverseZ(texelFetch(scene, q, 0).x);
         z = inverse > 0.0 ? 1.0 / inverse : 0.0;
@@ -109,11 +117,13 @@ struct Ray {
     vec3 place;
     float distance;
 };
-// Apart, or the pixels of a group wait for each other to read them.
-// The first has one over the distance of the hit, or 0 without light.
-shared vec4 lit[SIDE * SIDE], facing[SIDE * SIDE], places[SIDE * SIDE];
 
+#ifdef PART
+#include "ratio.glsl"
+ivec2 chosen(ivec2 p, uint ray) { return chosenOf(p, ray, imageSize(noisy), textureSize(motion, 0)); }
+#else
 ivec2 chosen(ivec2 p, uint ray) { return p * 2 + ivec2(uvec2(ray >> 24, ray >> 25) & 1u); }
+#endif
 bool within(float z) { return z > 0.01 && z < 5000.0; }
 
 Ray load(ivec2 p, ivec2 size, float k, float scale) {
@@ -127,13 +137,19 @@ Ray load(ivec2 p, ivec2 size, float k, float scale) {
 #else
     // Where it wants no ray, the title has the light of the few around, weighed by the surface.
     if (ray != NONE && (ray & UNTRACED) != 0u) return none;
-    vec3 color = ray == NONE ? texelFetch(title, q, 0).rgb / scale : texelFetch(light, p, 0).rgb;
-    if (ray == NONE && color == vec3(0.0)) return none;
+    vec3 color = texelFetch(light, p, 0).rgb;
 #endif
+    float distance = texelFetch(hit, p, 0).x;
     Surface own = surfaceAt(p, q);
+#ifndef PANE
+    if (ray == NONE) {
+        color = texelFetch(title, q, 0).rgb / scale;
+        if (color == vec3(0.0)) return none;
+    }
+#endif
     if (!within(own.depth) || any(isnan(color)) || any(isinf(color))) return none;
     return Ray(holdDown(max(color, vec3(0.0)), k), own.depth, direction(own.octahedral), own.roughness,
-               viewRay((vec2(q) + 0.5) / vec2(textureSize(motion, 0))) * own.depth, ray == NONE ? 0.0 : texelFetch(hit, p, 0).x);
+               viewRay((vec2(q) + 0.5) / vec2(textureSize(motion, 0))) * own.depth, ray == NONE ? 0.0 : distance);
 }
 
 struct Light {
@@ -159,6 +175,12 @@ Light gathered(int middle, vec3 normal, float roughness, vec3 place, float z, ve
     vec4 mean = vec4(0.0);
     vec3 square = vec3(0.0);
     float bumps = 0.0, distance = 0.0, own = dot(normal, place), soft = mix(SOFT, EVEN, mirror(roughness));
+    // What only a surface smooth enough to follow its picture, and only a mirror, is asked for.
+#ifdef PANE
+    const bool followed = false, clear = false;
+#else
+    const bool followed = subgroupAny(roughness < FOLLOWED.y), clear = subgroupAny(roughness < 0.08);
+#endif
     [[unroll]] for (int y = -REACH; y <= REACH; ++y)
         [[unroll]] for (int x = -REACH; x <= REACH; ++x) {
             int at = middle + y * SIDE + x;
@@ -168,19 +190,23 @@ Light gathered(int middle, vec3 normal, float roughness, vec3 place, float z, ve
             float apart = float(x * x + y * y) + soft;
             float same = light.a > 0.0 ? exp2(-level - unlike) : 0.0, weight = same / (apart * apart);
             sum += vec4(light.rgb, 1.0) * weight;
-            mean += vec4(light.rgb, 1.0) * same;
-            square += light.rgb * light.rgb * same;
-            vec3 turn = other.xyz - normal, away = there.xyz - place;
-            vec2 to = vec2(dot(away, a), dot(away, b));
-            bumps += dot(turn, turn) * same;
-            spaced += vec3(to.x * to.x, to.x * to.y, to.y * to.y) * same;
-            turned += vec4(dot(turn, a) * to, dot(turn, b) * to) * same;
+            if (clear) {
+                mean += vec4(light.rgb, 1.0) * same;
+                square += light.rgb * light.rgb * same;
+            }
+            if (followed) {
+                vec3 turn = other.xyz - normal, away = there.xyz - place;
+                vec2 to = vec2(dot(away, a), dot(away, b));
+                bumps += dot(turn, turn) * same;
+                spaced += vec3(to.x * to.x, to.x * to.y, to.y * to.y) * same;
+                turned += vec4(dot(turn, a) * to, dot(turn, b) * to) * same;
+            }
             distance += light.a * weight;
             if (light.a > UNKNOWN) known += vec2(light.a, 1.0) * weight;
         }
     if (sum.a < 1e-4) return Light(vec3(0.0), 0.0, 0.0, -1.0, vec3(0.0), 0.0, vec3(0.0), vec3(0.0));
-    mean.rgb /= mean.a;
-    vec3 wide = sqrt(max(square / mean.a - mean.rgb * mean.rgb, vec3(0.0)));
+    mean.rgb /= max(mean.a, 1e-30);
+    vec3 wide = sqrt(max(square / max(mean.a, 1e-30) - mean.rgb * mean.rgb, vec3(0.0)));
     // The least squares fit of the turn to the way.
     vec3 inverse = vec3(spaced.z, -spaced.y, spaced.x) / (spaced.x * spaced.z - spaced.y * spaced.y);
     vec4 bend = vec4(dot(turned.xy, inverse.xy), dot(turned.xy, inverse.yz), dot(turned.zw, inverse.xy), dot(turned.zw, inverse.yz));
@@ -237,7 +263,7 @@ Seen store(ivec2 p, ivec2 size, float k) {
     Light lit = within(z) ? gathered(middle.y * SIDE + middle.x, normal, own.roughness, place, z, a, b) : Light(vec3(0.0), 0.0, 0.0, -1.0, vec3(0.0), 0.0, vec3(0.0), vec3(0.0));
 #ifndef PANE
     // A few smooth pixels among rough ones, as at the edge of a puddle, are no mirror: their rays go all ways.
-    own.roughness = max(own.roughness, 0.1 * smoothstep(BUMPY.x, BUMPY.y, bumps(ivec2(gl_LocalInvocationID.xy) + REACH, normal, place, z)));
+    if (own.roughness < 0.1) own.roughness = max(own.roughness, 0.1 * smoothstep(BUMPY.x, BUMPY.y, bumps(ivec2(gl_LocalInvocationID.xy) + REACH, normal, place, z)));
 #endif
     vec2 moved = movement(own, q, uv, invSize);
     float change = depthChange(p, uv, moved, z, invSize);
@@ -306,6 +332,7 @@ void main() {
         }
         barrier();
         seen = store(p, size, k);
+        barrier();
     }
     square(size, seen);
 }

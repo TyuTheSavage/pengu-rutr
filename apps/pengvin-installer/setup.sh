@@ -36,7 +36,11 @@ machine() {
     esac
   done
   printf '::pengvin::machine %s\t%s\n' "${NAME:-Linux}" "$gpu"
-  [[ $gpu == AMD ]] || report warning 'No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer.'
+  case $gpu in
+    AMD) ;;
+    NVIDIA) report warning 'NVIDIA cards only run on Nightly, as a preview that is not ready to play.' ;;
+    *) report warning 'No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer.' ;;
+  esac
   while [[ ! -d $path && $path != / ]]; do path=$(dirname "$path"); done
   [[ -w $path ]] || fail 'Your applications folder is not writable.'
   free=$(df -Pk "$path" | awk 'END {print $4}')
@@ -49,7 +53,7 @@ machine() {
 }
 
 packages() {
-  local family tool package status
+  local family tool package installed
   local -a common=(git curl openssl tar make gcc python3 cmake ninja-build unzip) required=() missing=() command=()
   if [[ -e /run/ostree-booted || ${ID:-} == steamos ]] && [[ ! -e /run/.containerenv && ! -e /.dockerenv ]]; then
     command -v distrobox >/dev/null || fail 'Install Distrobox to build PengVIn on this system.'
@@ -76,12 +80,15 @@ packages() {
         break ;;
     esac
   done
+  if [[ ${command[0]:-} == */apt-get ]]; then
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Package}, ${Provides}\n' | sed -n 's/^installed //p' | tr ',' '\n' | awk '{print $1}')
+  fi
   if ((${#required[@]})); then
     for package in "${required[@]}"; do
       case ${command[0]} in
         */pacman) pacman -Qq "$package" &>/dev/null && continue ;;
         */dnf) rpm -q --quiet "$package" && continue ;;
-        */apt-get) status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) && [[ $status == installed ]] && continue ;;
+        */apt-get) grep -qxF -- "$package" <<<"$installed" && continue ;;
       esac
       missing+=("$package")
     done

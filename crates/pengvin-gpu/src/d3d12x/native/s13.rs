@@ -1,4 +1,4 @@
-use pengvin_shader::{Addresses, ShaderOptions, Target};
+use pengvin_shader::{ShaderOptions, Target};
 use sha2::{Digest, Sha256};
 
 // SHA-256 of S13 (db7a388b, deformable rigid skinning + velocity, compute:134).
@@ -8,10 +8,7 @@ const DEFORMABLE_RIGID_SKINNING: [u8; 32] = [
 ];
 
 fn supported(t: &Target) -> bool {
-    match t.addresses {
-        Addresses::Identity => t.native_lanes() && t.turns && t.declares_f32_flush(),
-        Addresses::Rebased | Addresses::Direct => t.indexed_nvidia(),
-    }
+    t.on_nvk() || t.native_lanes() && t.turns && t.declares_f32_flush()
 }
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {

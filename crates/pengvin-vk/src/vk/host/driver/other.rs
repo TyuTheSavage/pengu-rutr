@@ -1,4 +1,5 @@
 use super::{DriverRules, ShaderRules};
+use crate::vk::context::MAX_FAMILY_QUEUES;
 use crate::vk::host::{CompilePolicy, HeadroomRule};
 
 pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
@@ -22,6 +23,8 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         precompile_heavy_bytes_per_word: 0,
         precompile_heavy_min_bytes: 0,
     },
+    imports_title_memory: false,
+    compute_queues: [MAX_FAMILY_QUEUES; 2],
     probes_f32_flush: false,
     neural_reconstruction: false,
     shader: ShaderRules {
@@ -36,6 +39,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         // Not known to be the card's own `v_log_f32`, so the translation works the logarithm out itself.
         log2: false,
         abs_as_select: false,
+        constant_phi_as_select: false,
     },
     imports_dma_buf_heap: false,
 };

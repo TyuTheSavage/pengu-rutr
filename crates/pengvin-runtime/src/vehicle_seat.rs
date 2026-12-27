@@ -20,8 +20,12 @@ pub(crate) fn holding_pressure_washer() -> bool {
     WASHER.load(Ordering::Relaxed)
 }
 
+pub(crate) fn wanted() -> bool {
+    rico::enabled() || rico::pad::layout::stick_drives()
+}
+
 pub(crate) fn due(frame: u32) -> bool {
-    rico::enabled() && frame.wrapping_sub(LAST_READ.load(Ordering::Relaxed)) >= READ_EVERY
+    wanted() && frame.wrapping_sub(LAST_READ.load(Ordering::Relaxed)) >= READ_EVERY
 }
 
 /// Reads the player on a script the title can identify.

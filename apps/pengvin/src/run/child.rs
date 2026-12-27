@@ -280,7 +280,7 @@ pub(crate) fn supervised<H: Serialize>(
     )
 }
 
-fn supervise<H: Serialize>(
+pub(super) fn supervise<H: Serialize>(
     spec: &Spec<H>,
     reporter: &Reporter,
     log: Option<&File>,
@@ -368,7 +368,7 @@ fn supervise<H: Serialize>(
                             super::emit(pengvin_core::measurement::Event::Readings { data })
                         }
                         Message::Progress(progress) => reporter.event(Event::Shaders(progress)),
-                        Message::BenchmarkRun { .. } | Message::Performance { .. } => {}
+                        Message::BenchmarkRun { .. } | Message::Performance { .. } | Message::Round(_) => {}
                         other => heard.push(other),
                     }
                 });

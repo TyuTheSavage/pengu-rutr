@@ -227,7 +227,6 @@ pub(in crate::d3d12x) struct Catalog {
     base: PathBuf,
     identity: ObjectStoreIdentity,
     session: OnceLock<i64>,
-    prior: OnceLock<HashMap<Key, smallvec::SmallVec<[Key; 1]>>>,
     pub restored: AtomicU64,
     pub translated: AtomicU64,
     pub recovered: AtomicU64,
@@ -280,7 +279,6 @@ impl Catalog {
             root,
             identity: id,
             session: OnceLock::new(),
-            prior: OnceLock::new(),
             restored: AtomicU64::new(0),
             translated: AtomicU64::new(0),
             recovered: AtomicU64::new(0),
@@ -341,31 +339,6 @@ impl Catalog {
             file.lock().is_ok()
         };
         claimed.then_some(file)
-    }
-
-    pub(super) fn prior_contents(&self, input: &Key) -> &[Key] {
-        let prior = self.prior.get_or_init(|| {
-            let id = self.identity;
-            self.access(|db| {
-                let mut query = db.prepare(
-                    "SELECT s.input,s.content FROM stores t CROSS JOIN stages s ON s.root=t.root
-                     WHERE t.vendor=?1 AND t.device=?2 AND t.uuid=?3 AND t.version<=?4
-                     LIMIT 65536",
-                )?;
-                let mut rows = query.query(params![id.device.0, id.device.1, id.shader_binary_uuid, id.shader_binary_version])?;
-                let mut sources = HashMap::<Key, smallvec::SmallVec<[Key; 1]>>::new();
-                while let Some(row) = rows.next()? {
-                    let (Ok(input), Ok(content)) = (row.get::<_, Key>(0), row.get::<_, Key>(1)) else { continue };
-                    let candidates = sources.entry(input).or_default();
-                    if candidates.len() < 16 && !candidates.contains(&content) {
-                        candidates.push(content);
-                    }
-                }
-                Ok(sources)
-            })
-            .unwrap_or_default()
-        });
-        prior.get(input).map_or(&[], |keys| keys.as_slice())
     }
 
     pub(in crate::d3d12x) fn previous_stores(&self) -> Vec<(PathBuf, bool)> {
@@ -1079,11 +1052,13 @@ impl Catalog {
         hash.update(self.root.as_bytes());
         hash.update(&generation.to_le_bytes());
         hash.update(pengvin_shader::SOURCE_HASH.as_bytes());
-        let mode = crate::settings::settings().fast_shaders;
+        let mode = crate::settings::settings().fast_shaders.or((generation != 0).then_some(true));
         hash.update(&[mode.map_or(2, u8::from)]);
-        // Auto can use every native shader on NVK, so a change to any of them counts there.
-        let selected = mode.is_none() && generation == 0;
-        if mode != Some(false) && let Some(native) = super::super::precompile::native_shader_hash(selected) {
+        let target = super::super::backend::shader_target();
+        if self.identity.device.0 == pengvin_core::gpu::NVIDIA {
+            super::super::pipeline::compiler_profile(&mut hash, &target);
+        }
+        if mode != Some(false) && let Some(native) = super::super::precompile::native_shader_hash(mode.is_none()) {
             hash.update(native.as_bytes());
         }
         *hash.finalize().as_bytes()

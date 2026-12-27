@@ -1,0 +1,141 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "glare.glsl"
+#define MORE_CONSTANTS Exposure exposure;
+#include "geometry.glsl"
+#include "pane.glsl"
+#include "light.glsl"
+#include "glazing.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+// What the glass shows, with how far away the glass is.
+layout(binding = 0) uniform sampler2D shown;
+// The same at an eighth of the size, and that spread far.
+layout(binding = 1) uniform sampler2D small;
+layout(binding = 2) uniform sampler2D spread;
+// What `glazing.comp` found.
+layout(binding = 3) uniform sampler2D slow;
+layout(binding = 4) uniform sampler2D arcs;
+layout(binding = 5, r32ui) writeonly uniform uimage2D reflection;
+layout(binding = 6) uniform texture2D hits;
+layout(binding = 7) uniform texture2D scene;
+layout(binding = 8) uniform texture2D motion;
+layout(binding = 9) uniform utexture2D rays;
+
+const uint UNTRACED = 1u << 29;
+const float FAR = 65504.0;
+// At full strength: how soft the picture is and how far waves in the glass move it, in pixels of 2160 rows, and the
+// shares of the light that a film all over the glass and one in smears scatter.
+const float SOFT = 2.9, WAVES = 9.6, HAZE = 0.095, SMEARS = 1.1;
+// How steep a wave gets before it would fold the picture.
+const float STEEP = 0.3;
+const float TURN = 2.39996323;
+const int TAPS = 12;
+
+float line(float at, uint seed) {
+    float cell = floor(at), f = at - cell;
+    f = f * f * (3.0 - 2.0 * f);
+    uvec2 v = uint(int(cell)) * APART.x + uvec2(0u, APART.x) + seed * APART.y;
+    v ^= v >> 15u; v *= 0x735a2d97u;
+    return mix(float(v.x >> 24), float(v.y >> 24), f) / 255.0;
+}
+
+// Lines so far apart, in meters. Of a few pixels they would be noise, not a smear.
+float lines(float radius, float apart, uint seed, float pixels) {
+    float share = smoothstep(4.0, 10.0, apart * pixels);
+    return share > 0.0 ? (line(radius / apart, seed) - 0.5) * share : 0.0;
+}
+
+// A cloth leaves lines of every width.
+float wiped(float radius, uint seed, float pixels) {
+    float sum = 0.5
+        + 0.35 * lines(radius, 0.007, seed, pixels)
+        + 0.45 * lines(radius, 0.017, seed + 1u, pixels)
+        + 0.40 * lines(radius, 0.045, seed + 2u, pixels);
+    return smoothstep(0.32, 0.76, sum);
+}
+
+float smears(Glass glass, float pixels) {
+    float lines = 0.0;
+    [[unroll]] for (int i = 0; i < 2; ++i)
+        if (glass.there[i] > 0.0) lines = max(lines, wiped(glass.away[i], ARCS[i], pixels) * glass.there[i]);
+    return clamp(smoothstep(0.38, 0.68, glass.slow.z) * (0.25 + 0.75 * lines) + 0.12 * lines, 0.0, 1.0);
+}
+
+// How far the glass is from what it shows at a pixel, in meters.
+float distanceAt(ivec2 p, ivec2 size) {
+    ivec2 few = textureSize(hits, 0);
+    if (few == size) {
+        float hit = texelFetch(hits, clamp(p, ivec2(0), size - 1), 0).x;
+        return hit > 0.0 && hit < FAR ? hit : FAR;
+    }
+    // Only some of these have a ray.
+    vec2 sum = vec2(0.0);
+    [[unroll]] for (int i = 0; i < 9; ++i) {
+        ivec2 q = clamp(p / 2 + ivec2(i % 3, i / 3) - 1, ivec2(0), few - 1);
+        float hit = texelFetch(hits, q, 0).x;
+        if ((texelFetch(rays, q, 0).x & UNTRACED) == 0u) sum += vec2(hit > 0.0 && hit < FAR ? 1.0 / max(hit, 0.01) : 1.0 / FAR, 1.0);
+    }
+    return sum.y > 0.0 ? sum.y / sum.x : FAR;
+}
+
+vec3 whole(sampler2D picture, vec2 uv, vec3 instead) {
+    vec4 light = textureLod(picture, uv, 0.0);
+    return light.a > 0.02 ? light.rgb / light.a : instead;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(reflection);
+    if (any(greaterThanEqual(p, size))) return;
+    vec4 own = texelFetch(shown, p, 0);
+    if (own.a <= 0.0) return;
+    float strength = uintBitsToFloat(pattern), meters = uintBitsToFloat(restarted);
+    vec2 invSize = 1.0 / vec2(size), uv = (vec2(p) + 0.5) * invSize;
+    // The small pictures reach past the edge where the size is no multiple of 8.
+    vec2 eighth = vec2(size) / (8.0 * vec2(textureSize(small, 0)));
+    float z = own.a, beyond = distanceAt(p, size);
+    float share = meters > 0.0 ? smoothstep(0.0, meters, beyond) : 1.0;
+    if (share <= 0.0) return;
+    // What lies right behind glass, seen in it, hardly moves or blurs.
+    float apart = beyond / (beyond + z);
+    float rows = float(size.y) / 2160.0, pixels = 0.5 * float(size.y) / (projection.y * z);
+    vec3 at = vec3(right.w, up.w, forward.w) + viewRay(uv) * z;
+    // On a car the patterns would stay behind.
+    bool still = !any(isnan(at)) && drift(texelFetch(scene, p, 0).x, texelFetch(motion, p, 0).xy, uv, z, invSize) == vec2(0.0);
+    vec2 moved = vec2(0.0);
+    float smear = 0.0;
+    vec4 first = textureLod(slow, uv * eighth, 0.0), second = textureLod(arcs, uv * eighth, 0.0);
+    if (still && second.z >= 0.0) {
+        Glass glass = Glass(first.xyz, vec2(first.w, second.w), second.xy);
+        // Another pane in between, or none.
+        if (abs(second.z * z - 1.0) > 0.002) glass = glassAt(at, pixels);
+        vec2 wave = glass.slow.xy;
+        float steep = 6.2831853 / (0.27 * pixels) * WAVES * rows * strength;
+        moved = wave * WAVES * rows * strength * min(STEEP * strength / max(steep, 1e-6), 1.0);
+        // A person before a far street is not to appear twice.
+        float there = distanceAt(p + ivec2(round(moved * apart * share)), size);
+        float least = min(there, beyond);
+        moved *= least / (least + z) * (meters > 0.0 ? smoothstep(0.0, meters, least) : 1.0);
+        smear = smears(glass, pixels);
+    }
+    vec2 middle = uv + moved * invSize;
+    float wide = SOFT * rows * strength * apart * share;
+    vec4 sum = vec4(0.0);
+    [[unroll]] for (int i = 0; i <= TAPS; ++i) {
+        float radius = 2.2 * sqrt(float(i) / float(TAPS));
+        vec4 tap = textureLod(shown, middle + radius * wide * vec2(cos(float(i) * TURN), sin(float(i) * TURN)) * invSize, 0.0);
+        // Past an edge of the pane there is another one, or none.
+        if (abs(tap.a - z) <= 0.05 * z) sum += vec4(tap.rgb, 1.0) * exp(-0.5 * radius * radius);
+    }
+    vec3 clear = sum.a > 0.0 ? sum.rgb / sum.a : own.rgb;
+    vec3 close = whole(small, middle * eighth, clear), far = whole(spread, uv * eighth, clear);
+    float greasy = min(SMEARS * strength * smear * share, 0.9);
+    vec3 color = mix(clear, mix(far, close, 0.35), greasy);
+    color = mix(color, far, HAZE * strength * share);
+    float scale = exposure.read * exposure.write;
+    if (!(scale > 0.0 && scale < 1e30)) scale = 1.0;
+    imageStore(reflection, p, uvec4(packLight(color * scale)));
+}

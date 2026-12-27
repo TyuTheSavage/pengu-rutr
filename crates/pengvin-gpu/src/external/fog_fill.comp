@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "fog_pixels.glsl"
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(binding = 0) uniform texture2D from0;
+layout(binding = 1) uniform texture2D from1;
+layout(binding = 2) uniform texture2D from2;
+layout(binding = 3) uniform texture2D from3;
+layout(binding = 4) uniform texture2D from4;
+layout(binding = 5) uniform texture2D from5;
+layout(binding = 6) uniform texture2D from6;
+layout(binding = 7) uniform texture2D from7;
+layout(binding = 8) uniform texture2D from8;
+layout(binding = 9) uniform texture2D from9;
+layout(binding = 10, r32ui) uniform writeonly uimage2D to0;
+layout(binding = 11, r16f) uniform writeonly image2D to1;
+layout(binding = 12, rg32f) uniform writeonly image2D to2;
+layout(binding = 13, rgb10_a2) uniform writeonly image2D to3;
+layout(binding = 14, rgb10_a2) uniform writeonly image2D to4;
+layout(binding = 15, rgba16f) uniform writeonly image2D to5;
+layout(binding = 16, rgba16f) uniform writeonly image2D to6;
+layout(binding = 17, rgba16f) uniform writeonly image2D to7;
+layout(binding = 18, rgba16f) uniform writeonly image2D to8;
+layout(binding = 19, r16f) uniform writeonly image2D to9;
+layout(push_constant) uniform Push { uvec2 tiles; };
+
+// Tiles without rays of their own take the title's: the points beside them look at theirs as well.
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, textureSize(from0, 0))) || traced(tiles, q, textureSize(from0, 0).x)) return;
+    imageStore(to0, q, uvec4(floatBitsToUint(texelFetch(from0, q, 0).x)));
+    imageStore(to1, q, texelFetch(from1, q, 0));
+    imageStore(to2, q, texelFetch(from2, q, 0));
+    imageStore(to3, q, texelFetch(from3, q, 0));
+    imageStore(to4, q, texelFetch(from4, q, 0));
+    imageStore(to5, q, texelFetch(from5, q, 0));
+    imageStore(to6, q, texelFetch(from6, q, 0));
+    imageStore(to7, q, texelFetch(from7, q, 0));
+    imageStore(to8, q, texelFetch(from8, q, 0));
+    imageStore(to9, q, texelFetch(from9, q, 0));
+}

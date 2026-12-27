@@ -68,6 +68,13 @@ impl<S: Clone, F: FnMut(usize, &mut S, &S) -> bool> Forward<S, F> {
         Some((b, self.inputs[b].clone().unwrap()))
     }
 
+    pub fn earliest(&mut self) -> Option<(usize, S)> {
+        let at = (0..self.pending.len()).min_by_key(|&at| self.pending[at])?;
+        let last = self.pending.len() - 1;
+        self.pending.swap(at, last);
+        self.next()
+    }
+
     pub fn send(&mut self, next: usize, state: &S) {
         let Some(slot) = self.inputs.get_mut(next) else { return };
         if let Some(old) = slot {
@@ -82,6 +89,51 @@ impl<S: Clone, F: FnMut(usize, &mut S, &S) -> bool> Forward<S, F> {
             self.queued[next] = true;
         }
     }
+}
+
+fn flood(mut stack: Vec<usize>, edges: &[Vec<usize>]) -> Vec<bool> {
+    let mut seen = vec![false; edges.len()];
+    while let Some(b) = stack.pop() {
+        if !std::mem::replace(&mut seen[b], true) {
+            stack.extend(&edges[b]);
+        }
+    }
+    seen
+}
+
+pub(crate) fn endless<'a>(terms: impl Iterator<Item = &'a Terminator>) -> Vec<(usize, Terminator)> {
+    let terms: Vec<&Terminator> = terms.collect();
+    let returns = Terminator::returns(terms.iter().copied());
+    let out: Vec<Vec<usize>> = terms.iter().map(|term| term.outgoing(&returns).collect()).collect();
+    let mut into = vec![Vec::new(); out.len()];
+    for (b, ways) in out.iter().enumerate() {
+        ways.iter().for_each(|&to| into[to].push(b));
+    }
+    let ends = flood((0..out.len()).filter(|&b| out[b].is_empty()).collect(), &into);
+    let mut freed = Vec::new();
+    for b in (0..out.len()).filter(|&b| ends[b]) {
+        let (head, skip) = match *terms[b] {
+            Terminator::Branch { cond_op: Cond::Op("s_cbranch_execz"), taken, not_taken } => (not_taken, taken),
+            Terminator::Branch { cond_op: Cond::Op("s_cbranch_execnz"), taken, not_taken } => (taken, not_taken),
+            _ => continue,
+        };
+        if ends[head] {
+            continue;
+        }
+        let inside = flood(vec![head], &out);
+        let way = |to: usize| if to == head { skip } else { to };
+        for &latch in into[head].iter().filter(|&&p| inside[p]) {
+            let term = match *terms[latch] {
+                Terminator::Jump(to) => Terminator::Jump(way(to)),
+                Terminator::Branch { cond_op, taken, not_taken } => {
+                    Terminator::Branch { cond_op, taken: way(taken), not_taken: way(not_taken) }
+                }
+                _ => continue,
+            };
+            freed.push((latch, term));
+        }
+    }
+    freed
 }
 
 pub(crate) struct Block {

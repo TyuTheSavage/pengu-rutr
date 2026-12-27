@@ -1,0 +1,11 @@
+diff --git a/drivers/gpu/drm/nouveau/nvkm/falcon/ga102.c b/drivers/gpu/drm/nouveau/nvkm/falcon/ga102.c
+--- a/drivers/gpu/drm/nouveau/nvkm/falcon/ga102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/falcon/ga102.c
+@@ -55,6 +55,6 @@ ga102_flcn_dma_init(struct nvkm_falcon *falcon, u64 dma_addr, int xfer_len,
+ 		*cmd |= 0x00000004;
+ 
+ 	nvkm_falcon_wr32(falcon, 0x110, dma_addr >> 8);
+-	nvkm_falcon_wr32(falcon, 0x128, 0x00000000);
++	nvkm_falcon_wr32(falcon, 0x128, dma_addr >> 40);
+ 	return 0;
+ }

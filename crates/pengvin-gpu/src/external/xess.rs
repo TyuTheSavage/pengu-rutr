@@ -20,13 +20,21 @@ impl View {
         if d.mip_levels != 1
             || d.array_layers != 1
             || d.samples != 1
-            || img.default_view == 0
             || img.effective_usage & usage == 0
         {
             return Err(format!("incompatible XeSS image: {d:?}"));
         }
+        let view = if usage & VK_IMAGE_USAGE_STORAGE_BIT != 0 {
+            img.typed_storage_view()
+                .map_err(|e| format!("incompatible XeSS storage image: {e:?}"))?
+        } else {
+            if img.default_view == 0 {
+                return Err(format!("incompatible XeSS image: {d:?}"));
+            }
+            img.default_view
+        };
         Ok(Self {
-            view: img.default_view,
+            view,
             image: img.image,
             range: VkImageSubresourceRange::whole(
                 if img.depth_view.is_some() {
@@ -69,6 +77,7 @@ fn transition(
 pub fn record(
     list: *const c_void,
     [color, motion, depth, output]: [*const c_void; 4],
+    exposure: *const c_void,
     run: impl FnOnce(VkCommandBuffer, [View; 3], View) -> Result<(), String>,
     prepare: impl FnOnce(VkCommandBuffer, &Image, &Image),
 ) -> Result<(), String> {
@@ -88,6 +97,9 @@ pub fn record(
             c.format, m.format, z.format
         ));
     }
+    let exposure = (!exposure.is_null()).then(|| texture(exposure)).transpose()?.map(|(_, _, image)| image);
+    let lights = steady::Lights::of(&color, exposure.as_ref(), false);
+    let color = lights.as_ref().map_or(color, |lights| lights.steadied.clone());
     let inputs = [
         View::of(&color, VK_IMAGE_USAGE_SAMPLED_BIT)?,
         View::of(&motion, VK_IMAGE_USAGE_SAMPLED_BIT)?,
@@ -113,7 +125,10 @@ pub fn record(
     let target = View::of(&out, VK_IMAGE_USAGE_STORAGE_BIT)?;
     let provider = crate::upscaler::Provider::Xess as u32;
     list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider, |cmd| {
-        sync::hold(cmd, (color, motion, depth, destination));
+        if let Some(lights) = &lights {
+            lights.record(cmd)?;
+        }
+        sync::hold(cmd, (color, motion, depth, destination, out.clone()));
         transition(
             ctx,
             cmd,

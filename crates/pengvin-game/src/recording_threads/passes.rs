@@ -21,9 +21,6 @@ const WANTED: usize = 0x76B_8FE0;
 const LATCHED: usize = 0x76B_8FE4;
 const QUEUES_MADE: usize = 0xA94_3959;
 
-/// The pass that culls instances. On the async queue it leaves lit windows dark at night.
-const CULLING: u32 = 1 << 15;
-
 static TITLE: Cut = Cut::new(20);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -37,7 +34,7 @@ pub(super) fn prepare(base: usize) {
 
 fn next(asked: u32, wanted: u32, written: u32, on: bool) -> (u32, u32) {
     let asked = asked | (wanted & !written);
-    (asked, if on { asked & !CULLING } else { 0 })
+    (asked, if on { asked } else { 0 })
 }
 
 pub(super) extern "win64" fn latch() {
@@ -60,26 +57,4 @@ pub(super) extern "win64" fn latch() {
 
 pub(super) extern "win64" fn made_for_both() -> u8 {
     1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn culling_stays_off_the_async_queue_through_every_switch() {
-        const TITLE_ASKS: u32 = 0xDE4F;
-        const SENT: u32 = 0x5E4F;
-        let (mut asked, mut written) = (0, 0);
-        for (wanted, on, sent) in [
-            (Some(TITLE_ASKS), true, SENT),
-            (None, true, SENT),
-            (None, false, 0),
-            (None, true, SENT),
-            (Some(TITLE_ASKS), true, SENT),
-        ] {
-            (asked, written) = next(asked, wanted.unwrap_or(written), written, on);
-            assert_eq!((asked, written), (TITLE_ASKS, sent), "wanted {wanted:x?}, on {on}");
-        }
-    }
 }

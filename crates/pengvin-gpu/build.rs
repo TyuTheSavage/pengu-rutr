@@ -60,8 +60,8 @@ fn float_modes(stage: &str, ftz: Option<bool>) -> FloatModes {
             capabilities: &[CAP_SIGNED_ZERO_INF_NAN_PRESERVE],
             modes: &[(SIGNED_ZERO_INF_NAN_PRESERVE, 32)],
         },
-        ("Compute" | "Mesh", None) => FloatModes {
-            anchor: if stage == "Mesh" { OUTPUT_VERTICES } else { LOCAL_SIZE },
+        ("Compute" | "Mesh" | "Pixel", None) => FloatModes {
+            anchor: if stage == "Pixel" { ORIGIN_UPPER_LEFT } else { LOCAL_SIZE },
             capabilities: &[],
             modes: &[],
         },
@@ -101,7 +101,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_custom: bool) -> Vec<u8> {
                 let name = import.split(|&b| b == 0).next().unwrap();
                 match name {
                     b"GLSL.std.450" => glsl = Some(args[0]),
-                    b"RADV.raw_desc" | b"RADV.alu" | b"NVK.pengvin.1" if strip_custom => {
+                    b"RADV.raw_desc" | b"RADV.alu" if strip_custom => {
                         custom.insert(args[0]);
                         continue;
                     }
@@ -163,7 +163,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_custom: bool) -> Vec<u8> {
         module.splice(at..at, decorations);
     }
     let entry = entry.expect("missing entry point");
-    let at = anchor.expect("missing stage execution mode");
+    let at = if modes.modes.is_empty() { module.len() } else { anchor.expect("missing stage execution mode") };
     let missing = modes.modes.iter().filter(|mode| !declared.contains(*mode));
     let instructions =
         missing.flat_map(|&(mode, width)| [4 << 16 | EXECUTION_MODE, entry, mode, width]);
@@ -183,7 +183,7 @@ fn write(name: &str, bytes: &[u8], modes: &FloatModes, strip: bool) {
 
 macro_rules! build {
     ($jobs:ident, $name:ident, $source:literal, $args:expr, $stage:ident;
-        $($address:ident($stem:literal, $defines:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+],)+
+        $(($stem:literal, $defines:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+],)+
     ) => {{
         let source = concat!("src/d3d12x/", $source);
         println!("cargo:rerun-if-changed={source}");
@@ -225,55 +225,6 @@ macro_rules! programs {
     }};
 }
 
-fn ptxas_version() -> Option<String> {
-    println!("cargo:rerun-if-env-changed=PATH");
-    let path = std::env::var_os("PATH")?;
-    for bin in std::env::split_paths(&path).map(|dir| dir.join("ptxas")).filter(|bin| bin.is_file()) {
-        println!("cargo:rerun-if-changed={}", bin.display());
-    }
-    let output = std::process::Command::new("ptxas").arg("--version").output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let version = text.split_whitespace().find(|word| {
-        word.strip_prefix('V').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-    });
-    output.status.success().then(|| version.unwrap_or("unknown").to_owned())
-}
-
-fn sm120() {
-    use std::process::Command;
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=sm120.py");
-    let ptxas = ptxas_version();
-    let available = ptxas.is_some();
-    std::fs::write(out.join("ptxas.version"), ptxas.unwrap_or_default()).unwrap();
-    if !available {
-        println!("cargo:warning=ptxas not found: NVK uses SPIR-V for final gather on RTX 40 and 50. If you install ptxas without changing PATH, run `touch crates/pengvin-gpu/sm120.py` before rebuilding.");
-    }
-    for (name, transmission) in [("gather", false), ("transmission", true)] {
-        let natives = ["89", "120"].map(|sm| out.join(format!("{name}.sm{sm}")));
-        for native in &natives {
-            std::fs::write(native, []).unwrap();
-        }
-        if !available {
-            continue;
-        }
-        let input = out.join(format!("{name}.input"));
-        let mut glsl = Command::new("glslangValidator");
-        glsl.args(["-V", "-Os", "--target-env", "vulkan1.2", "-DREBASED", "-DSM120"]);
-        if transmission {
-            glsl.arg("-DFINAL_GATHER_TRANSMISSION");
-        }
-        let built = glsl.args(["src/d3d12x/final_gather.comp", "-o"]).arg(&input).status().is_ok_and(|s| s.success())
-            && Command::new("python3").args(["-I", "-B", "sm120.py"]).arg(&input).args(["89", "120"]).status().is_ok_and(|s| s.success());
-        if !built {
-            for native in natives {
-                std::fs::write(native, []).unwrap();
-            }
-            println!("cargo:warning={name} could not be assembled with ptxas, using Vulkan SPIR-V");
-        }
-    }
-}
-
 fn builtins(jobs: &mut Vec<Job<'static>>) {
     println!("cargo:rerun-if-changed=src/host_rt/prep.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/kernels/programs.rs");
@@ -298,6 +249,12 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
     println!("cargo:rerun-if-changed=src/external/raw.comp");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/recall.glsl");
+    println!("cargo:rerun-if-changed=src/external/water.comp");
+    for (name, whole) in [("water", "-DWHOLE=0"), ("water_whole", "-DWHOLE=1")] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/water.comp", &[], &[whole]);
+        }));
+    }
     for (name, glass, water) in [
         ("raw_opaque", "-DGLASS=0", "-DWATER=0"),
         ("raw_water", "-DGLASS=0", "-DWATER=1"),
@@ -307,6 +264,35 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, "src/external/raw.comp", &[], &[glass, water]);
         }));
     }
+    for (name, source, defines) in [
+        ("raw_opaque_sparse", "src/external/raw.comp", &["-DGLASS=0", "-DWATER=0", "-DSTEP=2"][..]),
+        ("layers_decoded", "src/external/layers.comp", &["-DDECODED"]),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, source, &[], defines);
+        }));
+    }
+    println!("cargo:rerun-if-changed=src/external/sanitize.comp");
+    for (name, define) in [("sanitize_colour", "-DCOLOUR"), ("sanitize_motion", "-DMOTION")] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/sanitize.comp", &[], &[define]);
+        }));
+    }
+    jobs.push(Box::new(|| {
+        compile("steady_sanitized", "src/external/steady.comp", &[], &["-DSANITIZE"]);
+    }));
+    println!("cargo:rerun-if-changed=src/d3d12x/changed_rows.comp");
+    for (name, bytes) in [
+        ("changed_rows_1", "-DBYTES=1"),
+        ("changed_rows_2", "-DBYTES=2"),
+        ("changed_rows_4", "-DBYTES=4"),
+        ("changed_rows_8", "-DBYTES=8"),
+        ("changed_rows_16", "-DBYTES=16"),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/d3d12x/changed_rows.comp", &[], &[bytes]);
+        }));
+    }
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),
@@ -314,7 +300,17 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "hit"),
         ("external", "materials"),
         ("external", "layers"),
+        ("external", "steady"),
         ("external", "thin"),
+        ("external", "fog"),
+        ("external", "fog_rays"),
+        ("external", "fog_lamps"),
+        ("external", "fog_pick"),
+        ("external", "fog_view"),
+        ("external", "fog_lay"),
+        ("external", "fog_tiles"),
+        ("external", "fog_cull"),
+        ("external", "fog_fill"),
         ("d3d12x/light_cache", "lookup"),
         ("d3d12x/light_cache", "learn"),
         ("d3d12x/light_cache", "settle"),
@@ -335,19 +331,17 @@ macro_rules! shaders {
     })*) => {
         fn main() {
             println!("cargo:rerun-if-changed=build.rs");
-            sm120();
             let mut jobs = Vec::new();
             builtins(&mut jobs);
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_buffers.glsl");
-            println!("cargo:rerun-if-changed=src/d3d12x/turns.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/buffer_format.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/probe_trace.glsl");
-            println!("cargo:rerun-if-changed=src/d3d12x/indexed_buffers.glsl");
-            println!("cargo:rerun-if-changed=src/d3d12x/indexed_math.glsl");
-            println!("cargo:rerun-if-changed=src/d3d12x/indexed_irradiance.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/nvk.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/foliage_access.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/foliage_wind.glsl");
             let mut modules = BTreeSet::new();
             $(
                 assert!(modules.insert(stringify!($name)), "duplicate native shader: {}", stringify!($name));

@@ -73,6 +73,16 @@ pub struct PlaceCount {
     pub external_maps: ExternalMaps,
     /// The texture dictionary store, whose placed chunks the card never reads at window B.
     pub txd_store: TxdStore,
+    /// The ray-tracing structure store, `fwBvhStore` (`0x1484208c0`), the same shape as the
+    /// texture dictionary store. Its place slot (`0x1404b2140`) jumps to `fwBvhStore_PlaceRoot`
+    /// (`0x1404b2160`), whose call of the place function is the `host_only` caller at
+    /// `0x1404b2194`. RDNA 1 uses the title's BVH, so the card reads these chunks at window B.
+    /// The title also rewrites them after placement without telling the pager.
+    pub bvh_store: TxdStore,
+    /// A second store placed through `fwBvhStore_PlaceRoot` (`0x148420980`, vtable
+    /// `0x1461cfb10`). Its place slot (`0x141f6dc90`) reads the callback table at `0x147528d48`
+    /// and jumps to `fwBvhStore_PlaceRoot` too. Its chunks are the BVH store's kind.
+    pub bvh_store2: TxdStore,
 }
 
 /// The texture dictionary store, `fwTxdStore` (`0x14ab42e88`): a static streaming module, its
@@ -240,5 +250,5 @@ impl Entries for TxdStore {
 }
 
 checks! { PlaceCount {
-    callers, post_fixup_calls, external_maps, txd_store,
+    callers, post_fixup_calls, external_maps, txd_store, bvh_store, bvh_store2,
 } ignoring { nv05_caller } }

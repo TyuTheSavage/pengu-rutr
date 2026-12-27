@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 use crate::resolution;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 mod rva {
     pub const PRESET_TABLE: usize = 0x615C0C0; // 5 entries of (w, h, fps, 1)
@@ -37,7 +37,20 @@ mod rva {
     pub const CAMERA_ASPECT_CALLS: [usize; 5] = [0x417AB11, 0x4193A69, 0x418AAC9, 0x41798AA, 0x4163225];
     pub const FOV_ASPECT_DISP: usize = 0x4163244;
     pub const FOV_DEFAULT_ASPECT: usize = 0x615A1C0;
-
+    pub const ASPECT_SNAP: usize = 0x3DDC350;
+    pub const LENS_SNAP_CALL: usize = 0x416323B;
+    pub const LETTERBOX_SNAP_CALL: usize = 0x191485B;
+    pub const LETTERBOX_ACTIVE_HOOK: usize = 0x1914897;
+    pub const LETTERBOX_CAVE: usize = 0x5F40F00;
+    pub const LETTERBOX_ASPECT_CALL: usize = 0x1914852;
+    pub const LETTERBOX_ASPECT_DISPS: [usize; 2] = [0x19148C0, 0x19148CE];
+    pub const LETTERBOX_SIDES_READ: (usize, &str) = (0x3238E3B, "8a05e79bdd04");
+    pub const LETTERBOX_ALPHA: usize = 0x98C16CC;
+    pub const LETTERBOX_OVERRIDE: usize = 0x98C16CA;
+    pub const LETTERBOX_RATIO: usize = 0x8012A30;
+    pub const LETTERBOX_OVERRIDE_RATIO: usize = 0x8012A40;
+    pub const LENS_CALL: (usize, [u8; 5]) = (0x41621D8, [0xE8, 0xA3, 0x0F, 0, 0]);
+    pub const LENS: usize = 0x4163180;
 
     pub const FIT_HOOK: usize = 0x12A5002;
     pub const FIT_CAVE: usize = 0x5F40A00;
@@ -120,6 +133,9 @@ mod rva {
     ];
 }
 
+const STOCK_ASPECT: f32 = 16.0 / 9.0;
+/// The vertical field of view on the title's cameras, in degrees.
+const CAMERA_VFOV: usize = 0x70;
 const HUD_SIZE_OFFSET: usize = 0x20;
 const HUD_MEM: usize = 0x2000;
 pub const STOCK_POOL_PAGES: usize = 0x2c60;
@@ -127,7 +143,7 @@ pub const STOCK_POOL_PAGES: usize = 0x2c60;
 static MENU_STATE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static CENTER_HUD: AtomicBool = AtomicBool::new(false);
 static HUD_BASE: AtomicUsize = AtomicUsize::new(0);
-static LIVE_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIVE_ASPECT: AtomicU32 = AtomicU32::new(0);
 
 /// The applied output can differ from both the saved preset and the window.
 pub fn live_output_aspect() -> Option<f32> {
@@ -135,12 +151,87 @@ pub fn live_output_aspect() -> Option<f32> {
     (aspect > 0.0).then_some(aspect)
 }
 
-static LIVE_UI_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIVE_UI_HEIGHT: AtomicU32 = AtomicU32::new(0);
 
-fn publish_layout(rx: u32, ry: u32, uh: u32) {
+/// The aspect the title's cameras draw at: the output's own, or the player's override.
+static SCENE_ASPECT: AtomicU32 = AtomicU32::new(0);
+static CUTSCENES: AtomicU8 = AtomicU8::new(CutsceneFrame::FullWidth as u8);
+/// The widest cutscene ratio drawn without bars, read by [`letterbox_cave`].
+static BARLESS_RATIO: AtomicU32 = AtomicU32::new(0);
+
+fn publish_layout(rx: u32, ry: u32, uh: u32, aspect: f32) {
     use std::sync::atomic::Ordering::Release;
     LIVE_ASPECT.store((rx as f32 / ry as f32).to_bits(), Release);
     LIVE_UI_HEIGHT.store(uh, Release);
+    SCENE_ASPECT.store(aspect.to_bits(), Release);
+    publish_barless_ratio();
+}
+
+/// How cutscenes are drawn on an output wider than 16:9.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CutsceneFrame {
+    /// At their own height, with more of the scene at the sides.
+    FullWidth,
+    /// In their own shape, between side bars.
+    Original,
+    /// Cropped at the top and bottom to fill the output.
+    Fill,
+}
+
+impl CutsceneFrame {
+    fn current() -> Self {
+        let now = CUTSCENES.load(Ordering::Acquire);
+        [Self::Original, Self::Fill].into_iter().find(|&frame| frame as u8 == now).unwrap_or(Self::FullWidth)
+    }
+}
+
+fn publish_barless_ratio() {
+    let ratio = match CutsceneFrame::current() {
+        CutsceneFrame::Original => -1.0,
+        CutsceneFrame::Fill | CutsceneFrame::FullWidth => f32::from_bits(SCENE_ASPECT.load(Ordering::Acquire)) + 0.01,
+    };
+    BARLESS_RATIO.store(ratio.to_bits(), Ordering::Release);
+}
+
+pub fn frame_cutscenes(frame: CutsceneFrame) {
+    CUTSCENES.store(frame as u8, Ordering::Release);
+    publish_barless_ratio();
+}
+
+/// What the `tan` of half a scripted shot's field of view is multiplied by while the title asks for
+/// cutscene bars. A shot is framed for the width of a 16:9 picture, so that width goes across the
+/// cutscene's own shape, or across the whole output when cutscenes fill it. Follows the bars' fade.
+fn cutscene_zoom(aspect: f32, ratio: f32, alpha: f32, frame: CutsceneFrame) -> Option<f32> {
+    if !needs_letterbox_cave(aspect) || alpha.is_nan() || alpha <= 0.0 {
+        return None;
+    }
+    let ratio = if ratio > 0.0 { ratio } else { STOCK_ASPECT };
+    let picture = match frame {
+        CutsceneFrame::Original => ratio.clamp(STOCK_ASPECT, aspect),
+        CutsceneFrame::Fill => aspect,
+        CutsceneFrame::FullWidth => return None,
+    };
+    Some(1.0 + (STOCK_ASPECT / picture - 1.0) * alpha.min(1.0))
+}
+
+/// The title's lens step (`0x4163180`), which only scripted cameras run.
+unsafe extern "win64" fn lens(camera: usize) {
+    let base = HUD_BASE.load(Ordering::Acquire);
+    // SAFETY: installed over the title's one call to this routine, with its argument; `base` was
+    // stored before the title ran.
+    unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(usize)>(base + rva::LENS)(camera) };
+    // SAFETY: aligned values in the title's mapped data.
+    let read = |at: usize| unsafe { ((base + at) as *const f32).read_volatile() };
+    // SAFETY: as above.
+    let overridden = unsafe { ((base + rva::LETTERBOX_OVERRIDE) as *const u8).read_volatile() } != 0;
+    let ratio = read(if overridden { rva::LETTERBOX_OVERRIDE_RATIO } else { rva::LETTERBOX_RATIO });
+    let aspect = f32::from_bits(SCENE_ASPECT.load(Ordering::Acquire));
+    if let Some(zoom) = cutscene_zoom(aspect, ratio, read(rva::LETTERBOX_ALPHA), CutsceneFrame::current()) {
+        let vfov = (camera + CAMERA_VFOV) as *mut f32;
+        // SAFETY: the camera the title just stored this value on.
+        unsafe { *vfov = ((*vfov * 0.5).to_radians().tan() * zoom).atan().to_degrees() * 2.0 };
+    }
 }
 
 /// Live scaled UI height in layout pixels (e.g. `2160` at `hud_scale=1.0`, `1600` at `hud_scale=1.35`).
@@ -190,6 +281,7 @@ pub(crate) struct Boot {
     ui_px: u64,
     hud_addr: Option<usize>,
     menu_cave: bool,
+    letterbox_cave: bool,
 }
 
 /// The UI size the HUD scaling draws at for `rx`x`ry` (the output size when the HUD isn't scaled).
@@ -463,7 +555,7 @@ fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     }
     c.extend(hex("56574883ec68e9"));
     c.extend(rel(rva::SETVP + 6, rva::MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= rva::DEVICE_SLOT - rva::MENU_CAVE);
+    assert!(c.len() <= rva::LETTERBOX_CAVE - rva::MENU_CAVE);
     c
 }
 
@@ -767,6 +859,33 @@ fn fit_dialog_cave() -> Vec<u8> {
     a.c
 }
 
+fn needs_letterbox_cave(aspect: f32) -> bool {
+    aspect > STOCK_ASPECT + 0.01
+}
+
+/// Keeps `m_fAlpha` (`0x98C16CC`) running for script getters (`0x3214300`) and suppresses only
+/// `m_bActive` (`0x98C16D5`) when the requested cutscene ratio in `xmm8` (`0x3238DE0`) is no wider
+/// than the `f32` at `barless`.
+fn letterbox_cave(barless: usize) -> Vec<u8> {
+    let mut a = Asm::new(rva::LETTERBOX_CAVE);
+    a.b("08d8") // or al, bl
+        .b("20c8") // and al, cl
+        .b("48b9"); // mov rcx, barless
+    a.c.extend((barless as u64).to_le_bytes());
+    a.b("c5fa1001") // vmovss xmm0, [rcx]
+        .b("c4c1782ec0") // vucomiss xmm0, xmm8
+        .j("0f8a", "done") // jp done (unordered/NaN -> keep bars)
+        .j("0f82", "done") // jb done (wider than what goes without bars -> keep bars)
+        .b("30c0") // xor al, al
+        .l("done")
+        .b("89f1") // mov ecx, esi
+        .b("e9")
+        .to(rva::LETTERBOX_ACTIVE_HOOK + 6);
+    a.resolve();
+    assert!(a.c.len() <= rva::DEVICE_SLOT - rva::LETTERBOX_CAVE);
+    a.c
+}
+
 fn loading_art_cave() -> (Vec<u8>, usize) {
     const VIEW_ENTRY: &str = "565755534881ecc8000000";
     let mut a = Asm::new(rva::SHOWALL_CAVE);
@@ -910,7 +1029,7 @@ fn boot_pools(
 
 /// The live half of `patch_for_size`: only the bytes that differ from what is there are written, run by run.
 /// Refuses (writing nothing) when a run is more than an immediate's 8 bytes: then the code itself differs.
-fn write_changed_bytes(base: usize, patches: &[Patch], rx: u32, ry: u32, uh: u32) -> bool {
+fn write_changed_bytes(base: usize, patches: &[Patch], rx: u32, ry: u32, uh: u32, aspect: f32) -> bool {
     let mut runs = Vec::new();
     for (site, _, new) in patches {
         let Some(cur) = read_img(base, *site, new.len()) else { return false };
@@ -925,7 +1044,7 @@ fn write_changed_bytes(base: usize, patches: &[Patch], rx: u32, ry: u32, uh: u32
     if !resolution::commit(base, "live output", runs.iter().copied()) {
         return false;
     }
-    publish_layout(rx, ry, uh);
+    publish_layout(rx, ry, uh, aspect);
     tracing::info!("ultrawide: live size {rx}x{ry}: {} values rewritten", runs.len());
     true
 }
@@ -1074,6 +1193,35 @@ fn patch_for_size(
         rel(rva::FOV_DEFAULT_ASPECT, rva::FOV_ASPECT_DISP + 4).to_vec(),
         rel(entry, rva::FOV_ASPECT_DISP + 4).to_vec(),
     ));
+    // The title rounds an aspect to the one in its table with the smallest remainder, which takes
+    // 32:9 for 16:9 and doubles the field of view of its scripted shots. These calls keep it as is.
+    let unrounded = |call: usize| -> Patch {
+        let mut old = vec![0xe8];
+        old.extend(rel(rva::ASPECT_SNAP, call + 5));
+        (call, old, hex("0f1f440000"))
+    };
+    patches.push(unrounded(rva::LENS_SNAP_CALL));
+    let letterbox_cave_installed = live.map_or_else(|| needs_letterbox_cave(aspect), |boot| boot.letterbox_cave);
+    if letterbox_cave_installed {
+        let cave = letterbox_cave(BARLESS_RATIO.as_ptr() as usize);
+        patches.push((rva::LETTERBOX_CAVE, vec![0; cave.len()], cave));
+        let mut jmp = vec![0xe9];
+        jmp.extend(rel(rva::LETTERBOX_CAVE, rva::LETTERBOX_ACTIVE_HOOK + 5));
+        jmp.push(0x90);
+        patches.push((rva::LETTERBOX_ACTIVE_HOOK, hex("08d820c889f1"), jmp));
+        // The title sizes its bars for a 16:9 screen, and draws side bars only where a script asks.
+        patches.push((
+            rva::LETTERBOX_ASPECT_CALL + 1,
+            rel(rva::BASE_ASPECT_GETTER, rva::LETTERBOX_ASPECT_CALL + 5).to_vec(),
+            rel(rva::ASPECT_STUB, rva::LETTERBOX_ASPECT_CALL + 5).to_vec(),
+        ));
+        patches.push(unrounded(rva::LETTERBOX_SNAP_CALL));
+        for at in rva::LETTERBOX_ASPECT_DISPS {
+            patches.push((at, rel(rva::FOV_DEFAULT_ASPECT, at + 4).to_vec(), rel(entry, at + 4).to_vec()));
+        }
+        let (at, read) = rva::LETTERBOX_SIDES_READ;
+        patches.push((at, hex(read), hex("b00190909090"))); // mov al, 1
+    }
 
     let fit = fit_dialog_cave();
     patches.push((rva::FIT_CAVE, vec![0; fit.len()], fit));
@@ -1149,7 +1297,7 @@ fn patch_for_size(
     // PE loaders (which copy SizeOfRawData) and 0x00 on native pengvin-loader (which copies
     // VirtualSize); accept all-0x00 when the expected cave is all-0xCC padding.
     if let Some(boot) = live {
-        return write_changed_bytes(base, &patches, rx, ry, uh).then_some(boot);
+        return write_changed_bytes(base, &patches, rx, ry, uh, aspect).then_some(boot);
     }
     let mut bad = Vec::new();
     for (site, expected, _) in &patches {
@@ -1174,8 +1322,16 @@ fn patch_for_size(
     if !resolution::commit(base, "ultrawide", patches.iter().map(|(at, _, code)| (*at, code.as_slice()))) {
         return None;
     }
-    publish_layout(rx, ry, uh);
+    publish_layout(rx, ry, uh, aspect);
     HUD_BASE.store(base, Ordering::Release);
+    if letterbox_cave_installed {
+        let (at, call) = &rva::LENS_CALL;
+        // SAFETY: the title's own call, checked against its bytes; `lens` has the routine's
+        // signature, and the title does not run yet.
+        if let Err(error) = unsafe { pengvin_loader::detour::call_site(base + at, call, lens as *const () as usize) } {
+            tracing::warn!(%error, "ultrawide: cutscene shots keep their full width");
+        }
+    }
     let boot = Boot {
         modes,
         native_render,
@@ -1183,6 +1339,7 @@ fn patch_for_size(
         ui_px: u64::from(uw) * u64::from(uh),
         hud_addr,
         menu_cave: hud_k.is_some_and(|k| k > 1.001),
+        letterbox_cave: letterbox_cave_installed,
     };
     tracing::info!(
         separate,
@@ -1208,6 +1365,7 @@ mod tests {
                 ui_px: u64::from(uw) * u64::from(uh),
                 hud_addr: k.map(|_| 0x7000_0000),
                 menu_cave: k.is_some_and(|k| k > 1.001),
+                letterbox_cave: needs_letterbox_cave(w as f32 / h as f32),
             }
         };
         let cases = [

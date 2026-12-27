@@ -482,6 +482,11 @@ impl Drop for Opened {
     }
 }
 
+/// Whether [`open`] still holds any of `[at, end)`.
+pub(super) fn is_open(at: usize, end: usize) -> bool {
+    faults::is_open(at, end)
+}
+
 /// Gives `[at, at + len)` write access until the value drops, for a system call about to write
 /// them: under [`Faults::Every`] a write into a page since its reset is `EFAULT` without it.
 pub fn open(at: usize, len: usize) -> Opened {
@@ -489,6 +494,7 @@ pub fn open(at: usize, len: usize) -> Opened {
         return Opened::default();
     };
     let (open, armed) = faults::OpenRange::new(range.start, range.end);
+    super::far::open(range.start, range.end);
     if !armed {
         return Opened {
             held: Vec::new(),

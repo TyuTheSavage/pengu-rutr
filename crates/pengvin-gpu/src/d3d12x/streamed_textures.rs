@@ -113,6 +113,7 @@ pub enum Op<T, U> {
         handle: u64,
         first: u32,
         texture: Arc<T>,
+        queued: std::time::Instant,
     },
 }
 
@@ -121,6 +122,7 @@ pub struct Landed<T> {
     pub texture: Arc<T>,
     pub new: (u32, u32),
     pub offset: u64,
+    pub run_end: Option<std::time::Instant>,
     change: u64,
     memory: Memory,
 }
@@ -315,12 +317,29 @@ impl Premises {
     }
 }
 
+/// Latency stage ids for the always-on streaming stage folds (`Streamed::stage_fold`):
+/// per-read queue wait, gate-blocked time inside that wait (per-lane running gate
+/// totals booked from submit to take, so gate stages are subsets of queue wait),
+/// read+decode run, landed→detiled, op-queued→recorded, recorded→submitted.
+pub const STAGE_QUEUE: u8 = 0;
+pub const STAGE_GATE_SPAN: u8 = 1;
+pub const STAGE_GATE_DRAWING: u8 = 2;
+pub const STAGE_GATE_BUDGET: u8 = 3;
+pub const STAGE_GATE_STAGING: u8 = 4;
+pub const STAGE_RUN: u8 = 5;
+pub const STAGE_LANDED_DETILE: u8 = 6;
+pub const STAGE_OPQ_REC: u8 = 7;
+pub const STAGE_REC_SUB: u8 = 8;
+pub const STAGE_COUNT: usize = 9;
+
 pub struct Streamed<T, U, D = ()> {
     handles: Handles<T, D>,
     kept: OnceLock<Mutex<Store<T>>>,
     shelf: Arc<Shelf>,
     ops: Mutex<Vec<Op<T, U>>>,
     partial_shows: AtomicU64,
+    stage_n: [AtomicU64; STAGE_COUNT],
+    stage_sum: [AtomicU64; STAGE_COUNT],
 }
 
 #[derive(Debug)]
@@ -400,6 +419,8 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             shelf: Arc::new(Shelf::new()),
             ops: Mutex::new(Vec::new()),
             partial_shows: AtomicU64::new(0),
+            stage_n: std::array::from_fn(|_| AtomicU64::new(0)),
+            stage_sum: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -412,7 +433,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         if let Some(upload) = upload {
             ops.push(Op::Upload { into: texture.clone(), upload });
         }
-        ops.push(Op::Shows { handle, first, texture });
+        ops.push(Op::Shows { handle, first, texture, queued: std::time::Instant::now() });
     }
 
     fn flush_ops(&self, pending: Vec<Op<T, U>>) {
@@ -735,6 +756,67 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         done
     }
 
+    pub fn resting(&self, which: impl Fn(&T) -> bool) -> Vec<(u64, Arc<T>)> {
+        let mut out = Vec::new();
+        for shard in &self.handles.shards {
+            let slots = locked(&shard.lock);
+            out.extend(slots.slots.each().filter_map(|(handle, r)| {
+                let (_, texture) = r.shown.as_ref().filter(|_| r.changes.is_empty())?;
+                which(texture).then(|| (handle, texture.clone()))
+            }));
+        }
+        out
+    }
+
+    pub fn may_move(&self, handle: u64, from: &Arc<T>) -> bool {
+        self.with_shard(handle, |h| {
+            let Ok(r) = h.slots.get(handle) else {
+                return false;
+            };
+            let Some(first) = r.shown.as_ref().filter(|(_, t)| Arc::ptr_eq(t, from)).map(|(first, _)| *first) else {
+                return false;
+            };
+            r.changes.is_empty()
+                && first < r.range.levels
+                && r.range.slices != 0
+                && r.name(first).is_none_or(|name| self.with_kept(|store| store.alone(name, from)).unwrap_or(true))
+        })
+    }
+
+    pub fn moves(&self, handle: u64, from: &Arc<T>, into: &Arc<T>) -> bool {
+        self.with_shard(handle, |h| {
+            let Ok(r) = h.slots.get(handle) else {
+                return false;
+            };
+            let (levels, slices) = (r.range.levels, r.range.slices);
+            let Some(first) = r.shown.as_ref().filter(|(_, t)| Arc::ptr_eq(t, from)).map(|(first, _)| *first) else {
+                return false;
+            };
+            if !r.changes.is_empty() || first >= levels || slices == 0 {
+                return false;
+            }
+            let copy = Op::Copy { from: from.clone(), into: into.clone(), range: CopyRange { levels: first..levels, slices } };
+            let shows = Op::Shows { handle, first, texture: into.clone(), queued: std::time::Instant::now() };
+            let queue = || locked(&self.ops).extend([copy, shows]);
+            let queued = match r.name(first).filter(|_| self.kept.get().is_some()) {
+                Some(name) => self.with_kept(|store| store.moves(name, from, into, queue)).unwrap_or(false),
+                None => {
+                    queue();
+                    true
+                }
+            };
+            if queued && let Some((_, old)) = r.shown.replace((first, into.clone())) {
+                h.gone_textures.push(old);
+            }
+            queued
+        })
+    }
+
+    pub fn drop_kept(&self, which: impl Fn(&T) -> bool) -> u64 {
+        let mut gone = Vec::new();
+        self.with_kept(|store| store.drop_kept(which, &mut gone)).unwrap_or(0)
+    }
+
     pub fn set_levels_kept(&self, handle: u64, first: u32) -> bool {
         if self.kept.get().is_none() {
             return false;
@@ -982,6 +1064,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             });
             return None;
         }
+        let run_end = hold.run_end();
         let memory = hold.memory.take()?;
         let whole = self.shelf.end(memory, hold.from, hold.len, Some(ok))?;
         let failed = whole.failed();
@@ -1007,6 +1090,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
                     texture: texture.clone(),
                     new,
                     offset,
+                    run_end,
                     change,
                     memory: memory.take()?,
                 })
@@ -1062,6 +1146,21 @@ impl<T, U, D: Default> Streamed<T, U, D> {
     pub fn take(&self) -> Vec<Op<T, U>> {
         self.drain_unrun();
         std::mem::take(&mut *locked(&self.ops))
+    }
+
+    pub fn stage_fold(&self, stage: u8, ns: u64) {
+        if let (Some(n), Some(s)) = (self.stage_n.get(usize::from(stage)), self.stage_sum.get(usize::from(stage))) {
+            n.fetch_add(1, Relaxed);
+            s.fetch_add(ns, Relaxed);
+        }
+    }
+
+    pub fn stage_stats(&self) -> [(u64, u64); STAGE_COUNT] {
+        std::array::from_fn(|i| (self.stage_n[i].load(Relaxed), self.stage_sum[i].load(Relaxed)))
+    }
+
+    pub fn ops_len(&self) -> usize {
+        locked(&self.ops).len()
     }
 
     pub fn queued(&self) -> bool {
@@ -1183,6 +1282,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             handle,
             first: c.new.0,
             texture: texture.clone(),
+            queued: std::time::Instant::now(),
         });
         if !whole {
             self.partial_shows.fetch_add(1, Relaxed);
@@ -1223,6 +1323,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             handle,
             first,
             texture: texture.clone(),
+            queued: std::time::Instant::now(),
         });
         self.show(r, first, texture, true, gone);
     }

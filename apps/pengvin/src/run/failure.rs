@@ -6,6 +6,7 @@ pub struct MissingPackages {
     pub names: String,
     pub command: Option<String>,
     pub note: Option<String>,
+    pub outside: bool,
 }
 
 /// A picked file that can't be used, and why: `text` with `values` by name, both English.

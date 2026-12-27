@@ -1,0 +1,941 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
+index 4ad20ed..5d7f86d 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
+@@ -10,6 +10,17 @@
+ #define GSP_PAGE_SHIFT 12
+ #define GSP_PAGE_SIZE  BIT(GSP_PAGE_SHIFT)
+ 
++struct nvkm_gsp_perf_sample {
++	u32 graphics_mhz;
++	u32 memory_mhz;
++	u32 busy;
++	u32 limits;
++	u32 power_mw;
++	u32 power_limit_mw;
++	s32 temp_mc;
++	s32 pstate;
++};
++
+ struct nvkm_gsp_mem {
+ 	struct device *dev;
+ 	size_t size;
+@@ -199,6 +210,19 @@ struct nvkm_gsp {
+ 
+ 	bool running;
+ 
++	struct {
++		struct mutex mutex;
++		struct delayed_work idle;
++		struct work_struct boost;
++		unsigned long read;
++		unsigned long boosted;
++		bool started;
++		bool polling;
++		bool refused;
++		bool unboosted;
++		bool off;
++	} perf;
++
+ 	/* Internal GSP-RM control handles. */
+ 	struct {
+ 		struct nvkm_gsp_client {
+@@ -241,6 +265,11 @@ struct nvkm_gsp {
+ 		u32 stubbed;
+ 	} ce;
+ 
++	struct {
++		struct nvkm_gsp_client client;
++		struct nvkm_gsp_device device;
++		struct nvkm_gsp_mem shared;
++	} meter;
+ 
+ 	struct nvkm_rm *rm;
+ 
+@@ -501,6 +530,9 @@ nvkm_gsp_event_dtor(struct nvkm_gsp_event *event)
+ 		device->object.client->gsp->rm->api->device->event.dtor(event);
+ }
+ 
++bool nvkm_gsp_perf_present(struct nvkm_gsp *gsp);
++int nvkm_gsp_perf_read(struct nvkm_gsp *gsp, struct nvkm_gsp_perf_sample *sample);
++int nvkm_gsp_perf_boost(struct nvkm_gsp *gsp);
+ int nvkm_gsp_intr_stall(struct nvkm_gsp *, enum nvkm_subdev_type, int);
+ int nvkm_gsp_intr_nonstall(struct nvkm_gsp *, enum nvkm_subdev_type, int);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index d360e57..5b5872b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -38,6 +38,8 @@
+ #include "nouveau_vmm.h"
+ #include "nouveau_sched.h"
+ 
++#include <nvkm/subdev/gsp.h>
++
+ static struct nouveau_abi16 *
+ nouveau_abi16(struct drm_file *file_priv)
+ {
+@@ -331,6 +333,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 		getparam->value = nouveau_large_pages &&
+ 				  drm->client.device.info.family >= NV_DEVICE_INFO_V0_TURING;
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS:
++		getparam->value = !nvkm_gsp_perf_boost(nvkm_device->gsp);
++		break;
+ 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
+ 		getparam->value = 1;
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index 726397a..45cf7c5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -32,6 +32,7 @@
+ #include "nouveau_drv.h"
+ #include "nouveau_hwmon.h"
+ 
++#include <nvkm/subdev/gsp.h>
+ #include <nvkm/subdev/iccsense.h>
+ #include <nvkm/subdev/volt.h>
+ 
+@@ -209,7 +210,114 @@ static const struct attribute_group temp1_auto_point_sensor_group = {
+ 	.attrs = temp1_auto_point_sensor_attrs,
+ };
+ 
+-#define N_ATTR_GROUPS   3
++enum nouveau_perf_value {
++	NOUVEAU_PERF_CORE_CLOCK,
++	NOUVEAU_PERF_MEMORY_CLOCK,
++	NOUVEAU_PERF_POWER,
++	NOUVEAU_PERF_POWER_CAP,
++	NOUVEAU_PERF_TEMPERATURE,
++	NOUVEAU_PERF_BUSY,
++	NOUVEAU_PERF_THROTTLE,
++	NOUVEAU_PERF_STATE,
++};
++
++static ssize_t
++nouveau_perf_show(struct drm_device *dev, enum nouveau_perf_value value, char *buf)
++{
++	struct nvkm_gsp_perf_sample sample;
++	int ret, active;
++
++	active = pm_runtime_get_if_active(dev->dev);
++	if (!active)
++		return -EBUSY;
++	ret = nvkm_gsp_perf_read(nvxx_device(nouveau_drm(dev))->gsp, &sample);
++	if (active > 0)
++		pm_runtime_put_autosuspend(dev->dev);
++	if (ret)
++		return ret;
++
++	switch (value) {
++	case NOUVEAU_PERF_CORE_CLOCK:
++		return sysfs_emit(buf, "%llu\n", sample.graphics_mhz * 1000000ULL);
++	case NOUVEAU_PERF_MEMORY_CLOCK:
++		return sysfs_emit(buf, "%llu\n", sample.memory_mhz * 1000000ULL);
++	case NOUVEAU_PERF_POWER:
++		return sysfs_emit(buf, "%llu\n", sample.power_mw * 1000ULL);
++	case NOUVEAU_PERF_POWER_CAP:
++		return sysfs_emit(buf, "%llu\n", sample.power_limit_mw * 1000ULL);
++	case NOUVEAU_PERF_TEMPERATURE:
++		return sysfs_emit(buf, "%d\n", sample.temp_mc);
++	case NOUVEAU_PERF_BUSY:
++		return sysfs_emit(buf, "%u\n", sample.busy);
++	case NOUVEAU_PERF_THROTTLE:
++		return sysfs_emit(buf, "%u\n", sample.limits);
++	case NOUVEAU_PERF_STATE:
++		return sysfs_emit(buf, "%d\n", sample.pstate);
++	}
++	return -EINVAL;
++}
++
++static ssize_t
++nouveau_hwmon_show_perf(struct device *d, struct device_attribute *a, char *buf)
++{
++	return nouveau_perf_show(dev_get_drvdata(d), to_sensor_dev_attr(a)->index, buf);
++}
++
++static ssize_t
++nouveau_hwmon_show_clock_label(struct device *d, struct device_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%s\n",
++			  to_sensor_dev_attr(a)->index == NOUVEAU_PERF_CORE_CLOCK ? "sclk" : "mclk");
++}
++
++static SENSOR_DEVICE_ATTR(freq1_input, 0444, nouveau_hwmon_show_perf, NULL, NOUVEAU_PERF_CORE_CLOCK);
++static SENSOR_DEVICE_ATTR(freq1_label, 0444, nouveau_hwmon_show_clock_label, NULL,
++			  NOUVEAU_PERF_CORE_CLOCK);
++static SENSOR_DEVICE_ATTR(freq2_input, 0444, nouveau_hwmon_show_perf, NULL, NOUVEAU_PERF_MEMORY_CLOCK);
++static SENSOR_DEVICE_ATTR(freq2_label, 0444, nouveau_hwmon_show_clock_label, NULL,
++			  NOUVEAU_PERF_MEMORY_CLOCK);
++static SENSOR_DEVICE_ATTR(power1_average, 0444, nouveau_hwmon_show_perf, NULL, NOUVEAU_PERF_POWER);
++static SENSOR_DEVICE_ATTR(power1_cap, 0444, nouveau_hwmon_show_perf, NULL, NOUVEAU_PERF_POWER_CAP);
++static SENSOR_DEVICE_ATTR(temp1_input, 0444, nouveau_hwmon_show_perf, NULL, NOUVEAU_PERF_TEMPERATURE);
++
++static struct attribute *nouveau_hwmon_perf_attrs[] = {
++	&sensor_dev_attr_freq1_input.dev_attr.attr,
++	&sensor_dev_attr_freq1_label.dev_attr.attr,
++	&sensor_dev_attr_freq2_input.dev_attr.attr,
++	&sensor_dev_attr_freq2_label.dev_attr.attr,
++	&sensor_dev_attr_power1_average.dev_attr.attr,
++	&sensor_dev_attr_power1_cap.dev_attr.attr,
++	&sensor_dev_attr_temp1_input.dev_attr.attr,
++	NULL
++};
++static const struct attribute_group nouveau_hwmon_perf_group = {
++	.attrs = nouveau_hwmon_perf_attrs,
++};
++
++static ssize_t
++nouveau_device_show_perf(struct device *d, struct device_attribute *a, char *buf)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(d);
++
++	return nouveau_perf_show(drm->dev, to_sensor_dev_attr(a)->index, buf);
++}
++
++static SENSOR_DEVICE_ATTR(gpu_busy_percent, 0444, nouveau_device_show_perf, NULL, NOUVEAU_PERF_BUSY);
++static SENSOR_DEVICE_ATTR(gpu_throttle_reasons, 0444, nouveau_device_show_perf, NULL,
++			  NOUVEAU_PERF_THROTTLE);
++static SENSOR_DEVICE_ATTR(gpu_pstate, 0444, nouveau_device_show_perf, NULL, NOUVEAU_PERF_STATE);
++
++static struct attribute *nouveau_device_perf_attrs[] = {
++	&sensor_dev_attr_gpu_busy_percent.dev_attr.attr,
++	&sensor_dev_attr_gpu_throttle_reasons.dev_attr.attr,
++	&sensor_dev_attr_gpu_pstate.dev_attr.attr,
++	NULL
++};
++static const struct attribute_group nouveau_device_perf_group = {
++	.attrs = nouveau_device_perf_attrs,
++};
++
++#define N_ATTR_GROUPS   4
+ 
+ static const struct hwmon_channel_info * const nouveau_info[] = {
+ 	HWMON_CHANNEL_INFO(chip,
+@@ -673,7 +781,9 @@ nouveau_hwmon_init(struct drm_device *dev)
+ 	int ret = 0;
+ 	int i = 0;
+ 
+-	if (!iccsense && !therm && !volt) {
++	const bool perf = nvkm_gsp_perf_present(nvxx_device(drm)->gsp);
++
++	if (!iccsense && !therm && !volt && !perf) {
+ 		NV_DEBUG(drm, "Skipping hwmon registration\n");
+ 		return 0;
+ 	}
+@@ -690,6 +800,9 @@ nouveau_hwmon_init(struct drm_device *dev)
+ 			special_groups[i++] = &pwm_fan_sensor_group;
+ 	}
+ 
++	if (perf)
++		special_groups[i++] = &nouveau_hwmon_perf_group;
++
+ 	special_groups[i] = NULL;
+ 	hwmon_dev = hwmon_device_register_with_info(dev->dev, "nouveau", dev,
+ 							&nouveau_chip_info,
+@@ -701,6 +814,8 @@ nouveau_hwmon_init(struct drm_device *dev)
+ 	}
+ 
+ 	hwmon->hwmon = hwmon_dev;
++	if (perf)
++		hwmon->perf = !sysfs_create_group(&dev->dev->kobj, &nouveau_device_perf_group);
+ 	return 0;
+ #else
+ 	return 0;
+@@ -716,6 +831,8 @@ nouveau_hwmon_fini(struct drm_device *dev)
+ 	if (!hwmon)
+ 		return;
+ 
++	if (hwmon->perf)
++		sysfs_remove_group(&dev->dev->kobj, &nouveau_device_perf_group);
+ 	if (hwmon->hwmon)
+ 		hwmon_device_unregister(hwmon->hwmon);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.h b/drivers/gpu/drm/nouveau/nouveau_hwmon.h
+index 62ccbb3..6c63b8d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.h
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.h
+@@ -28,6 +28,7 @@
+ struct nouveau_hwmon {
+ 	struct drm_device *dev;
+ 	struct device *hwmon;
++	bool perf;
+ };
+ 
+ static inline struct nouveau_hwmon *
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
+index e475d0e..5ff1fe8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
+@@ -33,6 +33,125 @@ nvkm_gsp_intr_nonstall(struct nvkm_gsp *gsp, enum nvkm_subdev_type type, int ins
+ 	return -ENOENT;
+ }
+ 
++#define NVKM_GSP_PERF_IDLE (5 * HZ)
++#define NVKM_GSP_PERF_BOOST_SECONDS 10
++#define NVKM_GSP_PERF_FIRST_MS 150
++
++static int
++nvkm_gsp_perf_start(struct nvkm_gsp *gsp)
++{
++	int ret;
++
++	lockdep_assert_held(&gsp->perf.mutex);
++
++	if (!nvkm_gsp_perf_present(gsp) || !gsp->running || gsp->perf.off || gsp->perf.refused)
++		return -ENODEV;
++	if (gsp->perf.started)
++		return 0;
++
++	ret = gsp->rm->api->perf->start(gsp);
++	gsp->perf.started = !ret;
++	gsp->perf.refused = !!ret;
++	return ret;
++}
++
++static void
++nvkm_gsp_perf_idle(struct work_struct *work)
++{
++	struct nvkm_gsp *gsp = container_of(to_delayed_work(work), typeof(*gsp), perf.idle);
++	unsigned long end;
++
++	mutex_lock(&gsp->perf.mutex);
++	end = gsp->perf.read + NVKM_GSP_PERF_IDLE;
++	if (gsp->perf.polling) {
++		if (time_before(jiffies, end)) {
++			schedule_delayed_work(&gsp->perf.idle, end - jiffies);
++		} else {
++			gsp->rm->api->perf->poll(gsp, false);
++			gsp->perf.polling = false;
++		}
++	}
++	mutex_unlock(&gsp->perf.mutex);
++}
++
++static void
++nvkm_gsp_perf_boost_work(struct work_struct *work)
++{
++	struct nvkm_gsp *gsp = container_of(work, typeof(*gsp), perf.boost);
++
++	mutex_lock(&gsp->perf.mutex);
++	if (!gsp->perf.unboosted && !nvkm_gsp_perf_start(gsp))
++		gsp->perf.unboosted = !!gsp->rm->api->perf->boost(gsp, NVKM_GSP_PERF_BOOST_SECONDS);
++	mutex_unlock(&gsp->perf.mutex);
++}
++
++bool
++nvkm_gsp_perf_present(struct nvkm_gsp *gsp)
++{
++	return gsp && gsp->rm && gsp->rm->api->perf;
++}
++
++int
++nvkm_gsp_perf_read(struct nvkm_gsp *gsp, struct nvkm_gsp_perf_sample *sample)
++{
++	int ret;
++
++	mutex_lock(&gsp->perf.mutex);
++	ret = nvkm_gsp_perf_start(gsp);
++	if (ret)
++		goto unlock;
++
++	gsp->perf.read = jiffies;
++	if (!gsp->perf.polling) {
++		ret = gsp->rm->api->perf->poll(gsp, true);
++		gsp->perf.refused = !!ret;
++		if (ret)
++			goto unlock;
++		gsp->perf.polling = true;
++		schedule_delayed_work(&gsp->perf.idle, NVKM_GSP_PERF_IDLE);
++		msleep(NVKM_GSP_PERF_FIRST_MS);
++	}
++	gsp->rm->api->perf->read(gsp, sample);
++unlock:
++	mutex_unlock(&gsp->perf.mutex);
++	return ret;
++}
++
++int
++nvkm_gsp_perf_boost(struct nvkm_gsp *gsp)
++{
++	unsigned long last;
++
++	if (!nvkm_gsp_perf_present(gsp) || READ_ONCE(gsp->perf.unboosted))
++		return -ENODEV;
++
++	last = READ_ONCE(gsp->perf.boosted);
++	if (last && time_before(jiffies, last + NVKM_GSP_PERF_BOOST_SECONDS * HZ / 2))
++		return 0;
++
++	WRITE_ONCE(gsp->perf.boosted, jiffies ?: 1);
++	schedule_work(&gsp->perf.boost);
++	return 0;
++}
++
++static void
++nvkm_gsp_perf_fini(struct nvkm_gsp *gsp, bool suspend)
++{
++	mutex_lock(&gsp->perf.mutex);
++	gsp->perf.off = true;
++	gsp->perf.boosted = 0;
++	if (gsp->perf.polling)
++		gsp->rm->api->perf->poll(gsp, false);
++	gsp->perf.polling = false;
++	if (gsp->perf.started && !suspend) {
++		gsp->rm->api->perf->stop(gsp);
++		gsp->perf.started = false;
++	}
++	mutex_unlock(&gsp->perf.mutex);
++	cancel_delayed_work_sync(&gsp->perf.idle);
++	cancel_work_sync(&gsp->perf.boost);
++}
++
+ int
+ nvkm_gsp_intr_stall(struct nvkm_gsp *gsp, enum nvkm_subdev_type type, int inst)
+ {
+@@ -65,6 +184,8 @@ nvkm_gsp_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+ 	if (!gsp->func->fini || !gsp->running)
+ 		return 0;
+ 
++	nvkm_gsp_perf_fini(gsp, suspend);
++
+ 	return gsp->func->fini(gsp, suspend);
+ }
+ 
+@@ -76,6 +197,7 @@ nvkm_gsp_init(struct nvkm_subdev *subdev)
+ 	if (!gsp->func->init)
+ 		return 0;
+ 
++	gsp->perf.off = false;
+ 	return gsp->func->init(gsp);
+ }
+ 
+@@ -113,6 +235,7 @@ nvkm_gsp_dtor(struct nvkm_subdev *subdev)
+ 	if (gsp->func && gsp->func->dtor)
+ 		gsp->func->dtor(gsp);
+ 
++	nvkm_gsp_mem_dtor(&gsp->meter.shared);
+ 	nvkm_falcon_dtor(&gsp->falcon);
+ 	kfree(gsp->rm);
+ 	return gsp;
+@@ -146,6 +269,9 @@ nvkm_gsp_new_(const struct nvkm_gsp_fwif *fwif, struct nvkm_device *device,
+ 		return -ENOMEM;
+ 
+ 	nvkm_subdev_ctor(&nvkm_gsp, device, type, inst, &gsp->subdev);
++	mutex_init(&gsp->perf.mutex);
++	INIT_DELAYED_WORK(&gsp->perf.idle, nvkm_gsp_perf_idle);
++	INIT_WORK(&gsp->perf.boost, nvkm_gsp_perf_boost_work);
+ 
+ 	fwif = nvkm_firmware_load(&gsp->subdev, fwif, "Gsp", gsp);
+ 	if (IS_ERR(fwif)) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild
+index 18644ad..b303d07 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild
+@@ -8,3 +8,4 @@ nvkm-y += nvkm/subdev/gsp/rm/r570/disp.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/fifo.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/gr.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/ofa.o
++nvkm-y += nvkm/subdev/gsp/rm/r570/perf.o
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h
+new file mode 100644
+index 0000000..0a0e3ff
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/perf.h
+@@ -0,0 +1,250 @@
++/* SPDX-License-Identifier: MIT */
++
++/* Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved. */
++
++#ifndef __NVRM_PERF_H__
++#define __NVRM_PERF_H__
++#include <nvrm/nvtypes.h>
++
++/* Excerpt of RM headers from open-gpu-kernel-modules 570.144 */
++
++typedef s32 NvTemp;
++
++#define RUSD_TIMESTAMP_WRITE_IN_PROGRESS (U64_MAX)
++#define RUSD_TIMESTAMP_INVALID           0
++
++enum {
++    RUSD_CLK_PUBLIC_DOMAIN_GRAPHICS = 0,
++    RUSD_CLK_PUBLIC_DOMAIN_MEMORY,
++    RUSD_CLK_PUBLIC_DOMAIN_VIDEO,
++
++    RUSD_CLK_PUBLIC_DOMAIN_SM,
++    RUSD_CLK_PUBLIC_DOMAIN_MAX_TYPE,
++};
++
++typedef struct RUSD_BAR1_MEMORY_INFO {
++    NvU64 lastModifiedTimestamp;
++    NvU32 bar1Size;
++    NvU32 bar1AvailSize;
++} RUSD_BAR1_MEMORY_INFO;
++
++typedef struct RUSD_PMA_MEMORY_INFO {
++    NvU64 lastModifiedTimestamp;
++    NvU64 totalPmaMemory;
++    NvU64 freePmaMemory;
++} RUSD_PMA_MEMORY_INFO;
++
++typedef struct RUSD_CLK_PUBLIC_DOMAIN_INFO {
++    NvU32 targetClkMHz;
++} RUSD_CLK_PUBLIC_DOMAIN_INFO;
++
++typedef struct RUSD_CLK_PUBLIC_DOMAIN_INFOS {
++    NvU64 lastModifiedTimestamp;
++    RUSD_CLK_PUBLIC_DOMAIN_INFO info[RUSD_CLK_PUBLIC_DOMAIN_MAX_TYPE];
++} RUSD_CLK_PUBLIC_DOMAIN_INFOS;
++
++typedef struct RUSD_ENG_UTILIZATION {
++    NvU32 clkPercentBusy;
++    NvU32 samplingPeriodUs;
++} RUSD_ENG_UTILIZATION;
++
++#define RUSD_ENG_UTILIZATION_VID_ENG_NVENC 0
++#define RUSD_ENG_UTILIZATION_VID_ENG_NVDEC 1
++#define RUSD_ENG_UTILIZATION_VID_ENG_NVJPG 2
++#define RUSD_ENG_UTILIZATION_VID_ENG_NVOFA 3
++#define RUSD_ENG_UTILIZATION_COUNT 4
++
++typedef struct RUSD_PERF_DEVICE_UTILIZATION_INFO {
++    NvU32 gpuPercentBusy;
++    NvU32 memoryPercentBusy;
++    RUSD_ENG_UTILIZATION engUtil[RUSD_ENG_UTILIZATION_COUNT];
++} RUSD_PERF_DEVICE_UTILIZATION_INFO;
++
++typedef struct RUSD_PERF_DEVICE_UTILIZATION {
++    NvU64 lastModifiedTimestamp;
++    RUSD_PERF_DEVICE_UTILIZATION_INFO info;
++} RUSD_PERF_DEVICE_UTILIZATION;
++
++typedef struct RUSD_PERF_CURRENT_PSTATE {
++    NvU64 lastModifiedTimestamp;
++    NvU32 currentPstate;
++} RUSD_PERF_CURRENT_PSTATE;
++
++typedef struct RUSD_CLK_THROTTLE_REASON {
++    NvU64 lastModifiedTimestamp;
++    NvU32 reasonMask;
++} RUSD_CLK_THROTTLE_REASON;
++
++typedef struct RUSD_MEM_ERROR_COUNTS {
++    NvU64 correctedVolatile;
++    NvU64 correctedAggregate;
++    NvU64 uncorrectedVolatile;
++    NvU64 uncorrectedAggregate;
++} RUSD_MEM_ERROR_COUNTS;
++
++#define RUSD_MEMORY_ERROR_TYPE_TOTAL 0
++#define RUSD_MEMORY_ERROR_TYPE_DRAM  1
++#define RUSD_MEMORY_ERROR_TYPE_SRAM  2
++#define RUSD_MEMORY_ERROR_TYPE_COUNT 3
++
++typedef struct RUSD_MEM_ECC {
++    NvU64 lastModifiedTimestamp;
++    RUSD_MEM_ERROR_COUNTS count[RUSD_MEMORY_ERROR_TYPE_COUNT];
++} RUSD_MEM_ECC;
++
++typedef struct RUSD_POWER_LIMIT_INFO {
++    NvU32 requestedmW;
++    NvU32 enforcedmW;
++} RUSD_POWER_LIMIT_INFO;
++
++typedef struct RUSD_POWER_LIMITS {
++    NvU64 lastModifiedTimestamp;
++    RUSD_POWER_LIMIT_INFO info;
++} RUSD_POWER_LIMITS;
++
++typedef enum RUSD_TEMPERATURE_TYPE {
++    RUSD_TEMPERATURE_TYPE_GPU,
++    RUSD_TEMPERATURE_TYPE_HBM,
++    RUSD_TEMPERATURE_TYPE_MAX
++} RUSD_TEMPERATURE_TYPE;
++
++typedef struct RUSD_TEMPERATURE {
++    NvU64 lastModifiedTimestamp;
++    NvTemp temperature;
++} RUSD_TEMPERATURE;
++
++typedef struct RUSD_MEM_ROW_REMAP_INFO {
++    NvU32 histogramMax;
++    NvU32 histogramHigh;
++    NvU32 histogramPartial;
++    NvU32 histogramLow;
++    NvU32 histogramNone;
++
++    NvU32 correctableRows;
++    NvU32 uncorrectableRows;
++    NvBool isPending;
++    NvBool hasFailureOccurred;
++} RUSD_MEM_ROW_REMAP_INFO;
++
++typedef struct RUSD_MEM_ROW_REMAP {
++    NvU64 lastModifiedTimestamp;
++    RUSD_MEM_ROW_REMAP_INFO info;
++} RUSD_MEM_ROW_REMAP;
++
++typedef struct RUSD_AVG_POWER_INFO {
++    NvU32 averageGpuPower;
++    NvU32 averageModulePower;
++    NvU32 averageMemoryPower;
++} RUSD_AVG_POWER_INFO;
++
++typedef struct RUSD_AVG_POWER_USAGE {
++    NvU64 lastModifiedTimestamp;
++    RUSD_AVG_POWER_INFO info;
++} RUSD_AVG_POWER_USAGE;
++
++typedef struct RUSD_INST_POWER_INFO {
++    NvU32 instGpuPower;
++    NvU32 instModulePower;
++    NvU32 instCpuPower;
++} RUSD_INST_POWER_INFO;
++
++typedef struct RUSD_INST_POWER_USAGE {
++    NvU64 lastModifiedTimestamp;
++    RUSD_INST_POWER_INFO info;
++} RUSD_INST_POWER_USAGE;
++
++typedef struct RUSD_SHADOW_ERR_CONT {
++    NvU64 lastModifiedTimestamp;
++    NvU32 shadowErrContVal;
++} RUSD_SHADOW_ERR_CONT;
++
++#define RUSD_BUS_DATA_PCIE_GEN_INFO                              0
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_LINECODE_ERRORS              1
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_CRC_ERRORS                   2
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_NAKS_RECEIVED                3
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_FAILED_L0S_EXITS             4
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_CORRECTABLE_ERRORS           5
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_NONFATAL_ERRORS              6
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_FATAL_ERRORS                 7
++#define RUSD_BUS_DATA_PCIE_GPU_LINK_UNSUPPORTED_REQUESTS         8
++#define RUSD_BUS_DATA_COUNT                                      9
++
++typedef struct RUSD_PCIE_DATA_INFO {
++    NvU32 data[RUSD_BUS_DATA_COUNT];
++} RUSD_PCIE_DATA_INFO;
++
++typedef struct RUSD_PCIE_DATA {
++    NvU64 lastModifiedTimestamp;
++    RUSD_PCIE_DATA_INFO info;
++} RUSD_PCIE_DATA;
++
++typedef struct RUSD_GR_INFO
++{
++    NvU64 lastModifiedTimestamp;
++    NvBool bCtxswLoggingEnabled;
++} RUSD_GR_INFO;
++
++typedef struct NV00DE_SHARED_DATA {
++    NV_DECLARE_ALIGNED(RUSD_BAR1_MEMORY_INFO bar1MemoryInfo, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_PMA_MEMORY_INFO pmaMemoryInfo, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_SHADOW_ERR_CONT shadowErrCont, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_GR_INFO grInfo, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_CLK_PUBLIC_DOMAIN_INFOS clkPublicDomainInfos, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_CLK_THROTTLE_REASON clkThrottleReason, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_PERF_DEVICE_UTILIZATION perfDevUtil, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_MEM_ECC memEcc, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_PERF_CURRENT_PSTATE perfCurrentPstate, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_POWER_LIMITS powerLimitGpu, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_TEMPERATURE temperatures[RUSD_TEMPERATURE_TYPE_MAX], 8);
++
++    NV_DECLARE_ALIGNED(RUSD_MEM_ROW_REMAP memRowRemap, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_AVG_POWER_USAGE avgPowerUsage, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_INST_POWER_USAGE instPowerUsage, 8);
++
++    NV_DECLARE_ALIGNED(RUSD_PCIE_DATA pciBusData, 8);
++} NV00DE_SHARED_DATA;
++
++#define NV00DE_RUSD_POLL_CLOCK     0x1
++#define NV00DE_RUSD_POLL_PERF      0x2
++#define NV00DE_RUSD_POLL_MEMORY    0x4
++#define NV00DE_RUSD_POLL_POWER     0x8
++#define NV00DE_RUSD_POLL_THERMAL   0x10
++#define NV00DE_RUSD_POLL_PCI       0x20
++
++#define NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA (0x20800afe)
++
++typedef struct NV2080_CTRL_INTERNAL_INIT_USER_SHARED_DATA_PARAMS {
++    NV_DECLARE_ALIGNED(NvU64 physAddr, 8);
++} NV2080_CTRL_INTERNAL_INIT_USER_SHARED_DATA_PARAMS;
++
++#define NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL (0x20800aff)
++
++typedef struct NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS {
++    NV_DECLARE_ALIGNED(NvU64 polledDataMask, 8);
++    NvU32 pollFrequencyMs;
++} NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS;
++
++#define NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X (0x20800a9a)
++
++typedef struct NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X {
++    NvBool flags;
++    NvU32  duration;
++} NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X;
++
++#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD                1:0
++#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR        (0x00000000)
++#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_1LEVEL (0x00000001)
++#define NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX (0x00000002)
++#endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
+new file mode 100644
+index 0000000..4cf2207
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
+@@ -0,0 +1,188 @@
++/* SPDX-License-Identifier: MIT */
++#include <rm/rm.h>
++
++#include "nvrm/perf.h"
++
++#include <nvhw/drf.h>
++
++#define R570_PERF_POLL_MS 100
++#define R570_PERF_POLLED (NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF | \
++			  NV00DE_RUSD_POLL_POWER | NV00DE_RUSD_POLL_THERMAL)
++
++struct r570_perf_layout {
++	u16 clocks;
++	u16 limits;
++	u16 busy;
++	u16 pstate;
++	u16 power_limit;
++	u16 temperature;
++	u16 power_average;
++	u16 power_now;
++	u16 size;
++};
++
++static const struct r570_perf_layout
++r570_perf_layout = {
++	.clocks = offsetof(NV00DE_SHARED_DATA, clkPublicDomainInfos),
++	.limits = offsetof(NV00DE_SHARED_DATA, clkThrottleReason),
++	.busy = offsetof(NV00DE_SHARED_DATA, perfDevUtil),
++	.pstate = offsetof(NV00DE_SHARED_DATA, perfCurrentPstate),
++	.power_limit = offsetof(NV00DE_SHARED_DATA, powerLimitGpu),
++	.temperature = offsetof(NV00DE_SHARED_DATA, temperatures),
++	.power_average = offsetof(NV00DE_SHARED_DATA, avgPowerUsage),
++	.power_now = offsetof(NV00DE_SHARED_DATA, instPowerUsage),
++	.size = sizeof(NV00DE_SHARED_DATA),
++};
++
++static const struct r570_perf_layout *
++r570_perf_layout_get(struct nvkm_gsp *gsp)
++{
++	return &r570_perf_layout;
++}
++
++static int
++r570_perf_share(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	NV2080_CTRL_INTERNAL_INIT_USER_SHARED_DATA_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(subdevice, NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->physAddr = gsp->meter.shared.addr;
++	return nvkm_gsp_rm_ctrl_wr(subdevice, ctrl);
++}
++
++static void
++r570_perf_stop(struct nvkm_gsp *gsp)
++{
++	nvkm_gsp_device_dtor(&gsp->meter.device);
++	nvkm_gsp_client_dtor(&gsp->meter.client);
++}
++
++static int
++r570_perf_start(struct nvkm_gsp *gsp)
++{
++	int ret;
++
++	ret = nvkm_gsp_client_device_ctor(gsp, &gsp->meter.client, &gsp->meter.device);
++	if (ret)
++		return ret;
++
++	if (!gsp->meter.shared.data) {
++		ret = nvkm_gsp_mem_ctor(gsp, r570_perf_layout_get(gsp)->size,
++					&gsp->meter.shared);
++		if (ret)
++			goto stop;
++
++		memset(gsp->meter.shared.data, 0, gsp->meter.shared.size);
++		ret = r570_perf_share(gsp);
++		if (ret)
++			goto stop;
++	}
++	return 0;
++
++stop:
++	r570_perf_stop(gsp);
++	return ret;
++}
++
++static int
++r570_perf_poll(struct nvkm_gsp *gsp, bool on)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(subdevice,
++				    NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->polledDataMask = on ? R570_PERF_POLLED : 0;
++	ctrl->pollFrequencyMs = R570_PERF_POLL_MS;
++	return nvkm_gsp_rm_ctrl_wr(subdevice, ctrl);
++}
++
++static bool
++r570_perf_field(struct nvkm_gsp *gsp, u16 offset, void *data, size_t size)
++{
++	const void *from = gsp->meter.shared.data + offset;
++	const u64 *stamp = from;
++
++	for (int tries = 0; tries < 10; tries++) {
++		const u64 before = READ_ONCE(*stamp);
++
++		if (before == RUSD_TIMESTAMP_INVALID)
++			return false;
++		dma_rmb();
++		if (before != RUSD_TIMESTAMP_WRITE_IN_PROGRESS) {
++			memcpy(data, from + sizeof(*stamp), size);
++			dma_rmb();
++			if (READ_ONCE(*stamp) == before)
++				return true;
++		}
++		cpu_relax();
++	}
++	return false;
++}
++
++static void
++r570_perf_read(struct nvkm_gsp *gsp, struct nvkm_gsp_perf_sample *sample)
++{
++	const struct r570_perf_layout *at = r570_perf_layout_get(gsp);
++	u32 clocks[RUSD_CLK_PUBLIC_DOMAIN_MAX_TYPE];
++	RUSD_PERF_DEVICE_UTILIZATION_INFO busy;
++	RUSD_POWER_LIMIT_INFO limit;
++	RUSD_AVG_POWER_INFO average;
++	RUSD_INST_POWER_INFO now;
++	NvTemp temperature;
++	u32 value;
++
++	*sample = (struct nvkm_gsp_perf_sample) { .pstate = -1 };
++	if (r570_perf_field(gsp, at->clocks, clocks, sizeof(clocks))) {
++		sample->graphics_mhz = clocks[RUSD_CLK_PUBLIC_DOMAIN_GRAPHICS];
++		sample->memory_mhz = clocks[RUSD_CLK_PUBLIC_DOMAIN_MEMORY];
++	}
++	if (r570_perf_field(gsp, at->limits, &value, sizeof(value)))
++		sample->limits = value;
++	if (r570_perf_field(gsp, at->busy, &busy, sizeof(busy)))
++		sample->busy = busy.gpuPercentBusy;
++	if (r570_perf_field(gsp, at->pstate, &value, sizeof(value)))
++		sample->pstate = value ? __ffs(value) : -1;
++	if (r570_perf_field(gsp, at->power_limit, &limit, sizeof(limit)))
++		sample->power_limit_mw = limit.enforcedmW;
++	if (r570_perf_field(gsp, at->power_now, &now, sizeof(now)) && now.instGpuPower)
++		sample->power_mw = now.instGpuPower;
++	else if (r570_perf_field(gsp, at->power_average, &average, sizeof(average)))
++		sample->power_mw = average.averageGpuPower;
++	if (r570_perf_field(gsp, at->temperature, &temperature, sizeof(temperature)))
++		sample->temp_mc = (s64)temperature * 1000 >> 8;
++}
++
++static int
++r570_perf_boost(struct nvkm_gsp *gsp, u32 seconds)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->meter.device.subdevice;
++	NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(subdevice, NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->flags = NVDEF(NV2080_CTRL, PERF_BOOST, FLAGS_CMD, BOOST_TO_MAX);
++	ctrl->duration = seconds;
++	return nvkm_gsp_rm_ctrl_wr(subdevice, ctrl);
++}
++
++const struct nvkm_rm_api_perf
++r570_perf = {
++	.start = r570_perf_start,
++	.stop = r570_perf_stop,
++	.poll = r570_perf_poll,
++	.read = r570_perf_read,
++	.boost = r570_perf_boost,
++};
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/rm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/rm.c
+index 498658d..e164716 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/rm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/rm.c
+@@ -62,6 +62,7 @@ r570_api = {
+ 	.fifo = &r570_fifo,
+ 	.ce = &r535_ce,
+ 	.gr = &r570_gr,
++	.perf = &r570_perf,
+ 	.nvdec = &r535_nvdec,
+ 	.nvenc = &r535_nvenc,
+ 	.nvjpg = &r535_nvjpg,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index cb6272a..927f19d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -137,6 +137,14 @@ struct nvkm_rm_api {
+ 			void (*fini)(struct r535_gr *);
+ 		} scrubber;
+ 	} *gr;
++
++	const struct nvkm_rm_api_perf {
++		int (*start)(struct nvkm_gsp *gsp);
++		void (*stop)(struct nvkm_gsp *gsp);
++		int (*poll)(struct nvkm_gsp *gsp, bool on);
++		void (*read)(struct nvkm_gsp *gsp, struct nvkm_gsp_perf_sample *sample);
++		int (*boost)(struct nvkm_gsp *gsp, u32 seconds);
++	} *perf;
+ };
+ 
+ extern const struct nvkm_rm_impl r535_rm_tu102;
+@@ -194,6 +202,7 @@ extern const struct nvkm_rm_api_fbsr r570_fbsr;
+ extern const struct nvkm_rm_api_disp r570_disp;
+ extern const struct nvkm_rm_api_fifo r570_fifo;
+ extern const struct nvkm_rm_api_gr r570_gr;
++extern const struct nvkm_rm_api_perf r570_perf;
+ void r570_ce_load(struct nvkm_gsp *gsp);
+ int r570_gr_gpc_mask(struct nvkm_gsp *, u32 *mask);
+ int r570_gr_tpc_mask(struct nvkm_gsp *, int gpc, u32 *mask);
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index 0256444..14eab2b 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -77,6 +77,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE 0x50564701
+ #define NOUVEAU_GEM_PLACE_VERSION 3
+ #define NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES 0x50564702
++#define NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS 0x50564703
+ #define NOUVEAU_GEM_PLACE_MAX 32
+ 
+ struct drm_nouveau_getparam {

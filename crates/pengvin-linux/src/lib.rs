@@ -13,6 +13,7 @@ pub mod mem;
 pub mod net;
 pub mod priority;
 pub mod programs;
+pub mod region;
 pub mod sys;
 pub mod thread;
 pub mod title;

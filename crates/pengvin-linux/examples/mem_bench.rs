@@ -39,6 +39,7 @@ fn main() {
                 .collect(),
             whole,
             window: false,
+            homed: false,
         })
         .expect("a store of 1 GiB")
     };

@@ -3,6 +3,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::pipeline::CodeBlob;
+use pengvin_shader::gfx10::exec::Program;
+use pengvin_shader::gfx10::samplers::{ImageStore, Value, image_stores, stores_an_image};
 use pengvin_shader::native::HwStage;
 
 pub(super) enum Shaders {
@@ -18,43 +20,76 @@ pub(super) fn loaded(user: u8, dword: u32) -> Option<Source> {
 
 pub(super) struct Offsets {
     pub id: u64,
-    pub words: Box<[u32]>,
+    pub words: Arc<[u32]>,
+}
+
+#[derive(Default)]
+pub(super) struct ImageWrites {
+    pub slots: Vec<(u8, u32)>,
+    pub words: Vec<(u8, Box<[Value; 8]>)>,
+    pub elsewhere: bool,
+}
+
+struct Found<T> {
+    queued: AtomicBool,
+    value: OnceLock<T>,
+}
+
+impl<T> Default for Found<T> {
+    fn default() -> Self {
+        Self { queued: AtomicBool::new(false), value: OnceLock::new() }
+    }
+}
+
+struct Loads {
+    slots: Box<[(Source, Offsets)]>,
+    plan: &'static crate::vk::tape::warm::Plan,
 }
 
 #[derive(Default)]
 pub(super) struct Tables {
-    queued: AtomicBool,
-    slots: OnceLock<Box<[(Source, Offsets)]>>,
-    plan: OnceLock<&'static crate::vk::tape::warm::Plan>,
+    loads: Found<Loads>,
+    writes: Found<ImageWrites>,
+    stores: Found<bool>,
 }
 
 impl Tables {
     pub(super) fn get(self: &Arc<Self>, source: Source, shaders: impl FnOnce() -> Shaders) -> Option<&Offsets> {
-        if let Some(slots) = self.slots.get() {
-            return slots.iter().find_map(|(from, offsets)| (*from == source).then_some(offsets));
-        }
-        self.queue(shaders);
-        None
+        let loads = self.found(|t| &t.loads, shaders, loads)?;
+        loads.slots.iter().find_map(|(from, offsets)| (*from == source).then_some(offsets))
     }
 
     #[inline]
     pub(super) fn plan(self: &Arc<Self>, shaders: impl FnOnce() -> Shaders) -> Option<&'static crate::vk::tape::warm::Plan> {
-        if let Some(&plan) = self.plan.get() {
-            return Some(plan);
-        }
-        self.queue(shaders);
-        None
+        self.found(|t| &t.loads, shaders, loads).map(|loads| loads.plan)
     }
 
-    fn queue(self: &Arc<Self>, shaders: impl FnOnce() -> Shaders) {
-        if !self.queued.load(Ordering::Relaxed) && !self.queued.swap(true, Ordering::Relaxed) {
+    pub(super) fn image_writes(self: &Arc<Self>, shaders: impl FnOnce() -> Shaders) -> Option<&ImageWrites> {
+        self.found(|t| &t.writes, shaders, image_writes)
+    }
+
+    pub(super) fn stores(self: &Arc<Self>, shaders: impl FnOnce() -> Shaders) -> Option<&bool> {
+        self.found(|t| &t.stores, shaders, stores)
+    }
+
+    fn found<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        of: fn(&Self) -> &Found<T>,
+        shaders: impl FnOnce() -> Shaders,
+        scan: fn(&Shaders) -> T,
+    ) -> Option<&T> {
+        let found = of(self);
+        if let Some(value) = found.value.get() {
+            return Some(value);
+        }
+        if !found.queued.load(Ordering::Relaxed) && !found.queued.swap(true, Ordering::Relaxed) {
             let tables = Arc::clone(self);
             let shaders = shaders();
             crate::d3d12x::compiler::scan_tables(move || {
-                let slots = tables.slots.get_or_init(|| fixed(&shaders));
-                let _ = tables.plan.set(super::warm_plans::plan(&shaders, slots));
+                let _ = of(&tables).value.set(scan(&shaders));
             });
         }
+        None
     }
 }
 
@@ -125,33 +160,27 @@ pub(super) fn stage_loads(code: &[u8], wave64: bool) -> Box<[(Source, u32)]> {
     slots.into_boxed_slice()
 }
 
+fn loads(shaders: &Shaders) -> Loads {
+    let slots = fixed(shaders);
+    let plan = super::warm_plans::plan(shaders, &slots);
+    Loads { slots, plan }
+}
+
 fn fixed(shaders: &Shaders) -> Box<[(Source, Offsets)]> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut by = HashMap::<Source, Vec<u32>>::new();
-    let mut add = |code: &CodeBlob, wave64: bool, first: u8| {
+    stages(shaders, |code, wave64, first| {
         for &(source, offset) in code.table_loads(wave64) {
             if let Some(user) = (source as u8).checked_sub(first) {
                 by.entry(source & 0xff00 | u16::from(user)).or_default().push(offset);
             }
         }
-    };
-    match shaders {
-        Shaders::Compute(program) => add(&program.code, program.wave64, 0),
-        Shaders::Graphics(stages) => {
-            for (stage, code, opts) in stages.iter() {
-                match stage {
-                    HwStage::Ps => add(code, opts.wave64, 0),
-                    HwStage::Ms => add(code, opts.wave64, if opts.ngg_es_verts != 0 { 8 } else { 0 }),
-                    _ => {}
-                }
-            }
-        }
-    }
+    });
     by.into_iter()
         .map(|(source, mut words)| {
             words.sort_unstable();
             words.dedup();
-            (source, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into_boxed_slice() })
+            (source, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into() })
         })
         .collect()
 }
@@ -161,10 +190,73 @@ pub(crate) fn peek(at: u64, out: &mut [u8]) -> bool {
     peek_slots(at, &[], out)
 }
 
+fn stages(shaders: &Shaders, mut each: impl FnMut(&CodeBlob, bool, u8)) {
+    match shaders {
+        Shaders::Compute(program) => each(&program.code, program.wave64, 0),
+        Shaders::Graphics(stages) => {
+            for (stage, code, opts) in stages.iter() {
+                match stage {
+                    HwStage::Ps => each(code, opts.wave64, 0),
+                    HwStage::Ms => each(code, opts.wave64, if opts.ngg_es_verts != 0 { 8 } else { 0 }),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn stores(shaders: &Shaders) -> bool {
+    match shaders {
+        Shaders::Compute(_) => true,
+        Shaders::Graphics(stages) => stages.iter().any(|(_, code, _)| pengvin_shader::spirv::stores(&code.bytes())),
+    }
+}
+
+fn image_writes(shaders: &Shaders) -> ImageWrites {
+    let mut writes = ImageWrites::default();
+    stages(shaders, |code, wave64, first| {
+        let code = code.bytes();
+        if !stores_an_image(&code) {
+            return;
+        }
+        let Ok(program) = Program::new(&code, wave64) else {
+            writes.elsewhere = true;
+            return;
+        };
+        for store in image_stores(&program) {
+            match store {
+                ImageStore::Slot { user, offset } if user >= first => {
+                    let slot = (user - first, offset);
+                    if !writes.slots.contains(&slot) {
+                        writes.slots.push(slot);
+                    }
+                }
+                ImageStore::Words(words) => writes.words.push((first, words)),
+                _ => writes.elsewhere = true,
+            }
+        }
+    });
+    writes
+}
+
 #[inline]
 pub(super) fn peek_slots(at: u64, offsets: &[u32], out: &mut [u8]) -> bool {
     if at < 0x1_0000 || out.is_empty() || super::guarded() {
         return false;
     }
     pengvin_linux::mem::read_slots32(at as usize, offsets, out).is_ok()
+}
+
+pub(super) fn peek_rows(at: &[u64], out: &mut Vec<[u8; 32]>, lost: &mut Vec<bool>) {
+    out.clear();
+    out.resize(at.len(), [0; 32]);
+    lost.clear();
+    lost.resize(at.len(), false);
+    let held = !super::guarded() && at.iter().all(|&at| at >= 0x1_0000);
+    if held && pengvin_linux::mem::read_rows32(at, out) {
+        return;
+    }
+    for ((&at, row), lost) in at.iter().zip(out).zip(lost) {
+        *lost = !peek(at, row);
+    }
 }

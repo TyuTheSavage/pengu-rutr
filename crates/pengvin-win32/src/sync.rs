@@ -435,10 +435,13 @@ pub unsafe extern "win64" fn CreateEventExW(
 }
 
 fn change_event(handle: HANDLE, change: fn(&Event)) -> BOOL {
-    let Some(event) = resolve_event(handle) else {
+    let Some(object) = lookup_waitable(handle) else {
         return fail(ERROR_INVALID_HANDLE, FALSE);
     };
-    change(&event);
+    let WaitableObject::Event(event) = &*object else {
+        return fail(ERROR_INVALID_HANDLE, FALSE);
+    };
+    change(event);
     TRUE
 }
 

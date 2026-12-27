@@ -153,7 +153,7 @@ impl<'a> LoweringCtx<'a> {
         (read, Some(active))
     }
 
-    fn safe_subgroup_shuffle(&mut self, val: u32, lane: u32) -> u32 {
+    pub(super) fn safe_subgroup_shuffle(&mut self, val: u32, lane: u32) -> u32 {
         let (read, active) = self.safe_subgroup_shuffle_status(val, lane, false);
         match active {
             Some(active) => {
@@ -214,6 +214,7 @@ impl<'a> LoweringCtx<'a> {
         name: &str,
         v: &Valu,
     ) -> Result<(), SpirvError> {
+        self.steps = self.card_math && super::card_math::steps(name);
         if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") {
             return self.lower_vcmp(inst, name, v);
         }
@@ -230,6 +231,14 @@ impl<'a> LoweringCtx<'a> {
 
         match name {
             "v_nop" | "v_pipeflush" | "v_clrexcp" => return Ok(()),
+            "v_readfirstlane_b32" if self.w64.folded => {
+                self.folded_first_lane(inst.offset, v);
+                return Ok(());
+            }
+            "v_readlane_b32" if self.w64.folded && !self.reads_pure_lane(v) => {
+                self.folded_read_lane(v);
+                return Ok(());
+            }
             "v_readfirstlane_b32" => {
                 let src0 = self.read_op_u32(&v.src[0]);
                 let res = if self.w64.uniform_inputs.contains(&inst.offset) {
@@ -282,15 +291,11 @@ impl<'a> LoweringCtx<'a> {
                             let none = self.b.const_u32(0);
                             self.b.emit(OP_CONTROL_BARRIER, &[scope, scope, none]);
                         }
-                        if self.pixel_capture {
-                            self.safe_subgroup_shuffle(src0, lane)
-                        } else {
-                            self.b.emit_res(
-                                OP_GROUP_NON_UNIFORM_BROADCAST,
-                                u32_ty,
-                                &[scope, src0, lane],
-                            )
-                        }
+                        self.b.emit_res(
+                            OP_GROUP_NON_UNIFORM_BROADCAST,
+                            u32_ty,
+                            &[scope, src0, lane],
+                        )
                     }
                 };
                 if let Some(Operand::Scalar { code, .. }) = v.dst {
@@ -303,6 +308,12 @@ impl<'a> LoweringCtx<'a> {
                     && let Some(lane) = super::execflow::const_lane(&v.src[1], self.wave64)
                     && let Some(lr) = self.lane_regs.get(&reg).copied()
                 {
+                    if lr.pure && self.lane_masks() {
+                        if let Some(Operand::Scalar { code, .. }) = v.dst {
+                            self.load_lane((reg, lane), code);
+                        }
+                        return Ok(());
+                    }
                     let u32_ty = self.b.ty_u32();
                     let slot = self.lane_slot(reg, lane);
                     if self.w64.active() {
@@ -353,6 +364,14 @@ impl<'a> LoweringCtx<'a> {
                 return Ok(());
             }
             "v_writelane_b32" => {
+                if self.lane_masks()
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && let Some(lane) = super::execflow::const_lane(&v.src[1], self.wave64)
+                    && self.lane_regs.get(&reg).is_some_and(|r| r.pure)
+                {
+                    self.save_lane((reg, lane), &v.src[0]);
+                    return Ok(());
+                }
                 let val = self.read_op_u32(&v.src[0]);
                 if let Some(Operand::Vector { reg, .. }) = v.dst
                     && let Some(lane) = super::execflow::const_lane(&v.src[1], self.wave64)
@@ -499,7 +518,7 @@ impl<'a> LoweringCtx<'a> {
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 let s0 = self.read_op_u32(&v.src[0]);
                 let s1 = self.read_op_u32(&v.src[1]);
-                let lane = if self.wave_halves && self.opts.nvk_ir() {
+                let lane = if self.wave_halves && (self.opts.nvk_ir() || self.w64.lanes_alone) {
                     self.w64_lane_id()
                 } else {
                     self.subgroup_local_id()
@@ -543,6 +562,12 @@ impl<'a> LoweringCtx<'a> {
                     return Ok(());
                 }
                 let c31 = self.b.const_u32(31);
+                if self.w64.folded && (name == "v_mbcnt_lo_u32_b32") == (self.lane_half() == 1) {
+                    let count = if self.lane_half() == 1 { self.b.emit_res(OP_BIT_COUNT, u32_ty, &[s0]) } else { zero };
+                    let sum = self.b.emit_res(OP_I_ADD, u32_ty, &[count, s1]);
+                    self.write_valu_dst_u32(v, sum);
+                    return Ok(());
+                }
                 let ge32 = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, bool_ty, &[lane, c32]);
                 let bit = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[lane, c31]);
                 let sh = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[one, bit]);
@@ -674,7 +699,7 @@ impl<'a> LoweringCtx<'a> {
             | "v_med3_i16" | "v_med3_u16" => {
                 let kind = Num::of(name);
                 let [a, b, c] = [0, 1, 2].map(|i| self.read_num(v, i, kind));
-                let r = if name == "v_med3_f32" && self.opts.native_rdna2_or_3() && !self.flush_f32_inputs {
+                let r = if name == "v_med3_f32" && (self.opts.native_rdna2_or_3() && !self.flush_f32_inputs || self.card_math) {
                     self.native_med3_f32(a, b, c)
                 } else {
                     let ty = self.num_ty(kind);
@@ -724,8 +749,8 @@ impl<'a> LoweringCtx<'a> {
                     }
                     Some("sin") => self.turns(ty, a, OP_SIN_TURNS, false),
                     Some("cos") => self.turns(ty, a, OP_COS_TURNS, true),
-                    Some("log") if kind == Num::F32 && self.opts.nvk_sfu() => self.nvk_log(a),
-                    Some("log") if kind == Num::F32 && !self.opts.target.log2 => self.wide_log2(a),
+                    Some("log") if kind == Num::F32 && self.opts.nvk_sfu() && !self.card_approximates() => self.nvk_log(a),
+                    Some("log") if kind == Num::F32 && !self.opts.target.log2 && !self.card_approximates() => self.wide_log2(a),
                     Some("fract") if kind == Num::F32 => {
                         let r = self.b.glsl(f32_ty, GLSL_FRACT, &[a]);
                         let max = self.b.const_f32(f32::from_bits(0x3f7f_ffff));
@@ -870,6 +895,7 @@ impl<'a> LoweringCtx<'a> {
                         _ => self.b.bitcast(f32_ty, flushed),
                     }
                 });
+                self.keep_direction(inst.offset, [fx, fy, fz]);
                 let source = |f: Option<u32>| f.expect("SC and TC keep the source bits");
                 let ax = self.b.glsl(f32_ty, GLSL_F_ABS, &[fx]);
                 let ay = self.b.glsl(f32_ty, GLSL_F_ABS, &[fy]);
@@ -992,7 +1018,7 @@ impl<'a> LoweringCtx<'a> {
             "v_cvt_f16_f32" => {
                 let a = self.read_valu_f32(v, 0);
                 let mut h = self.half_of_f32(a);
-                if !self.opts.target.keeps_nan_payloads {
+                if !self.opts.target.keeps_nan_payloads && !self.card_math {
                     h = self.half_keeping_f32_nan(v, h);
                 }
                 self.write_valu_dst_f16(v, h);
@@ -1000,7 +1026,7 @@ impl<'a> LoweringCtx<'a> {
             "v_cvt_f32_f16" => {
                 let a = self.read_valu_f16(v, 0);
                 let mut f = self.b.emit_res(OP_F_CONVERT, f32_ty, &[a]);
-                if !self.opts.target.keeps_nan_payloads {
+                if !self.opts.target.keeps_nan_payloads && !self.card_math {
                     f = self.f32_keeping_half_nan(v, f);
                 }
                 self.write_valu_dst_f32(v, f);
@@ -1097,7 +1123,14 @@ impl<'a> LoweringCtx<'a> {
                     let (a, b) = (self.read_valu_signed(v, 0), self.read_valu_signed(v, 1));
                     let low = self.bits_toward_zero(a);
                     let high = self.bits_toward_zero(b);
-                    self.pack_halves(low, high)
+                    let packed = self.pack_halves(low, high);
+                    if self.card_math {
+                        for (bits, half) in [(a, false), (b, true)] {
+                            let wide = self.card_toward_zero(bits, false);
+                            self.hold_half(packed, packed, half, wide);
+                        }
+                    }
+                    packed
                 } else {
                     let (a, b) = (self.read_valu_f32(v, 0), self.read_valu_f32(v, 1));
                     let vec2_ty = self.b.ty_vec2_f32();
@@ -1654,6 +1687,9 @@ impl<'a> LoweringCtx<'a> {
         if self.opts.target.f2i_sat && !self.opts.strip_custom_ext_for_validation {
             return self.b.emit_res(if signed { OP_F2I_SAT } else { OP_F2U_SAT }, u32_ty, &[a]);
         }
+        if self.card_math {
+            return self.b.emit_res(if signed { OP_CONVERT_F_TO_S } else { OP_CONVERT_F_TO_U }, u32_ty, &[a]);
+        }
         let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
         let (lo, hi_bits, endpoint, op) = if signed {
@@ -1702,6 +1738,9 @@ impl<'a> LoweringCtx<'a> {
             whole = self.b.emit_res(OP_F_ADD, f32_ty, &[whole, step]);
         }
         let value = self.cvt_f32_i32_sat(whole, true);
+        if self.card_math {
+            return value;
+        }
         // 0x7fffffff for a positive NaN, 0x80000000 for a negative one.
         let nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[a]);
         let c31 = self.b.const_u32(31);
@@ -1782,7 +1821,13 @@ impl<'a> LoweringCtx<'a> {
         let is_scalar_uniform = !self.in_region && (self.w64.uniform_inputs.contains(&inst.offset)
             || self.w64.active() && v.dpp.is_none() && v.sdwa.is_none()
                 && v.src.iter().all(|o| !matches!(o, Operand::Vector { .. } | Operand::Attr { .. })));
-        if is_cmpx {
+        if is_cmpx && self.lane_masks() {
+            let bool_ty = self.b.ty_bool();
+            let active = self.exec_active();
+            let yes = self.b.const_bool(true);
+            let bit = if active == yes { pred } else { self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[pred, active]) };
+            self.write_mask(126, bit);
+        } else if is_cmpx {
             let (lo, hi) = if is_scalar_uniform {
                 let zero = self.b.const_u32(0);
                 let exec_lo = self.read_sgpr(126);
@@ -1798,16 +1843,7 @@ impl<'a> LoweringCtx<'a> {
             } else {
                 self.ballot_lane_bool(pred, true)
             };
-            let copy = match v.dst {
-                Some(Operand::Scalar { code, .. }) if code != 126 && code != NULL => Some(code),
-                _ => None,
-            };
-            for code in std::iter::once(126).chain(copy) {
-                self.write_sgpr(code, lo);
-                if self.wave64 {
-                    self.write_sgpr(code.saturating_add(1), hi);
-                }
-            }
+            self.write_mask_words(126, lo, hi);
         } else {
             let dst_code = match v.dst {
                 Some(Operand::Scalar { code, .. }) => code,
@@ -1828,6 +1864,9 @@ impl<'a> LoweringCtx<'a> {
             let _tally = super::op_tally::helper("source flush");
             self.flush_f32_bits(bits)
         };
+        if self.card_math {
+            return self.log2_bits(x);
+        }
         let f = self.log2_fn();
         self.b.func_call(f32_ty, f, &[x])
     }
@@ -1859,9 +1898,16 @@ impl<'a> LoweringCtx<'a> {
         if let Some(f) = self.log2_fn {
             return f;
         }
-        let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
+        let (u32_ty, f32_ty) = (self.b.ty_u32(), self.b.ty_f32());
         let (helper, p) = self.begin_helper("log2", f32_ty, &[u32_ty]);
-        let x = p[0];
+        let result = self.log2_bits(p[0]);
+        let f = self.end_helper(helper, result);
+        self.log2_fn = Some(f);
+        f
+    }
+
+    fn log2_bits(&mut self, x: u32) -> u32 {
+        let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
         let [low, one_exponent, shift, bias, root, half, one, zero] =
             [0x007f_ffff, 0x3f80_0000, 23, 127, 0x3fb5_04f3, 0x0080_0000, 1, 0]
                 .map(|k| self.b.const_u32(k));
@@ -1927,10 +1973,7 @@ impl<'a> LoweringCtx<'a> {
         let plus_inf = self.b.emit_res(OP_I_EQUAL, bool_ty, &[x, inf]);
         let kept = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[nan, plus_inf]);
         let r = self.b.select(u32_ty, kept, x, r);
-        let result = self.b.bitcast(f32_ty, r);
-        let f = self.end_helper(helper, result);
-        self.log2_fn = Some(f);
-        f
+        self.b.bitcast(f32_ty, r)
     }
 
     /// The sine or cosine of `a` turns: RADV's instruction where the host's compiler has it, else [`super::turns`]'s integer arithmetic rounded once,
@@ -1940,6 +1983,9 @@ impl<'a> LoweringCtx<'a> {
             return self.b.emit_res(op, ty, &[a]);
         }
         let (f32_ty, u32_ty, bool_ty) = (self.b.ty_f32(), self.b.ty_u32(), self.b.ty_bool());
+        if self.card_math {
+            return self.card_turns(ty, a, cosine);
+        }
         let half = ty != f32_ty;
         // The card takes a denormal 32-bit angle for a zero, whatever the host does with one.
         let angle = if half {
@@ -2203,9 +2249,20 @@ impl<'a> LoweringCtx<'a> {
             let is_f16 = (v.opsel_hi >> i) & 1 != 0;
             let mut f = if is_f16 {
                 let hi = (v.opsel >> i) & 1 != 0;
-                let h_u = self.read_op_u16(&v.src[i], hi);
-                let h = self.b.bitcast(f16_ty, h_u);
-                self.b.emit_res(OP_F_CONVERT, f32_ty, &[h])
+                let held = match v.src[i] {
+                    Operand::Vector { reg, .. } if self.card_math => {
+                        let word = self.read_vgpr(reg);
+                        self.held_half(word, hi)
+                    }
+                    _ => None,
+                };
+                if let Some(held) = held {
+                    held
+                } else {
+                    let h_u = self.read_op_u16(&v.src[i], hi);
+                    let h = self.b.bitcast(f16_ty, h_u);
+                    self.b.emit_res(OP_F_CONVERT, f32_ty, &[h])
+                }
             } else {
                 let u = self.read_op_u32(&v.src[i]);
                 // GFX10, GFX11.0 and GFX12 flush f32 denormal inputs on v_fma_mix* natively; GFX11.5/11.7 stay on software flushing until verified (`gfx11_mix_flushes_denormals`).
@@ -2260,11 +2317,16 @@ impl<'a> LoweringCtx<'a> {
                     }
                 }
                 "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                    let high = name == "v_fma_mixhi_f16";
                     let h = self.fma_to_half(ops, v.clamp);
                     let hu = self.b.bitcast(u16_ty, h);
                     let h32 = self.b.emit_res(OP_U_CONVERT, u32_ty, &[hu]);
                     let old = self.read_vgpr(reg);
-                    let packed = self.pack_half_into(old, h32, name == "v_fma_mixhi_f16");
+                    let packed = self.pack_half_into(old, h32, high);
+                    if self.card_math {
+                        let wide = self.b.emit_res(OP_F_CONVERT, f32_ty, &[h]);
+                        self.hold_half(old, packed, high, wide);
+                    }
                     self.write_vgpr(reg, packed);
                 }
                 _ => {}
@@ -2276,6 +2338,17 @@ impl<'a> LoweringCtx<'a> {
     pub(super) fn fma_to_half(&mut self, ops: [u32; 3], clamp: bool) -> u32 {
         if self.opts.target.native_mix_f16 && !self.opts.strip_custom_ext_for_validation {
             self.mixed_fma_f16(ops, clamp)
+        } else if self.card_math {
+            let r = self.emit_fma_f32(ops, false);
+            let r = if clamp { self.unit_clamp(32, r) } else { r };
+            if clamp && self.half_rounds() == super::rounding::Rounds::TowardZero {
+                let (u32_ty, u16_ty, f16_ty) = (self.b.ty_u32(), self.b.ty_u16(), self.b.ty_f16());
+                let bits = self.b.bitcast(u32_ty, r);
+                let half = self.card_half_toward_zero(bits, true);
+                let half = self.b.emit_res(OP_U_CONVERT, u16_ty, &[half]);
+                return self.b.bitcast(f16_ty, half);
+            }
+            self.half_of_f32(r)
         } else {
             let odd = self.fma_to_odd_f32(ops);
             let odd = if clamp { self.unit_clamp(32, odd) } else { odd };
@@ -3214,6 +3287,12 @@ impl<'a> LoweringCtx<'a> {
 
     fn read_lane_mask_bit(&mut self, op: &Operand) -> u32 {
         match *op {
+            Operand::Scalar { code: 0..=127, .. } if self.lane_masks() => match *op {
+                Operand::Scalar { code: 126, .. } => self.exec_active(),
+                Operand::Scalar { code: NULL, .. } => self.b.const_bool(false),
+                Operand::Scalar { code, .. } => self.known_mask(code),
+                _ => unreachable!(),
+            },
             Operand::Scalar { code, .. } => {
                 let c = code & 0x7F;
                 if let Some(&b) = self.lane_bool_cache.get(&c) {
@@ -3512,7 +3591,7 @@ impl<'a> LoweringCtx<'a> {
     /// which keeps NVIDIA's compiler from folding an upstream `OpBitFieldSExtract(u32)` into a signed conversion.
     fn cvt_u32_to_float(&mut self, a: u32, wide: bool) -> u32 {
         let ty = if wide { self.b.ty_f64() } else { self.b.ty_f32() };
-        if !self.opts.target.split_utof {
+        if !self.extends_signs {
             return self.b.emit_res(OP_CONVERT_U_TO_F, ty, &[a]);
         }
         let u32_ty = self.b.ty_u32();
@@ -3575,8 +3654,8 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn flush_source(&mut self, idx: usize, u: u32) -> u32 {
-        if self.flush_f32_inputs && !self.fp_clean.src_is_clean(self.at as usize, idx) {
-            self.flush_f32_input(u)
+        if (self.flush_f32_inputs || self.steps) && !self.fp_clean.src_is_clean(self.at as usize, idx) {
+            self.flush_f32_bits(u)
         } else {
             u
         }
@@ -3745,7 +3824,7 @@ impl<'a> LoweringCtx<'a> {
         self.half_result(
             |l| l.b.emit_res(op, f16_ty, &[a, b]),
             |l| {
-                let double = op != OP_F_MUL;
+                let double = op != OP_F_MUL && !l.card_math;
                 let ty = if double { l.b.ty_f64() } else { l.b.ty_f32() };
                 let a = l.b.emit_res(OP_F_CONVERT, ty, &[a]);
                 let b = l.b.emit_res(OP_F_CONVERT, ty, &[b]);
@@ -3759,6 +3838,11 @@ impl<'a> LoweringCtx<'a> {
         self.half_result(
             |l| l.b.glsl(f16_ty, GLSL_FMA, &[a, b, c]),
             |l| {
+                if l.card_math {
+                    let f32_ty = l.b.ty_f32();
+                    let wide = [a, b, c].map(|x| l.b.emit_res(OP_F_CONVERT, f32_ty, &[x]));
+                    return (l.b.glsl(f32_ty, GLSL_FMA, &wide), Wide::F32);
+                }
                 let f64_ty = l.b.ty_f64();
                 let wide = [a, b, c].map(|x| l.b.emit_res(OP_F_CONVERT, f64_ty, &[x]));
                 let product = l.b.emit_res(OP_F_MUL, f64_ty, &wide[..2]);
@@ -3819,6 +3903,9 @@ impl<'a> LoweringCtx<'a> {
         if self.opts.nvk_vectors() {
             return self.b.nvk_half_rtz(bits);
         }
+        if self.card_math {
+            return self.card_half_toward_zero(bits, false);
+        }
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let (c13, c16, c23) = (self.b.const_u32(13), self.b.const_u32(16), self.b.const_u32(23));
@@ -3863,7 +3950,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     /// Whether the f32 `bits` are a NaN, on the bits: a float test can be folded away.
-    fn nan_bits(&mut self, bits: u32) -> u32 {
+    pub(super) fn nan_bits(&mut self, bits: u32) -> u32 {
         let (u32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_bool());
         let rest = self.b.const_u32(0x7fff_ffff);
         let magnitude = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, rest]);
@@ -3986,7 +4073,17 @@ impl<'a> LoweringCtx<'a> {
         if v.omod != 0 {
             let factor = self.omod_factor(32, v.omod);
             let no_zero_sign = self.fp_clean.dst_no_zero_sign(self.at as usize);
-            if !self.flush_f32_inputs
+            if self.card_math {
+                if let Some(u) = bits.take() {
+                    f = self.b.bitcast(f32_ty, u);
+                }
+                f = if no_zero_sign {
+                    self.b.emit_res(OP_F_MUL, f32_ty, &[f, factor])
+                } else {
+                    let zero = self.b.const_f32(0.0);
+                    self.b.glsl(f32_ty, GLSL_FMA, &[f, factor, zero])
+                };
+            } else if !self.flush_f32_inputs
                 && !self.flush_f32
                 && self.opts.target.keeps_nan_payloads
                 && no_zero_sign

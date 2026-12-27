@@ -323,8 +323,29 @@ fn preserve(installed: &'static Installed, mark: Mark) {
         notice("Couldn't save this moment");
     }
     MARKING.store(false, Ordering::Release);
-    if picture == Picture::Resumed {
-        resumed(installed, &mark);
+    match picture {
+        Picture::Now => add_sky(installed, std::iter::once(&mark.id)),
+        Picture::Resumed => resumed(installed, &mark),
+        Picture::Shared => {}
+    }
+}
+
+fn add_sky<'a>(installed: &Installed, marks: impl Iterator<Item = &'a String>) {
+    let Some(sky) = moment::sky().and_then(|sky| serde_json::to_value(sky).ok()) else {
+        return;
+    };
+    for id in marks {
+        let name = attachment(id, "json");
+        let details = std::fs::read(installed.dir.join(&name))
+            .ok()
+            .and_then(|body| serde_json::from_slice(&body).ok());
+        let Some(serde_json::Value::Object(mut details)) = details else {
+            continue;
+        };
+        details.insert("sky".into(), sky.clone());
+        if let Ok(body) = serde_json::to_vec_pretty(&details) {
+            attach(installed, Some(id.clone()), Category::Other, name, &body);
+        }
     }
 }
 
@@ -352,6 +373,9 @@ fn resumed(installed: &Installed, mark: &Mark) {
         resume.show();
         (std::mem::take(&mut resume.sharing), resume.prompts.take())
     };
+    if shot.is_some() {
+        add_sky(installed, std::iter::once(&mark.id).chain(&sharing));
+    }
     if shot.is_some()
         && let Some(prompts) = prompts.filter(|items| !items.is_empty())
         && let Ok(body) = serde_json::to_vec_pretty(&prompts)

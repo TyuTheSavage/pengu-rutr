@@ -2,9 +2,17 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_basic : require
-#ifdef PROBE_TRACE_RAW
+// Emit SPV_KHR_ray_traversal_primitive_culling + RayTraversalPrimitiveCullingKHR (4478):
+// glslang folds gl_RayFlagsSkipAABBEXT to a plain uint constant without declaring the capability.
+spirv_instruction(
+    extensions = ["SPV_KHR_ray_traversal_primitive_culling"],
+    capabilities = [4478],
+    id = 83
+) uint rayFlagSkipAABBs(uint flag);
+#define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];
 };
@@ -13,13 +21,28 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Rea
 };
 
 spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
+#ifndef PENGVIN_NVK
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawBufLoad1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 rawBufLoad2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 rawBufLoad3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec4 rawBufLoad4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
+#endif
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
 
+#ifdef PENGVIN_NVK
+#include "nvk.glsl"
+#define Cell uvec3
+#define rawBufLoad2(f, d, vo, so, ix, b) load2(bytesOf(d, 4u), vo, b, 4u)
+#define rawBufLoad3(f, d, vo, so, ix, b) load3(bytesOf(d, 4u), vo, b, 4u)
+#define rawBufLoad4(f, d, vo, so, ix, b) load4(bytesOf(d, 4u), vo, b, 4u)
+#define loadDesc(base, off) moduleLoad4(titleTable(base), off, true, 0u, 16u, FIXED)
+#define cbvLoad1(d, off) constant1(constantsOf(d), off)
+#define cbvLoad4(d, off) constant4(constantsOf(d), off)
+#define fmtLoad1(cell, idx) texelU(cell, idx).x
+#define fmtLoad2(cell, idx) texelU(cell, idx).xy
+#else
+#define Cell uvec4
 const uint PROBE_RAW_BUF = 0x9u;
 const uint PROBE_RAW_BUF_SCALAR = 0x80009u;
 const uint PROBE_RAW_BUF_FMT = 0x100009u;
@@ -60,14 +83,6 @@ uint bufSizeBytes(uvec4 d) {
 uint loadWordSafe(uint64_t addr) {
     return va_in_arena(addr, 4ul) ? ReadWords(addr).w[0] : 0u;
 }
-#else
-#include "indexed_buffers.glsl"
-
-const uint PROBE_RAW_BUF = 0u;
-
-uint64_t arena_base() {
-    return globals.arena;
-}
 #endif
 
 layout(push_constant, std430) uniform Root {
@@ -77,12 +92,45 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer ProbeWords {
     uint words[];
 };
 
+#ifdef PENGVIN_NVK
+#define scene(offset) tableRow(root.sgpr[4], offset)
+#define pass(offset) tableRow(root.sgpr[5], offset)
+#define sceneCell(offset) tableTexels(root.sgpr[4], offset)
+#define passCell(offset) tableTexels(root.sgpr[5], offset)
+#define word(d, off) load1(bytesOf(d, 4u), off, 0u)
+#else
+#define sceneCell scene
+#define passCell pass
 uvec4 scene(uint offset) { return loadDesc(root.sgpr[4], offset); }
 uvec4 pass(uint offset) { return loadDesc(root.sgpr[5], offset); }
 uint word(uvec4 d, uint off) { return rawBufLoad1(PROBE_RAW_BUF, d, off, 0u, 0u, 0u); }
+#endif
 float scalarAt(uvec4 d, uint off) { return uintBitsToFloat(word(d, off)); }
 vec3 pointAt(uvec4 d, uint off) { return uintBitsToFloat(rawBufLoad3(PROBE_RAW_BUF, d, off, 0u, 0u, 0u)); }
 vec4 vectorAt(uvec4 d, uint off) { return uintBitsToFloat(rawBufLoad4(PROBE_RAW_BUF, d, off, 0u, 0u, 0u)); }
+#ifdef PENGVIN_NVK
+uint64_t recordAt(uvec4 d, uint i, uint width) {
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    return i < d.z ? packUint2x32(uvec2(d.x & ~3u, titleHigh(d.y))) + uint64_t(i * stride) : 0ul;
+}
+uvec3 recordWords3(uvec4 d, uint i) {
+    return moduleLoad3(packUint2x32(uvec2(d.x & ~3u, titleHigh(d.y))), i * bitfieldExtract(d.y, 16, 14), i < d.z, 0u, 4u, 0u);
+}
+#define recordWord(cell, i) texelU(cell, i).x
+#define writeWord(cell, i, value) writeTexel(cell, i, uvec4(value))
+#define putScalar(cell, i, bits) writeTexel(cell, i, uvec4(bits))
+uint64_t structureAt(uint offset) {
+    uvec2 sc = pass(offset).xy;
+    uint64_t va = packUint2x32(uvec2(sc.x, sc.y & 65535u)) & 0xffffffff00ul;
+    if (va == 0ul || va >= (1ul << 37)) {
+        uint64_t lost = 0x1ffec00000ul;
+        atomicAdd(ProbeWords(lost).words[0], 1u);
+        return 0ul;
+    }
+    if ((moduleLoad1(0x1ffec00000ul, 0u, true, 0x40u, 4u, FIXED) & 2u) != 0u) return 0ul;
+    return va;
+}
+#else
 uint64_t recordAt(uvec4 d, uint i, uint width) {
     uint stride = bitfieldExtract(d.y, 16, 14);
     uint mode = bitfieldExtract(d.w, 28, 2);
@@ -96,6 +144,10 @@ uint64_t recordAt(uvec4 d, uint i, uint width) {
 uint recordWord(uvec4 d, uint i) {
     uint64_t addr = recordAt(d, i, 4u);
     return addr == 0ul ? 0u : ReadWords(addr).w[0];
+}
+uvec3 recordWords3(uvec4 d, uint i) {
+    uint64_t addr = recordAt(d, i, 12u);
+    return addr == 0ul ? uvec3(0u) : uvec3(ReadWords(addr).w[0], ReadWords(addr).w[1], ReadWords(addr).w[2]);
 }
 void writeWord(uvec4 d, uint i, uint value) {
     uint64_t addr = recordAt(d, i, 4u);
@@ -111,12 +163,14 @@ uint64_t structureAt(uint offset) {
     if ((ReadWords(arena_base() + 0x1ffec00040ul).w[0] & 2u) != 0u) return 0ul;
     return arena_base() + va;
 }
+#endif
 float exitSphere(vec3 origin, vec3 direction, float radius) {
     float height = radius * radius - dot(origin, origin);
     if (height <= 0.0) return 0.0;
     float along = dot(origin, direction);
     return max(0.0, sqrt(fma(along, along, height)) - along);
 }
+#ifndef PENGVIN_NVK
 void storeNarrow(uint64_t addr, uint width, uint bits) {
     uint last = width == 1u ? 255u : 65535u;
     uint shift = uint(addr & 3ul) * 8u;
@@ -130,6 +184,7 @@ void storeNarrow(uint64_t addr, uint width, uint bits) {
         old = seen;
     }
 }
+#endif
 
 struct Surface {
     float distance;
@@ -142,6 +197,7 @@ struct Surface {
     bool distant;
 };
 
+#ifndef PENGVIN_NVK
 void putScalar(uvec4 desc, uint index, uint bits) {
     uint fmt = bitfieldExtract(desc.w, 12, 7);
     if (fmt >= 20u && fmt <= 22u) {
@@ -165,6 +221,7 @@ void putScalar(uvec4 desc, uint index, uint bits) {
     if (numeric == 6u) bits = packHalf2x16(vec2(f, 0.0));
     storeNarrow(arena_base() + va, width, bits);
 }
+#endif
 
 uvec4 grid;
 

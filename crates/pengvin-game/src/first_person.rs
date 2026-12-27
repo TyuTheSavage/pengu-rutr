@@ -85,7 +85,8 @@
 //!
 //! First person has no fade where a camera comes up while the view is in it: the phone taken out,
 //! for one ([`camera_fade`], which the toggle's query tells where first person begins). The
-//! phone put away eases the view back as it eased in ([`phone_blend`]). The
+//! phone put away eases the view back as it eased in ([`phone_blend`]). A phone taken out on foot in
+//! the normal view puts the view in first person until it is put away ([`phone_view`]). The
 //! switches into and out of it fade as the title has them. At pool, an automatic
 //! switch lets the title line up a shot along the cue ([`pool`]). Where a context of the title's
 //! gives the eye no offset (dancing at a radio), it keeps the one it has on foot ([`eye`]),
@@ -118,7 +119,10 @@ mod eye;
 mod gas_can;
 mod look_lift;
 mod phone_blend;
+mod phone_view;
 mod pool;
+
+pub use phone_view::{phone_in_hand, with_phone};
 
 /// The view context's update (image offset), and its bytes from there to the end of the hooked
 /// call: their length and FNV-1a 64 hash.
@@ -510,8 +514,14 @@ unsafe fn flag_at(context: usize) -> bool {
 /// Where the patched call goes, on the title's thread inside its update of `context`; its
 /// arguments are the title's (`r9` the stub's).
 unsafe extern "win64" fn toggle_pressed(count: u32, events: *const usize, action: u32, context: usize) -> u8 {
-    // SAFETY: the title's call, its functions set before it was patched.
-    unsafe { toggle_pressed_with(Calls::title(), pool::TABLE.get(), count, events, action, context) }
+    let calls = Calls::title();
+    if action == TOGGLE {
+        // SAFETY: the context the title is updating on this thread, its functions set before the
+        // call was patched.
+        unsafe { phone_view::update(context, || seen_at(calls, context)) };
+    }
+    // SAFETY: as above.
+    unsafe { toggle_pressed_with(calls, pool::TABLE.get(), count, events, action, context) }
 }
 
 /// [`toggle_pressed`] with the functions it calls.
@@ -794,6 +804,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Result<(), DetourError> {
         quiet,
         "a camera that comes up in first person fades the screen to black and back",
     )? {
+        // SAFETY: the caller's promise; the image is the one just checked.
+        let switches = unsafe { camera_fade::apply_switches(base) };
+        report(
+            "no fade where the phone brings first person",
+            camera_fade::SWITCHES[0].0,
+            switches,
+            "the phone taken out in the normal view fades the screen to black and back",
+        )?;
         // SAFETY: the caller's promise. The camera fade hook checked the manager getter.
         let aim = unsafe { pool::apply(base, size) };
         report(

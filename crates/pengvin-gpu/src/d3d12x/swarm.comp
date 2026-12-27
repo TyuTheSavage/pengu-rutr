@@ -1,0 +1,132 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+const uint LANES = 64u;
+const uint SHARE = 2u;
+const uint MOST = LANES * SHARE;
+const uint CELLS = 8192u;
+const uint BLOCK = 15424u;
+const uint WIDEST = 65535u;
+const uint FILLS_THE_CARD = 1024u;
+const uvec3 EMPTY = uvec3(0u, 1u, 1u);
+
+layout(local_size_x = LANES) in;
+
+struct Launch {
+    uvec2 grid;
+    uvec2 count;
+    uvec2 tally;
+    uvec2 groups;
+    uvec2 send;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Block {
+    uvec2 card;
+    uint used;
+    uint cells;
+    Launch whole;
+    uvec2 unused;
+    Launch launch[MOST];
+    uvec4 words[4u * MOST];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Card {
+    uvec2 cell[CELLS];
+    uvec4 words[4u * MOST];
+    uvec4 size;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint word[]; };
+layout(push_constant, std430) uniform Input { uvec2 blocks; } pc;
+
+shared uint total[LANES];
+shared uint ends[MOST];
+shared uint width[MOST];
+shared uint most;
+
+bool given(uvec2 address) {
+    return (address.x | address.y) != 0u;
+}
+
+void fill(Launch launch, uvec3 size) {
+    if (!given(launch.grid)) return;
+    if (size.x == 0u && given(launch.send)) {
+        Words send = Words(launch.send);
+        send.word[0] = 0u;
+        send.word[1] = 0u;
+        send.word[2] = 0u;
+        if (given(launch.tally)) atomicAdd(Words(launch.tally).word[0], 1u);
+    }
+    uint shift = launch.grid.y >> 24;
+    Words grid = Words(uvec2(launch.grid.x, launch.grid.y & 0xffffffu));
+    grid.word[0] = (size.x + (1u << shift) - 1u) >> shift;
+    grid.word[1] = size.y;
+    grid.word[2] = size.z;
+    if (given(launch.count)) Words(launch.count).word[0] = size.x;
+}
+
+void main() {
+    uint carry;
+    uint low = uaddCarry(pc.blocks.x, gl_WorkGroupID.x * BLOCK, carry);
+    Block block = Block(uvec2(low, pc.blocks.y + carry));
+    uint used = min(block.used, MOST);
+    if (used == 0u) return;
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) most = 0u;
+
+    uvec3 sizes[SHARE];
+    uint sums[SHARE + 1u];
+    sums[0] = 0u;
+    for (uint s = 0u; s < SHARE; s++) {
+        uint k = lane * SHARE + s;
+        uvec3 size = EMPTY;
+        if (k < used) {
+            Words groups = Words(block.launch[k].groups);
+            size = uvec3(groups.word[0], groups.word[1], groups.word[2]);
+            if (any(equal(size, uvec3(0u)))) size = EMPTY;
+        }
+        bool joins = size.x != 0u && size.z == 1u && max(size.x, size.y) <= WIDEST && size.x * size.y <= FILLS_THE_CARD;
+        sizes[s] = size;
+        sums[s + 1u] = sums[s] + (joins ? size.x * size.y : 0u);
+        width[k] = size.x;
+    }
+    total[lane] = sums[SHARE];
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = 1u; stride < LANES; stride <<= 1u) {
+        if ((lane & stride) != 0u) total[lane] += total[(lane & ~(stride - 1u)) - 1u];
+        memoryBarrierShared();
+        barrier();
+    }
+
+    Card card = Card(block.card);
+    uint cells = min(block.cells, CELLS);
+    uint first = total[lane] - sums[SHARE];
+    for (uint s = 0u; s < SHARE; s++) {
+        uint k = lane * SHARE + s;
+        uint end = first + sums[s + 1u];
+        ends[k] = end;
+        if (k >= used) continue;
+        bool joined = sums[s + 1u] != sums[s] && end <= cells;
+        if (joined) {
+            atomicMax(most, end);
+            for (uint w = 4u * k; w < 4u * k + 4u; w++) card.words[w] = block.words[w];
+        }
+        fill(block.launch[k], joined ? EMPTY : sizes[s]);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint groups = most;
+    if (lane == 0u) {
+        uvec3 size = groups == 0u ? EMPTY : uvec3(1u, 1u, groups);
+        card.size = uvec4(size, 0u);
+        fill(block.whole, size);
+    }
+    uint row = 0u;
+    uint begin = 0u;
+    for (uint cell = lane; cell < groups; cell += LANES) {
+        while (ends[row] <= cell) begin = ends[row++];
+        uint at = cell - begin;
+        card.cell[cell] = uvec2(8u * CELLS + 64u * row, at % width[row] | at / width[row] << 16);
+    }
+}

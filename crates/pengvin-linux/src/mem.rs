@@ -2,9 +2,12 @@
 use std::fmt;
 use std::io;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 pub mod dirty;
+pub mod far;
 mod host;
 mod large;
 mod mapping;
@@ -12,12 +15,15 @@ mod own;
 mod read;
 mod table;
 
-pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host, touch_own_code};
+pub use host::{
+    HostRun, host_gap, host_run, host_segment, kernel_access, next_host_segment, protect_host,
+    touch_own_code,
+};
 pub use large::{Large, make_large};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
-pub use read::{Unmapped, read, read_slots32, read_words, readable, shown, shown_any, shown_runs};
+pub use read::{Unmapped, read, read_rows32, read_slots32, read_words, readable, shown, shown_any, shown_runs};
 pub use table::{
     Access, Anonymous, Around, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
     SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, hold,
@@ -49,22 +55,94 @@ pub fn maps_full() -> Option<u64> {
     (held + SPLIT >= most).then_some(most)
 }
 
+fn machine(name: &str) -> usize {
+    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    counter(&info, name).unwrap_or_default().saturating_mul(1024)
+}
+
+/// The whole machine's `MemAvailable`, whatever the cgroups allow.
+pub fn machine_available() -> usize {
+    machine("MemAvailable:")
+}
+
+/// Moves `[from, from + len)` over `to`, a `step` at a time where the kernel refuses to move it whole: how many bytes
+/// it moved before a step it refuses, as with too many mappings. Of an address the caller holds, and safe in a signal
+/// handler.
+pub(crate) fn move_mapping(from: usize, to: usize, len: usize, step: usize) -> usize {
+    let remap = |skip: usize, len: usize| {
+        let (from, to) = ((from + skip) as *mut libc::c_void, (to + skip) as *mut libc::c_void);
+        // SAFETY: both ranges are the caller's.
+        let got = unsafe { libc::mremap(from, len, len, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, to) };
+        got != libc::MAP_FAILED
+    };
+    if remap(0, len) {
+        return len;
+    }
+    // The refused move may have taken the first steps along: nothing is mapped where those were.
+    let there = |skip: usize| {
+        let mut page = 0u8;
+        // SAFETY: one page asked about, one byte told.
+        unsafe { libc::mincore((from + skip) as *mut libc::c_void, PAGE, &mut page) == 0 }
+    };
+    (0..len).step_by(step).find(|&skip| !remap(skip, step) && there(skip)).unwrap_or(len)
+}
+
+const GROUPS: &str = "/sys/fs/cgroup";
+
+fn own_group() -> Option<PathBuf> {
+    static HIDDEN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = group.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    if path.is_empty() {
+        let own = std::process::id().to_string();
+        return HIDDEN.get_or_init(|| group_of(Path::new(GROUPS), &own)).clone();
+    }
+    Some(Path::new(GROUPS).join(path))
+}
+
+fn group_of(group: &Path, pid: &str) -> Option<PathBuf> {
+    let procs = std::fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default();
+    if procs.lines().any(|line| line == pid) {
+        return Some(group.to_path_buf());
+    }
+    let inside = std::fs::read_dir(group).ok()?.flatten();
+    inside.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).find_map(|entry| group_of(&entry.path(), pid))
+}
+
+pub fn before_limit() -> Option<u64> {
+    let here = own_group()?;
+    let root = Path::new(GROUPS);
+    let left = |dir: &Path| {
+        let number = |name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
+        let limit = number("memory.max")?;
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+        let of = |key| counter(&stat, key).unwrap_or_default() as u64;
+        let files = (of("inactive_file") + of("active_file")).saturating_sub(of("file_dirty") + of("file_writeback"));
+        Some(limit.saturating_sub(number("memory.current")?.saturating_sub(files)))
+    };
+    here.ancestors().take_while(|dir| *dir != root).filter_map(left).min()
+}
+
+/// Takes `bytes` off the most memory this process's own group may use.
+pub fn lower_limit(bytes: u64) -> io::Result<()> {
+    let limit = own_group().ok_or(io::ErrorKind::NotFound)?.join("memory.max");
+    let now = std::fs::read_to_string(&limit)?;
+    let now: u64 = now.trim().parse().map_err(|_| io::ErrorKind::InvalidData)?;
+    std::fs::write(limit, now.saturating_sub(bytes).to_string())
+}
+
 struct Group {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     limit: usize,
     used: Option<usize>,
 }
 
 fn limited_groups() -> Vec<Group> {
-    let Ok(group) = std::fs::read_to_string("/proc/self/cgroup") else {
+    let Some(here) = own_group() else {
         return Vec::new();
     };
-    let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/")) else {
-        return Vec::new();
-    };
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    root.join(path)
-        .ancestors()
+    let root = Path::new(GROUPS);
+    here.ancestors()
         .take_while(|dir| *dir != root)
         .filter_map(|dir| {
             let bytes = |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
@@ -72,11 +150,6 @@ fn limited_groups() -> Vec<Group> {
             Some(Group { dir: dir.to_owned(), limit, used: bytes("memory.current") })
         })
         .collect()
-}
-
-fn machine(name: &str) -> usize {
-    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    counter(&info, name).unwrap_or_default().saturating_mul(1024)
 }
 
 pub fn unused() -> usize {
@@ -87,7 +160,7 @@ pub fn unused() -> usize {
 }
 
 pub fn available() -> usize {
-    let mut free = machine("MemAvailable:");
+    let mut free = machine_available();
     for group in limited_groups() {
         let Some(used) = group.used else {
             return 0;

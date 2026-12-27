@@ -46,7 +46,9 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::x11::Pointer;
 
+mod answer;
 mod color;
+pub use answer::Question;
 pub use color::Luminance;
 
 type WlDisplay = c_void;
@@ -255,6 +257,7 @@ enum PendingOp {
     CursorHint(i32, i32),
     SetPointerConfined(bool),
     SetFullscreen(bool),
+    SetPicture((u32, u32)),
     RequestClose,
 }
 
@@ -309,12 +312,14 @@ struct WindowState {
     configured: bool,
     asked_size: (u32, u32),
     fixed_output: Option<(u32, u32)>,
+    picture: Option<(u32, u32)>,
     compositor_size: Option<(u32, u32)>,
     fullscreen: bool,
     has_viewport: bool,
     preferred_scale: Option<u32>,
     destination: Option<(u32, u32)>,
     destination_sent: Option<(u32, u32)>,
+    hidden: bool,
     keyboard_focus: bool,
     keys_down: Vec<u32>,
     keyboard_layout: Option<crate::keyboard_layout::Layout>,
@@ -351,12 +356,14 @@ impl WindowState {
             configured: false,
             asked_size: (0, 0),
             fixed_output: None,
+            picture: None,
             compositor_size: None,
             fullscreen: false,
             has_viewport: false,
             preferred_scale: None,
             destination: None,
             destination_sent: None,
+            hidden: false,
             keyboard_focus: false,
             keys_down: Vec::new(),
             keyboard_layout: None,
@@ -515,7 +522,15 @@ impl WindowState {
         } else {
             configured
         };
-        let (w, h) = bound;
+        let (w, h) = self
+            .picture
+            .filter(|&picture| {
+                scaled_ok
+                    && picture.0 <= bound.0
+                    && picture.1 <= bound.1
+                    && fit_within(picture, configured) == configured
+            })
+            .unwrap_or(bound);
         self.client_width = w;
         self.client_height = h;
         let scaled = scaled_ok && (w, h) != configured;
@@ -560,8 +575,17 @@ impl WindowState {
         (scale > 120).then(|| (logical(self.client_width), logical(self.client_height)))
     }
 
+    fn on_picture(&mut self, picture: (u32, u32)) -> bool {
+        self.picture = Some(picture);
+        self.refit()
+    }
+
     fn on_surface_enter(&mut self, id: usize) -> bool {
         self.entered = Some(id);
+        self.refit()
+    }
+
+    fn refit(&mut self) -> bool {
         let Some(logical) = self.logical.filter(|_| self.fullscreen && self.configured) else {
             return false;
         };
@@ -613,9 +637,10 @@ impl WindowState {
         }
     }
 
-    fn on_toplevel_configure(&mut self, width: i32, height: i32) {
+    fn on_toplevel_configure(&mut self, width: i32, height: i32, hidden: bool) {
         self.pending_width = width;
         self.pending_height = height;
+        self.hidden = hidden;
     }
 
     fn on_surface_configure(&mut self) -> (u32, u32) {
@@ -1214,6 +1239,24 @@ impl Inner {
         );
     }
 
+    /// # Safety
+    /// On the event thread (or the standalone map), with the viewport live.
+    unsafe fn apply_picture(&self, size: (u32, u32)) {
+        let changed = {
+            let mut state = self.state();
+            state
+                .on_picture(size)
+                .then(|| ((state.client_width, state.client_height), state.take_destination_change()))
+        };
+        if let Some(((w, h), destination)) = changed {
+            if let Some(destination) = destination {
+                // SAFETY: the caller's.
+                unsafe { self.set_destination(destination) };
+            }
+            self.store_client_size(w, h);
+        }
+    }
+
     unsafe fn apply_fullscreen(&self, fullscreen: bool) {
         self.state().fullscreen = fullscreen;
         let toplevel = self.proxies().xdg_toplevel;
@@ -1305,6 +1348,7 @@ impl Inner {
                 PendingOp::CursorHint(x, y) => self.apply_cursor_hint(x, y),
                 PendingOp::SetPointerConfined(confined) => self.apply_pointer_confine(confined),
                 PendingOp::SetFullscreen(fullscreen) => self.apply_fullscreen(fullscreen),
+                PendingOp::SetPicture(size) => self.apply_picture(size),
                 PendingOp::RequestClose => self.state().on_toplevel_close(),
             }
         }
@@ -1343,7 +1387,7 @@ unsafe extern "C" fn dispatch_registry(
                     bind(interface::<wl_compositor::WlCompositor>(), version.min(4));
             }
             b"xdg_wm_base" if proxies.xdg_wm_base.is_null() => {
-                let p = bind(interface::<xdg_wm_base::XdgWmBase>(), version.min(1));
+                let p = bind(interface::<xdg_wm_base::XdgWmBase>(), version.min(6));
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(
                         p,
@@ -1600,7 +1644,14 @@ unsafe extern "C" fn dispatch_xdg_toplevel(
     match opcode as u16 {
         xdg_toplevel::EVT_CONFIGURE_OPCODE => {
             let (w, h) = unsafe { ((*args).i, (*args.add(1)).i) };
-            inner.state().on_toplevel_configure(w, h);
+            let states = match unsafe { (*args.add(2)).a.as_ref() } {
+                Some(array) if !array.data.is_null() => unsafe {
+                    std::slice::from_raw_parts(array.data.cast::<u32>(), array.size / size_of::<u32>())
+                },
+                _ => &[],
+            };
+            let hidden = states.contains(&xdg_toplevel::State::Suspended.into());
+            inner.state().on_toplevel_configure(w, h, hidden);
         }
         xdg_toplevel::EVT_CLOSE_OPCODE => {
             inner.state().on_toplevel_close();
@@ -2230,7 +2281,9 @@ impl Display {
                 state.fullscreen = fullscreen;
                 state.has_viewport = !proxies.viewport.is_null();
                 if state.has_viewport {
-                    state.fixed_output = crate::settings::settings().fixed_output;
+                    let settings = crate::settings::settings();
+                    state.fixed_output = settings.fixed_output;
+                    state.picture = settings.output;
                 }
                 state.set_initial_size(width, height);
                 self.inner
@@ -2295,6 +2348,10 @@ impl Display {
         self.inner.state().keyboard_focus
     }
 
+    pub fn hidden(&self) -> bool {
+        self.inner.state().hidden
+    }
+
     pub fn keys_down(&self) -> Vec<u8> {
         let state = self.inner.state();
         if !state.keyboard_focus {
@@ -2354,6 +2411,10 @@ impl Display {
 
     pub fn set_pointer_locked(&self, locked: bool) {
         self.submit(PendingOp::SetPointerLocked(locked));
+    }
+
+    pub fn set_picture(&self, width: u32, height: u32) {
+        self.submit(PendingOp::SetPicture((width, height)));
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {

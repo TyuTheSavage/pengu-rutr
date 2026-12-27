@@ -17,6 +17,10 @@ programs! {
     pub const REMAP_ROW_FLAGS: u64 = 0xff;
     pub const REMAP_PROBES: u32 = 128;
     pub const EXTREMES_THREADS: u32 = 256;
+    /// 1e10: a decoded position with a coordinate past it, an infinity or a NaN would stretch its structure over the whole scene.
+    pub const LARGEST_COORDINATE: u32 = 0x5015_02f9;
+    /// A triangle with such a vertex is inactive.
+    pub const QUIET_NAN: u32 = 0x7fc0_0000;
 
     =>
     DecodeQuant24("geometry", "ray tracing: 24-bit positions decoded", "QUANT24"),

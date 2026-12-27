@@ -12,8 +12,8 @@ const WIDTHS: [u8; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
 const PS_INPUT_OFFSET: u32 = 0x3f;
 const PS_INPUT_DEFAULT: u32 = 0x20;
 const FRONT_FACE_ALL_BITS: u32 = 1 << 24;
-const PULL: u8 = 3;
-const FLAT_KEY: u8 = 7;
+pub(crate) const PULL: u8 = 3;
+pub(crate) const FLAT_KEY: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AttrMode {
@@ -40,14 +40,14 @@ pub(crate) struct PsPlan {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Read {
+pub(crate) enum Read {
     Attr(AttrMode),
     Split { key: u8, primary: u8, mode: AttrMode },
     Halves { set: u8, primary: u8 },
 }
 
 impl PsPlan {
-    fn read_at(&self, at: usize, attr: u8) -> Option<Read> {
+    pub(crate) fn read_at(&self, at: usize, attr: u8) -> Option<Read> {
         Some(match self.modes.get(&attr).copied().unwrap_or(AttrMode::PerVertex) {
             AttrMode::Halves(primary) => match self.split_reads.get(&at).copied() {
                 Some(FLAT_KEY) => Read::Split { key: FLAT_KEY, primary: FLAT_KEY, mode: AttrMode::Flat },
@@ -62,7 +62,7 @@ impl PsPlan {
         })
     }
 
-    fn attr_location(&self, cntl: &[u32], attr: u8, mode: AttrMode) -> u32 {
+    pub(crate) fn attr_location(&self, cntl: &[u32], attr: u8, mode: AttrMode) -> u32 {
         if mode == AttrMode::PerPrimitive {
             self.linked.prim_at + u32::from(attr) - self.linked.interp
         } else {
@@ -71,7 +71,7 @@ impl PsPlan {
         }
     }
 
-    fn split_location(&self, cntl: &[u32], attr: u8, key: u8, primary: u8) -> Option<u32> {
+    pub(crate) fn split_location(&self, cntl: &[u32], attr: u8, key: u8, primary: u8) -> Option<u32> {
         let param = cntl.get(usize::from(attr)).and_then(|&c| param_of(c, usize::from(attr))).unwrap_or(attr);
         if key == primary {
             Some(u32::from(param))
@@ -80,7 +80,7 @@ impl PsPlan {
         }
     }
 
-    fn half_locations(&self, cntl: &[u32], attr: u8, set: u8, primary: u8) -> Option<[u32; 2]> {
+    pub(crate) fn half_locations(&self, cntl: &[u32], attr: u8, set: u8, primary: u8) -> Option<[u32; 2]> {
         let param = cntl.get(usize::from(attr)).and_then(|&c| param_of(c, usize::from(attr)))?;
         if set == primary {
             self.linked.halves.get(&param).copied()
@@ -109,7 +109,7 @@ pub(crate) fn reads(code: &[u8], opts: &super::ShaderOptions) -> Option<([u64; 4
 
 fn analyze(code: &[u8], opts: &super::ShaderOptions, mut io: Option<&mut PixelIo>) -> Option<([u64; 4], bool)> {
     let cfg = Cfg::build(code, opts.wave64, opts.vgprs).ok()?;
-    let rounds = (opts.target.fragment_barycentric
+    let rounds = (opts.target.rounds_halves_itself()
         && cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == Some("v_interp_p2_f16")))
         .then(|| super::rounding::execution(&cfg, opts.float_mode, opts.target.rounds_halves_toward_zero).1);
     let inputs = PsInputs {
@@ -182,6 +182,13 @@ pub(crate) struct Linked {
     pub halves: BTreeMap<u8, [u32; 2]>,
     pub splits: BTreeMap<(u8, u8), u32>,
     pub half_splits: BTreeMap<(u8, u8), [u32; 2]>,
+}
+
+impl Linked {
+    pub fn end(&self) -> u32 {
+        let pairs = self.halves.values().chain(self.half_splits.values()).flatten();
+        pairs.chain(self.splits.values()).fold(self.prim_at + self.prims, |end, &at| end.max(at + 1))
+    }
 }
 
 fn param_of(c: u32, attr: usize) -> Option<u8> {
@@ -534,7 +541,7 @@ impl Lanes {
         let is_exec = |o: Option<&Operand>| o.and_then(scalar_code) == Some(EXEC_LO);
         let saved = |me: &Self, o: Option<&Operand>| o.and_then(scalar_code).and_then(|c| me.saved.get(&c).copied());
         let mut wrote_exec = name.starts_with("v_cmpx");
-        scalars_written(fields, |c| wrote_exec |= c == EXEC_LO);
+        scalars_written(fields, name, |c| wrote_exec |= c == EXEC_LO);
         let saveexec = name.contains("_saveexec_");
         let (dst, src) = match fields {
             Fields::Sop { dst, src, .. } => (dst.as_ref(), src.as_slice()),
@@ -583,7 +590,7 @@ impl Lanes {
             None
         };
         if !self.saved.is_empty() {
-            scalars_written(fields, |c| {
+            scalars_written(fields, name, |c| {
                 if c != EXEC_LO {
                     self.saved.remove(&c);
                     self.saved.remove(&c.wrapping_sub(1));
@@ -616,7 +623,7 @@ fn scalar_code(o: &Operand) -> Option<u8> {
     }
 }
 
-fn scalars_written(f: &Fields, mut visit: impl FnMut(u8)) {
+fn scalars_written(f: &Fields, name: &str, mut visit: impl FnMut(u8)) {
     let mut op = |o: &Option<Operand>| {
         if let Some(Operand::Scalar { code, dwords }) = *o {
             for k in 0..dwords.max(1) {
@@ -628,7 +635,9 @@ fn scalars_written(f: &Fields, mut visit: impl FnMut(u8)) {
         Fields::Sop { dst, .. } => op(dst),
         Fields::Smem { data, .. } => op(data),
         Fields::Valu(v) => {
-            op(&v.dst);
+            if !name.starts_with("v_cmpx") {
+                op(&v.dst);
+            }
             op(&v.carry);
         }
         _ => {}
@@ -733,7 +742,7 @@ impl Coverage {
                 _ => {}
             }
         }
-        scalars_written(f, |c| {
+        scalars_written(f, name, |c| {
             self.facts.remove(&c);
         });
         if let Some((d, kind, p)) = learned {
@@ -817,6 +826,103 @@ pub(crate) struct PsInputs<'a> {
     pub(crate) splits: &'a [(u8, u8)],
 }
 
+struct Followed {
+    preds: Vec<Vec<usize>>,
+    outs: Vec<Option<Lanes>>,
+    execs: Execs,
+    settled: bool,
+}
+
+fn arriving(b: usize, preds: &[Vec<usize>], outs: &[Option<Lanes>], execs: &mut Execs) -> Lanes {
+    let mut known = preds[b].iter().filter_map(|&p| outs[p].as_ref());
+    let Some(first) = known.next().filter(|_| b != 0) else {
+        return Lanes::default();
+    };
+    let mut lanes = first.clone();
+    for other in known {
+        lanes.join(other, execs, b);
+    }
+    lanes
+}
+
+fn follow(cfg: &Cfg, wave64: bool, slots: u16) -> Followed {
+    let n = cfg.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in cfg.successors(b) {
+            if s < n {
+                preds[s].push(b);
+            }
+        }
+    }
+    let mut execs = Execs::new();
+    let mut outs: Vec<Option<Lanes>> = vec![None; n];
+    let mut dirty = vec![true; n];
+    let mut settled = false;
+    for _ in 0..64 {
+        let mut changed = false;
+        for b in 0..n {
+            if !std::mem::take(&mut dirty[b]) {
+                continue;
+            }
+            let mut lanes = arriving(b, &preds, &outs, &mut execs);
+            for inst in &cfg.blocks[b].insts {
+                let name = inst.name().unwrap_or("");
+                lanes.step(inst, &inst.fields(wave64), name, slots, &mut execs);
+            }
+            if outs[b].as_ref() != Some(&lanes) {
+                outs[b] = Some(lanes);
+                changed = true;
+                for successor in cfg.successors(b) {
+                    if successor < n {
+                        dirty[successor] = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    Followed { preds, outs, execs, settled }
+}
+
+pub(super) struct Masks {
+    execs: Execs,
+    at: Vec<Vec<u32>>,
+}
+
+impl Masks {
+    pub(super) fn of(cfg: &Cfg, wave64: bool) -> Option<Self> {
+        let Followed { preds, outs, mut execs, settled } = follow(cfg, wave64, 0);
+        settled.then(|| {
+            let at = (0..cfg.blocks.len())
+                .map(|b| {
+                    let mut lanes = arriving(b, &preds, &outs, &mut execs);
+                    let insts = cfg.blocks[b].insts.iter();
+                    insts
+                        .map(|inst| {
+                            let before = lanes.exec;
+                            lanes.step(inst, &inst.fields(wave64), inst.name().unwrap_or(""), 0, &mut execs);
+                            before
+                        })
+                        .collect()
+                })
+                .collect();
+            Masks { execs, at }
+        })
+    }
+
+    pub(super) fn at(&self, block: usize, inst: usize) -> u32 {
+        self.at[block][inst]
+    }
+
+    pub(super) fn covers(&self, wide: u32, narrow: u32) -> bool {
+        self.execs.within(narrow, wide)
+    }
+}
+
 pub(crate) fn plan(
     cfg: &Cfg,
     inputs: &PsInputs<'_>,
@@ -843,56 +949,7 @@ pub(crate) fn plan(
         next += w;
     }
 
-    let n = cfg.blocks.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for b in 0..n {
-        for s in cfg.successors(b) {
-            if s < n {
-                preds[s].push(b);
-            }
-        }
-    }
-    let mut execs = Execs::new();
-    let mut outs: Vec<Option<Lanes>> = vec![None; n];
-    let into = |b: usize, outs: &[Option<Lanes>], execs: &mut Execs| -> Lanes {
-        let mut known = preds[b].iter().filter_map(|&p| outs[p].as_ref());
-        let Some(first) = known.next().filter(|_| b != 0) else {
-            return Lanes::default();
-        };
-        let mut lanes = first.clone();
-        for other in known {
-            lanes.join(other, execs, b);
-        }
-        lanes
-    };
-    let mut dirty = vec![true; n];
-    let mut settled = false;
-    for _ in 0..64 {
-        let mut changed = false;
-        for b in 0..n {
-            if !std::mem::take(&mut dirty[b]) {
-                continue;
-            }
-            let mut lanes = into(b, &outs, &mut execs);
-            for inst in &cfg.blocks[b].insts {
-                let name = inst.name().unwrap_or("");
-                lanes.step(inst, &inst.fields(wave64), name, slots, &mut execs);
-            }
-            if outs[b].as_ref() != Some(&lanes) {
-                outs[b] = Some(lanes);
-                changed = true;
-                for successor in cfg.successors(b) {
-                    if successor < n {
-                        dirty[successor] = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            settled = true;
-            break;
-        }
-    }
+    let Followed { preds, mut outs, mut execs, settled } = follow(cfg, wave64, slots);
     if !settled {
         for lanes in outs.iter_mut().flatten() {
             lanes.writes.entry(ANY_LANES).or_default().maybe |= slots;
@@ -901,7 +958,7 @@ pub(crate) fn plan(
 
     let prim_kept = !cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         let mut hit = false;
-        scalars_written(&i.fields(wave64), |c| hit |= c == prim_mask);
+        scalars_written(&i.fields(wave64), i.name().unwrap_or(""), |c| hit |= c == prim_mask);
         hit
     });
 
@@ -910,7 +967,7 @@ pub(crate) fn plan(
     let mut needed_reads: Vec<(usize, u8)> = Vec::new();
     let mut centroid_selects: HashMap<usize, u8> = HashMap::new();
     for (b, block) in cfg.blocks.iter().enumerate() {
-        let mut lanes = into(b, &outs, &mut execs);
+        let mut lanes = arriving(b, &preds, &outs, &mut execs);
         if !settled {
             lanes.writes.entry(ANY_LANES).or_default().maybe |= slots;
         }
@@ -1182,7 +1239,7 @@ pub(super) fn splits_wanted(
         .and_then(|cfg| {
             let has_half_interp = cfg.blocks.iter().flat_map(|b| &b.insts)
                 .any(|i| i.name() == Some("v_interp_p2_f16"));
-            let rounds = (has_half_interp && opts.target.fragment_barycentric).then(|| {
+            let rounds = (has_half_interp && opts.target.rounds_halves_itself()).then(|| {
                 super::rounding::execution(&cfg, opts.float_mode, opts.target.rounds_halves_toward_zero).1
             });
             let inputs = PsInputs { input_addr: opts.ps_input_addr, cntl, in_control, prim_mask: opts.user_sgpr_count, splits: &[] };
@@ -1221,7 +1278,7 @@ impl LoweringCtx<'_> {
             self.cfg,
             &inputs,
             self.wave64,
-            |offset| self.opts.target.fragment_barycentric
+            |offset| self.opts.target.rounds_halves_itself()
                 && self.half_rounds_at(offset) != super::rounding::Rounds::Host,
         )?;
         let u32_ty = self.b.ty_u32();

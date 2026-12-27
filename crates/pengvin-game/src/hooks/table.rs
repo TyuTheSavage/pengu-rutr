@@ -579,6 +579,26 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
             ],
             place_slot: &0x1_423C_5540u64.to_le_bytes(),
         },
+        bvh_store: TxdStore {
+            init: 0x5BA_61C9,
+            init_code: &[
+                0x48, 0x8D, 0x05, 0x00, 0x97, 0x62, 0x00, // lea rax, [rip + 0x629700]  (vtable 0x1461cf8d0)
+                0xC5, 0xF8, 0x57, 0xC0, // vxorps xmm0, xmm0, xmm0
+                0x48, 0x89, 0x05, 0xE5, 0xA6, 0x87, 0x02, // mov [rip + 0x287a6e5], rax  (store 0x1484208c0)
+            ],
+            // The place thunk: loads the callback table at 0x147528d28 and jumps to PlaceRoot.
+            place_slot: &0x1_404B_2140u64.to_le_bytes(),
+        },
+        bvh_store2: TxdStore {
+            init: 0x5BA_62A9,
+            init_code: &[
+                0x48, 0x8D, 0x05, 0x60, 0x98, 0x62, 0x00, // lea rax, [rip + 0x629860]  (vtable 0x1461cfb10)
+                0xC5, 0xF8, 0x57, 0xC0, // vxorps xmm0, xmm0, xmm0
+                0x48, 0x89, 0x05, 0xC5, 0xA6, 0x87, 0x02, // mov [rip + 0x287a6c5], rax  (store 0x148420980)
+            ],
+            // The place thunk: loads the callback table at 0x147528d48 and jumps to PlaceRoot.
+            place_slot: &0x1_41F6_DC90u64.to_le_bytes(),
+        },
     }),
     title_writes: Some(TitleWrites {
         // The whole function. The site is its first instruction; the loop's branch lands at +0x10.

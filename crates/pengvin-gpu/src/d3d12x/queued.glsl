@@ -6,7 +6,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Gri
 
 struct Job {
     uint64_t grid;
-    uint count;
+    uint rowsAndShader;
     uint destination;
     uvec4 root[10];
 };
@@ -27,7 +27,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer C
 };
 
 void enqueue(Jobs jobs, Commands commands, uint i, uint at, uvec3 groups) {
-    commands.command[at].shader = uvec4(i, 0, 0, 0);
+    commands.command[at].shader = uvec4(jobs.job[i].rowsAndShader >> 16, 0, 0, 0);
     for (uint k = 0; k < 10; ++k) commands.command[at].root[k] = jobs.job[i].root[k];
     commands.command[at].groups = uvec4(groups, 0);
 }

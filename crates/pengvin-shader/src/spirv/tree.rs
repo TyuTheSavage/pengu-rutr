@@ -13,10 +13,15 @@ pub const TREE_CULL: u32 = 0xb17d_add4;
 pub const TREE_FADE_WORD: u32 = 50;
 const _: () = assert!(TREE_FADE_WORD > super::SUN_BIAS_WORD + 1 && TREE_FADE_WORD + 3 < 64);
 
-const ROOT: usize = 0x30c;
-const NEAR: usize = 0x65c;
-const DISTANCE: usize = 0x346c;
-const PACK: usize = 0x35a0;
+pub(crate) const ROOT: usize = 0x30c;
+pub(crate) const NEAR: usize = 0x65c;
+pub(crate) const DISTANCE: usize = 0x346c;
+pub(crate) const PACK: usize = 0x35a0;
+
+pub(crate) const KEY: [(u8, f32, f32, u32); 3] =
+    [(2, 10., 131072., 0x9e37_79b9), (4, 10., 131072., 0x85eb_ca6b), (5, 20., 32768., 0xc2b2_ae35)];
+pub(crate) const KEY_MOST: f32 = 262144.;
+pub(crate) const SPAN: f32 = 20.;
 
 pub fn tree_cull(id: u32, code: &[u8]) -> bool {
     id == TREE_CULL
@@ -148,16 +153,12 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
     match ctx.at as usize {
         ROOT => {
             // Match tree_visibility before the bounds offset is applied.
-            let xyz = [
-                (ctx.read_vgpr(2), 10., 131072., 0x9e37_79b9),
-                (ctx.read_vgpr(4), 10., 131072., 0x85eb_ca6b),
-                (ctx.read_vgpr(5), 20., 32768., 0xc2b2_ae35),
-            ];
+            let xyz = KEY.map(|(reg, scale, bias, factor)| (ctx.read_vgpr(reg), scale, bias, factor));
             let b = &mut ctx.b;
             let uint = b.ty_u32();
             let float = b.ty_f32();
             let zero = b.const_u32(0);
-            let hi = b.const_f32(262144.);
+            let hi = b.const_f32(KEY_MOST);
             let lo = b.const_f32(0.);
             let [x, y, z] = xyz.map(|(v, scale, bias, factor)| {
                 let v = b.bitcast(float, v);
@@ -194,7 +195,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
             let boolean = b.ty_bool();
             let hit = b.emit_res(OP_I_NOT_EQUAL, boolean, &[cutoff, zero]);
             let end = b.bitcast(float, cutoff);
-            let span = b.const_f32(20.);
+            let span = b.const_f32(SPAN);
             let start = b.emit_res(OP_F_SUB, float, &[end, span]);
             let stock = b.bitcast(float, old);
             let near = b.glsl(float, GLSL_F_MIN, &[start, stock]);
@@ -214,7 +215,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
             let enabled = b.emit_res(OP_I_NOT_EQUAL, boolean, &[cutoff, zero]);
             let end = b.bitcast(float, cutoff);
             let distance = b.bitcast(float, distance);
-            let span = b.const_f32(20.);
+            let span = b.const_f32(SPAN);
             let f0 = b.const_f32(0.);
             let f1 = b.const_f32(1.);
             let remaining = b.emit_res(OP_F_SUB, float, &[end, distance]);

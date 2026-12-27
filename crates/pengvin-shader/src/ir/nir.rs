@@ -3,10 +3,12 @@ use std::rc::Rc;
 
 use super::flow::{Block, blocks_of, functions};
 use super::ops::*;
+use super::numbered::{self, Gives, Takes};
 use super::{Code, Inst, Module};
 
 pub const MAGIC: u32 = 0x5249_5650;
 pub const VERSION: u32 = 1;
+pub const NUMBERED_VERSION: u32 = 3;
 
 const MODE: u32 = 0x8100;
 const VARIABLE: u32 = 0x8101;
@@ -132,6 +134,15 @@ enum Place {
     Push(Offset),
     Block(u32, Option<u32>),
     Deref { deref: u32, channel: Option<(u32, u32)> },
+    Variable(u32),
+    Parts(Rc<[Rc<Place>]>),
+}
+
+/// How an inlined function that ends in more than one place tells its caller so.
+#[derive(Clone)]
+struct Ends {
+    over: u32,
+    value: Option<Rc<Place>>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +189,7 @@ struct Writer<'a> {
     head: Vec<u32>,
     out: Vec<u32>,
     known: HashMap<(u32, u32, Vec<u64>), u32>,
+    specialized: Vec<(u32, u32)>,
     undefined: HashMap<u32, u32>,
     parts: HashMap<u32, Rc<[u32]>>,
     next: u32,
@@ -186,6 +198,10 @@ struct Writer<'a> {
     reached: HashMap<u32, bool>,
     returned: Option<Value>,
     inlined: u32,
+    locals: Vec<u32>,
+    ends: HashMap<u32, Option<Ends>>,
+    ending: Option<Ends>,
+    left: usize,
 }
 
 fn push(out: &mut Vec<u32>, op: u32, words: &[u32]) {
@@ -193,10 +209,89 @@ fn push(out: &mut Vec<u32>, op: u32, words: &[u32]) {
     out.extend_from_slice(words);
 }
 
+pub(crate) struct Interface<'a> {
+    pub location: Option<u32>,
+    pub builtin: Option<u32>,
+    pub component: u32,
+    pub decorations: Vec<u32>,
+    pub width: u32,
+    pub channels: u32,
+    pub float: bool,
+    pub dimensions: &'a [u32],
+}
+
+pub(crate) fn interface(words: &[u32], class: u32) -> Result<Vec<Interface<'_>>, &'static str> {
+    let &[MAGIC, VERSION | NUMBERED_VERSION, _, _, _, ref head @ ..] = words else {
+        return Err("unknown module header");
+    };
+    let mut rest = head;
+    let mut vars = Vec::new();
+    while let Some(&first) = rest.first() {
+        let len = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if len == 0 || len > rest.len() {
+            return Err("invalid instruction length");
+        }
+        if op == FUNCTION {
+            break;
+        }
+        let body = &rest[1..len];
+        rest = &rest[len..];
+        if op != VARIABLE {
+            continue;
+        }
+        let &[_, storage, location, builtin, slot, flags, shape, rank, ref more @ ..] = body else {
+            return Err("short variable declaration");
+        };
+        if storage != class {
+            continue;
+        }
+        let mut decorations = Vec::new();
+        for (flag, decoration) in [
+            (FLAT, DEC_FLAT),
+            (NO_PERSPECTIVE, DEC_NO_PERSPECTIVE),
+            (CENTROID, DEC_CENTROID),
+            (SAMPLE, DEC_SAMPLE),
+            (PER_PRIMITIVE, DEC_PER_PRIMITIVE_EXT),
+            (PER_VERTEX, DEC_PER_VERTEX_KHR),
+        ] {
+            if flags & flag != 0 {
+                decorations.push(decoration);
+            }
+        }
+        vars.push(Interface {
+            location: (location != NONE).then_some(location),
+            builtin: (builtin != NONE).then_some(builtin),
+            component: slot & 0xff,
+            decorations,
+            width: shape & 0xff,
+            channels: shape >> 8 & 0xff,
+            float: shape >> 16 == 2,
+            dimensions: more.get(..rank as usize).ok_or("short variable dimensions")?,
+        });
+    }
+    Ok(vars)
+}
+
+pub(crate) fn specialized_words(words: &[u32], ids: &[u32]) -> HashMap<u32, usize> {
+    let (op, id) = if words[0] == MAGIC { (CONSTANT, 1) } else { (OP_SPEC_CONSTANT, 2) };
+    let mut places = HashMap::new();
+    let mut at = 5;
+    while places.len() < ids.len() && at < words.len() {
+        if words[at] & 0xffff == op && ids.contains(&words[at + id]) {
+            places.insert(words[at + id], at + 3);
+        }
+        at += (words[at] >> 16) as usize;
+    }
+    places
+}
+
 pub fn write(module: &Module) -> Result<Vec<u32>, Refused> {
     let mut w = Writer::new(module);
     w.declare()?;
-    let mut out = vec![MAGIC, VERSION, module.model, 0, module.facts()];
+    let numbered = module.functions.insts.iter().any(|inst| numbered::needed(inst.op));
+    let version = if numbered { NUMBERED_VERSION } else { VERSION };
+    let mut out = vec![MAGIC, version, module.model, 0, module.facts()];
     out.append(&mut w.head);
     let order: Vec<u32> = functions(&module.functions)
         .into_iter()
@@ -243,6 +338,7 @@ impl<'a> Writer<'a> {
             head: Vec::new(),
             out: Vec::new(),
             known: HashMap::new(),
+            specialized: Vec::new(),
             undefined: HashMap::new(),
             parts: HashMap::new(),
             next: module.bound,
@@ -251,6 +347,10 @@ impl<'a> Writer<'a> {
             reached: HashMap::new(),
             returned: None,
             inlined: 0,
+            locals: Vec::new(),
+            ends: HashMap::new(),
+            ending: None,
+            left: 0,
         }
     }
 
@@ -324,6 +424,10 @@ impl<'a> Writer<'a> {
             (OP_CONSTANT, words) => {
                 let value = u64::from(words[0]) | u64::from(words.get(1).copied().unwrap_or(0)) << 32;
                 self.constants.insert(inst.id, (inst.ty, Constant::Scalar(value)));
+                return Ok(());
+            }
+            (OP_SPEC_CONSTANT, &[value]) if self.shape(inst.ty)? == (32, 1) => {
+                self.specialized.push((inst.id, value));
                 return Ok(());
             }
             (OP_CONSTANT_TRUE | OP_CONSTANT_FALSE, _) => {
@@ -401,7 +505,7 @@ impl<'a> Writer<'a> {
         let mut words = vec![id, class];
         words.extend([d.location.unwrap_or(NONE), d.builtin.unwrap_or(NONE), d.component | d.index << 8, d.flags]);
         let mut of = ty;
-        while let Ty::Array(inner, n) = self.ty(of)? {
+        while let Ty::Array(inner, n) | Ty::Matrix(inner, n) = self.ty(of)? {
             lens.push(*n);
             of = *inner;
         }
@@ -638,10 +742,158 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn whole(&self, ty: u32) -> bool {
+        match self.types.get(&ty) {
+            Some(Ty::Struct(_)) => false,
+            Some(&(Ty::Array(of, _) | Ty::Matrix(of, _))) => self.whole(of),
+            _ => true,
+        }
+    }
+
+    fn spread(&mut self, ty: u32, class: u32, lens: &[u32]) -> Result<Rc<Place>, Refused> {
+        Ok(Rc::new(match self.ty(ty)?.clone() {
+            Ty::Struct(members) if lens.is_empty() => {
+                let parts: Result<Vec<Rc<Place>>, Refused> = members.into_iter().map(|member| self.spread(member, class, lens)).collect();
+                Place::Parts(parts?.into())
+            }
+            _ if self.whole(ty) => {
+                let id = self.fresh();
+                self.declare_variable(id, class, &Decorated::default(), lens.to_vec(), ty, None)?;
+                Place::Variable(id)
+            }
+            other => return Err(format!("a variable of {other:?}")),
+        }))
+    }
+
+    fn reached_place(&mut self, place: &Rc<Place>) -> Rc<Place> {
+        let Place::Variable(id) = **place else { return place.clone() };
+        let deref = self.fresh();
+        self.emit(DEREF_VARIABLE, &[deref, id]);
+        Rc::new(Place::Deref { deref, channel: None })
+    }
+
+    fn ends_early(&mut self, function: u32, body: &Body) -> Result<Option<Ends>, Refused> {
+        if let Some(ends) = self.ends.get(&function) {
+            return Ok(ends.clone());
+        }
+        let returns: Vec<u32> = body
+            .blocks
+            .iter()
+            .filter(|block| matches!(self.code.insts[block.end - 1].op, OP_RETURN | OP_RETURN_VALUE))
+            .map(|block| block.label)
+            .collect();
+        let ends = if returns.len() > 1 || returns.iter().any(|&at| self.within(body, at)) {
+            let over = self.fresh();
+            push(&mut self.head, VARIABLE, &[over, SC_FUNCTION, NONE, NONE, 0, 0, 1 | 1 << 8 | 3 << 16, 0]);
+            let (begin, _) = self.ranges[&function];
+            let gives = self.code.insts[begin].ty;
+            let value = match self.ty(gives)? {
+                Ty::Void => None,
+                _ => Some(self.spread(gives, SC_FUNCTION, &[])?),
+            };
+            Some(Ends { over, value })
+        } else {
+            None
+        };
+        self.ends.insert(function, ends.clone());
+        Ok(ends)
+    }
+
+    /// Whether a loop or a selection holds this block, which no path reaches past its merge.
+    fn within(&self, body: &Body, to: u32) -> bool {
+        body.blocks.iter().any(|block| {
+            let inst = block.end.checked_sub(2).filter(|&k| k > block.start).map(|k| self.code.insts[k]);
+            let Some(merge) = inst.filter(|inst| matches!(inst.op, OP_SELECTION_MERGE | OP_LOOP_MERGE)) else { return false };
+            let past = body.at[&self.code.args(&merge)[0]];
+            let mut seen = vec![false; body.blocks.len()];
+            seen[past] = true;
+            let mut stack = body.blocks[body.at[&block.label]].succs.to_vec();
+            while let Some(at) = stack.pop() {
+                if !std::mem::replace(&mut seen[at], true) {
+                    if body.blocks[at].label == to {
+                        return true;
+                    }
+                    stack.extend(&body.blocks[at].succs);
+                }
+            }
+            false
+        })
+    }
+
+    fn tell(&mut self, over: u32, on: bool) {
+        let deref = self.fresh();
+        self.emit(DEREF_VARIABLE, &[deref, over]);
+        let on = self.literal(1, &[u64::from(on)]);
+        self.emit(STORE_DEREF, &[deref, on, NONE]);
+    }
+
+    fn told(&mut self, over: u32) -> u32 {
+        let (deref, id) = (self.fresh(), self.fresh());
+        self.emit(DEREF_VARIABLE, &[deref, over]);
+        self.emit(LOAD_DEREF, &[id, 1 | 1 << 8, deref]);
+        id
+    }
+
+    fn leave(&mut self, ends: &Ends, value: Option<u32>) -> Result<(), Refused> {
+        if let (Some(place), Some(value)) = (&ends.value, value) {
+            let value = self.value(value)?;
+            self.put(place, &value, 0, 0)?;
+        }
+        self.tell(ends.over, true);
+        self.left += 1;
+        if !self.loops.is_empty() {
+            self.emit(BREAK, &[]);
+        }
+        Ok(())
+    }
+
+    fn falls(body: &Body, from: u32, to: u32) -> bool {
+        let to = body.at[&to];
+        let mut seen = vec![false; body.blocks.len()];
+        let mut stack = vec![body.at[&from]];
+        while let Some(at) = stack.pop() {
+            if at == to {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[at], true) {
+                stack.extend(&body.blocks[at].succs);
+            }
+        }
+        false
+    }
+
+    /// What comes after a selection or a loop some path may have returned from.
+    fn after(&mut self, body: &Body, at: u32, end: Option<u32>, maybe: bool) -> Result<bool, Refused> {
+        let Some(ends) = self.ending.clone().filter(|_| maybe) else { return self.walk(body, at, end) };
+        let over = self.told(ends.over);
+        if !self.loops.is_empty() {
+            self.emit(IF, &[over, 0]);
+            self.emit(BREAK, &[]);
+            self.emit(END_IF, &[]);
+            return self.walk(body, at, end);
+        }
+        self.emit(IF, &[over, 0]);
+        self.emit(ELSE, &[]);
+        self.walk(body, at, end)?;
+        self.emit(END_IF, &[]);
+        Ok(true)
+    }
+
     fn function(&mut self, id: u32) -> Result<(), Refused> {
         self.known.clear();
         self.undefined.clear();
         self.parts.clear();
+        self.ends.clear();
+        for local in std::mem::take(&mut self.locals) {
+            self.globals.remove(&local);
+        }
+        for (constant, value) in self.specialized.clone() {
+            let entry = id == self.module.entry;
+            if entry {
+                self.emit(CONSTANT, &[constant, 32 | 1 << 8, value]);
+            }
+            self.values[constant as usize] = if entry { Value::One(constant) } else { Value::None };
+        }
         let body = self.body(id);
         let entry = body.blocks[0].label;
         self.walk(&body, entry, None)?;
@@ -719,6 +971,7 @@ impl<'a> Writer<'a> {
             {
                 let args = self.code.args(&merge);
                 let (after, next) = (args[0], args[1]);
+                let left = self.left;
                 self.reached.insert(after, false);
                 self.reached.insert(next, false);
                 self.emit(LOOP, &[]);
@@ -735,11 +988,14 @@ impl<'a> Writer<'a> {
                 if !self.reached[&after] {
                     return Ok(false);
                 }
+                if self.left != left {
+                    return self.after(body, after, end, true);
+                }
                 at = after;
                 continue;
             }
             for inst in rest {
-                self.inst(inst)?;
+                self.inst(inst).map_err(|why| format!("{why}, by operation {}", inst.op))?;
             }
             let args = self.code.args(last);
             let after = merge.filter(|m| m.op == OP_SELECTION_MERGE).map(|m| {
@@ -756,17 +1012,30 @@ impl<'a> Writer<'a> {
                     let condition = self.def(condition)?;
                     if let Some((after, control)) = after {
                         self.reached.insert(after, false);
-                        self.open.extend(end);
-                        self.emit(IF, &[condition, control]);
-                        self.arm(body, at, yes, Some(after))?;
-                        self.emit(ELSE, &[]);
-                        self.arm(body, at, no, Some(after))?;
-                        self.emit(END_IF, &[]);
-                        if end.is_some() {
-                            self.open.pop();
+                        let left = self.left;
+                        let falls = [yes, no].map(|arm| Self::falls(body, arm, after));
+                        let nested = self.ending.is_some() && self.loops.is_empty() && falls[0] != falls[1];
+                        for (k, arm) in [yes, no].into_iter().enumerate() {
+                            if k == 0 { self.emit(IF, &[condition, control]) } else { self.emit(ELSE, &[]) }
+                            let before = self.left;
+                            self.open.extend(end);
+                            self.arm(body, at, arm, Some(after))?;
+                            if end.is_some() {
+                                self.open.pop();
+                            }
+                            if nested && falls[k] && self.reached[&after] {
+                                self.after(body, after, end, self.left != before)?;
+                            }
                         }
+                        self.emit(END_IF, &[]);
                         if !self.reached[&after] {
                             return Ok(false);
+                        }
+                        if nested {
+                            return Ok(true);
+                        }
+                        if self.left != left && self.loops.is_empty() {
+                            return self.after(body, after, end, true);
                         }
                         at = after;
                         continue;
@@ -801,6 +1070,7 @@ impl<'a> Writer<'a> {
                 }
                 (OP_SWITCH, &[selector, default, ref cases @ ..]) => {
                     let (after, _) = after.ok_or("a switch without a merge")?;
+                    let left = self.left;
                     self.reached.insert(after, false);
                     self.open.extend(end);
                     self.switch(body, at, selector, default, cases, after)?;
@@ -809,6 +1079,9 @@ impl<'a> Writer<'a> {
                     }
                     if !self.reached[&after] {
                         return Ok(false);
+                    }
+                    if self.left != left && self.loops.is_empty() {
+                        return self.after(body, after, end, true);
                     }
                     at = after;
                 }
@@ -825,7 +1098,9 @@ impl<'a> Writer<'a> {
                     return Ok(false);
                 }
                 (OP_RETURN, _) => {
-                    if self.inlined == 0 {
+                    if let Some(ends) = self.ending.clone() {
+                        self.leave(&ends, None)?;
+                    } else if self.inlined == 0 {
                         self.emit(RETURN, &[]);
                     } else if end.is_some() || !self.loops.is_empty() {
                         return Err("a return inside an inlined function's flow".into());
@@ -833,6 +1108,10 @@ impl<'a> Writer<'a> {
                     return Ok(false);
                 }
                 (OP_RETURN_VALUE, &[value]) => {
+                    if let Some(ends) = self.ending.clone() {
+                        self.leave(&ends, Some(value))?;
+                        return Ok(false);
+                    }
                     if end.is_some() || !self.loops.is_empty() {
                         return Err("a return inside an inlined function's flow".into());
                     }
@@ -1138,6 +1417,8 @@ impl<'a> Writer<'a> {
             }
             (
                 OP_GROUP_NON_UNIFORM_ANY
+                | OP_GROUP_NON_UNIFORM_ALL
+                | OP_GROUP_NON_UNIFORM_ALL_EQUAL
                 | OP_GROUP_NON_UNIFORM_BALLOT
                 | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
                 | OP_GROUP_NON_UNIFORM_BROADCAST
@@ -1149,6 +1430,16 @@ impl<'a> Writer<'a> {
                 | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
                 &[_, ref of @ ..],
             ) => self.plain(inst, of)?,
+            (
+                OP_GROUP_NON_UNIFORM_QUAD_ANY
+                | OP_GROUP_NON_UNIFORM_QUAD_ALL
+                | OP_DPDX_FINE
+                | OP_DPDY_FINE
+                | OP_DPDX_COARSE
+                | OP_DPDY_COARSE,
+                _,
+            ) => self.plain(inst, args)?,
+            (numbered::FIRST..=numbered::LAST, _) => self.numbered(inst, args)?,
             (OP_GROUP_NON_UNIFORM_QUAD_SWAP, &[_, value, direction]) => {
                 let direction = self.word(direction)?;
                 self.with_words(inst, &[direction], &[value])?;
@@ -1237,10 +1528,80 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn numbered(&mut self, inst: &Inst, args: &[u32]) -> Result<(), Refused> {
+        let name = numbered::name(inst.op).ok_or_else(|| format!("instruction {:#x}", inst.op))?;
+        let form = numbered::form(inst.op, args).map_err(|why| format!("{name}: {why}"))?;
+        if args.len() != form.takes.len() {
+            return Err(format!("{name} with {} arguments, not {}", args.len(), form.takes.len()));
+        }
+        let shape = match form.gives {
+            Gives::Nothing => None,
+            _ => Some(self.shape(inst.ty).map_err(|why| format!("{name} gives {why}"))?),
+        };
+        if let Some((bits, n)) = shape {
+            let right = match form.gives {
+                Gives::Words(count) => (bits, n) == (32, count),
+                Gives::Memory => matches!((bits, n), (8 | 16 | 32, 1..=4) | (64, 1..=2)),
+                Gives::Atomic => matches!((bits, n), (32 | 64, 1)),
+                _ => n == 1 && bits >= 16,
+            };
+            if !right {
+                return Err(format!("{name} gives {n} of {bits} bits"));
+            }
+        }
+        let id = shape.map(|_| self.fresh());
+        let mut words = Vec::with_capacity(2 + args.len());
+        if let (Some(id), Some((bits, n))) = (id, shape) {
+            let flags = if inst.op >= numbered::FMULZ { self.flags(inst, args) } else { 0 };
+            words.extend([id, bits | n << 8 | flags]);
+        }
+        for (k, (&arg, takes)) in args.iter().zip(form.takes).enumerate() {
+            let optional = matches!(takes, Takes::WordOrNone | Takes::FlagOrNone);
+            if takes == Takes::Number || optional && arg == numbered::NONE {
+                words.push(if optional { u32::MAX } else { arg });
+                continue;
+            }
+            let given = self.type_of(arg).and_then(|ty| self.shape(ty)).map_err(|why| format!("{name}, argument {k}: {why}"))?;
+            let right = match takes {
+                Takes::Long => given == (64, 1),
+                Takes::Flag | Takes::FlagOrNone => given == (1, 1),
+                Takes::Data => matches!(given, (8 | 16, 1) | (32, 1..=4)),
+                Takes::Result => Some(given) == shape,
+                _ => given == (32, 1),
+            };
+            if !right {
+                return Err(format!("{name}, argument {k}: {} of {} bits", given.1, given.0));
+            }
+            words.push(self.def(arg)?);
+        }
+        self.emit(inst.op, &words);
+        if let Some(id) = id {
+            self.set(inst, Value::One(id));
+        }
+        Ok(())
+    }
+
     fn local(&mut self, inst: &Inst, init: Option<u32>) -> Result<(), Refused> {
         let ty = self.pointee(inst.ty)?;
+        if !self.whole(ty) {
+            let place = match self.globals.get(&inst.id) {
+                Some(Value::Pointer(place)) => place.clone(),
+                _ => {
+                    let place = self.spread(ty, SC_FUNCTION, &[])?;
+                    self.globals.insert(inst.id, Value::Pointer(place.clone()));
+                    self.locals.push(inst.id);
+                    place
+                }
+            };
+            if let Some(init) = init {
+                let value = self.value(init)?;
+                self.put(&place, &value, 0, 0)?;
+            }
+            return Ok(());
+        }
         let init = init.filter(|init| !matches!(self.constants.get(init), Some((_, Constant::Undefined))));
         if self.globals.insert(inst.id, Value::None).is_none() {
+            self.locals.push(inst.id);
             self.variable(inst.id, SC_FUNCTION, ty, init.filter(|_| self.inlined == 0))?;
         }
         if self.inlined > 0
@@ -1266,14 +1627,25 @@ impl<'a> Writer<'a> {
             self.set(param, value);
         }
         let body = self.body(function);
+        let ends = self.ends_early(function, &body)?;
+        if let Some(ends) = &ends {
+            self.tell(ends.over, false);
+        }
         let loops = std::mem::take(&mut self.loops);
         let open = std::mem::take(&mut self.open);
+        let ending = std::mem::replace(&mut self.ending, ends.clone());
+        let left = self.left;
         self.inlined += 1;
         self.walk(&body, body.blocks[0].label, None)?;
         self.inlined -= 1;
+        self.left = left;
+        self.ending = ending;
         self.loops = loops;
         self.open = open;
-        if let Some(value) = self.returned.take() {
+        if let Some(place) = ends.and_then(|ends| ends.value) {
+            let value = self.take(inst.ty, &place, &[])?;
+            self.set(inst, value);
+        } else if let Some(value) = self.returned.take() {
             self.set(inst, value);
         }
         Ok(())
@@ -1304,6 +1676,9 @@ impl<'a> Writer<'a> {
 
     fn chain(&mut self, base: u32, path: &[u32]) -> Result<Place, Refused> {
         let mut place = (*self.place(base)?).clone();
+        if let Place::Variable(_) = place {
+            place = (*self.reached_place(&Rc::new(place))).clone();
+        }
         let mut ty = self.pointee(self.type_of(base)?)?;
         for &index in path {
             let (next, of) = match (place, self.ty(ty)?.clone()) {
@@ -1313,6 +1688,46 @@ impl<'a> Writer<'a> {
                         return Err("a block of more than one member".into());
                     }
                     (Place::Global { address, access }, members[k as usize])
+                }
+                (Place::Global { address, access }, Ty::Vector(of, _)) if self.scalar(index).is_some() => {
+                    let by = u64::from(self.word(index)? * (self.shape(of)?.0 / 8));
+                    let address = if by == 0 {
+                        address
+                    } else {
+                        let by = self.literal(64, &[by]);
+                        let to = self.fresh();
+                        self.emit(OP_I_ADD, &[to, 64 | 1 << 8, address, by]);
+                        to
+                    };
+                    (Place::Global { address, access }, of)
+                }
+                (Place::Global { address, access }, Ty::Array(of, _)) => {
+                    let stride = self.strides.get(&ty).copied().ok_or("an array without a stride")?;
+                    let by = match self.scalar(index) {
+                        Some(_) => u64::from(self.word(index)?) * u64::from(stride),
+                        None => u64::MAX,
+                    };
+                    let by = match by {
+                        0 => None,
+                        u64::MAX => {
+                            let index = self.def(index)?;
+                            let (wide, stride) = (self.fresh(), self.literal(64, &[u64::from(stride)]));
+                            self.emit(OP_U_CONVERT, &[wide, 64 | 1 << 8, index]);
+                            let by = self.fresh();
+                            self.emit(OP_I_MUL, &[by, 64 | 1 << 8, wide, stride]);
+                            Some(by)
+                        }
+                        by => Some(self.literal(64, &[by])),
+                    };
+                    let address = match by {
+                        None => address,
+                        Some(by) => {
+                            let to = self.fresh();
+                            self.emit(OP_I_ADD, &[to, 64 | 1 << 8, address, by]);
+                            to
+                        }
+                    };
+                    (Place::Global { address, access }, of)
                 }
                 (Place::Push(at), Ty::Struct(members)) => {
                     let k = self.word(index)?;
@@ -1339,7 +1754,12 @@ impl<'a> Writer<'a> {
                 (Place::Deref { deref, channel: None }, Ty::Vector(of, n)) if self.scalar(index).is_some() => {
                     (Place::Deref { deref, channel: Some((self.word(index)?, n)) }, of)
                 }
-                (Place::Deref { deref, channel: None }, Ty::Array(of, _) | Ty::Vector(of, _)) => {
+                (Place::Parts(parts), Ty::Struct(members)) => {
+                    let k = self.word(index)? as usize;
+                    let part = self.reached_place(&parts[k]);
+                    ((*part).clone(), members[k])
+                }
+                (Place::Deref { deref, channel: None }, Ty::Array(of, _) | Ty::Matrix(of, _) | Ty::Vector(of, _)) => {
                     let index = self.def(index)?;
                     let id = self.fresh();
                     self.emit(DEREF_ARRAY, &[id, deref, index]);
@@ -1363,18 +1783,24 @@ impl<'a> Writer<'a> {
     }
 
     fn load(&mut self, ty: u32, from: u32, how: &[u32]) -> Result<Value, Refused> {
-        let (extra, align) = Self::how(how)?;
         let place = self.place(from)?;
-        if let (&Place::Deref { deref, channel: None }, &Ty::Array(of, n)) = (&*place, self.ty(ty)?) {
+        self.take(ty, &place, how)
+    }
+
+    fn take(&mut self, ty: u32, place: &Rc<Place>, how: &[u32]) -> Result<Value, Refused> {
+        let (extra, align) = Self::how(how)?;
+        let place = self.reached_place(place);
+        if let (Place::Parts(parts), Ty::Struct(members)) = (&*place, self.ty(ty)?.clone()) {
+            let values: Result<Vec<Value>, Refused> = parts.iter().zip(members).map(|(part, of)| self.take(of, part, how)).collect();
+            return Ok(Value::Many(values?.into()));
+        }
+        if let (&Place::Deref { deref, channel: None }, &(Ty::Array(of, n) | Ty::Matrix(of, n))) = (&*place, self.ty(ty)?) {
             let mut parts = Vec::new();
             for k in 0..n {
                 let index = self.literal(32, &[u64::from(k)]);
                 let at = self.fresh();
                 self.emit(DEREF_ARRAY, &[at, deref, index]);
-                let (bits, n) = self.shape(of)?;
-                let id = self.fresh();
-                self.emit(LOAD_DEREF, &[id, bits | n << 8, at]);
-                parts.push(Value::One(id));
+                parts.push(self.take(of, &Rc::new(Place::Deref { deref: at, channel: None }), how)?);
             }
             return Ok(Value::Many(parts.into()));
         }
@@ -1394,7 +1820,7 @@ impl<'a> Writer<'a> {
                 self.emit(LOAD_DEREF, &[id, bits | n << 8, deref]);
                 return Ok(Value::One(self.channel(id, bits, k)));
             }
-            Place::Block(..) => return Err("a load of a whole block".into()),
+            Place::Block(..) | Place::Variable(_) | Place::Parts(_) => return Err("a load of a whole block".into()),
         }
         Ok(Value::One(id))
     }
@@ -1408,6 +1834,15 @@ impl<'a> Writer<'a> {
 
     fn put(&mut self, place: &Place, value: &Value, extra: u32, align: u32) -> Result<(), Refused> {
         match (place, value) {
+            (Place::Variable(_), _) => {
+                let place = self.reached_place(&Rc::new(place.clone()));
+                self.put(&place, value, extra, align)?;
+            }
+            (Place::Parts(places), Value::Many(parts)) => {
+                for (place, part) in places.iter().zip(parts.iter()) {
+                    self.put(place, part, extra, align)?;
+                }
+            }
             (&Place::Global { address, access }, &Value::One(value)) => {
                 self.emit(STORE_GLOBAL, &[value, address, access | extra, align]);
             }

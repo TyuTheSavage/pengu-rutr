@@ -10,8 +10,12 @@ layout(binding = 20, std430) writeonly buffer Tiles { uvec2 tiles[]; };
 layout(binding = 20, std430) writeonly buffer Halves { uint halves[]; };
 layout(binding = 21, rgba16f) writeonly uniform image2D lights;
 
+#ifndef FACINGS
 shared vec4 facings[64];
 shared vec2 apart[64];
+#define FACINGS facings
+#define APART apart
+#endif
 
 struct Seen {
     float depth;
@@ -47,13 +51,13 @@ void skip(ivec2 size) {
 
 void square(ivec2 size, Seen seen) {
     mark(size, !(seen.depth >= 0.01 && seen.depth <= 5000.0));
-    facings[gl_LocalInvocationIndex] = vec4(seen.normal, seen.roughness * seen.roughness);
-    apart[gl_LocalInvocationIndex] = vec2(seen.distance > 0.0 ? seen.distance : 1e30, dot(seen.light, vec3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)));
+    FACINGS[gl_LocalInvocationIndex] = vec4(seen.normal, seen.roughness * seen.roughness);
+    APART[gl_LocalInvocationIndex].xy = vec2(seen.distance > 0.0 ? seen.distance : 1e30, dot(seen.light, vec3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)));
     barrier();
     ivec2 own = ivec2(gl_LocalInvocationID.xy), group = ivec2(gl_WorkGroupID.xy);
     if (max(own.x, own.y) > 3) return;
     int at = own.x * 2 + own.y * 16;
-    vec4 mean = (facings[at] + facings[at + 1] + facings[at + 8] + facings[at + 9]) * 0.25;
+    vec4 mean = (FACINGS[at] + FACINGS[at + 1] + FACINGS[at + 8] + FACINGS[at + 9]) * 0.25;
     float steady = length(mean.xyz);
     ivec2 pair = group * 4 + own;
     imageStore(halfNormals, pair, vec4(mean.xyz / steady, 0.0));
@@ -65,7 +69,7 @@ void square(ivec2 size, Seen seen) {
     vec3 total = vec3(0.0);
     for (int i = 0; i < 4; ++i) {
         int first = at + (i & 1) * 2 + (i >> 1) * 16;
-        vec2 a = apart[first], b = apart[first + 1], c = apart[first + 8], d = apart[first + 9];
+        vec2 a = APART[first].xy, b = APART[first + 1].xy, c = APART[first + 8].xy, d = APART[first + 9].xy;
         four[i] = nearer(vec4(a.x, b.x, c.x, d.x));
         vec4 bright = vec4(a.y, b.y, c.y, d.y), lit = vec4(greaterThanEqual(bright, vec4(DARK)));
         total += vec3(dot(lit, vec4(1.0)), dot(lit, bright), dot(lit, bright * bright));

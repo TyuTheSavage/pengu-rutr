@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -12,9 +13,29 @@ use crate::vk::tape;
 
 const MAX_PENDING: usize = 512;
 const RESET_TOGETHER: usize = 32;
-const SPARE: usize = 16;
-const LOCAL_BATCH: usize = 4;
+const SPARE: usize = 32;
+const LOCAL_BATCH: usize = 16;
 const IDLE: Duration = Duration::from_secs(5);
+const SHARED: usize = 8;
+
+pengvin_core::switch!(SHARED_POOLS = "dev.gpu.shared_command_pools", Nvidia, Live,
+    "Eight lists share a command pool and no pool is given back, so recording seldom asks the driver for memory, which can wait for the whole card.");
+
+static SHARING: AtomicBool = AtomicBool::new(false);
+
+struct Shelf {
+    family: u32,
+    cmds: Vec<VkCommandBuffer>,
+    given: usize,
+    out: usize,
+    writing: Option<VkCommandBuffer>,
+}
+
+impl Shelf {
+    fn left(&self) -> bool {
+        self.given < self.cmds.len()
+    }
+}
 
 struct LocalCache(SmallVec<[(u32, VkCommandBuffer); LOCAL_BATCH]>);
 
@@ -37,6 +58,9 @@ thread_local! {
 
 #[derive(Default)]
 struct Stock {
+    shelves: HashMap<VkCommandPool, Shelf, BuildHasherDefault<FastHasher<32>>>,
+    open: BTreeMap<u32, VecDeque<VkCommandPool>>,
+    worn: Vec<VkCommandPool>,
     pools: HashMap<VkCommandBuffer, VkCommandPool, BuildHasherDefault<FastHasher<32>>>,
     free: BTreeMap<u32, VecDeque<(VkCommandBuffer, Instant)>>,
     used: Vec<(u32, VkCommandBuffer)>,
@@ -53,7 +77,123 @@ fn stock() -> MutexGuard<'static, Stock> {
     STOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Stock {
+    fn hand(&mut self, pool: VkCommandPool) -> Option<VkCommandBuffer> {
+        let shelf = self.shelves.get_mut(&pool)?;
+        let cmd = *shelf.cmds.get(shelf.given)?;
+        shelf.given += 1;
+        shelf.out += 1;
+        shelf.writing = Some(cmd);
+        Some(cmd)
+    }
+
+    fn written(&mut self, cmd: VkCommandBuffer) {
+        let Some(&pool) = self.pools.get(&cmd) else { return };
+        let Some(shelf) = self.shelves.get_mut(&pool).filter(|shelf| shelf.writing == Some(cmd)) else { return };
+        shelf.writing = None;
+        if shelf.left() {
+            self.open.entry(shelf.family).or_default().push_back(pool);
+        }
+    }
+
+    fn back(&mut self, cmd: VkCommandBuffer) -> bool {
+        self.written(cmd);
+        let Some(&pool) = self.pools.get(&cmd) else { return false };
+        let Some(shelf) = self.shelves.get_mut(&pool) else { return false };
+        shelf.out -= 1;
+        if shelf.out == 0 && !shelf.left() {
+            self.worn.push(pool);
+        }
+        true
+    }
+
+    fn drop_shelf(&mut self, pool: VkCommandPool) {
+        if let Some(shelf) = self.shelves.remove(&pool) {
+            for cmd in shelf.cmds {
+                self.pools.remove(&cmd);
+            }
+        }
+    }
+}
+
+fn take_shared(family: u32) -> Option<VkCommandBuffer> {
+    let worn = {
+        let mut s = stock();
+        if let Some(pool) = s.open.get_mut(&family).and_then(VecDeque::pop_back) {
+            return s.hand(pool);
+        }
+        let at = s.worn.iter().rposition(|pool| s.shelves.get(pool).is_some_and(|shelf| shelf.family == family));
+        at.map(|at| s.worn.swap_remove(at))
+    };
+    let vk = backend::get()?;
+    if let Some(pool) = worn {
+        if vk.reset_command_pool(pool) {
+            let mut s = stock();
+            if let Some(shelf) = s.shelves.get_mut(&pool) {
+                shelf.given = 0;
+            }
+            return s.hand(pool);
+        }
+        stock().drop_shelf(pool);
+        vk.destroy_command_pool(pool);
+    }
+    let pool = vk.create_family_pool(family)?;
+    let cmds: Vec<_> = (0..SHARED).map_while(|_| vk.allocate_command_buffer(pool, false)).collect();
+    if cmds.is_empty() {
+        vk.destroy_command_pool(pool);
+        return None;
+    }
+    SHARING.store(true, Ordering::Relaxed);
+    let mut s = stock();
+    s.pools.extend(cmds.iter().map(|&cmd| (cmd, pool)));
+    s.shelves.insert(pool, Shelf { family, cmds, given: 0, out: 0, writing: None });
+    s.hand(pool)
+}
+
+pub(in crate::d3d12x) fn ended(cmd: VkCommandBuffer) {
+    if SHARING.load(Ordering::Relaxed) {
+        stock().written(cmd);
+    }
+}
+
+fn refresh_shelves(vk: &backend::VkBackend) {
+    let keep = SHARED_POOLS.on();
+    let worn = {
+        let mut guard = stock();
+        let s = &mut *guard;
+        let mut worn = std::mem::take(&mut s.worn);
+        if !keep {
+            for open in s.open.values_mut() {
+                open.retain(|pool| {
+                    let idle = s.shelves.get(pool).is_none_or(|shelf| shelf.out == 0);
+                    if idle {
+                        worn.push(*pool);
+                    }
+                    !idle
+                });
+            }
+        }
+        worn
+    };
+    for pool in worn {
+        if keep && vk.reset_command_pool(pool) {
+            let mut s = stock();
+            if let Some(shelf) = s.shelves.get_mut(&pool) {
+                shelf.given = 0;
+                let family = shelf.family;
+                s.open.entry(family).or_default().push_front(pool);
+            }
+        } else {
+            stock().drop_shelf(pool);
+            vk.destroy_command_pool(pool);
+        }
+    }
+}
+
 pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
+    if SHARED_POOLS.on() && !tape::records() {
+        return take_shared(family);
+    }
     let cached = LOCAL_FREE
         .try_with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -111,17 +251,31 @@ pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
         }
         destroy(&[cmd]);
     }
-    let pool = vk.create_family_pool(family)?;
-    let Some(cmd) = vk.allocate_command_buffer(pool, false) else {
-        vk.destroy_command_pool(pool);
-        return None;
-    };
+    let (pool, cmd) = make(vk, family)?;
     let cmd = if vk.keeps_buffer_scopes() { cmd } else { tape::over(cmd) };
     stock().pools.insert(cmd, pool);
     Some(cmd)
 }
 
-pub(in crate::d3d12x) fn give(family: u32, cmds: Vec<VkCommandBuffer>) {
+fn make(vk: &backend::VkBackend, family: u32) -> Option<(VkCommandPool, VkCommandBuffer)> {
+    let pool = vk.create_family_pool(family)?;
+    let Some(cmd) = vk.allocate_command_buffer(pool, false) else {
+        vk.destroy_command_pool(pool);
+        return None;
+    };
+    Some((pool, cmd))
+}
+
+pub(in crate::d3d12x) fn give(family: u32, mut cmds: Vec<VkCommandBuffer>) {
+    if SHARING.load(Ordering::Relaxed) && !cmds.is_empty() {
+        let mut s = stock();
+        cmds.retain(|&cmd| !s.back(cmd));
+        let wake = !s.worn.is_empty();
+        drop(s);
+        if wake && resetter() {
+            USED.notify_one();
+        }
+    }
     if cmds.is_empty() {
         return;
     }
@@ -180,11 +334,12 @@ extern "C" fn stop() {
 
 fn resetting() {
     crate::topology::pin_background_worker();
+    pengvin_linux::thread::lower_current(5);
     let mut batch: Vec<(u32, VkCommandBuffer, VkCommandPool)> = Vec::new();
     loop {
         {
             let mut guard = stock();
-            while !guard.stopping && guard.used.is_empty() {
+            while !guard.stopping && guard.used.is_empty() && guard.worn.is_empty() {
                 guard = USED.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             if guard.stopping {
@@ -193,6 +348,11 @@ fn resetting() {
             let s = &mut *guard;
             s.quiet = false;
             batch.extend(s.used.drain(..).filter_map(|(family, cmd)| s.pools.get(&cmd).map(|&pool| (family, cmd, pool))));
+        }
+        if SHARING.load(Ordering::Relaxed)
+            && let Some(vk) = backend::get()
+        {
+            refresh_shelves(vk);
         }
         reset(&mut batch);
     }

@@ -56,8 +56,19 @@ struct Controller {
     stopped: bool,
     audio: Option<Box<audio::Audio>>,
     monitor: Option<Monitor>,
+    said: [u8; 256],
 }
 impl Controller {
+    fn say(&mut self, s: &Services, info: &Info) {
+        if info.status == self.said {
+            return;
+        }
+        self.said = info.status;
+        if let Ok(status) = CStr::from_bytes_until_nul(&self.said) && !status.is_empty() {
+            s.host.log(&format!("Spotify Radio: {}", status.to_string_lossy()));
+        }
+    }
+
     fn idle(&self) {
         metadata::set_on_foot(false);
         metadata::publish(None, 0);
@@ -206,6 +217,7 @@ unsafe fn initialize(
         stopped: false,
         audio: None,
         monitor: None,
+        said: [0; 256],
     });
     *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(input::Input::default());
     unsafe {
@@ -361,6 +373,9 @@ fn run_tick(player: bool) {
         let mut info = Info::default();
         let info = (spotify_radio_info(c.runtime as *mut _, &mut info) == 0).then_some(info);
         wheel::publish(c.runtime as *mut _, info.as_ref(), state.flags);
+        if let Some(info) = &info {
+            c.say(s, info);
+        }
         metadata::publish(info, state.flags);
     }
 }

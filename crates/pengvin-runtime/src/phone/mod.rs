@@ -7,26 +7,36 @@
 
 mod apps;
 mod backgrounds;
+mod calls;
 mod desk;
 mod draw;
 mod files;
 mod folder;
 mod grid;
+mod grip;
+mod hint;
 mod landing;
 mod layout;
 mod open;
+mod pages;
 mod penguins;
 mod picture;
 mod places;
 mod screen;
 mod scroll;
+mod shape;
+mod side;
 mod state;
+mod status;
+mod texts;
 mod title;
+mod turn;
 mod wall;
 
 pub use apps::{
     Does, Face, Kind, Listed, Listing, add_app, app_of, change_app, listed, mark_app, remove_app,
 };
+pub use calls::{Asked, Caller, News as CallNews, call, drop_call, end_call};
 pub use open::{ACCEPT, BACK, DOWN, FIRST, LEFT, RIGHT, SECOND, UP, Why};
 pub use picture::{Icon, MAX_SIDE as ICON_MAX_SIDE};
 pub use screen::SIZE as SCREEN;
@@ -41,14 +51,18 @@ use std::time::Instant;
 
 use desk::{Wanted, desk};
 use folder::{Folder, On, Target, work_soon};
+use hint::{Hints, Turns};
 use layout::Tile;
 use open::{Apps, News, Source};
 use pengvin_mod::input as keys;
 use places::{Place, Setup, View};
 use state::{
-    EDIT_ID, EXIT, Event, FOCUS, Home, Loan, Made, Phone, Pill, Reaction, SELECT, Take, is_window,
+    EDIT_ID, EXIT, Event, FOCUS, Home, LAUNCH, Loan, Made, Phone, Pill, REMIND, Reaction, SELECT,
+    SIDE_ID, Take, is_window,
 };
 use title::{Fault, Title};
+
+use crate::hud::Hotkey;
 
 /// The text hashes of the apps' names; the title has no text of its own in this range.
 pub const LABEL_BASE: u32 = 0x5065_0000;
@@ -98,8 +112,22 @@ static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// The home is gone when its queue was not read for this long: a few frames, however slow.
 const HOME_GONE: u64 = 150;
 
+/// For how many more frames of the home the picture of the one on its side stays on the screen once
+/// that closed, 0 for none.
+static STAYS_ON: AtomicU32 = AtomicU32::new(0);
+/// So many frames after the title has a screen of its own to show, it is drawn.
+const DRAWN_AFTER: u32 = 3;
 /// The presses the home takes from the title while it is up.
 static HOME_TAKES: AtomicU8 = AtomicU8::new(0);
+/// When one of the title's apps was last seen over its home; 0 before any.
+static TITLE_S_UP: AtomicU64 = AtomicU64::new(0);
+/// For how many more frames of the upright home its focus may still go to the tile that was selected on
+/// its side, 0 once it did.
+static FOLLOWS: AtomicU8 = AtomicU8::new(0);
+const FOLLOW_FRAMES: u8 = 30;
+/// Until when the title is to see a press of down, in milliseconds, and how long one lasts at least.
+static DOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+const PRESS: u64 = 50;
 /// The tiles in a row of the grid.
 const COLUMNS: usize = 4;
 const ROWS: usize = 4;
@@ -136,8 +164,15 @@ const KEYS: [(u8, u8); 13] = [
     (keys::VK_SPACE, FIRST),
     (keys::VK_TAB, SECOND),
 ];
-/// Those of [`KEYS`] the player walks and drives with, as with a pad's left stick.
-const WALKING: [u8; 4] = *b"WASD";
+/// Those of [`KEYS`] the player walks and drives with, as with a pad's left stick, and the arrow each
+/// is while they cannot.
+const WALK: [(u8, u8); 4] = [
+    (b'W', keys::VK_UP),
+    (b'S', keys::VK_DOWN),
+    (b'A', keys::VK_LEFT),
+    (b'D', keys::VK_RIGHT),
+];
+
 /// Whether the player does with an app open too.
 static WALKS_IN_APPS: AtomicBool = AtomicBool::new(true);
 
@@ -165,6 +200,12 @@ const MOUSE: [(u8, u8); 2] = [
     (keys::MOUSE_RIGHT as u8, BACK),
 ];
 
+/// The pad's button that turns the phone.
+const ROTATE_BUTTON: u32 = keys::PAD_RIGHT_THUMB;
+/// The key that turns the phone unless the player sets another.
+pub const ROTATE_KEY: Hotkey = Hotkey::letter(b'R');
+static ROTATES: AtomicU32 = AtomicU32::new(ROTATE_KEY.packed());
+
 /// An app on the phone. Its calls come on the title's script thread and must return at once.
 pub trait App: Send + Sync {
     /// The player chose its tile, before anything comes of that: also while it is locked, and for one
@@ -177,6 +218,9 @@ pub trait App: Send + Sync {
     fn press(&self, press: u8, again: bool) -> bool;
     /// The mouse wheel turned by `notches`, up is positive.
     fn wheel(&self, _notches: i32) {}
+    /// The phone is on its side or upright now, as the player holds it: its next picture is laid that
+    /// way.
+    fn rotated(&self, _landscape: bool) {}
     /// It is no longer on the screen.
     fn closed(&self, _why: Why) {}
 }
@@ -233,6 +277,12 @@ fn text_of(hash: u32) -> Option<String> {
     })
 }
 
+/// A text of the title's without what stands for pictures and colors in it, each between two `~`.
+fn words(text: &str) -> String {
+    let words: String = text.split('~').step_by(2).collect();
+    words.trim().to_owned()
+}
+
 /// Shows what the player changed: the windows now, the grid once the home is free.
 fn show_changes() {
     {
@@ -247,6 +297,7 @@ fn show_changes() {
         }
         // Under the desk's lock: another thread's older windows never cover these.
         FOLDER.set(desk.windows(), desk.places().phone.clone());
+        FOLDER.set_home(desk.items(), None);
     }
     CHANGED.store(true, Ordering::Release);
     work_soon();
@@ -429,35 +480,70 @@ pub struct Doing {
     pub selected: Option<(u32, u32)>,
     /// The app of PengVIn's that is open, or the window.
     pub open: Option<u32>,
+    /// The phone is on its side, or on its way there.
+    pub side: bool,
 }
 
 pub fn doing() -> Doing {
+    let side = turn::wanted();
+    if is_open(SIDE_ID) {
+        return Doing {
+            home: true,
+            free: FOLDER.at_home() && with(|p| p.comes()) != Some(true),
+            selected: FOLDER.selected().map(|(tile, at)| {
+                let id = match tile {
+                    Tile::Folder(number) => state::folder_id(number),
+                    Tile::App(id) | Tile::Title(id) => id,
+                };
+                (id, at as u32)
+            }),
+            open: None,
+            side,
+        };
+    }
     let at = with(|p| (p.home().at != 0, p.selected().zip(p.slot())));
     let (home, selected) = at.unwrap_or_default();
-    let over = Some(OVER.load(Ordering::Acquire)).filter(|&id| id != 0);
-    let open = open_now().or(over);
+    let open = open_now().or_else(over);
     Doing {
         home,
         free: home && home_up() && open.is_none(),
         selected,
         open,
+        side,
     }
 }
 
-/// Shows `rgba`, [`SCREEN`]'s rows packed, on the phone while app `id` is open; false otherwise.
+/// Shows `rgba`, [`SCREEN`]'s rows packed or those of the screen on its side for a landscape app, on
+/// the phone while app `id` is open; false otherwise.
 pub fn paint(id: u32, rgba: &[u8]) -> bool {
     screen::paint(id, rgba)
 }
 
-/// Whether [`pad`], [`keyboard`] and [`mouse`] have presses to keep from the title: two loads
+/// Whether [`pad`], [`keyboard`] and [`mouse`] may have presses to keep from the title: four loads
 /// while the phone is away.
 pub fn holds() -> bool {
-    HOLDS.load(Ordering::Acquire) || home_up()
+    HOLDS.load(Ordering::Acquire) || home_up() || title_s_up() || over().is_some_and(apps::rotates)
+}
+
+/// The title shows the page of its interface with the `id`.
+pub fn page(page: usize, id: u64) {
+    if let Some(on) = pages::page(page as u64, id) {
+        with(|p| p.cover(on));
+    }
 }
 
 /// Whether the player can change the home screen now.
 fn home_up() -> bool {
-    let seen = HOME_UP.load(Ordering::Acquire);
+    fresh(HOME_UP.load(Ordering::Acquire))
+}
+
+/// Whether one of the title's apps is over its home now.
+fn title_s_up() -> bool {
+    fresh(TITLE_S_UP.load(Ordering::Acquire))
+}
+
+/// Whether what was `seen` last then is still there.
+fn fresh(seen: u64) -> bool {
     seen != 0 && now_ms().saturating_sub(seen) < HOME_GONE
 }
 
@@ -510,53 +596,124 @@ fn leaning(was: u8, [x, y]: [f32; 2]) -> u8 {
     if far > least { arrow } else { 0 }
 }
 
-/// Whether [`WALKING`] and a pad's left stick are the title's now; on the home they always are.
-fn walks() -> bool {
-    walks_in_apps() || open_now().is_none()
+/// Sets the key that turns the phone.
+pub fn set_rotate_key(key: Hotkey) {
+    ROTATES.store(key.packed(), Ordering::Relaxed);
 }
 
-/// The pad's `buttons` held now and its left `stick`: the buttons the title must not see, and
-/// whether it must not see the stick.
-pub fn pad(buttons: u32, stick: [f32; 2]) -> (u32, bool) {
+/// The hints for what the player uses now, as the title's own go.
+fn hints() -> Hints {
+    let key = Hotkey::unpacked(ROTATES.load(Ordering::Relaxed));
+    let kind = rico::keyboard_events::pad_kind();
+    let pad = rico::keyboard_events::pad_first().then_some(kind);
+    let source = pad.map_or(Source::Keys, |_| Source::Pad);
+    Hints {
+        window: draw::name(SECOND, source, kind),
+        turns: Turns::of(pad, key),
+    }
+}
+
+/// Whether the player can turn the phone: on the home screen, in the title's apps, and in an app
+/// that lets them.
+fn rotates() -> bool {
+    let app = open_now().or_else(over);
+    app.map_or_else(|| home_up() || title_s_up(), apps::rotates)
+}
+
+/// Whether [`WALK`] and a pad's left stick are the title's now: on the home, on its side too, they
+/// always are, unless the player leans or sits.
+fn walks() -> bool {
+    (walks_in_apps() || open_now().is_none_or(|id| id == SIDE_ID)) && !turn::stays()
+}
+
+/// Whether the title has the phone and the player cannot walk: it gets arrows for what they would walk
+/// with.
+fn steers() -> bool {
+    turn::stays() && (home_up() || title_s_up())
+}
+
+/// Whether the title is to see a press of down on the pad, or else on the keyboard: the one the player
+/// uses.
+fn goes_down(pad: bool) -> bool {
+    now_ms() < DOWN_UNTIL.load(Ordering::Acquire) && open_apps(|o| o.source() == Source::Pad) == pad
+}
+
+/// What becomes of a pad for the title.
+pub struct Pad {
+    /// The buttons it must not see.
+    pub hidden: u32,
+    /// Those it is to see though they are not held.
+    pub pressed: u32,
+    /// Whether it must not see the left stick.
+    pub stick: bool,
+}
+
+/// The pad's `buttons` held now and its left `stick`.
+pub fn pad(buttons: u32, stick: [f32; 2]) -> Pad {
     static LEANT: AtomicU8 = AtomicU8::new(0);
     let walks = walks();
-    let leant = if walks {
-        0
-    } else {
-        leaning(LEANT.load(Ordering::Relaxed), stick)
+    let leant = match walks {
+        true => 0,
+        false => leaning(LEANT.load(Ordering::Relaxed), stick),
     };
     LEANT.store(leant, Ordering::Relaxed);
     let down = presses(&PAD, |b| buttons & b != 0) | leant;
     let (now, home) = (Instant::now(), home_takes());
-    let (hidden, closed) = open_apps(|o| {
+    let (rotate, rotates) = (buttons & ROTATE_BUTTON != 0, rotates());
+    let (hidden, rotate, closed) = open_apps(|o| {
         let closed = o.app().is_some() && {
             let route = rico::keyboard_events::capture();
             o.menu(route.menu && !route.phone) || o.check(now)
         };
-        (o.poll(Source::Pad, down, now, home), closed)
+        let hidden = o.poll(Source::Pad, down, now, home);
+        let rotate = o.rotate(Source::Pad, rotate, rotate, rotates, over());
+        (hidden, rotate, closed)
     });
     if closed {
         screen::hide();
     }
-    (inputs(&PAD, hidden), !walks)
+    let lent = if steers() { leant } else { 0 };
+    let pressed = lent & !hidden | if goes_down(true) { DOWN } else { 0 };
+    Pad {
+        hidden: inputs(&PAD, hidden) | if rotate { ROTATE_BUTTON } else { 0 },
+        pressed: inputs(&PAD, pressed),
+        stick: hidden == u8::MAX && !walks || (hidden | lent) & leant != 0,
+    }
 }
 
-/// Takes from `held`, the keys down now, those the title must not see.
+/// Makes of `held`, the keys down now, those the title is to see.
 pub fn keyboard(held: &mut Vec<u8>) {
     let walks = walks();
-    let ours = |vk: u8| !(walks && WALKING.contains(&vk));
-    let down = presses(&KEYS, |vk| ours(vk) && held.contains(&vk));
+    let ours = |vk: u8| !(walks && WALK.iter().any(|&(key, _)| key == vk));
+    let down = presses(&KEYS, |vk| held.contains(&vk) && ours(vk));
     // Tab with one of these is the desktop's or an overlay's.
     let home = match held.iter().any(|vk| MODIFIERS.contains(vk)) {
         true => home_takes() & !SECOND,
         false => home_takes(),
     };
-    let hidden = open_apps(|o| o.poll(Source::Keys, down, Instant::now(), home));
-    held.retain(|vk| {
-        !KEYS
-            .iter()
-            .any(|(key, press)| key == vk && ours(*key) && hidden & press != 0)
+    let rotate = Hotkey::unpacked(ROTATES.load(Ordering::Relaxed));
+    let (key, asked, rotates) = (rotate.key(), rotate.among(held), rotates());
+    let (hidden, rotate) = open_apps(|o| {
+        let hidden = o.poll(Source::Keys, down, Instant::now(), home);
+        let rotate = o.rotate(Source::Keys, held.contains(&key), asked, rotates, over());
+        (hidden, rotate)
     });
+    held.retain(|vk| {
+        let taken = KEYS
+            .iter()
+            .any(|(key, press)| key == vk && hidden & press != 0 && ours(*vk));
+        !taken && !(rotate && *vk == key)
+    });
+    let steers = steers();
+    for (key, arrow) in WALK {
+        if steers && held.contains(&key) {
+            held.retain(|vk| ![key, arrow].contains(vk));
+            held.push(arrow);
+        }
+    }
+    if goes_down(false) && !held.contains(&keys::VK_DOWN) {
+        held.push(keys::VK_DOWN);
+    }
 }
 
 /// The mouse's `buttons` held and the `wheel`'s notches: what the title may see of them.
@@ -594,20 +751,32 @@ fn is_open(id: u32) -> bool {
     open_now() == Some(id)
 }
 
+/// The app that draws itself over the home.
+fn over() -> Option<u32> {
+    Some(OVER.load(Ordering::Acquire)).filter(|&id| id != 0)
+}
+
+/// Has app `id` draw itself over the home.
+fn put_over(id: u32) {
+    OVER.store(id, Ordering::Release);
+    open_apps(|o| o.over(id));
+}
+
 /// Opens app `id` from the folder that is open, which Back returns to if it takes the screen; on the
 /// script thread.
 fn enter(id: u32) {
-    let Some((does, false)) = apps::does(id) else {
+    let Some((does, locked)) = apps::does(id) else {
         return;
     };
     open_apps(|o| o.chosen(id));
     match does {
+        _ if locked => {}
         Does::Opens => {
             open_apps(|o| o.enter(id));
         }
         Does::Overlays => {
-            close(Why::Back);
-            OVER.store(id, Ordering::Release);
+            leave();
+            put_over(id);
         }
         Does::Title(app) => open_title(app),
     }
@@ -626,7 +795,7 @@ fn choose(id: u32) {
     match does {
         _ if locked => {}
         Does::Opens => launch(id, On::Nothing),
-        Does::Overlays => OVER.store(id, Ordering::Release),
+        Does::Overlays => put_over(id),
         Does::Title(app) => {
             with(|p| p.lend(app, Some(id)));
         }
@@ -639,10 +808,40 @@ fn uncover() {
     TO_OPEN.store(0, Ordering::Release);
 }
 
-/// Has the title open its app `id`, which is in the folder that is open; on the script thread.
+/// Has the title open its app `id`, which is in the folder that is open or on the home on its side;
+/// on the script thread.
 fn open_title(id: u32) {
-    if with(|p| p.lend(id, None)) == Some(true) {
+    let side = is_open(SIDE_ID);
+    let lent = with(|p| match side {
+        true => p.lend_from_side(id),
+        false => p.lend(id, None),
+    });
+    if lent == Some(true) {
+        leave();
+    }
+}
+
+/// Closes the window an app was opened from, for the title or that app to show what comes in its
+/// place.
+fn leave() {
+    if is_open(SIDE_ID) {
+        leave_side();
+    } else {
         close(Why::Back);
+    }
+}
+
+/// Closes the home on its side. Its picture stays until the title has drawn what comes in its place:
+/// the title's home would show in between.
+fn leave_side() {
+    STAYS_ON.store(DRAWN_AFTER, Ordering::Release);
+    open_apps(|o| o.close(Why::Back));
+}
+
+/// Has the title open its reminders, from the home on its side; on the script thread.
+fn open_reminders() {
+    if with(|p| p.ask_reminders()) == Some(true) {
+        leave_side();
     }
 }
 
@@ -710,6 +909,9 @@ pub(crate) fn deliver() {
             News::Opened => {
                 tracing::debug!(app = name_of(id), "phone: an app opened");
                 screen::started();
+                if let Some(landscape) = apps::opens(id, open_apps(|o| o.side())) {
+                    app.rotated(landscape);
+                }
                 app.opened();
                 // One that painted nothing must not show the picture before it; a window is about
                 // to paint.
@@ -723,6 +925,22 @@ pub(crate) fn deliver() {
                 }
             }
             News::Wheel(notches) => app.wheel(notches),
+            News::Over => {
+                if let Some(landscape) = apps::opens(id, open_apps(|o| o.side())) {
+                    app.rotated(landscape);
+                }
+            }
+            News::Rotate if id == SIDE_ID => {
+                open_apps(|o| o.hold(false));
+                leave_side();
+            }
+            News::Rotate => {
+                if let Some(landscape) = apps::rotate(id) {
+                    // It stays so once the app is closed.
+                    open_apps(|o| o.hold(landscape));
+                    app.rotated(landscape);
+                }
+            }
             News::Closed(why) => {
                 tracing::debug!(app = name_of(id), ?why, "phone: an app closed");
                 app.closed(why);
@@ -743,21 +961,15 @@ fn name_of(id: u32) -> String {
     String::from_utf8_lossy(text.strip_suffix(b"\0").unwrap_or(text)).into_owned()
 }
 
-/// Whether the mods folder `mods` has what the player changed on the phone.
-pub(crate) fn kept_in(mods: &Path) -> bool {
-    places::path(mods).is_file()
-}
-
-/// Makes the phone ready for apps in the title mapped at `base`, whose folder is `title`; what the
-/// phone keeps is in the mods folder `mods`. Its hooks go in with the first app. Before the title
-/// starts.
+/// Makes the phone ready to be turned, and for apps, in the title mapped at `base`, whose folder is
+/// `title`; what the phone keeps is in the mods folder `mods`. Before the title starts.
 pub(crate) fn start(base: usize, title: &Path, mods: &Path) {
     backgrounds::start(title);
     files::start(mods);
-    let (changed, picture) = {
+    let picture = {
         let mut desk = desk();
         desk.keep_in(mods);
-        (desk.places().changed(), desk.places().phone.clone())
+        desk.places().phone.clone()
     };
     wall::choose(picture);
     BASE.store(base, Ordering::Release);
@@ -765,12 +977,8 @@ pub(crate) fn start(base: usize, title: &Path, mods: &Path) {
         Some(lock) => TEXTS.store(lock, Ordering::Release),
         None => tracing::warn!("phone: the title's texts are not as known"),
     }
-    if changed {
-        phone().get_or_insert_with(Phone::new);
-    }
-    if phone().is_some() {
-        watch();
-    }
+    phone().get_or_insert_with(Phone::new);
+    watch();
 }
 
 fn end(why: &str) {
@@ -779,15 +987,26 @@ fn end(why: &str) {
     }
     *phone() = None;
     away();
+    calls::refuse_all();
 }
 
 /// The home is gone, and what was over it.
 fn away() {
     desk().set_grid(None);
     set_home_up(false);
+    TITLE_S_UP.store(0, Ordering::Release);
+    FOLLOWS.store(0, Ordering::Release);
     uncover();
     scroll::hide();
+    if STAYS_ON.swap(0, Ordering::AcqRel) != 0 {
+        screen::hide();
+    }
     close(Why::Away);
+    open_apps(Apps::upright_up);
+    turn::away();
+    if title().is_some_and(|t| pages::lay(t, false).is_err()) {
+        tracing::warn!("phone: the title's screens stay laid out for the phone on its side");
+    }
 }
 
 /// The phone's natives cannot be watched after all.
@@ -795,7 +1014,7 @@ pub(crate) fn unwatched() {
     end("the title's phone natives cannot be watched");
 }
 
-/// Watches the phone's natives, once, when the title is known and an app is there.
+/// Watches the phone's natives, once, when the title is known.
 fn watch() {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || ENDED.load(Ordering::Acquire) || WATCHING.swap(true, Ordering::AcqRel) {
@@ -805,6 +1024,9 @@ fn watch() {
         return end(&why);
     }
     pictures(base);
+    if let Err(why) = texts::install(base) {
+        tracing::warn!(why, "phone: texts the title makes show no names from mods");
+    }
     if SEALED.load(Ordering::Acquire) {
         lands();
     }
@@ -813,8 +1035,8 @@ fn watch() {
         w(REGISTER, None, Some(registered)),
         w(UNREGISTER, Some(unregisters), Some(unregistered)),
         w(CLEARED, None, Some(cleared)),
-        w(FIELD_CHANGED, None, Some(field_changed)),
-        w(TEXT_CREATED, Some(before), Some(text_created)),
+        w(FIELD_CHANGED, Some(field_changes), Some(field_changed)),
+        w(TEXT_CREATED, Some(making_text), Some(text_created)),
         w(PEEK, Some(before), Some(peeked)),
         w(POP, Some(popping), None),
     ];
@@ -826,10 +1048,32 @@ fn watch() {
     }
 }
 
-/// Has the focus go on to the right tile as the rows move, once every mod has loaded.
+/// Has the focus go on to the right tile as the rows move, and the phone turn, once every mod has
+/// loaded.
 fn lands() {
     if let Err(why) = landing::install(BASE.load(Ordering::Acquire)) {
         tracing::warn!(why, "phone: rows that move put the focus on the first app");
+    }
+    if let Err(why) = turn::install(BASE.load(Ordering::Acquire)) {
+        tracing::warn!(why, "phone: the phone stays upright for landscape apps");
+    }
+    if let Err(why) = pages::install(BASE.load(Ordering::Acquire)) {
+        tracing::warn!(
+            why,
+            "phone: the title's apps stay upright on the turned phone"
+        );
+    }
+    if let Err(why) = pages::camera::install(BASE.load(Ordering::Acquire)) {
+        tracing::warn!(
+            why,
+            "phone: the title's camera takes square pictures on the turned phone"
+        );
+    }
+    if let Err(why) = grip::install(BASE.load(Ordering::Acquire)) {
+        tracing::warn!(
+            why,
+            "phone: the hand holds the turned phone like an upright one"
+        );
     }
 }
 
@@ -867,8 +1111,8 @@ fn picture_of(
         .ok())
 }
 
-/// Makes the grid of `home` show what the player wants there. In one built anew the focus goes to the
-/// place `land`, else to the tile that has it, or the one now in its place.
+/// Makes the grid of `home` show what the player wants there. The focus goes to the place `land`, for
+/// which the grid is built anew; else, if it is, to the tile that has it, or the one now in its place.
 fn arrange(t: Title, home: Home, land: Option<usize>) -> Result<(), Fault> {
     CHANGED.store(false, Ordering::Release);
     let wanted = desk().wanted();
@@ -901,11 +1145,12 @@ fn arrange(t: Title, home: Home, land: Option<usize>) -> Result<(), Fault> {
     }
     let (id, slot) = with(|p| (p.selected(), p.slot())).unwrap_or_default();
     let slot = slot.unwrap_or(0) as usize;
+    let moves = land.is_some();
     let land = land.unwrap_or_else(|| {
         let there = cells.iter().position(|&(cell, _)| Some(cell) == id);
         there.unwrap_or(slot).min(cells.len().saturating_sub(1))
     });
-    let done = t.arrange(home, &mut board, &cells, land)?;
+    let done = t.arrange(home, &mut board, &cells, (land, moves))?;
     let ids = board.ids();
     let anew = !matches!(done, Ok(false));
     let lands = if landing::ready() { land } else { 0 };
@@ -933,15 +1178,30 @@ fn filled(t: Title, home: Home) -> Result<(), Fault> {
     let names = board.title.iter().map(|cell| text_of(cell.label()));
     let names = names.map(|name| name.unwrap_or_else(|| "App".into()));
     let names = names.collect();
-    desk().set_grid(Some((board, names)));
+    let locked = text_of(Pill::LOCKED.label());
+    {
+        let mut desk = desk();
+        desk.locked = words(&locked.unwrap_or_default());
+        desk.set_grid(Some((board, names)));
+    }
     show_changes();
     arrange(t, home, None)
 }
 
-/// The marks of the title's apps in folders, which the script changes past a fill: a folder shows
-/// theirs.
+/// The marks of the title's apps, which the script changes past a fill: a folder shows theirs, and so
+/// does the home on its side.
 fn read_marks(t: Title, home: Home) {
-    let inside = desk().inside();
+    let (inside, outside) = {
+        let desk = desk();
+        (desk.inside(), desk.outside())
+    };
+    let mut shown = false;
+    for (slot, id, was) in outside {
+        if let Some(dot) = t.dot(home, slot, id).filter(|&dot| dot != was) {
+            desk().set_dot(slot, dot);
+            shown = true;
+        }
+    }
     let mut changed = false;
     for (slot, id, was) in inside {
         if let Some(dot) = t.dot(home, slot, id).filter(|&dot| dot != was) {
@@ -951,6 +1211,10 @@ fn read_marks(t: Title, home: Home) {
     }
     if changed {
         CHANGED.store(true, Ordering::Release);
+    }
+    if changed || shown {
+        FOLDER.set_home(desk().items(), None);
+        work_soon();
     }
 }
 
@@ -991,6 +1255,18 @@ unsafe extern "C" fn before(_: usize, _: u64, a: *const u64, argc: u32, results:
         });
     }
     false
+}
+
+unsafe extern "C" fn making_text(
+    user: usize,
+    native: u64,
+    a: *const u64,
+    argc: u32,
+    results: *mut u64,
+) -> bool {
+    calls::text_made(a, argc);
+    // SAFETY: as it was called.
+    unsafe { before(user, native, a, argc, results) }
 }
 
 /// What [`before`] kept for the call whose cells are at `a`; a call whose post never ran is dropped.
@@ -1063,6 +1339,20 @@ unsafe extern "C" fn cleared(_: usize, _: u64, a: *const u64, argc: u32, _: *con
     }
 }
 
+unsafe extern "C" fn field_changes(
+    _: usize,
+    _: u64,
+    a: *const u64,
+    argc: u32,
+    _: *mut u64,
+) -> bool {
+    // SAFETY: as in `before`.
+    if let Some([field]) = unsafe { args::<1>(a, argc) } {
+        calls::field_written(field);
+    }
+    false
+}
+
 unsafe extern "C" fn field_changed(_: usize, _: u64, a: *const u64, argc: u32, _: *const u64) {
     // SAFETY: as in `before`.
     let (Some([field]), Some(t), Some(home)) = (unsafe { args::<1>(a, argc) }, title(), home())
@@ -1070,6 +1360,10 @@ unsafe extern "C" fn field_changed(_: usize, _: u64, a: *const u64, argc: u32, _
         return;
     };
     if field == home.at + title::BACKGROUND {
+        // The one the player chose last shows: this one is from the title's settings.
+        if pages::wallpapers() && wall::covers(t, home) {
+            set_phone(None);
+        }
         return faulted(wall::show(t, home));
     }
     let which = with(|p| p.focus().and_then(|_| Title::pill_field(home.at, field)));
@@ -1150,7 +1444,9 @@ fn event_read(record: u64, results: u64) {
         index: word(4),
         param: word(8),
     };
-    let open = open_now().is_some();
+    // The home on its side leaves Back to the title's.
+    let left = event.param == EXIT && is_open(SIDE_ID) && FOLDER.at_home();
+    let open = open_now().is_some() && !left;
     let read = with(|p| (p.event(record, event, inputs, open), p.covered()));
     let Some((r, false)) = read else {
         // It is of the app that is over the home.
@@ -1170,8 +1466,24 @@ fn event_read(record: u64, results: u64) {
 
 /// The record of the tile `id` at `slot` taking the focus.
 fn focus_record(slot: u32, id: u32) -> Record {
-    let mut raw = records()[0];
-    for (at, word) in [FOCUS, slot, id].into_iter().enumerate() {
+    record(records()[0], [FOCUS, slot, id])
+}
+
+/// The record of a tap on the tile at `slot`, whether the player made one yet or not.
+fn launch_record(slot: u32) -> Record {
+    let [focus, tap] = *records();
+    let like = if tap == [0; 24] { focus } else { tap };
+    record(like, [SELECT, slot, LAUNCH])
+}
+
+/// The record of the key for the title's reminders.
+fn remind_record() -> Record {
+    record([0; 24], [SELECT, 0, REMIND])
+}
+
+/// A record like `raw` that says `words`.
+fn record(mut raw: Record, words: [u32; 3]) -> Record {
+    for (at, word) in words.into_iter().enumerate() {
         raw[at * 4..][..4].copy_from_slice(&word.to_le_bytes());
     }
     raw
@@ -1203,14 +1515,118 @@ fn queue_empty(t: Title, home: Home, inputs: bool, cells: (u64, u64)) -> Result<
     if open && open_apps(|o| o.frame(Instant::now())) {
         screen::hide();
     }
-    let still = inputs && with(|p| p.lending()) == Some(false);
-    let free = still && !open && OVER.load(Ordering::Acquire) == 0;
+    if with(|p| p.paged()) == Some(true) && pages::alone() {
+        with(|p| p.alone());
+    }
+    let comes = with(|p| {
+        p.frame(inputs);
+        p.comes()
+    });
+    let comes = comes == Some(true);
+    let still = (inputs || comes) && with(|p| p.lending()) == Some(false);
+    let covered = with(|p| p.covered()) == Some(true);
+    let over = over();
+    let bare = still && !open && !covered && over.is_none();
+    let free = bare && inputs;
+    let stays = STAYS_ON.load(Ordering::Acquire);
+    if stays != 0 && (covered || still) && !open {
+        STAYS_ON.store(stays - 1, Ordering::Release);
+        if stays == 1 {
+            screen::hide();
+        }
+    }
+    if covered && !open {
+        TITLE_S_UP.store(now_ms(), Ordering::Release);
+    }
+    // The phone stays as the player turned it, in the title's own apps too, but for an app that has no
+    // use for it so. As it comes up it turns with the home.
+    let held = open_apps(|o| o.side());
+    let side = match open_now().or(over) {
+        Some(app) => apps::landscape(app),
+        None => held && !comes,
+    };
+    turn::frame(t, side)?;
+    // Its own home, which is never to be seen so, only once ours covers it. That puts its focus on a
+    // tile as it comes up, for which it has to be upright.
+    let wide = if over.is_some() { side } else { held && !comes };
+    pages::lay(t, wide && (covered || pages::wide() || screen::covers()))?;
+    pages::camera::hold(t, held)?;
     if free && CHANGED.load(Ordering::Acquire) {
         arrange(t, home, None)?;
     }
+    if bare && held && (free || desk().rows().tiles > 0) {
+        to_side(t, home, comes);
+    }
+    if is_open(SIDE_ID) {
+        on_side(t, home, inputs && !covered, comes);
+        return Ok(());
+    }
+    upright(t, home, inputs, free, side || covered)
+}
+
+/// A frame of the home on its side, over the title's: that `takes` the player's input as ever or
+/// `comes` up with the phone, or one of the title's screens came over it.
+fn on_side(t: Title, home: Home, takes: bool, comes: bool) {
+    if !takes && !comes {
+        return close(Why::Back);
+    }
+    // Until the title's takes them, presses do as little here.
+    let leaves = if takes { FOLDER.leaves() } else { u8::MAX };
+    open_apps(|o| o.leaves(leaves));
+    if follow_home(t, home, comes) {
+        work_soon();
+    }
+    let to_open = TO_OPEN.swap(0, Ordering::AcqRel);
+    if to_open != 0 && FOLDER.at_home() {
+        enter(to_open);
+    }
+}
+
+/// Puts the home on its side over the title's, which `comes` up with the phone or is up.
+fn to_side(t: Title, home: Home, comes: bool) {
+    read_marks(t, home);
+    FOLDER.set_home(desk().items(), None);
+    follow_home(t, home, comes);
+    scroll::hide();
+    launch(SIDE_ID, On::Nothing);
+}
+
+/// Has the home on its side show what the title's does in its bar, and the hints, and select
+/// what that has the focus on if it was up since, or as long as it `comes` up; whether any of it
+/// changed.
+fn follow_home(t: Title, home: Home, comes: bool) -> bool {
+    let changed = status::now(t, home).is_some_and(|status| FOLDER.set_status(status));
+    let changed = FOLDER.set_hints(hints()) || changed;
+    let counts = open_apps(|o| o.turned(comes));
+    let elsewhere = with(|p| p.refocused()) == Some(true);
+    if !counts || comes && !elsewhere {
+        return changed;
+    }
+    let reminders = with(|p| p.on_reminders()) == Some(true);
+    let on = if reminders { None } else { selected(t, home) };
+    FOLDER.set_home(desk().items(), on);
+    if reminders {
+        FOLDER.select_reminders();
+    }
+    true
+}
+
+/// A frame of the title's own home: whether it takes `inputs`, is `free` for the player to change, and
+/// is `covered` by one of the title's apps or on a phone on its side.
+fn upright(t: Title, home: Home, inputs: bool, free: bool, covered: bool) -> Result<(), Fault> {
+    if free {
+        if !open_apps(Apps::upright_up) {
+            FOLLOWS.store(FOLLOW_FRAMES, Ordering::Release);
+        }
+        follow(t, home)?;
+    }
     let rows = desk().rows();
-    if inputs {
-        scroll::show(rows);
+    // Whatever is over the upright home, its marks would be on that too.
+    let over = covered
+        || open_now().is_some_and(|id| !is_window(id))
+        || STAYS_ON.load(Ordering::Acquire) != 0;
+    if inputs && !over {
+        scroll::show(rows, hints());
     } else {
         scroll::hide();
     }
@@ -1264,6 +1680,31 @@ fn selected(t: Title, home: Home) -> Option<Tile> {
     found
 }
 
+/// The home came upright from its side: the focus goes to the tile that was selected there. A grid
+/// built anew does not take it from the title's reminders, so it leaves them first as it does for the
+/// player, by a press of down.
+fn follow(t: Title, home: Home) -> Result<(), Fault> {
+    let frames = FOLLOWS.swap(0, Ordering::AcqRel);
+    if frames == 0 || !landing::ready() {
+        return Ok(());
+    }
+    // With none the reminders were selected there too.
+    let Some((tile, _)) = FOLDER.selected() else {
+        return Ok(());
+    };
+    if with(|p| p.on_reminders()) == Some(true) && frames > 1 {
+        FOLLOWS.store(frames - 1, Ordering::Release);
+        DOWN_UNTIL.store(now_ms() + PRESS, Ordering::Release);
+        return Ok(());
+    }
+    DOWN_UNTIL.store(0, Ordering::Release);
+    let land = (selected(t, home) != Some(tile)).then(|| desk().show(tile));
+    match land.flatten() {
+        Some(land) => arrange(t, home, Some(land)),
+        None => Ok(()),
+    }
+}
+
 /// Opens the window that changes the home screen, on the selected tile.
 fn edit(t: Title, home: Home) {
     let on = match selected(t, home) {
@@ -1309,7 +1750,8 @@ fn lend(t: Title, home: Home, made: Made, (record, results): (u64, u64)) -> Resu
             focus_record(slot, id)
         }
         Made::Lost(focus) => return t.restore(home, focus),
-        Made::Launch => records()[1],
+        Made::Launch { slot } => launch_record(slot),
+        Made::Reminders => remind_record(),
         Made::Over { loan, take, opened } => {
             t.change_id(home, loan.slot, loan.app, loan.tile);
             if !opened {

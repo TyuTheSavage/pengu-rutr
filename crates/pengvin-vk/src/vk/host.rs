@@ -18,6 +18,7 @@ mod driver;
 pub(super) const GFX10_1: u32 = 0x0a01;
 const GFX11_0: u32 = 0x0b00;
 const GFX11_5: u32 = 0x0b05;
+const TURING: u32 = 75;
 
 static GFX11_NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -228,11 +229,15 @@ impl PoolPolicy {
     }
 }
 
+pengvin_core::switch!(
+    pub(super) COMPUTE_QUEUE = "dev.gpu.compute_queue", Never, Launch,
+    "Runs the title's compute queues on a compute queue of the card, not on its graphics queue, on NVIDIA's own driver."
+);
+
 /// Which mesh draws the driver lets the title batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshBatches {
-    /// Only a standalone native mesh stage: translated mesh grids require native lanes.
-    NativeMesh,
+    Lanes,
     /// Translated mesh grids, on the cards whose generation supports them.
     Grid,
     Never,
@@ -244,12 +249,17 @@ pub fn driver_mesh_batches(driver: u32) -> MeshBatches {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueFacts {
-    pub extra_groups_costly: bool,
+    /// The most queues to take from a compute-only family.
+    pub compute_queues: u32,
     /// Concurrent submissions across more than one active compute queue on this host spill the
     /// kernel scheduler onto hardware pipes that intermittently drop EOP fence interrupts
     /// (~500 ms fallback timer stalls on RDNA 2 MEC1 pipes 2–3 under RADV).
     pub single_active_compute_queue: bool,
     pub provider_takes_a_queue: bool,
+}
+
+pub(super) fn imports_title_memory(driver_id: u32) -> bool {
+    driver::rules(driver_id).imports_title_memory
 }
 
 impl QueueFacts {
@@ -259,17 +269,16 @@ impl QueueFacts {
         device: u32,
         name: &str,
         arena: bool,
+        shared: bool,
         compute_lanes: bool,
     ) -> Self {
-        // Named for what the host does, never for who made it. Extra channel groups were
-        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made);
-        // concurrent compute-queue submits on RDNA 2 under RADV spill amdgpu's scheduler onto
-        // MEC1 pipes 2–3 whose dropped EOP interrupts hit the 500 ms fence fallback timer; the
-        // arena's sparse binds need a queue wherever the arena is the provider.
+        // Concurrent compute-queue submits on RDNA 2 under RADV spill amdgpu's scheduler onto MEC1
+        // pipes 2–3, whose dropped EOP interrupts hit the 500 ms fence fallback timer; the arena's
+        // sparse binds need a queue wherever the arena is the provider.
         let single_active_compute_queue =
             driver == VK_DRIVER_ID_MESA_RADV && MenuFacts::resolve(vendor, device, name).rdna == Rdna::Rdna2;
         Self {
-            extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || !compute_lanes,
+            compute_queues: if compute_lanes { driver::rules(driver).compute_queues[usize::from(shared || COMPUTE_QUEUE.on())] } else { 0 },
             single_active_compute_queue,
             provider_takes_a_queue: arena,
         }
@@ -797,7 +806,10 @@ impl MenuFacts {
         if device < 0x1E00 {
             return false;
         }
-        if (0x1F80..=0x1FFF).contains(&device) || (0x2180..=0x21FF).contains(&device) {
+        if (0x1F80..=0x1FFF).contains(&device)
+            || (0x2180..=0x21FF).contains(&device)
+            || matches!(device, 0x1F09 | 0x1F0A)
+        {
             return false;
         }
         true
@@ -817,11 +829,6 @@ impl MenuFacts {
         device >= 0x2680
     }
 
-    /// RTX 50 and later.
-    pub fn nvidia_blackwell(device: u32) -> bool {
-        device >= 0x2B00
-    }
-
     pub fn discrete_rdna2(device: u32) -> bool {
         (0x73A0..=0x743F).contains(&device)
     }
@@ -830,12 +837,17 @@ impl MenuFacts {
         vendor == Self::VENDOR_AMD && matches!(device, 0x744c | 0x747e | 0x7480 | 0x7483)
     }
 
+    pub fn rdna3(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD && Self::rdna(device) == Rdna::Rdna3
+    }
+
     pub fn strix_halo(vendor: u32, device: u32) -> bool {
         vendor == Self::VENDOR_AMD && device == 0x1586
     }
 
-    pub fn small_rdna3(vendor: u32, device: u32) -> bool {
-        vendor == Self::VENDOR_AMD && matches!(device, 0x7480..=0x749F | 0x15BF | 0x15C8 | 0x1900 | 0x1901 | 0x150E | 0x1114)
+    pub fn handheld(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD
+            && matches!(device, 0x15BF | 0x15C8 | 0x1900 | 0x1901 | 0x150E | 0x1114 | 0x1681 | 0x163F | 0x1435)
     }
 
     fn rdna(device: u32) -> Rdna {
@@ -910,7 +922,7 @@ impl std::fmt::Display for Refusal {
             }
             Self::NoArena(missing) => write!(
                 f,
-                "nothing maps the title's memory on this card: the driver does not, and {missing}"
+                "nothing maps the title's memory on this card: the driver does not, and {missing}; the driver that PengVIn installs does: open PengVIn and finish the setup of the card there"
             ),
             Self::NoIdentityMemory => f.write_str(
                 "nothing maps the title's memory on this card: the driver answers vkGetUnifiedMemoryFactsPENGVIN and has no memory type for memory at the title's addresses; it does once it is the patched RADV (see 'Patched Mesa' in README.md)",
@@ -989,8 +1001,9 @@ pub struct ShaderFacts {
     pub widen_rcp_f16: bool,
     pub nvidia_shapes: bool,
     pub compute_ssa: bool,
+    pub nvk_shader_model: u32,
     pub nvk_shader_version: u32,
-    pub nvk_ada: bool,
+    pub nvk_features: u32,
     pub flushes_f32_denormals: bool,
     pub keeps_f32_denormals: bool,
     pub denorm_independence: pengvin_shader::spirv::DenormIndependence,
@@ -999,6 +1012,7 @@ pub struct ShaderFacts {
     pub split_utof: bool,
     pub log2: bool,
     pub abs_as_select: bool,
+    pub constant_phi_as_select: bool,
 }
 
 impl ShaderFacts {
@@ -1029,8 +1043,9 @@ impl ShaderFacts {
             widen_rcp_f16: rules.widen_rcp_f16,
             nvidia_shapes: rules.nvidia_shapes,
             compute_ssa: rules.compute_ssa,
+            nvk_shader_model: 0,
             nvk_shader_version: 0,
-            nvk_ada: false,
+            nvk_features: 0,
             flushes_f32_denormals: f32_denormals.flush_to_zero,
             keeps_f32_denormals: f32_denormals.preserve,
             denorm_independence: f32_denormals.independence(),
@@ -1039,7 +1054,12 @@ impl ShaderFacts {
             split_utof: rules.split_utof,
             log2: rules.log2,
             abs_as_select: rules.abs_as_select,
+            constant_phi_as_select: rules.constant_phi_as_select,
         }
+    }
+
+    pub fn nvk_at_least(self, version: u32) -> bool {
+        (version..=7).contains(&self.nvk_shader_version)
     }
 
     pub fn apply(self, target: &mut pengvin_shader::Target) {
@@ -1053,12 +1073,13 @@ impl ShaderFacts {
         target.widen_rcp_f16 = self.widen_rcp_f16;
         target.nvidia_shapes = self.nvidia_shapes;
         target.compute_ssa = self.compute_ssa;
-        target.nvk_ir = matches!(self.nvk_shader_version, 2..=7);
-        target.nvk_constants = matches!(self.nvk_shader_version, 4..=7);
-        target.nvk_blocks = matches!(self.nvk_shader_version, 5..=7);
-        target.nvk_vectors = matches!(self.nvk_shader_version, 6 | 7);
-        target.nvk_texel_slots = self.nvk_shader_version == 7;
-        target.rtz_f32 |= matches!(self.nvk_shader_version, 3..=7);
+        target.nvk_ir = self.nvk_at_least(2);
+        target.nvk_constants = self.nvk_at_least(4);
+        target.nvk_blocks = self.nvk_at_least(5);
+        target.nvk_vectors = self.nvk_at_least(6);
+        target.nvk_features = pengvin_shader::spirv::NvkFeatures(self.nvk_features);
+        target.nvk_texel_slots = self.nvk_at_least(7);
+        target.rtz_f32 |= self.nvk_at_least(3);
         target.flushes_f32_denormals = self.flushes_f32_denormals;
         target.keeps_f32_denormals = self.keeps_f32_denormals;
         target.denorm_independence = self.denorm_independence;
@@ -1067,6 +1088,7 @@ impl ShaderFacts {
         target.split_utof = self.split_utof;
         target.log2 = self.log2;
         target.abs_as_select = self.abs_as_select;
+        target.constant_phi_as_select = self.constant_phi_as_select;
     }
 
     pub fn target(self, gfx: HostGfx) -> pengvin_shader::Target {
@@ -1168,15 +1190,48 @@ impl TargetCaps {
 }
 
 const NVIDIA_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: false, preserve: false, independence: 1 };
+const RADV_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: true, preserve: true, independence: 0 };
+const NVK_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: true, preserve: true, independence: 1 };
+
+fn card_target(base: pengvin_shader::Target, facts: ShaderFacts, unified: bool, lanes: u32) -> pengvin_shader::Target {
+    let mut base = base;
+    facts.apply(&mut base);
+    let caps = TargetCaps::resolve(unified, Subgroups {
+        control: true, full: true, stages: VK_SHADER_STAGE_COMPUTE_BIT, min: 32, max: lanes,
+    }, true, [true; 2], true);
+    caps.supported_targets(base, unified && base.gfx != HostGfx::Gfx10_1)[0]
+}
 
 pub fn nvidia_target() -> pengvin_shader::Target {
-    let mut base = pengvin_shader::Target { turns: false, quad_mask_word: true, ..pengvin_shader::Target::default() };
-    ShaderFacts::resolve(VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, false, NVIDIA_F32_DENORMALS, 49_152, 28_672, 32_768)
-        .apply(&mut base);
-    let caps = TargetCaps::resolve(false, Subgroups {
-        control: true, full: true, stages: VK_SHADER_STAGE_COMPUTE_BIT, min: 32, max: 32,
-    }, true, [true; 2], true);
-    caps.supported_targets(base, false)[0]
+    let base = pengvin_shader::Target { turns: false, quad_mask_word: true, ..pengvin_shader::Target::default() };
+    let facts = ShaderFacts::resolve(VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, false, NVIDIA_F32_DENORMALS, 49_152, 28_672, 32_768);
+    card_target(base, facts, false, 32)
+}
+
+pub fn radv_target(gfx: HostGfx) -> pengvin_shader::Target {
+    let base = pengvin_shader::Target {
+        gfx,
+        nir: true,
+        recode: true,
+        mesh_via_compute: gfx == HostGfx::Gfx10_1,
+        native_mix_f16: true,
+        f2i_sat: true,
+        rtz_f32: true,
+        gfx11_native_buffers: gfx == HostGfx::Gfx11,
+        gfx11_mix_flushes_denormals: gfx == HostGfx::Gfx11,
+        ..pengvin_shader::Target::default()
+    };
+    card_target(base, ShaderFacts::resolve(VK_DRIVER_ID_MESA_RADV, true, true, RADV_F32_DENORMALS, 0, 0, 0), true, 64)
+}
+
+pub fn nvk_target(shader_version: u32) -> pengvin_shader::Target {
+    let base = pengvin_shader::Target {
+        addresses: pengvin_shader::spirv::Addresses::Direct,
+        turns: false,
+        ..pengvin_shader::Target::default()
+    };
+    let facts = ShaderFacts::resolve(VK_DRIVER_ID_MESA_NVK, false, false, NVK_F32_DENORMALS, 65_536, 28_672, 32_768);
+    card_target(base, ShaderFacts { nvk_shader_version: shader_version, ..facts }, false, 32)
 }
 
 pub const fn wave_lanes(wave64: bool, mode: pengvin_shader::spirv::Wave64) -> u32 {
@@ -1216,6 +1271,8 @@ pub struct Host {
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
     pub low_half_structures: bool,
+    /// Structures live in memory of our own, so where the title's memory is does not matter.
+    pub pooled_structures: bool,
     pub texture_sweep: Option<TextureSweepPolicy>,
     pub pool: PoolPolicy,
     pub keeps_written_buffers: bool,
@@ -1308,18 +1365,19 @@ impl Host {
         shader_facts.storage_input_output16 = ctx.storage_input_output16;
         if ctx.driver_id == VK_DRIVER_ID_MESA_NVK {
             type Version = unsafe extern "system" fn(super::ffi::VkDevice) -> u32;
-            shader_facts.nvk_shader_version = unsafe {
-                super::ffi::load_device_fn::<Version>(
-                    ctx.inst.get_device_proc_addr,
-                    ctx.device,
-                    c"vkGetNvkShaderVersionPENGVIN",
-                )
-                .map_or(0, |version| version(ctx.device))
+            let ask = |name| unsafe {
+                super::ffi::load_device_fn::<Version>(ctx.inst.get_device_proc_addr, ctx.device, name)
+                    .map_or(0, |answer| answer(ctx.device))
             };
-            shader_facts.nvk_ada = unsafe {
-                (ctx.inst.get_device_proc_addr)(ctx.device, c"vkCreateComputeSm89PENGVIN".as_ptr())
+            shader_facts.nvk_shader_model = ask(c"vkGetNvkShaderModelPENGVIN");
+            shader_facts.nvk_shader_version = ask(c"vkGetNvkShaderVersionPENGVIN");
+            shader_facts.nvk_features = ask(c"vkGetNvkFeaturesPENGVIN");
+            if ctx.descriptors().heap().is_none() {
+                shader_facts.nvk_features &= !pengvin_shader::spirv::NvkFeatures::TEXTURE_MIRROR;
             }
-            .is_some();
+            if ctx.descriptors().heap().is_none() || ctx.extensions.image_numbers {
+                shader_facts.nvk_features &= !pengvin_shader::spirv::NvkFeatures::BUFFER_MIRROR;
+            }
         }
         if driver::rules(ctx.driver_id).probes_f32_flush
             && !ctx.f32_denormals.flush_to_zero
@@ -1337,21 +1395,23 @@ impl Host {
             pci_pdev,
             amdgpu_info,
             native_mix_f16: caps.native_mix_f16,
-            nir: caps.shader_module & 0xffff == pengvin_shader::NIR_VERSION,
+            nir: (pengvin_shader::NIR_VERSION..=pengvin_shader::NUMBERED_VERSION).contains(&(caps.shader_module & 0xffff)),
             recode: caps.shader_module >> 16 == pengvin_shader::recode::VERSION,
             shader_facts,
             target_caps,
             native_bvh64: caps.bvh64,
-            mesh_via_compute: unified.is_some() && !ctx.extensions.mesh_shader
-                || matches!(shader_facts.nvk_shader_version, 2..=7)
-                    && target_caps.compute_wave32_paired
-                    && address_mode == Some(pengvin_shader::spirv::Addresses::Direct),
+            mesh_via_compute: !ctx.extensions.mesh_shader
+                && (unified.is_some()
+                    || matches!(shader_facts.nvk_shader_version, 2..=7)
+                        && target_caps.compute_wave32_paired
+                        && address_mode == Some(pengvin_shader::spirv::Addresses::Direct)),
             formats: ctx.format_support,
             compile: CompilePolicy::for_driver(ctx.driver_id),
             acceleration_structure: ctx.extensions.acceleration_structure,
             ray_query: ctx.extensions.ray_query,
             ray_tracing_position_fetch: ctx.extensions.ray_tracing_position_fetch,
             low_half_structures: caps.low_half_structures,
+            pooled_structures: crate::um::shared() && crate::settings::settings().rt_cores,
             texture_sweep: TextureSweepPolicy::for_host(mip_offsets || supports_images_by_level(unified)),
             pool,
             keeps_written_buffers: driver::rules(ctx.driver_id).keeps_written_buffers,
@@ -1394,6 +1454,18 @@ impl Host {
 
     pub fn compresses_card_only(&self) -> bool {
         self.unified.is_some_and(|f| f.gfx_version >= 0x0c00)
+    }
+
+    pub fn shares_depth(&self) -> bool {
+        self.shader_facts.nvk_shader_version != 0
+    }
+
+    pub fn pairs_shadows_apart(&self) -> bool {
+        self.shader_facts.nvk_shader_version != 0 && self.shader_facts.nvk_shader_model != TURING
+    }
+
+    pub fn compresses_alone(&self) -> bool {
+        self.shader_facts.nvk_shader_version >= 3 && self.shader_facts.nvk_shader_model != TURING
     }
 
     pub fn title_memory(&self) -> TitleMemory {
@@ -1455,7 +1527,7 @@ impl Host {
             Some("the device has no VK_KHR_acceleration_structure")
         } else if !self.ray_query {
             Some("the device has no VK_KHR_ray_query")
-        } else if !self.low_half_structures {
+        } else if !self.low_half_structures && !self.pooled_structures {
             Some(
                 "the driver does not say that its ray traversal reads a structure in the low half of the address \
                  space, where title memory is and the title's structures are built in place: a walk into one would \
@@ -1675,9 +1747,6 @@ mod tests {
         assert!(target.nvidia_shapes);
     }
 
-    /// RADV, Mesa 26.3.1.
-    const RADV_F32_DENORMALS: F32Denormals = F32Denormals { flush_to_zero: true, preserve: true, independence: 0 };
-
     #[derive(Debug, Clone, Copy)]
     struct Facts {
         driver: u32,
@@ -1727,6 +1796,7 @@ mod tests {
             ray_query: false,
             ray_tracing_position_fetch: false,
             low_half_structures: false,
+            pooled_structures: false,
             texture_sweep: TextureSweepPolicy::for_host(supports_images_by_level(facts.unified)),
             pool: PoolPolicy::resolve(facts.unified.is_some(), facts.driver, &[], &[]),
             keeps_written_buffers: driver::rules(facts.driver).keeps_written_buffers,

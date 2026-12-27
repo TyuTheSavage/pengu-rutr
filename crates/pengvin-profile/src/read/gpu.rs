@@ -565,7 +565,7 @@ pub fn gpu(recording: &Recording, ask: &Gpu<'_>) -> Result<String, String> {
     let queue_text: Vec<String> = queue_line.iter().map(|(queue, took)| format!("{queue} {}", ms(took / frames))).collect();
     let deep_note = match (ask.deep, queries) {
         (true, false) => ", deep: each command alone on the card",
-        (true, true) => ", deep frames without command isolation or hardware counters",
+        (true, true) => ", deep frames without command isolation, and pixel shader invocations as the only counter",
         _ => "",
     };
     let _ = writeln!(out, "card {} ms a frame over {frames} frames{deep_note} · {source} · {}", ms(total / frames), queue_text.join(" · "));

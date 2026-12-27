@@ -1,0 +1,111 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+// The filter's smaller picture stretched over the title's pixels, with no look at edges or at earlier frames.
+#include "glare.glsl"
+#define MORE_CONSTANTS Exposure exposure;
+#include "geometry.glsl"
+#include "light.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D filtered;
+layout(binding = 2) uniform texture2D cleanDepth;
+layout(binding = 3) uniform utexture2D rays;
+layout(binding = 5, r32ui) writeonly uniform uimage2D reflection;
+layout(binding = 6) uniform texture2D reflecting;
+layout(binding = 8) uniform texture2D sceneDepth;
+layout(binding = 10) uniform texture2D adapted;
+layout(binding = 11) uniform texture2D depth;
+layout(binding = 12) uniform texture2D title;
+layout(binding = 14, std430) readonly buffer Mask { uint bits[]; };
+layout(binding = 16) uniform utexture2D wholes;
+
+const uint UNTRACED = 1u << 29, NONE = ~0u;
+const int AROUND = 3;
+// The share of traced pixels around one from which it takes the filter's light alone.
+const float ENOUGH = 0.08;
+
+#define TAPS dont_unroll
+#include "traced.glsl"
+
+bool closedAt(ivec2 p, ivec2 size, uint section) {
+    uint stride = (uint(size.x) + 511u) / 512u, rows = (uint(size.y) + 7u) / 8u;
+    uvec2 group = uvec2(p) >> 3u;
+    return ((bits[stride * (1u + rows * section + group.y) + (group.x >> 6)] >> ((group.x >> 1) & 31u)) & 1u) == 0u;
+}
+
+float linearDepth(ivec2 q) {
+    float inverse = inverseZ(texelFetch(sceneDepth, q, 0).x);
+    return inverse > 0.0 ? 1.0 / inverse : 0.0;
+}
+
+// A mirror keeps its own rays, which the filter would blur. A few glossy pixels of a rougher surface do not: beside what
+// the filter gives their surroundings, one bright ray is a white spot.
+float mirrored(ivec2 q, ivec2 full) {
+    float roughest = texelFetch(reflecting, q, 0).a;
+    if (roughest >= 0.08) return 0.0;
+    float z = linearDepth(q);
+    if (z <= 0.0) return 0.0;
+    float depths[9], roughness[9];
+    [[unroll]] for (int i = 0; i < 9; ++i) {
+        ivec2 n = clamp(q + AROUND * (ivec2(i % 3, i / 3) - 1), ivec2(0), full - 1);
+        depths[i] = linearDepth(n);
+        roughness[i] = texelFetch(reflecting, n, 0).a;
+    }
+    [[unroll]] for (int i = 0; i < 9; ++i)
+        if (abs(depths[i] - z) <= 0.02 * z) roughest = max(roughest, roughness[i]);
+    return mirror(roughest);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy), full = imageSize(reflection);
+    if (any(greaterThanEqual(q, full))) return;
+    uint ray = texelFetch(wholes, q, 0).x;
+    if (ray != NONE && (ray & UNTRACED) != 0u) {
+        imageStore(reflection, q, uvec4(0u));
+        return;
+    }
+    vec3 own = texelFetch(title, q, 0).rgb;
+    own = any(isnan(own)) || any(isinf(own)) ? vec3(0.0) : max(own, vec3(0.0));
+    ivec2 size = textureSize(filtered, 0);
+    vec2 at = (vec2(q) + 0.5) * vec2(size) / vec2(full) - 0.5, f = fract(at);
+    ivec2 corner = ivec2(floor(at));
+    bool untrace = ray == NONE;
+    float z = 0.0, fade = 0.0;
+    if (untrace) {
+        ivec2 nearest = clamp(ivec2(floor(at + 0.5)), ivec2(0), size - 1);
+        if (!closedAt(nearest, size, 1u)) {
+            z = linearDepth(q);
+            if (z > 0.0) fade = smoothstep(0.0, ENOUGH, tracedAround(nearest, z, ENOUGH));
+        }
+        if (fade <= 0.0) {
+            // What the title lights itself is exposed already.
+            imageStore(reflection, q, uvec4(packLight(own)));
+            return;
+        }
+    }
+    float scale = exposure.read * exposure.write;
+    if (!(scale > 0.0 && scale < 1e30)) scale = 1.0;
+    float k = glareWeight(exposure, Weight(floatBitsToUint(vec2(right.w, up.w))), texelFetch(adapted, ivec2(0), 0).x);
+    vec4 sum = vec4(0.0);
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 to = ivec2(i & 1, i >> 1), p = clamp(corner + to, ivec2(0), size - 1);
+        vec2 share = mix(1.0 - f, f, vec2(to));
+        vec3 color = texelFetch(filtered, p, 0).rgb;
+        float d = texelFetch(cleanDepth, p, 0).x;
+        // The filter leaves nothing where it had no light.
+        bool filled = d > 0.0 && (!untrace || abs(d - z) <= 0.02 * z) && all(greaterThanEqual(color, vec3(0.0))) && !any(isinf(color));
+        sum += filled ? vec4(color, 1.0) * share.x * share.y : vec4(0.0);
+    }
+    if (untrace) {
+        if (sum.a > 1e-3) own = mix(own, letGo(sum.rgb / sum.a, k) * scale, fade);
+        imageStore(reflection, q, uvec4(packLight(own)));
+        return;
+    }
+    vec3 color = sum.a > 1e-3 ? letGo(sum.rgb / sum.a, k) : own;
+    // A mirror shows its own ray, as at full size.
+    if (sum.a > 1e-3) color = mix(color, own, mirrored(q, full));
+    imageStore(reflection, q, uvec4(packLight(color * scale)));
+}

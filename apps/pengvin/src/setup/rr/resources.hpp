@@ -22,6 +22,8 @@ static_assert(sizeof(ResourceDesc) == 56);
 
 inline VkFormat format(u32 dxgi) {
     switch (dxgi) {
+    case 2:
+        return VK_FORMAT_R32G32B32A32_SFLOAT;
     case 10:
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     case 16:

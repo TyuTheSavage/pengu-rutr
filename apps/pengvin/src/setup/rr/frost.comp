@@ -1,0 +1,54 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "glare.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D shown;
+layout(binding = 1, rgba16f) writeonly uniform image2D small;
+layout(push_constant) uniform Constants { Exposure exposure; };
+
+const int BLOCK = 8;
+// A group makes four blocks, and each of its members reads four pixels of one.
+shared vec4 parts[64];
+
+// What glass shows, at an eighth of the size. A lamp of a few pixels would flicker in it, so bright ones count less.
+void main() {
+    float scale = exposure.read * exposure.write;
+    if (!(scale > 0.0 && scale < 1e30)) scale = 1.0;
+    ivec2 own = ivec2(gl_LocalInvocationID.xy), corner = ivec2(gl_GlobalInvocationID.xy) * 2;
+    ivec2 size = textureSize(shown, 0);
+    vec4 lights[4], sum = vec4(0.0);
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 q = corner + ivec2(i & 1, i >> 1);
+        lights[i] = all(lessThan(q, size)) ? texelFetch(shown, q, 0) : vec4(0.0);
+    }
+    float found = 0.0;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        vec4 light = lights[i];
+        if (light.a <= 0.0) continue;
+        sum += vec4(light.rgb, 1.0) / (1.0 + max(light.r, max(light.g, light.b)) * scale * 0.25);
+        found += 1.0;
+    }
+    // The weights and the count share a number: the count is whole, and the weights of a part come to 4 at most.
+    parts[(own.y / 4 * 2 + own.x / 4) * 16 + (own.y & 3) * 4 + (own.x & 3)] = vec4(sum.rgb, found * 8.0 + sum.a);
+    barrier();
+    if (gl_LocalInvocationIndex >= 4u) return;
+    int block = int(gl_LocalInvocationIndex);
+    ivec2 p = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(block & 1, block >> 1);
+    if (any(greaterThanEqual(p, imageSize(small)))) return;
+    sum = vec4(0.0);
+    found = 0.0;
+    [[unroll]] for (int i = 0; i < 16; ++i) {
+        vec4 part = parts[block * 16 + i];
+        float count = floor(part.a / 8.0);
+        sum += vec4(part.rgb, part.a - count * 8.0);
+        found += count;
+    }
+    // A block at the right or lower edge may have fewer pixels.
+    ivec2 pixels = min(size - p * BLOCK, BLOCK);
+    float share = found / float(pixels.x * pixels.y);
+    imageStore(small, p, found > 0.0 ? vec4(sum.rgb / sum.a * share, share) : vec4(0.0));
+}

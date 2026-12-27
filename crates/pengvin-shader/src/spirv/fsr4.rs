@@ -1,4 +1,8 @@
+mod history;
 mod layout;
+mod tensor;
+
+pub use history::finite_history;
 
 use super::ops::*;
 use std::collections::BTreeMap;
@@ -35,7 +39,19 @@ fn literal(value: &CStr) -> Vec<u32> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum Fragment {
+    Matrix(u32),
+    Words([u32; 2]),
+}
+
+enum Accumulator {
+    Wave([u32; 2]),
+    Warp(tensor::Tile),
+}
+
 struct Kernel {
+    warp: Option<tensor::Warp>,
     next: u32,
     dynamic: bool,
     i32_ty: u32,
@@ -75,15 +91,16 @@ impl Kernel {
         id
     }
 
-    fn matrix(&mut self, component: u32, role: u32) -> u32 {
+    fn matrix(&mut self, component: u32, role: u32, depth: u32, width: u32) -> u32 {
         let id = self.id();
         let subgroup = self.constant(SCOPE_SUBGROUP);
-        let size = self.constant(16);
+        let rows = self.constant(if role == 1 { depth } else { 16 });
+        let cols = self.constant(if role == 0 { depth } else { width });
         let role = self.constant(role);
         inst(
             &mut self.types,
             OP_TYPE_COOPERATIVE_MATRIX_KHR,
-            &[id, component, subgroup, size, size, role],
+            &[id, component, subgroup, rows, cols, role],
         );
         id
     }
@@ -114,17 +131,21 @@ impl Kernel {
         offset: u32,
         order: u32,
         stride: u32,
-    ) -> u32 {
+    ) -> Fragment {
+        if let Some(warp) = self.warp {
+            let ptr = self.ptr;
+            return warp.load(self, ptr, buffer, Some(base), offset, stride);
+        }
         let index = self.add(base, offset);
         let zero = self.constant(0);
         let ptr = self.op(OP_ACCESS_CHAIN, self.ptr, &[buffer, zero, index]);
         let order = self.constant(order);
         let stride = self.constant(stride);
-        self.op(
+        Fragment::Matrix(self.op(
             OP_COOPERATIVE_MATRIX_LOAD_KHR,
             matrix,
             &[ptr, order, stride],
-        )
+        ))
     }
 
     fn select(&mut self, a: u32, b: u32) -> u32 {
@@ -141,7 +162,7 @@ impl Kernel {
         )
     }
 
-    fn packed_matrix(&mut self, ty: u32, packed: [u32; 4]) -> u32 {
+    fn packed_matrix<const N: usize>(&mut self, ty: u32, packed: [u32; N]) -> u32 {
         let mut m = self.op(OP_COMPOSITE_CONSTRUCT, ty, &[self.zero]);
         for (i, x) in packed.into_iter().enumerate() {
             let bytes = self.op(OP_BITCAST, self.packed, &[x]);
@@ -153,12 +174,17 @@ impl Kernel {
         m
     }
 
-    fn activations(&mut self, ptr: u32, var: u32, layer: u32, folded: bool) -> [u32; 2] {
+    fn activations(&mut self, ptr: u32, var: u32, layer: u32, folded: bool) -> [Fragment; 2] {
         let zero = self.constant(0);
-        let [a, b, c, d] = [0, 1, 2, 3].map(|j| {
+        let words = [0, 1, 2, 3].map(|j| {
             let i = self.constant(4 * layer + j);
             let cell = self.op(OP_ACCESS_CHAIN, ptr, &[var, zero, zero, i]);
-            let packed = self.op(OP_LOAD, self.i32_ty, &[cell]);
+            self.op(OP_LOAD, self.i32_ty, &[cell])
+        });
+        if let Some(warp) = self.warp {
+            return warp.activations(self, words, folded);
+        }
+        let [a, b, c, d] = words.map(|packed| {
             let peer = self.exchange(packed);
             let even = self.select(packed, peer);
             let odd = self.select(peer, packed);
@@ -189,10 +215,13 @@ impl Kernel {
             ]
         } else {
             [0, 1].map(|i| self.packed_matrix(self.inputs, [a[i], b[i], c[i], d[i]]))
-        }
+        }.map(Fragment::Matrix)
     }
 
-    fn bias(&mut self, slots: &[u32]) -> u32 {
+    fn bias(&mut self, slots: &[u32]) -> Accumulator {
+        if let Some(warp) = self.warp {
+            return warp.bias(self, slots);
+        }
         let mut initial = self.op(OP_COMPOSITE_CONSTRUCT, self.sum, &[self.izero]);
         for (pair, s) in slots.chunks_exact(2).enumerate() {
             for j in 0..4 {
@@ -212,7 +241,7 @@ impl Kernel {
                 );
             }
         }
-        initial
+        Accumulator::Wave([initial; 2])
     }
 
     fn arrange(
@@ -243,27 +272,42 @@ impl Kernel {
         Some(id)
     }
 
-    fn embedded(&mut self, ptr: u32, var: u32, base: u32, stride: u32) -> u32 {
+    fn embedded(&mut self, ptr: u32, var: u32, base: u32, stride: u32) -> Fragment {
+        if let Some(warp) = self.warp {
+            return warp.load(self, ptr, var, None, base, stride);
+        }
         let index = self.scale(self.lane, stride);
         let packed = [0, 1, 2, 3].map(|j| {
             let i = self.add(index, base + j);
             let cell = self.op(OP_ACCESS_CHAIN, ptr, &[var, i]);
             self.op(OP_LOAD, self.u32_ty, &[cell])
         });
-        self.packed_matrix(self.weights, packed)
+        Fragment::Matrix(self.packed_matrix(self.weights, packed))
     }
 
-    fn accumulate(&mut self, acc: &mut [u32; 2], factor: u32, data: [u32; 2]) {
-        for (v, input) in acc.iter_mut().zip(data) {
-            *v = self.op(
-                OP_COOPERATIVE_MATRIX_MUL_ADD_KHR,
-                self.sum,
-                &[factor, input, *v, SIGNED_ABCD],
-            );
+    fn accumulate(&mut self, acc: &mut Accumulator, factor: Fragment, data: [Fragment; 2]) {
+        match (acc, factor, data) {
+            (Accumulator::Wave(sums), Fragment::Matrix(factor), [Fragment::Matrix(a), Fragment::Matrix(b)]) => {
+                for (v, input) in sums.iter_mut().zip([a, b]) {
+                    *v = self.op(
+                        OP_COOPERATIVE_MATRIX_MUL_ADD_KHR,
+                        self.sum,
+                        &[factor, input, *v, SIGNED_ABCD],
+                    );
+                }
+            }
+            (Accumulator::Warp(tile), Fragment::Words(weights), [Fragment::Words(a), Fragment::Words(b)]) => {
+                tile.accumulate(self, weights, [a, b]);
+            }
+            _ => unreachable!(),
         }
     }
 
-    fn write(&mut self, pair: [u32; 2], slots: &[u32], folded: bool) {
+    fn write(&mut self, acc: Accumulator, slots: &[u32], folded: bool) {
+        let pair = match acc {
+            Accumulator::Wave(pair) => pair,
+            Accumulator::Warp(tile) => return tile.write(self, slots, folded),
+        };
         for (j, &slot) in slots.iter().enumerate() {
             if folded {
                 let components = [0, 1, 2, 3].map(|i| {
@@ -299,6 +343,14 @@ fn opcode(w: &[u32]) -> u32 {
 }
 
 pub fn matrix_int8(words: &[u32]) -> Option<(usize, Vec<u32>)> {
+    rewrite(words, false)
+}
+
+pub fn tensor_int8(words: &[u32]) -> Option<(usize, Vec<u32>)> {
+    rewrite(words, true)
+}
+
+fn rewrite(words: &[u32], tensor: bool) -> Option<(usize, Vec<u32>)> {
     let (pass, pitch, offset) = layout::layout(words)?;
     let down = matches!(pass, 3 | 6);
     let pitch = pitch / 4;
@@ -325,6 +377,7 @@ pub fn matrix_int8(words: &[u32]) -> Option<(usize, Vec<u32>)> {
     let ptr = find(OP_TYPE_POINTER, &[SC_STORAGE_BUFFER, u])?;
     let vector = find(OP_TYPE_VECTOR, &[i, 4])?;
     let mut k = Kernel {
+        warp: None,
         next: words[3],
         dynamic: matches!(pass, 7 | 8 | 9 | 11),
         i32_ty: i,
@@ -386,9 +439,11 @@ pub fn matrix_int8(words: &[u32]) -> Option<(usize, Vec<u32>)> {
             _ => header.extend_from_slice(w),
         }
     }
-    k.weights = k.matrix(k.byte, 0);
-    k.inputs = k.matrix(k.byte, 1);
-    k.sum = k.matrix(i, 2);
+    let depth = if tensor { 32 } else { 16 };
+    let width = if tensor { 8 } else { 16 };
+    k.weights = k.matrix(k.byte, u32::from(tensor), depth, width);
+    k.inputs = k.matrix(k.byte, u32::from(!tensor), depth, width);
+    k.sum = k.matrix(i, 2, depth, width);
     k.zero = k.id();
     inst(&mut k.types, OP_CONSTANT, &[k.byte, k.zero, 0]);
     k.izero = k.id();
@@ -419,6 +474,7 @@ pub fn matrix_int8(words: &[u32]) -> Option<(usize, Vec<u32>)> {
     let side = k.op(OP_BITWISE_AND, u, &[x, half]);
     k.left = k.op(OP_I_EQUAL, boolean, &[side, zero]);
     k.lane = k.op(OP_BITWISE_AND, u, &[x, low]);
+    k.warp = tensor.then(|| tensor::Warp::new(&mut k, x, boolean));
     let start = k.op(OP_BITWISE_AND, u, &[x, mask]);
     let sx = k.scale(start, 4 * step);
     let sy = k.scale(y, pitch * step);
@@ -525,7 +581,10 @@ impl Kernel {
         Some(slow)
     }
 
-    fn parameter_bias(&mut self, offset: u32) -> u32 {
+    fn parameter_bias(&mut self, offset: u32) -> Accumulator {
+        if let Some(warp) = self.warp {
+            return warp.parameter_bias(self, offset);
+        }
         let zero = self.constant(0);
         let mut initial = self.op(OP_COMPOSITE_CONSTRUCT, self.sum, &[self.izero]);
         for j in 0..8 {
@@ -542,7 +601,7 @@ impl Kernel {
             let c = self.select(even, odd);
             initial = self.op(OP_COMPOSITE_INSERT, self.sum, &[c, initial, j]);
         }
-        initial
+        Accumulator::Wave([initial; 2])
     }
 
     fn channels(
@@ -631,7 +690,7 @@ impl Kernel {
                 } else {
                     block
                 };
-                let mut pair = [self.parameter_bias(bias + 16 * bias_offset); 2];
+                let mut pair = self.parameter_bias(bias + 16 * bias_offset);
                 if layer == 0 {
                     let plane = plane_stride(source, constants)?;
                     for row in 0..3 {
@@ -733,7 +792,7 @@ impl Kernel {
                 return None;
             }
             let mut accumulators: Vec<_> =
-                slots.chunks_exact(4).map(|s| [self.bias(s); 2]).collect();
+                slots.chunks_exact(4).map(|s| self.bias(s)).collect();
             if down {
                 let groups = blocks / 2;
                 let channel_stride = groups * 4;

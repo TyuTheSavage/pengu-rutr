@@ -28,6 +28,17 @@ const MAX_REGIONS: usize = 65536;
 
 const MAX_PAGE_RUNS: usize = 16;
 
+pengvin_core::switch!(FEED_EXACT = "dev.gpu.feed_exact", Nvidia, Live,
+    "The copy of title memory sends only the words the CPU changed: without it, a 4 KiB page changed in more than 16 places is sent from the first to the last, over what the card wrote between them.",
+    suspect, fix);
+pengvin_core::switch!(FEED_WRITTEN_PAGES = "dev.gpu.feed_written_pages", Never, Live,
+    "The copy of title memory sends whole every page the CPU wrote, so a word rewritten with its last value replaces what the card left there.",
+    probe);
+
+fn page_runs_cap() -> usize {
+    if FEED_EXACT.on() { PAGE as usize / 8 } else { MAX_PAGE_RUNS }
+}
+
 /// Minimum contiguous all-zero run that uses `vkCmdFillBuffer` instead of the single
 /// `vkCmdCopyBuffer` staging path, preventing scattered single-page fills (e.g. RADV SDMA).
 const MIN_ZERO_FILL: u64 = 16 * PAGE;
@@ -1787,6 +1798,15 @@ impl Pages {
         let baselines = self.baselines(changes, title);
         let (mut written, saw_unwatched, unwatched_ranges) = self.written(title, watch);
         self.changes(changes, title, &written, &baselines);
+        if FEED_WRITTEN_PAGES.on() {
+            let watched = written.iter().filter(|mark| !mark.2);
+            let mut rewritten: Vec<u64> =
+                watched.flat_map(|&(pool, offset, _)| self.shadows.holders(pool, offset, offset + PAGE).map(|(_, page)| page)).collect();
+            rewritten.sort_unstable();
+            for page in rewritten {
+                self.announced.insert(page, page + PAGE);
+            }
+        }
         work_raw.clear();
         work_extra.clear();
         work_extra.extend(self.whole.over(0, u64::MAX).map(|page| (page, Kind::Whole)));
@@ -2003,7 +2023,7 @@ impl Pages {
             .shadows
             .get(page)
             .expect("a compared page has a shadow");
-        let max_runs = matches!(kind, Kind::Changed { .. }).then_some(MAX_PAGE_RUNS);
+        let max_runs = matches!(kind, Kind::Changed { .. }).then(page_runs_cap);
         changed_capped(was, now, max_runs, &mut runs.0);
         if max_runs.is_some() && runs.0.is_empty() {
             self.census.unchanged(page);
@@ -2161,7 +2181,7 @@ impl Pages {
                                         src,
                                         was.as_ptr() as *mut u8,
                                         page_copy,
-                                        Some(MAX_PAGE_RUNS),
+                                        Some(page_runs_cap()),
                                         &mut diff.0,
                                     );
                                 }
@@ -2434,7 +2454,7 @@ impl Pages {
         });
         let room_bytes = out.upload.budget().saturating_sub(out.upload.len());
         let room_regions = MAX_REGIONS.saturating_sub(out.batch.region_count());
-        let max_direct = (room_bytes / PAGE as usize).min(room_regions / MAX_PAGE_RUNS);
+        let max_direct = (room_bytes / PAGE as usize).min(room_regions / page_runs_cap());
         let mut all_direct_eligible = matches!(out.upload, Upload::Ring { .. }) && max_direct >= MIN_DIRECT_CHUNK;
         let mut chunk_limit = if all_direct_eligible {
             PAR_CHUNK.min(max_direct)

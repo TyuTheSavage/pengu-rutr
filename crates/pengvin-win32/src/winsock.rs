@@ -504,6 +504,7 @@ pub(crate) unsafe extern "win64" fn send(s: usize, buf: *const c_char, len: c_in
     let (Some(fd), Some(flags)) = (fd(s), msg_flags(flags)) else {
         return SOCKET_ERROR;
     };
+    let _kept = pengvin_linux::mem::far::kept(buf as usize, len.max(0) as usize);
     // SAFETY: the caller's `len` bytes; a closed peer is an error, not SIGPIPE.
     sent(fd, through_signals(fd, true, || unsafe { libc::send(fd, buf.cast(), len.max(0) as usize, flags | libc::MSG_NOSIGNAL) }))
 }
@@ -530,6 +531,7 @@ pub(crate) unsafe extern "win64" fn sendto(
         return SOCKET_ERROR;
     };
     let flags = flags | libc::MSG_NOSIGNAL;
+    let _kept = pengvin_linux::mem::far::kept(buf as usize, len.max(0) as usize);
     // SAFETY: `SO_TYPE` is an `int`.
     let stream = unsafe { host_option::<c_int>(fd, libc::SOL_SOCKET, libc::SO_TYPE) } == Ok(libc::SOCK_STREAM);
     if to.is_null() || stream {

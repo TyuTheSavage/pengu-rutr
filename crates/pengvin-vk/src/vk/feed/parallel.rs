@@ -175,7 +175,7 @@ impl Shared {
                                     job.src as *const u8,
                                     job.was as *mut u8,
                                     &mut *out.page_buf,
-                                    Some(super::MAX_PAGE_RUNS),
+                                    Some(super::page_runs_cap()),
                                     &mut out.tmp_runs,
                                 )
                             }
@@ -185,7 +185,7 @@ impl Shared {
                                     job.src as *const u8,
                                     job.was as *mut u8,
                                     &mut *out.page_buf,
-                                    Some(super::MAX_PAGE_RUNS),
+                                    Some(super::page_runs_cap()),
                                     &mut out.tmp_runs,
                                 )
                             }

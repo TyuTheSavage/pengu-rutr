@@ -171,7 +171,11 @@ pub fn scan_table_writes_ahead() {
     d3d12x::bindless_split::scan_table_writes_ahead();
 }
 
-pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running};
+pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running, generated_frames};
+
+pub fn lowest_descriptor_heap() -> usize {
+    if d3d12x::descriptors::mirror::is_open() { pengvin_vk::vk::native_heap::LOWEST_HEAP } else { 0 }
+}
 
 pub fn set_xmem_teller(tell: fn(&str)) {
     d3d12x::accounts::set_xmem_teller(tell);
@@ -185,7 +189,7 @@ pub fn start_marks() -> impl Drop {
     d3d12x::marks::start()
 }
 
-pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id};
+pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id, nvk_page_bytes, refresh_budget};
 
 pub fn start_slot_map() {
     d3d12x::list::boxes::register();
@@ -252,4 +256,8 @@ pub fn frame_generation_can_run() -> bool {
 /// Whether the card offers AMD Anti-Lag 2 (`VK_AMD_anti_lag`): it is enabled then, and the menu switches to it live.
 pub fn anti_lag_offered() -> bool {
     vk::anti_lag::offered()
+}
+
+pub fn reflex_offered() -> bool {
+    vk::reflex::offered()
 }

@@ -136,12 +136,12 @@ pub(super) fn line(now: &Sample, before: &Sample, limits: &Limits, window_ms: u6
     let (t, b) = (&now.census.tally, &before.census.tally);
     let d = |now: u64, before: u64| now.saturating_sub(before);
     let handed = d(
-        t.blocks_cpu + t.blocks_gpu + t.slots_cpu + t.slots_gpu,
-        b.blocks_cpu + b.blocks_gpu + b.slots_cpu + b.slots_gpu,
+        t.blocks_cpu + t.blocks_gpu + t.blocks_range + t.slots_cpu + t.slots_gpu + t.slots_range,
+        b.blocks_cpu + b.blocks_gpu + b.blocks_range + b.slots_cpu + b.slots_gpu + b.slots_range,
     );
     let freed = d(
-        t.freed_cpu + t.freed_gpu + t.freed_slots_cpu + t.freed_slots_gpu,
-        b.freed_cpu + b.freed_gpu + b.freed_slots_cpu + b.freed_slots_gpu,
+        t.freed_cpu + t.freed_gpu + t.freed_range + t.freed_slots_cpu + t.freed_slots_gpu + t.freed_slots_range,
+        b.freed_cpu + b.freed_gpu + b.freed_range + b.freed_slots_cpu + b.freed_slots_gpu + b.freed_slots_range,
     );
     let (c, p) = (&now.census, &now.backing);
     let (pb, lb) = (&before.backing, &before.leases);

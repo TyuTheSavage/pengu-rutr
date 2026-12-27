@@ -177,6 +177,11 @@ impl Program {
         self.shared.push(self.code(&scope.shape(text)));
     }
 
+    pub fn whole(&mut self, name: &str, code: String) -> usize {
+        self.units.push((blake3::hash(name.as_bytes()), code));
+        self.units.len() - 1
+    }
+
     fn fingerprint(&self, state: &mut blake3::Hasher, code: &str) {
         state.update(blake3::hash(code.as_bytes()).as_bytes());
         for word in code.split(|c: char| !c.is_alphanumeric() && c != '_') {

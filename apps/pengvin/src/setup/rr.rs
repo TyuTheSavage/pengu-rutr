@@ -6,7 +6,7 @@ use crate::run::failure::{At, Failure};
 use pengvin_gpu::external::rr::{DLL, LIB, SHA};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const BUILD: &[tool::Need] = &[
     tool("curl", "curl", "curl", "curl"),
@@ -42,6 +42,11 @@ const SOURCES: &[(&str, &str)] = &[
     ("dull.comp", include_str!("rr/dull.comp")),
     ("wavy.comp", include_str!("rr/wavy.comp")),
     ("pick.comp", include_str!("rr/pick.comp")),
+    ("pick.glsl", include_str!("rr/pick.glsl")),
+    ("partpick.comp", include_str!("rr/partpick.comp")),
+    ("ratio.glsl", include_str!("rr/ratio.glsl")),
+    ("part.comp", include_str!("rr/part.comp")),
+    ("stretch.comp", include_str!("rr/stretch.comp")),
     ("whole.comp", include_str!("rr/whole.comp")),
     ("dx12.hpp", include_str!("rr/dx12.hpp")),
     ("commands.hpp", include_str!("rr/commands.hpp")),
@@ -69,6 +74,14 @@ const SOURCES: &[(&str, &str)] = &[
     ("spread.comp", include_str!("rr/spread.comp")),
     ("list.comp", include_str!("rr/list.comp")),
     ("reflection.comp", include_str!("rr/reflection.comp")),
+    ("frost.comp", include_str!("rr/frost.comp")),
+    ("haze.comp", include_str!("rr/haze.comp")),
+    ("glazing.comp", include_str!("rr/glazing.comp")),
+    ("glazing.glsl", include_str!("rr/glazing.glsl")),
+    ("window.comp", include_str!("rr/window.comp")),
+    ("pattern.glsl", include_str!("rr/pattern.glsl")),
+    ("bare.comp", include_str!("rr/bare.comp")),
+    ("paint.comp", include_str!("rr/paint.comp")),
     ("steps.hpp", include_str!("rr/steps.hpp")),
     ("squares.glsl", include_str!("rr/squares.glsl")),
     ("step.glsl", include_str!("rr/step.glsl")),
@@ -112,6 +125,13 @@ const ARCHIVES: &[(&str, &str, &str, &str)] = &[
         "dxil-spirv/subprojects/dxbc-spirv",
     ),
 ];
+
+const COMPILER: (&str, &str, &str, &str) = (
+    "KhronosGroup/glslang",
+    "8a85691a0740d390761a1008b4696f57facd02c4",
+    "1d1497cfb763cdc80782a86ec269b053f3cae0e7cbef2278bf0eb1855ab0bfcb",
+    "glslang",
+);
 
 const HEADERS: &[(&str, &str)] = &[
     (
@@ -167,7 +187,7 @@ pub fn downloads() -> Vec<Download> {
         .iter()
         .map(header)
         .chain([library(), license()])
-        .chain(ARCHIVES.iter().map(archive))
+        .chain(ARCHIVES.iter().chain([&COMPILER]).map(archive))
         .collect()
 }
 
@@ -186,6 +206,16 @@ pub fn installed(dir: &Path) -> bool {
         && dir.join("license.md").is_file()
         && sdk::verified(&dir.join(DLL), SHA)
         && fs::read_to_string(dir.join(STAMP)).is_ok_and(|s| s == source())
+}
+
+fn reads_fp8(work: &Path) -> bool {
+    Command::new("glslangValidator")
+        .current_dir(work)
+        .args(["-V", "--target-env", "vulkan1.2", "-o", "matrix.spv", "matrix.comp"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
@@ -208,7 +238,11 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     }
     let run =
         |cmd: &mut Command| tool::shows(cmd.current_dir(work), reporter).map_err(Failure::Build);
-    for entry in ARCHIVES {
+    for (name, text) in SOURCES {
+        fs::write(work.join(name), text).at(name)?;
+    }
+    let compiler = (!reads_fp8(work)).then_some(&COMPILER);
+    for entry in ARCHIVES.iter().chain(compiler) {
         let target = entry.3;
         let source = archive(entry);
         fs::create_dir_all(work.join(target)).at(target)?;
@@ -227,9 +261,6 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         ]))?;
     }
     reporter.installing(en("Building AMD Ray Regeneration…"));
-    for (name, text) in SOURCES {
-        fs::write(work.join(name), text).at(name)?;
-    }
     run(Command::new("patch").args([
         "--batch",
         "--fuzz=0",

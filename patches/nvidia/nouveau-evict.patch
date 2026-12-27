@@ -1,0 +1,216 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0020.h b/drivers/gpu/drm/nouveau/include/nvif/if0020.h
+index 085e0ae..879c228 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0020.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0020.h
+@@ -34,6 +34,8 @@ union nvif_chan_args {
+ 	} v0;
+ };
+ 
++#define NVIF_CHAN_V0_STOP 0x00
++
+ union nvif_chan_event_args {
+ 	struct nvif_chan_event_v0 {
+ 		__u8 version;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index b578219..ac5d135 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -377,6 +377,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 		getparam->value = nvkm_device->fifo &&
+ 				  READ_ONCE(nvkm_device->fifo->rm.preempts_groups);
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS:
++		getparam->value = atomic_read(&drm->lost_channels);
++		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE:
+ 		getparam->value = nouveau_channel_group_supported(cli);
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index 078d918..a65fbba 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -46,11 +46,19 @@ module_param_named(vram_pushbuf, nouveau_vram_pushbuf, int, 0400);
+ void
+ nouveau_channel_kill(struct nouveau_channel *chan)
+ {
+-	atomic_set(&chan->killed, 1);
++	if (!atomic_xchg(&chan->killed, 1))
++		atomic_inc(&chan->cli->drm->lost_channels);
+ 	if (chan->fence)
+ 		nouveau_fence_context_kill(chan->fence, -ENODEV);
+ }
+ 
++void
++nouveau_channel_stop(struct nouveau_channel *chan)
++{
++	if (!atomic_read(&chan->killed))
++		nvif_mthd(&chan->user, NVIF_CHAN_V0_STOP, NULL, 0);
++}
++
+ static void
+ nouveau_channel_fault(struct work_struct *work)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.h b/drivers/gpu/drm/nouveau/nouveau_chan.h
+index f135291..8ae1825 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.h
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.h
+@@ -82,6 +82,7 @@ nouveau_channel_new(struct nouveau_cli *cli, bool priv, u64 runm, u32 vram, u32
+ void nouveau_channel_del(struct nouveau_channel **);
+ int  nouveau_channel_idle(struct nouveau_channel *);
+ void nouveau_channel_kill(struct nouveau_channel *);
++void nouveau_channel_stop(struct nouveau_channel *);
+ 
+ extern int nouveau_vram_pushbuf;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 190276a..401ff84 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1034,6 +1034,8 @@ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
+ 		return ret;
+ 	}
+ 
++	atomic_set(&drm->lost_channels, 0);
++
+ 	NV_DEBUG(drm, "resuming fence...\n");
+ 	if (drm->fence && nouveau_fence(drm)->resume)
+ 		nouveau_fence(drm)->resume(drm);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index b43c67c..bce1606 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -311,6 +311,8 @@ struct nouveau_drm {
+ 
+ 	struct nouveau_dmem *dmem;
+ 
++	atomic_t lost_channels;
++
+ 	struct {
+ 		struct drm_audio_component *component;
+ 		struct mutex lock;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
+index bac217d..ec99a54 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -210,6 +210,7 @@ nouveau_exec_job_timeout(struct nouveau_job *job)
+ 	struct nouveau_exec_job *exec_job = to_nouveau_exec_job(job);
+ 	struct nouveau_channel *chan = exec_job->chan;
+ 
++	nouveau_channel_stop(chan);
+ 	if (unlikely(!atomic_read(&chan->killed)))
+ 		nouveau_channel_kill(chan);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.h b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.h
+index 445db5d..51f15ca 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.h
+@@ -51,6 +51,7 @@ struct nvkm_chan_func {
+ 	void (*stop)(struct nvkm_chan *);
+ 	void (*preempt)(struct nvkm_chan *);
+ 	u32 (*doorbell_handle)(struct nvkm_chan *);
++	int (*evict)(struct nvkm_chan *);
+ };
+ 
+ int nvkm_chan_new_(const struct nvkm_chan_func *, struct nvkm_runl *, int runq, struct nvkm_cgrp *,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
+index 5bcc497..959bde4 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
+@@ -276,6 +276,19 @@ nvkm_uchan_map(struct nvkm_object *object, void *argv, u32 argc,
+ 	return 0;
+ }
+ 
++static int
++nvkm_uchan_mthd(struct nvkm_object *object, u32 mthd, void *argv, u32 argc)
++{
++	struct nvkm_chan *chan = nvkm_uchan(object)->chan;
++
++	switch (mthd) {
++	case NVIF_CHAN_V0_STOP:
++		return chan->func->evict ? chan->func->evict(chan) : -ENOSYS;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int
+ nvkm_uchan_fini(struct nvkm_object *object, enum nvkm_suspend_state suspend)
+ {
+@@ -320,6 +333,7 @@ nvkm_uchan = {
+ 	.dtor = nvkm_uchan_dtor,
+ 	.init = nvkm_uchan_init,
+ 	.fini = nvkm_uchan_fini,
++	.mthd = nvkm_uchan_mthd,
+ 	.map = nvkm_uchan_map,
+ 	.sclass = nvkm_uchan_sclass,
+ 	.uevent = nvkm_uchan_uevent,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+index 33fb5c1..d2aa6f6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+@@ -365,6 +365,29 @@ r535_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm,
+ 	return ret;
+ }
+ 
++static int
++r535_chan_evict(struct nvkm_chan *chan)
++{
++	NVA06F_CTRL_STOP_CHANNEL_PARAMS *ctrl;
++	int ret;
++
++	if (atomic_read(&chan->errored))
++		return 0;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&chan->rm.object, NVA06F_CTRL_CMD_STOP_CHANNEL,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->bImmediate = 1;
++	ret = nvkm_gsp_rm_ctrl_wr(&chan->rm.object, ctrl);
++	if (ret)
++		CHAN_ERROR(chan, "stop failed: %d", ret);
++
++	r535_fifo_rc_chid(chan->cgrp->runl->fifo, chan->id);
++	return ret;
++}
++
+ static const struct nvkm_chan_func_ramfc
+ r535_chan_ramfc = {
+ 	.write = r535_chan_ramfc_write,
+@@ -381,6 +404,7 @@ r535_chan = {
+ 	.start = r535_chan_start,
+ 	.stop = r535_chan_stop,
+ 	.doorbell_handle = r535_chan_doorbell_handle,
++	.evict = r535_chan_evict,
+ };
+ 
+ static int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/fifo.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/fifo.h
+index 325fdd8..9f84bc6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/fifo.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/fifo.h
+@@ -306,6 +306,11 @@ typedef struct NVA06F_CTRL_BIND_PARAMS {
+     NvU32 engineType;
+ } NVA06F_CTRL_BIND_PARAMS;
+ 
++#define NVA06F_CTRL_CMD_STOP_CHANNEL (0xa06f0112) /* finn: Evaluated from "(FINN_KEPLER_CHANNEL_GPFIFO_A_GPFIFO_INTERFACE_ID << 8) | NVA06F_CTRL_STOP_CHANNEL_PARAMS_MESSAGE_ID" */
++typedef struct NVA06F_CTRL_STOP_CHANNEL_PARAMS {
++    NvBool bImmediate;
++} NVA06F_CTRL_STOP_CHANNEL_PARAMS;
++
+ #define NVA06F_CTRL_CMD_GPFIFO_SCHEDULE (0xa06f0103) /* finn: Evaluated from "(FINN_KEPLER_CHANNEL_GPFIFO_A_GPFIFO_INTERFACE_ID << 8) | NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS_MESSAGE_ID" */
+ typedef struct NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS {
+     NvBool bEnable;
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index 4f69457..4a3febd 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -87,6 +87,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_PENGVIN_PREEMPTS_GROUPS 0x50564708
+ #define NOUVEAU_GETPARAM_PENGVIN_STRAYS 0x50564709
+ #define NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2 0x5056470a
++#define NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS 0x5056470b
+ #define NOUVEAU_GEM_PLACE_MAX 32
+ 
+ struct drm_nouveau_getparam {

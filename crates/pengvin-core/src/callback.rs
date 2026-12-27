@@ -10,6 +10,7 @@ pub enum HookKind {
     Override,
     Phone,
     Overlay,
+    Call,
 }
 
 #[derive(Clone)]
@@ -52,7 +53,7 @@ impl<T> From<(T, usize)> for Callback<T> {
 
 #[derive(Default)]
 struct State {
-    handles: [Vec<u64>; 7],
+    handles: [Vec<u64>; 8],
     running: usize,
 }
 

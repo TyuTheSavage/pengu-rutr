@@ -30,11 +30,6 @@ curve = 0.7
 # 0 = none (the camera stops the frame the mouse does). Up to 0.9.
 smoothing = 0
 
-# Hotwiring with the keys: each tap of W turns the left side's stick around its edge by
-# this much of a whole turn (it starts straight down and turns anticlockwise, stopping straight up).
-minigame_tap_step = 0.06
-# ...and it slides back this much of a turn each second while no tap comes.
-minigame_tap_fall = 0.15
 # Continued movement in the same direction extends the hold.
 lockon_flick_counts = 50     # locked on (right click on someone): mouse counts that switch to the next target
 lockon_flick_ms = 120        # how long that switch holds the right stick, then rests as long

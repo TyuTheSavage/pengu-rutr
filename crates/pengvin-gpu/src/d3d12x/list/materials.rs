@@ -1,7 +1,5 @@
 use std::sync::{Arc, Mutex};
 
-use pengvin_shader::spirv::DispatchRows;
-
 use super::{CommandList, DrawCall, allocator, backend, barriers, bound, deferred, halves, kernels, marks, pipeline, push_words, to_gpu_va};
 use crate::d3d12x::objects::StageObject;
 use crate::vk::ffi::*;
@@ -12,7 +10,7 @@ use crate::vk::trail::own;
 #[derive(Clone, Copy)]
 struct Job {
     grid: u64,
-    count: u32,
+    rows_and_shader: u32,
     destination: u32,
     root: [u32; ROOT_WORDS],
 }
@@ -24,7 +22,6 @@ pub(super) struct Material {
     program: u32,
     address: u64,
     job: Job,
-    layout: Option<DispatchRows>,
 }
 
 impl Material {
@@ -34,7 +31,7 @@ impl Material {
         let at = pengvin_shader::spirv::STREAM_BASE as usize;
         let base = to_gpu_va(address + kernels::STREAM_RECORD - 4);
         root[at..at + 2].copy_from_slice(&halves(base));
-        Self { shader: Arc::clone(shader), program: 0, address, layout: None, job: Job { grid: to_gpu_va(address), count: 0, destination: 0, root } }
+        Self { shader: Arc::clone(shader), program: 0, address, job: Job { grid: to_gpu_va(address), rows_and_shader: 0, destination: 0, root } }
     }
 
     fn programs(&self) -> [u32; 4] {
@@ -68,12 +65,12 @@ impl Pages {
         }
     }
 
-    fn reserve(&mut self, vk: &'static backend::VkBackend, rows: &[Material]) -> Option<&ComputePass> {
+    fn reserve(&mut self, vk: &'static backend::VkBackend, rows: &[Material]) -> Option<&mut Page> {
         let commands = vk.grouped_compute.as_ref()?;
         let capacity = rows.len().next_power_of_two().max(SMALLEST);
         let size = (capacity / SMALLEST).ilog2() as usize;
         let free = FREE.lock().unwrap_or_else(|e| e.into_inner())[size].pop();
-        let mut page = match free {
+        let page = match free {
             Some(page) => page,
             None => {
                 let range = VkPushConstantRange {
@@ -88,28 +85,26 @@ impl Pages {
                 Page { pass, shaders: Vec::new() }
             }
         };
-        page.shaders.extend(rows.iter().map(|m| Arc::clone(&m.shader)));
         self.0.push((size, page));
-        self.0.last().map(|(_, page)| &page.pass)
+        self.0.last_mut().map(|(_, page)| page)
     }
 }
 
 impl CommandList {
     pub(super) fn flush_compute_pass(&mut self) {
+        self.measured = None;
+        self.close_launches();
+        self.close_swarms();
+        self.flush_hits();
         self.flush_joined();
-        self.flush_grouped();
-    }
-
-    pub(super) fn flush_grouped(&mut self) {
-        self.flush_grid();
         self.flush_materials();
     }
 
     pub(super) fn can_group_compute(&self, pso: &pipeline::PipelineState) -> bool {
         if pso.regeneration.is_some()
             || !self.outside_queries_and_predication() || self.batch.is_some()
-            || super::super::readback::has_targets() || super::super::dispatch_time::active()
-            || marks::enabled() || bound::full_frame()
+            || !self.readback.exact && super::super::readback::has_targets() || super::super::dispatch_time::active()
+            || super::super::pass_time::by_program() || marks::enabled() || bound::full_frame()
         {
             return false;
         }
@@ -125,8 +120,7 @@ impl CommandList {
         if !self.can_group_compute(pso) { return false }
         let Some(args) = pso.dispatch else { return false };
         let Some(vk) = backend::get() else { return false };
-        let grid = !pso.wave32 && args.threads == [64, 1, 1];
-        if !(grid || pso.wave32 && args.threads == [32, 1, 1]) || !vk.ctx.extensions.generated_compute
+        if !pso.wave32 || args.threads != [32, 1, 1] || !vk.ctx.extensions.generated_compute
             || !self.resolve_compute(pso, false)
         {
             return false;
@@ -134,12 +128,6 @@ impl CommandList {
         let Some(held) = self.compute_resolved.held(self.compute.resolved) else { return false };
         let Some(shader) = held.bound.indirect_shader().cloned() else { return false };
         let program = held.bound.programs()[0];
-        let layout = if grid {
-            if !held.bound.dispatch_grid || held.bound.variant().is_some() { return false }
-            Some(DispatchRows::new(args.user.sgprs))
-        } else {
-            None
-        };
         let mut root = [0; ROOT_WORDS];
         if let Some(variant) = held.bound.variant() {
             let at = pengvin_shader::spirv::VARIANT as usize;
@@ -150,8 +138,8 @@ impl CommandList {
         self.end_rendering();
         self.fill_stage_file(&mut root[..32], args.user, false);
         self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
-        let job = Job { grid: to_gpu_va(va), count: 0, destination: 0, root };
-        self.materials.push(Material { shader, program, address: va, job, layout });
+        let job = Job { grid: to_gpu_va(va), rows_and_shader: 0, destination: 0, root };
+        self.materials.push(Material { shader, program, address: va, job });
         if self.materials.len() == CAPACITY {
             self.flush_materials();
         }
@@ -164,6 +152,8 @@ impl CommandList {
         }
         let vk = backend::get().unwrap();
         let mut rows = std::mem::take(&mut self.materials);
+        crate::d3d12x::pass_time::materials(self.cmd, rows.iter().map(|row| row.program));
+        rows.iter().for_each(|row| crate::d3d12x::waves::dispatched(row.shader.shader(), row.program));
         vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
         self.record_queued(vk, self.cmd, &rows);
         rows.clear();
@@ -216,37 +206,19 @@ impl CommandList {
             return false;
         }
         let mut pool = allocator.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pass) = pool.materials.reserve(vk, rows) else {
+        let Some(page) = pool.materials.reserve(vk, rows) else {
             warn_once!("the material queue is unavailable; recording individual dispatches");
             return false;
         };
-        let mut first = 0;
-        while first < rows.len() {
-            let row = &rows[first];
-            let mut head = row.job;
-            let mut count = 1;
-            if let Some(layout) = row.layout {
-                let common = DispatchRows::COMMON;
-                for next in rows[first + 1..].iter().take(layout.count() - 1) {
-                    if next.layout != row.layout || !Arc::ptr_eq(&row.shader, &next.shader)
-                        || head.root[..common] != next.job.root[..common]
-                    {
-                        break;
-                    }
-                    let mut member = next.job;
-                    member.destination = layout.words(count).start as u32;
-                    unsafe { (jobs as *mut Job).add(first + count).write(member) };
-                    count += 1;
-                }
-                head.count = count as u32;
-                head.destination = layout.starts().start as u32;
+        for (at, row) in rows.iter().enumerate() {
+            if page.shaders.last().is_none_or(|prev| !Arc::ptr_eq(prev, &row.shader)) {
+                page.shaders.push(Arc::clone(&row.shader));
             }
-            unsafe { (jobs as *mut Job).add(first).write(head) };
-            first += count;
+            let job = Job { rows_and_shader: ((page.shaders.len() - 1) as u32) << 16, ..row.job };
+            unsafe { (jobs as *mut Job).add(at).write(job) };
         }
-        let shaders: Vec<_> = rows.iter().map(|r| r.shader.shader()).collect();
         let [a, b] = halves(to_gpu_va(jobs));
-        let [c, d] = halves(pass.stream_address());
+        let [c, d] = halves(page.pass.stream_address());
         let compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         if regions.is_none() {
             barriers::emit(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, compute, VK_ACCESS_2_SHADER_READ_BIT);
@@ -266,11 +238,11 @@ impl CommandList {
                 | if regions.is_some() { compute } else { 0 },
             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT
                 | if regions.is_some() { VK_ACCESS_2_SHADER_READ_BIT } else { 0 });
-        vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &shaders[..1]);
+        vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[rows[0].shader.shader()]);
         if self.pen.marks() {
             self.say_materials(cmd, rows);
         }
-        unsafe { pass.record(cmd, &shaders) };
+        unsafe { page.pass.record(cmd, rows.len(), page.shaders.iter().map(|s| s.shader())) };
         true
     }
 }

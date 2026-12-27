@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
+use pengvin_gpu::vk::cuda::Architecture;
 use pengvin_gpu::vk::dlssg::Mode;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
@@ -15,12 +16,39 @@ const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 // proprietary manifest and what they call it, so it is found by the library it loads.
 const ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
+pub(crate) const NVIDIA_CACHE: &str = "__GL_SHADER_DISK_CACHE";
 pub(crate) const NVIDIA_CACHE_COMPATIBILITY: &str = "__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY";
 const WIDE_CACHE_RELEASE: u32 = 580;
+/// The oldest release of NVIDIA's driver with VK_KHR_device_address_commands, which every draw needs.
+const NVIDIA_OLDEST: u32 = 615;
+// NVIDIA's Vulkan developer drivers got the extension long before the releases did.
+const NVIDIA_DEVELOPER: &str = "595.44.";
+const NVIDIA_GENERATOR: &str = "__GL_B730C21A";
+const NVIDIA_COMPILER: &str = "__GL_F9092C03";
+const NVIDIA_COMPILER_RELEASE: u32 = 620;
+const NVIDIA_TARGETS: [u32; 9] = [24, 32, 40, 48, 64, 80, 96, 128, 168];
+
+pengvin_core::switch!(THREE_WAVES = "dev.gpu.nvidia_three_waves", Never, Launch, "NVIDIA's compiler gives no shader more than 168 registers: room for three waves where the largest shaders had two.");
+pengvin_core::switch!(FOUR_WAVES = "dev.gpu.nvidia_four_waves", Never, Launch, "NVIDIA's compiler gives no shader more than 128 registers: room for four waves.");
+pengvin_core::switch!(FIVE_WAVES = "dev.gpu.nvidia_five_waves", Never, Launch, "NVIDIA's compiler gives no shader more than 96 registers: room for five waves.");
+pengvin_core::switch!(SIX_WAVES = "dev.gpu.nvidia_six_waves", Never, Launch, "NVIDIA's compiler gives no shader more than 80 registers: room for six waves.");
+pengvin_core::switch!(SPILL_TO_MEMORY = "dev.gpu.nvidia_spill_to_memory", Never, Launch, "NVIDIA's compiler spills registers of compute shaders to the card's memory and leaves the level 1 cache whole: by default it takes up to 48 KB of it for them.");
+pengvin_core::switch!(NEW_GENERATOR = "dev.gpu.nvidia_new_generator", Never, Launch, "Compiles compute shaders on RTX 50 cards with the code generator NVIDIA's driver ships turned off.");
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
+pengvin_core::switch!(DRIVER_SLEEPS = "dev.gpu.driver_sleeps", Nvidia, Launch,
+    "A thread the driver keeps until the card gets somewhere sleeps between looks instead of holding its core.");
+
+pengvin_core::switch!(LATE_BINDS = "dev.gpu.late_binds", Nvk, Launch,
+    "A thread that asks for card memory goes on while Nouveau maps it, and what is sent next waits for it on the card. Off, the thread waits behind every change of pages that came before.");
+
+pengvin_core::switch!(COMPUTE_CHAINS = "dev.gpu.compute_chains", Nvk, Launch,
+    "Compute work that waits for earlier compute work starts on the card by itself once that work is done. Off, the card stops for each wait.");
+
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
+use pengvin_core::config::en;
 use pengvin_core::mesa::Driver as MesaDriver;
+use pengvin_core::switch::{Host, Switch};
 use pengvin_game::resolution::Upscaler;
 
 fn shares_ram(gpu: &Gpu) -> bool {
@@ -41,7 +69,7 @@ fn kernel_driver(gpu: &Gpu) -> Option<String> {
     Some(link.file_name()?.to_str()?.to_owned())
 }
 
-fn runnable(gpu: &Gpu) -> bool {
+pub(crate) fn runnable(gpu: &Gpu) -> bool {
     let driver = kernel_driver(gpu);
     matches!((gpu.vendor, driver.as_deref()), (AMD, Some("amdgpu")) | (NVIDIA, Some("nvidia" | "nouveau")))
 }
@@ -85,17 +113,20 @@ pub(crate) fn rdna4(gpu: &Gpu) -> bool {
         .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4)
 }
 
-pub(crate) fn rdna3(gpu: &Gpu) -> bool {
-    gpu.device_id()
-        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna3)
-}
-
 pub(crate) fn nvidia_version_text() -> Option<String> {
     std::fs::read_to_string(NVIDIA_VERSION).ok()
 }
 
+fn nvidia_module() -> Option<String> {
+    Some(std::fs::read_to_string("/sys/module/nvidia/version").ok()?.trim().to_owned())
+}
+
+fn release(version: &str) -> Option<u32> {
+    version.split('.').next()?.parse().ok()
+}
+
 fn nvidia_release() -> Option<u32> {
-    std::fs::read_to_string("/sys/module/nvidia/version").ok()?.split('.').next()?.parse().ok()
+    release(&nvidia_module()?)
 }
 
 fn nvidia_version() -> Option<String> {
@@ -107,11 +138,33 @@ fn nvidia_version() -> Option<String> {
     Some(line.trim().to_owned()).filter(|line| !line.is_empty())
 }
 
+fn nvidia_knobs(most: Option<u32>, spill_to_memory: bool) -> Option<String> {
+    let mut newer = Vec::new();
+    let mut older = Vec::new();
+    if let Some(most) = most {
+        newer.push(format!("MaxRRegCount={most}"));
+        let targets: Vec<String> = NVIDIA_TARGETS.iter().filter(|target| **target <= most).map(u32::to_string).collect();
+        older.push(format!("RegTargetList={}", targets.join(",")));
+    }
+    if spill_to_memory {
+        newer.push("MaxSmemSpillSlots=0".to_owned());
+        older.push("MaxSmemSpillSlots=0".to_owned());
+    }
+    (!newer.is_empty()).then(|| format!("OmegaKnobs={{{}}} ocgKnobs={{{}}}", newer.join(" "), older.join(" ")))
+}
+
 #[derive(Debug, Clone)]
 pub struct Driver {
     pub family: Family,
     pub icd: Option<PathBuf>,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameGenerationKernels {
+    Driver,
+    Compiled(Architecture),
+    Nvxrt,
 }
 
 struct Ngx {
@@ -124,17 +177,26 @@ struct Ngx {
 impl Ngx {
     fn probe(gpus: &[Gpu], nvk: bool) -> Self {
         let driver = (!nvk).then(|| nvidia_release().unwrap_or_default());
-        let cards = gpus.iter().filter(|gpu| gpu.vendor == NVIDIA).filter_map(|gpu| {
-            let device = gpu.device_id()?;
-            if nvk {
-                return Some((device, MenuFacts::resolve(NVIDIA, device, "").tensor_cores));
-            }
-            let info = Path::new("/proc/driver/nvidia/gpus").join(gpu.sysfs.file_name()?).join("information");
-            let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
-                text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
-            });
-            Some((device, rtx))
-        }).collect();
+        // PCI enumeration includes unbound cards and cards held by another kernel driver
+        // (such as vfio-pci). Only cards bound to the selected driver are visible to NGX.
+        let kernel = if nvk { "nouveau" } else { "nvidia" };
+        let cards = gpus
+            .iter()
+            .filter(|gpu| gpu.vendor == NVIDIA && kernel_driver(gpu).as_deref() == Some(kernel))
+            .filter_map(|gpu| {
+                let device = gpu.device_id()?;
+                if nvk {
+                    return Some((device, MenuFacts::resolve(NVIDIA, device, "").tensor_cores));
+                }
+                let info = Path::new("/proc/driver/nvidia/gpus")
+                    .join(gpu.sysfs.file_name()?)
+                    .join("information");
+                let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
+                    text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
+                });
+                Some((device, rtx))
+            })
+            .collect();
         Self { driver, core: pengvin_gpu::vk::ngx::core_available(), cards }
     }
 
@@ -168,39 +230,75 @@ impl Driver {
     }
 
     pub fn dlss_files(&self, settings: &Settings, gpus: &[Gpu]) -> pengvin_gpu::external::dlss::Files {
-        static NGX: [OnceLock<Ngx>; 2] = [const { OnceLock::new() }; 2];
         let nvk = self.nvk_offers_nvx(settings);
         let native = self.family == Family::Nvidia && !settings.driver.overrides_icd()
             && (nvk || self.is_proprietary_nvidia(settings))
-            && NGX[usize::from(nvk)].get_or_init(|| Ngx::probe(gpus, nvk)).supports(settings.driver.gpu);
+            && Ngx::probe(gpus, nvk).supports(settings.driver.gpu);
         let mut files = settings.dlss_files(native);
         files.nvml = native && nvk;
+        files.kernels = files.nvml.then(|| self.architecture(settings, gpus)).flatten().filter(|&card| card == Architecture::Blackwell);
         files
+    }
+
+    fn architecture(&self, settings: &Settings, gpus: &[Gpu]) -> Option<Architecture> {
+        self.selected_gpu(settings, gpus)?.device_id().and_then(Architecture::of_device)
+    }
+
+    pub fn frame_generation_kernels(&self, settings: &Settings, gpus: &[Gpu]) -> FrameGenerationKernels {
+        if self.is_proprietary_nvidia(settings) {
+            return FrameGenerationKernels::Driver;
+        }
+        self.architecture(settings, gpus)
+            .filter(|card| matches!(card, Architecture::Turing | Architecture::Ampere | Architecture::Ada | Architecture::Blackwell))
+            .filter(|_| self.mesa(settings) == Some(MesaDriver::Nvk))
+            .map_or(FrameGenerationKernels::Nvxrt, FrameGenerationKernels::Compiled)
     }
 
     /// How DLSS Frame Generation reaches the card: `Some(true)` through nvxrt, `None` not at all.
     pub fn dlssg_through_nvxrt(&self, settings: &Settings) -> Option<bool> {
         let display = &settings.display;
         settings.prepare_dlssg().then(|| {
-            let kernels = self.nvk_runs_kernels(settings);
-            dlssg_route(self.is_proprietary_nvidia(settings), kernels, display.upscaler, display.frame_generation.dlssg())
+            let nvk = self.mesa(settings) == Some(MesaDriver::Nvk);
+            let kernels = self.frame_generation_kernels(settings, &gpus());
+            dlssg_route(kernels, nvk, display.upscaler, display.frame_generation.dlssg())
         })?
     }
 
     /// NVK runs NVIDIA's compiled kernels itself, unless nvxrt stands in front of it.
     fn nvk_offers_nvx(&self, settings: &Settings) -> bool {
-        self.nvk_runs_kernels(settings) && self.dlssg_through_nvxrt(settings).is_none()
+        self.mesa(settings) == Some(MesaDriver::Nvk) && self.dlssg_through_nvxrt(settings) != Some(true)
     }
 
-    /// NVIDIA's libraries bring kernels for RTX 50 as PTX only, which NVK can't compile.
-    fn nvk_runs_kernels(&self, settings: &Settings) -> bool {
-        self.mesa(settings) == Some(MesaDriver::Nvk) && {
-            let device = match settings.driver.gpu {
-                Some(card) => Some(card.device),
-                None => pick_gpu(settings, &gpus(), NVIDIA).and_then(Gpu::device_id),
-            };
-            !device.is_some_and(MenuFacts::nvidia_blackwell)
+    /// Why DLSS can't run here. NVK has none of the arithmetic d4r needs, so only NVIDIA's libraries work on it.
+    /// `core`: whether NVIDIA's `libnvidia-ngx.so.1`, which loads the others, is on this PC.
+    pub fn dlss_refusal(&self, settings: &Settings, files: &pengvin_gpu::external::dlss::Files, core: bool) -> Option<&'static str> {
+        if self.mesa(settings) != Some(MesaDriver::Nvk) || files.native_only() {
+            return None;
         }
+        let tensor_cores = |id| MenuFacts::resolve(NVIDIA, id, "").tensor_cores;
+        let rtx = || self.card(settings, &gpus()).is_some_and(|(vendor, id)| vendor == NVIDIA && tensor_cores(id));
+        Some(if files.native {
+            en("NVK can't run this Ray Reconstruction preset. Choose another one.")
+        } else if !core && rtx() {
+            en("DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR.")
+        } else if settings.driver.overrides_icd() && rtx() {
+            en("On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR.")
+        } else if gpus().iter().any(|gpu| gpu.vendor == NVIDIA && gpu.device_id().is_some_and(tensor_cores)) {
+            en("To use DLSS on NVK, choose the RTX card as the graphics card in the settings.")
+        } else {
+            en("DLSS on NVK needs a GeForce RTX card. Choose FSR.")
+        })
+    }
+
+    /// Puts FSR in the place of a DLSS that can't run here, and says why. Only for the launch at hand: the config
+    /// keeps DLSS, so it is back once it can run.
+    pub fn replace_refused_dlss(&self, settings: &mut Settings, files: &pengvin_gpu::external::dlss::Files, core: bool) -> Option<String> {
+        if settings.display.upscaler != Upscaler::Dlss {
+            return None;
+        }
+        let why = self.dlss_refusal(settings, files, core)?;
+        settings.display.upscaler = Upscaler::Fsr3;
+        Some(format!("{why} This launch uses FSR."))
     }
 
     fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {
@@ -303,7 +401,7 @@ impl Driver {
         };
         match &settings.driver.vulkan {
             Vulkan::Radv => Self::radv(settings),
-            Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
+            Vulkan::Host if has_nvidia() => nvidia("driver.vulkan"),
             Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
@@ -340,7 +438,17 @@ impl Driver {
         }
     }
 
+    /// The version of NVIDIA's own driver, picked in the settings and too old for the title. Auto leads to NVK instead.
+    pub fn outdated(&self, settings: &Settings) -> Option<String> {
+        let version = nvidia_module().filter(|version| !version.starts_with(NVIDIA_DEVELOPER))?;
+        let old = release(&version)? < NVIDIA_OLDEST;
+        (old && settings.driver.picked() && self.is_proprietary_nvidia(settings)).then_some(version)
+    }
+
     pub fn problem(&self, settings: &Settings) -> Option<String> {
+        if let Some(version) = self.outdated(settings) {
+            return Some(format!("NVIDIA driver {version} is too old. Install {NVIDIA_OLDEST} or newer."));
+        }
         let icd = self.icd.as_ref()?;
         if icd.is_file() {
             return None;
@@ -360,6 +468,7 @@ impl Driver {
         };
         if let Some(icd) = &self.icd {
             set("VK_DRIVER_FILES", icd.to_string_lossy().into_owned());
+            set("VK_LOADER_DEBUG", "error".to_owned());
         }
         let nvk = self.mesa(settings) == Some(MesaDriver::Nvk);
         if self.family == Family::Radv || nvk {
@@ -377,17 +486,36 @@ impl Driver {
                 }
             }
             Family::Nvidia if nvk => {
-                if self.nvk_offers_nvx(settings) {
-                    set("NVK_EXPERIMENTAL", "dlss".to_owned());
+                let late = crate::settings::switched(settings, self, &LATE_BINDS);
+                let stops = !crate::settings::switched(settings, self, &COMPUTE_CHAINS);
+                let words: Vec<_> = [("dlss", self.nvk_offers_nvx(settings)), ("late_binds", late), ("stage_waits", stops)]
+                    .into_iter()
+                    .filter_map(|(word, on)| on.then_some(word))
+                    .collect();
+                if !words.is_empty() {
+                    set("NVK_EXPERIMENTAL", words.join(","));
                 }
             }
             Family::Nvidia => {
                 let cache = settings.paths.nvidia_cache().to_string_lossy().into_owned();
-                set("__GL_SHADER_DISK_CACHE", "1".to_owned());
+                set(NVIDIA_CACHE, "1".to_owned());
                 set("__GL_SHADER_DISK_CACHE_PATH", cache);
                 set("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1".to_owned());
                 set("__GL_SHADER_DISK_CACHE_MAX_SIZE", "10737418240".to_owned());
                 set("__GL_SHADER_DISK_CACHE_SIZE", "12884901887".to_owned());
+                if crate::settings::switched(settings, self, &DRIVER_SLEEPS) {
+                    set("__GL_YIELD", "USLEEP".to_owned());
+                }
+                let known = nvidia_release() == Some(NVIDIA_COMPILER_RELEASE);
+                let on = |switch: &Switch| settings.dev.gpu.get(switch.name()).copied().unwrap_or_else(|| known && switch.starts().on(Host::Nvidia));
+                let waves = [(&SIX_WAVES, 80), (&FIVE_WAVES, 96), (&FOUR_WAVES, 128), (&THREE_WAVES, 168)];
+                let most = waves.into_iter().find(|(switch, _)| on(switch)).map(|(_, registers)| registers);
+                if let Some(knobs) = nvidia_knobs(most, on(&SPILL_TO_MEMORY)) {
+                    set(NVIDIA_COMPILER, knobs);
+                }
+                if on(&NEW_GENERATOR) {
+                    set(NVIDIA_GENERATOR, "0x80".to_owned());
+                }
             }
         }
         for (key, value) in &settings.driver.env {
@@ -453,12 +581,12 @@ impl Driver {
     }
 }
 
-fn dlssg_route(proprietary: bool, nvk_kernels: bool, upscaler: Upscaler, mode: Mode) -> Option<bool> {
-    if proprietary {
+fn dlssg_route(kernels: FrameGenerationKernels, nvk: bool, upscaler: Upscaler, mode: Mode) -> Option<bool> {
+    if kernels != FrameGenerationKernels::Nvxrt {
         return Some(false);
     }
     // nvxrt would also run native DLSS's kernels, and they come out black. NVK has only some of frame generation's.
-    let native_dlss = nvk_kernels && upscaler == Upscaler::Dlss && mode == Mode::Off;
+    let native_dlss = nvk && upscaler == Upscaler::Dlss && mode == Mode::Off;
     (!native_dlss).then_some(true)
 }
 
@@ -479,13 +607,24 @@ fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
     })
 }
 
-// A manifest may declare the word size of its library; one built for another (a multilib i686 copy) can't load here.
+// A multilib i686 copy can't load here. Some manifests declare the word size; Fedora's only point into /usr/lib.
 fn runs_here(manifest: &Path) -> bool {
     let Some(json) = std::fs::read_to_string(manifest).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
         return false;
     };
-    json.get("ICD").and_then(|icd| icd.get("library_arch")).and_then(|arch| arch.as_str())
-        .is_none_or(|arch| arch == (usize::BITS).to_string())
+    let declared = json.get("ICD").and_then(|icd| icd.get("library_arch")).and_then(|arch| arch.as_str())
+        .is_none_or(|arch| arch == (usize::BITS).to_string());
+    declared && library_of(manifest).is_none_or(|library| elf_bits(&library) == Some(usize::BITS))
+}
+
+fn elf_bits(library: &Path) -> Option<u32> {
+    let mut head = [0; 5];
+    std::fs::File::open(library).ok()?.read_exact(&mut head).ok()?;
+    match head {
+        [0x7f, b'E', b'L', b'F', 1] => Some(32),
+        [0x7f, b'E', b'L', b'F', 2] => Some(64),
+        _ => None,
+    }
 }
 
 fn icd_library(manifest: &Path) -> Option<PathBuf> {
@@ -527,6 +666,24 @@ pub fn mangohud_layer() -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             name.contains("mangohud") && name.ends_with(".json")
         })
+}
+
+fn hud_file() -> PathBuf {
+    pengvin_core::paths::state_home().join("mangohud-crash")
+}
+
+pub fn hud_ended(crashed: bool) {
+    let file = hud_file();
+    let saved = if crashed { std::fs::write(&file, "") } else { std::fs::remove_file(&file) };
+    if let Err(error) = saved
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "The launcher will not know whether MangoHud closed the title");
+    }
+}
+
+pub fn hud_crashed() -> bool {
+    hud_file().exists()
 }
 
 #[cfg(test)]

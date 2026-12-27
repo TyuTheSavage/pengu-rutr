@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,8 @@ pub enum Work {
     Pass {
         first_uses: bool,
         smart: bool,
+        #[serde(default)]
+        beside: bool,
         died: Option<i32>,
     },
     Alone {
@@ -119,6 +122,7 @@ pub fn step_spec(steps: &Steps, unit: Option<String>, work: Work) -> Spec<StepHa
             cpu_weight: None,
             swap: steps.settings.run.swap_max,
             stop_within_s: None,
+            yields: matches!(work, Work::Pass { beside: true, .. }),
         }),
         exe: steps.exe.clone(),
         command: "step",
@@ -225,7 +229,7 @@ impl Drop for ProgressWindow<'_> {
     }
 }
 
-fn preparation_lock(steps: &Steps) -> std::io::Result<File> {
+fn preparation_lock(steps: &Steps, stopped: impl Fn() -> bool) -> std::io::Result<File> {
     let dir = steps.settings.paths.cache.join("shaders");
     std::fs::create_dir_all(&dir)?;
     let file = File::options()
@@ -238,7 +242,7 @@ fn preparation_lock(steps: &Steps) -> std::io::Result<File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
-            Err(std::fs::TryLockError::WouldBlock) if child::stopped() => {
+            Err(std::fs::TryLockError::WouldBlock) if stopped() => {
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
             Err(std::fs::TryLockError::WouldBlock) => std::thread::park_timeout(Duration::from_millis(150)),
@@ -254,15 +258,26 @@ pub fn pass(
     log: Option<&File>,
     show_window: bool,
 ) -> Result<Passed, Failure> {
+    pass_left(steps, wanted, unit, reporter, log, show_window).map(|(passed, _)| passed)
+}
+
+pub fn pass_left(
+    steps: &Steps,
+    wanted: Precompile,
+    unit: Option<&str>,
+    reporter: &Reporter,
+    log: Option<&File>,
+    show_window: bool,
+) -> Result<(Passed, bool), Failure> {
     let _lease = if wanted == Precompile::Off {
         None
     } else {
-        match preparation_lock(steps) {
+        match preparation_lock(steps, child::stopped) {
             Ok(lock) => Some(lock),
-            Err(_) if child::stopped() => return Ok(Passed::Interrupted),
+            Err(_) if child::stopped() => return Ok((Passed::Interrupted, true)),
             Err(why) => {
                 reporter.note(&format!("shaders: cannot reserve the preparation journal: {why}"));
-                return Ok(Passed::Failed);
+                return Ok((Passed::Failed, true));
             }
         }
     };
@@ -271,7 +286,7 @@ pub fn pass(
         if let Some(poisoned) = &left.poisoned {
             reporter.note(poisoned);
         }
-        return Ok(Passed::Done);
+        return Ok((Passed::Done, left.all));
     };
     let _window = (show_window && reporter.allows_progress_window() && has_display())
         .then(|| ProgressWindow::open(steps, reporter))
@@ -281,40 +296,18 @@ pub fn pass(
         state: Stage::Started,
         code: None,
     });
-    let mut died = None;
-    let mut launches = 0;
-    let passed = loop {
-        let work = Work::Pass {
+    let passed = launched(
+        steps,
+        unit,
+        reporter,
+        |died| Work::Pass {
             first_uses: chosen == Pass::FirstUses,
             smart: wanted == Precompile::Smart,
-            died: died.take(),
-        };
-        let spec = step_spec(steps, unit.map(|unit| format!("{unit}-{launches}")), work);
-        launches += 1;
-        let Some(ran) = child::run(&spec, reporter, log)? else {
-            break Passed::Interrupted;
-        };
-        let last = ran.said.into_iter().rev().find(|message| {
-            matches!(message, Message::Checkpoint | Message::Finished | Message::Failed { .. })
-        });
-        match last {
-            _ if child::stopped() => break Passed::Interrupted,
-            Some(Message::Finished) => break Passed::Done,
-            Some(Message::Failed { why }) => {
-                reporter.note(&format!("shaders: {why}"));
-                break Passed::Failed;
-            }
-            _ if launches >= LAUNCHES => break Passed::Failed,
-            Some(Message::Checkpoint) => {}
-            _ => {
-                reporter.note(&format!(
-                    "shaders: the precompile step died (exit {}); it goes on without what it was compiling",
-                    ran.exit.code()
-                ));
-                died = Some(ran.exit.code());
-            }
-        }
-    };
+            beside: false,
+            died,
+        },
+        |spec| child::run(spec, reporter, log),
+    )?;
     match passed {
         Passed::Done => {}
         Passed::Failed => reporter.note("shaders: precompiling stopped; what it did not reach compiles in game"),
@@ -327,5 +320,99 @@ pub fn pass(
         state: Stage::Finished,
         code: (passed == Passed::Failed).then_some(1),
     });
+    Ok((passed, left.all && chosen != Pass::All))
+}
+
+fn launched(
+    steps: &Steps,
+    unit: Option<&str>,
+    reporter: &Reporter,
+    work: impl Fn(Option<i32>) -> Work,
+    run: impl Fn(&Spec<StepHandoff>) -> Result<Option<child::Ran>, Failure>,
+) -> Result<Passed, Failure> {
+    let mut died = None;
+    let mut launches = 0;
+    let passed = loop {
+        let work = work(died.take());
+        let beside = matches!(work, Work::Pass { beside: true, .. });
+        let spec = step_spec(steps, unit.map(|unit| format!("{unit}-{launches}")), work);
+        launches += 1;
+        let Some(ran) = run(&spec)? else {
+            break Passed::Interrupted;
+        };
+        let last = ran.said.into_iter().rev().find(|message| {
+            matches!(message, Message::Checkpoint | Message::Finished | Message::Failed { .. })
+        });
+        match last {
+            _ if child::stopped() || ran.stop.is_some() => break Passed::Interrupted,
+            Some(Message::Finished) => break Passed::Done,
+            Some(Message::Failed { why }) => {
+                reporter.note(&format!("shaders: {why}"));
+                break Passed::Failed;
+            }
+            _ if launches >= LAUNCHES => break Passed::Failed,
+            Some(Message::Checkpoint) => {}
+            _ if beside && ran.exit == child::Exit::Signal(libc::SIGKILL) => break Passed::Failed,
+            _ => {
+                reporter.note(&format!(
+                    "shaders: the precompile step died (exit {}); it goes on without what it was compiling",
+                    ran.exit.code()
+                ));
+                died = Some(ran.exit.code());
+            }
+        }
+    };
     Ok(passed)
+}
+
+const BESIDE_MIB: u64 = 4096;
+const BESIDE_SPARE_MIB: u64 = 3072;
+const TITLE_MIB: u64 = 17 << 10;
+const TITLE_STARTS: Duration = Duration::from_secs(60);
+
+pub struct Over<'a>(pub &'a AtomicBool);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn fits_beside() -> bool {
+    super::plan::available_ram_mib() >= TITLE_MIB + BESIDE_MIB + BESIDE_SPARE_MIB
+}
+
+pub fn beside(steps: &Steps, unit: &str, log: &File, over: &AtomicBool) {
+    let stopped = || over.load(Ordering::Relaxed) || child::stopped();
+    let started = Instant::now();
+    while started.elapsed() < TITLE_STARTS || super::plan::available_ram_mib() < BESIDE_MIB + BESIDE_SPARE_MIB {
+        if stopped() {
+            return;
+        }
+        std::thread::park_timeout(Duration::from_millis(250));
+    }
+    let Ok(_lease) = preparation_lock(steps, stopped) else { return };
+    let steps = Steps { memory_mib: BESIDE_MIB, settings: without_swap(&steps.settings), ..steps.clone() };
+    let quiet = Reporter::to(|_| {});
+    let stop = || stopped().then_some(child::Stop::Cancelled);
+    let passed = launched(
+        &steps,
+        Some(unit),
+        &quiet,
+        |died| Work::Pass { first_uses: false, smart: false, beside: true, died },
+        |spec| child::supervised(spec, &quiet, Some(log), child::Supervision { spawned: &|_| {}, heard: &|_, _| {}, stop: &stop }),
+    );
+    let said = match passed {
+        Ok(Passed::Done) => "shaders: every shader is prepared".to_owned(),
+        Ok(Passed::Interrupted) => "shaders: the next run goes on preparing what is left".to_owned(),
+        Ok(Passed::Failed) => "shaders: preparing while the title runs stopped; the next run tries again".to_owned(),
+        Err(why) => format!("shaders: preparing while the title runs failed: {}", why.message()),
+    };
+    let _ = writeln!(&mut &*log, "{said}");
+}
+
+fn without_swap(settings: &Settings) -> Settings {
+    let mut settings = settings.clone();
+    settings.run.swap_max = crate::settings::Memory::from_mib(0);
+    settings
 }

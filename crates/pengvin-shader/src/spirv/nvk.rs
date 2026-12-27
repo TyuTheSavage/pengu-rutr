@@ -1,8 +1,39 @@
 use super::builder::Builder;
 use super::cfg::Cfg;
+use super::facts::Fact;
 use super::lower::LoweringCtx;
 use super::ops::*;
 use crate::gfx10::Encoding;
+
+const READ_UNIFORM: u32 = 1 << 8;
+const READ_INVARIANT: u32 = 1 << 9;
+const READ_LOCAL: u32 = 1 << 10;
+const READ_SIGNED: u32 = 1 << 11;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Order {
+    Uniform,
+    Invariant,
+    Local,
+    Shared,
+    Coherent,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct At {
+    pub base: u32,
+    pub offset: u32,
+    pub imm: u32,
+    pub live: u32,
+    pub modulus: u32,
+    pub residue: u32,
+}
+
+impl At {
+    fn alignment(&self) -> u32 {
+        self.modulus.trailing_zeros() << 12 | self.residue << 16
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Loads {
@@ -70,6 +101,22 @@ impl Builder {
         let ty = self.ty_u32();
         let packed = self.const_u32(packed);
         self.emit_res(OP_NVK_IMAGE_SLOT, ty, &[slot, class, packed])
+    }
+
+    pub(super) fn nvk_heap_image(&mut self, ty: u32, index: u32) -> u32 {
+        self.emit_res(OP_NVK_HEAP_IMAGE, ty, &[index])
+    }
+
+    pub(super) fn nvk_heap_sampler(&mut self, index: u32) -> u32 {
+        let ty = self.ty_sampler();
+        self.emit_res(OP_NVK_HEAP_SAMPLER, ty, &[index])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nvk_heap_atomic(&mut self, ty: u32, index: u32, at: u32, shape: u32, op: u32, value: u32, compare: Option<u32>) -> u32 {
+        let mut operands = vec![index, at, self.const_u32(shape), self.const_u32(op), value];
+        operands.extend(compare);
+        self.emit_res(OP_NVK_HEAP_ATOMIC, ty, &operands)
     }
 
     pub(super) fn nvk_imad(&mut self, a: u32, b: u32, c: u32) -> u32 {
@@ -150,6 +197,80 @@ impl LoweringCtx<'_> {
 }
 
 impl LoweringCtx<'_> {
+    pub(super) fn nvk_constant(&mut self, [w0, w1, records]: [u32; 3], at: u32, n: u32) -> Vec<u32> {
+        let at = self.b.const_u32(at);
+        let word = self.b.ty_u32();
+        let ty = if n == 1 { word } else { self.b.ty_vec(word, n) };
+        let value = self.b.emit_res(OP_NVK_CONSTANT, ty, &[w0, w1, records, at]);
+        self.b.facts.tell(value, Fact::Uniform);
+        self.b.facts.tell(value, Fact::Immutable);
+        self.words_of(value, n)
+    }
+
+    fn words_of(&mut self, value: u32, n: u32) -> Vec<u32> {
+        let word = self.b.ty_u32();
+        (0..n).map(|i| if n == 1 { value } else { self.b.composite_extract(word, value, i) }).collect()
+    }
+
+    pub(super) fn nvk_read(&mut self, at: At, bytes: u32, order: Order, signed: bool) -> Vec<u32> {
+        let n = bytes.div_ceil(4);
+        let word = self.b.ty_u32();
+        let ty = if n == 1 { word } else { self.b.ty_vec(word, n) };
+        let mode = bytes | if signed { READ_SIGNED } else { 0 } | match order {
+            Order::Uniform => READ_UNIFORM,
+            Order::Invariant => READ_INVARIANT,
+            Order::Local => READ_LOCAL,
+            Order::Shared | Order::Coherent => 0,
+        } | at.alignment();
+        let [imm, mode] = [at.imm, mode].map(|v| self.b.const_u32(v));
+        let op = if order == Order::Coherent { OP_NVK_READ_COHERENT } else { OP_NVK_READ };
+        let value = self.b.emit_res(op, ty, &[at.base, at.offset, at.live, imm, mode]);
+        if matches!(order, Order::Uniform | Order::Invariant) {
+            self.b.facts.tell(value, Fact::Immutable);
+        }
+        if order == Order::Uniform {
+            self.b.facts.tell(value, Fact::Uniform);
+        }
+        self.words_of(value, n)
+    }
+
+    pub(super) fn nvk_write(&mut self, at: At, values: &[u32], bytes: u32, coherent: bool) {
+        let word = self.b.ty_u32();
+        let value = if let &[value] = values {
+            value
+        } else {
+            let ty = self.b.ty_vec(word, values.len() as u32);
+            self.b.composite_construct(ty, values)
+        };
+        let void = self.b.ty_void();
+        let [imm, mode] = [at.imm, bytes | at.alignment()].map(|v| self.b.const_u32(v));
+        let op = if coherent { OP_NVK_WRITE_COHERENT } else { OP_NVK_WRITE };
+        self.b.emit_res(op, void, &[at.base, at.offset, at.live, imm, value, mode]);
+    }
+
+    pub(super) fn nvk_shared_read(&mut self, at: u32, imm: u32, words: u32, align: [u32; 2]) -> Vec<u32> {
+        let lds = self.lds_var();
+        let word = self.b.ty_u32();
+        let ty = if words == 1 { word } else { self.b.ty_vec(word, words) };
+        let [imm, modulus, residue] = [imm, align[0], align[1]].map(|v| self.b.const_u32(v));
+        let value = self.b.emit_res(OP_NVK_SHARED_READ, ty, &[lds, at, imm, modulus, residue]);
+        self.words_of(value, words)
+    }
+
+    pub(super) fn nvk_shared_write(&mut self, at: u32, imm: u32, values: &[u32], align: [u32; 2]) {
+        let lds = self.lds_var();
+        let word = self.b.ty_u32();
+        let value = if let &[value] = values {
+            value
+        } else {
+            let ty = self.b.ty_vec(word, values.len() as u32);
+            self.b.composite_construct(ty, values)
+        };
+        let void = self.b.ty_void();
+        let [imm, modulus, residue] = [imm, align[0], align[1]].map(|v| self.b.const_u32(v));
+        self.b.emit_res(OP_NVK_SHARED_WRITE, void, &[lds, at, imm, modulus, residue, value]);
+    }
+
     pub(super) fn nvk_loads(&self) -> bool {
         self.nvk_loads != Loads::BoundedOnly && self.nvk_bounded_loads()
     }

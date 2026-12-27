@@ -3,18 +3,19 @@ use super::ops::*;
 
 pub const FRAME_WORD: u32 = super::TREE_FADE_WORD;
 /// Where v4 and v5 hold the pixel. A tile is four groups at full resolution, so it does not tell them apart.
-const PIXEL: usize = 0xd0;
+pub(crate) const PIXEL: usize = 0xd0;
 const PIXEL_ADDS: [u32; 4] = [0xd746_0004, 0x0401_0619, 0xd746_0005, 0x0409_060a];
 const PER_BYTE: u32 = 0x3b80_0000;
 const BELOW_ONE: u32 = 0x3f7f_ffff;
+pub(crate) const MIX: [u32; 2] = [1_664_525, 1_013_904_223];
 /// The bit of the frame word that is set for DLSS alone.
 const FOR_DLSS: u32 = 1;
-const ALWAYS: u32 = !0;
+pub(crate) const ALWAYS: u32 = !0;
 
-pub(super) struct Edits {
-    rays: &'static [(usize, [u8; 2])],
+pub(crate) struct Edits {
+    pub rays: &'static [(usize, [u8; 2])],
     /// Where, the instruction there, the register, its value, and the bits of the frame word that ask for it.
-    holds: &'static [(usize, u32, u8, u32, u32)],
+    pub holds: &'static [(usize, u32, u8, u32, u32)],
 }
 
 struct Program {
@@ -61,12 +62,18 @@ const PROGRAMS: [Program; 6] = [
     },
 ];
 
+const LIGHT: Program = Program {
+    id: 0x845c_3237,
+    bytes: 7552,
+    edits: Edits { rays: &[], holds: &[(0x388, 0xd404_0221, 34, 0x4000_0000, FOR_DLSS)] },
+};
+
 pub fn varies(id: u32) -> bool {
     PROGRAMS.iter().any(|p| p.id == id)
 }
 
-pub(super) fn edits(id: u32, code: &[u8]) -> Option<&'static Edits> {
-    let program = PROGRAMS.iter().find(|p| p.id == id)?;
+pub(crate) fn edits(id: u32, code: &[u8]) -> Option<&'static Edits> {
+    let program = PROGRAMS.iter().find(|p| p.id == id).unwrap_or(&LIGHT);
     let word = |at: usize| code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let rays = &program.edits.rays;
     let known = code.len() == program.bytes
@@ -133,7 +140,7 @@ impl LoweringCtx<'_> {
         let (uint, float) = (b.ty_u32(), b.ty_f32());
         let pixel = b.load(uint, pixel);
         let attempt = b.const_u32(attempt);
-        let (scale, step, half) = (b.const_u32(1_664_525), b.const_u32(1_013_904_223), b.const_u32(16));
+        let (scale, step, half) = (b.const_u32(MIX[0]), b.const_u32(MIX[1]), b.const_u32(16));
         let mut v = [pixel, attempt, frame].map(|word| {
             let word = b.emit_res(OP_I_MUL, uint, &[word, scale]);
             b.emit_res(OP_I_ADD, uint, &[word, step])

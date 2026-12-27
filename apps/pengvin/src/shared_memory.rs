@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
@@ -8,6 +8,9 @@ const GIB: u64 = 1 << 30;
 const LEAST_STREAM: u64 = 2 * GIB;
 const LEAST_PINCHED: u64 = 3 * GIB / 2;
 const CPU_CHUNKS_MOST: u64 = 2 * GIB;
+/// Discrete AMD cards whose GTT cap is at most this (16 and 24 GB machines, where Linux caps GTT
+/// at half of RAM) keep the CPU's streamed chunks in plain RAM so they do not fill the GTT.
+const TIGHT_GTT: u64 = 12 * GIB;
 const SLACK: u64 = 128 * MIB;
 const REGROW: u64 = 32 * MIB;
 const CALM_ROOM: u64 = 512 * MIB;
@@ -24,6 +27,7 @@ pub(crate) struct Machine {
     pub ram: u64,
     pub carve_out: u64,
     pub gtt: u64,
+    pub integrated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +50,10 @@ pub(crate) struct Stream {
 }
 
 impl Machine {
+    pub(crate) fn tight_gtt(self) -> bool {
+        self.integrated || (self.gtt != 0 && self.gtt <= TIGHT_GTT)
+    }
+
     pub(crate) fn stop_floor(self) -> u64 {
         (self.ram / 40).max(384 * MIB)
     }
@@ -59,6 +67,9 @@ impl Machine {
     }
 
     pub(crate) fn stream_budget(self, title: u64) -> u64 {
+        if !self.integrated {
+            return title;
+        }
         let card_side = (self.carve_out + self.gtt).saturating_sub(self.gtt_margin());
         let ram_side = self.carve_out + self.ram - self.ram / 4;
         (card_side.min(ram_side) / 4).clamp(LEAST_STREAM.min(title), title)
@@ -99,7 +110,7 @@ impl Guard {
     }
 
     pub(crate) fn step(&mut self, now: Reading, stream: Option<Stream>, at: Instant) -> Step {
-        let low = now.available < self.machine.stop_floor();
+        let low = self.machine.integrated && now.available < self.machine.stop_floor();
         if low && self.low_before {
             return Step::Stop;
         }
@@ -138,6 +149,20 @@ impl Guard {
     }
 }
 
+/// The RAM the title was given for a card that shares it.
+pub(crate) static SHARING_MIB: AtomicU64 = AtomicU64::new(0);
+
+/// Gives that RAM back where the card has a copy of the title's memory after all. Once the device is made.
+pub(crate) fn settle_limit() {
+    let given = SHARING_MIB.swap(0, Ordering::Relaxed);
+    if given != 0 && !pengvin_gpu::um::shared() {
+        match pengvin_linux::mem::lower_limit(given * MIB) {
+            Ok(()) => tracing::info!(given, "shared memory: the card has its own copy, so the title gets less RAM (MiB)"),
+            Err(why) => tracing::warn!(%why, given, "shared memory: the title keeps the RAM meant for a card that shares it (MiB)"),
+        }
+    }
+}
+
 struct Shared {
     machine: Machine,
     card: PathBuf,
@@ -145,6 +170,7 @@ struct Shared {
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 static RAM_SHORT: AtomicBool = AtomicBool::new(false);
+static GTT_SHORT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn machine() -> Option<Machine> {
     SHARED.get().map(|shared| shared.machine)
@@ -152,6 +178,10 @@ pub(crate) fn machine() -> Option<Machine> {
 
 pub(crate) fn ram_short() -> bool {
     RAM_SHORT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn gtt_short() -> bool {
+    GTT_SHORT.load(Ordering::Relaxed)
 }
 
 pub(crate) fn meminfo_mib(field: &str) -> u64 {
@@ -175,8 +205,25 @@ fn shares_ram(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::setti
         })
 }
 
-pub(crate) fn cpu_chunks_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>) -> u64 {
-    if shares_ram(gpus, wanted) { CPU_CHUNKS_MOST / MIB } else { 0 }
+fn tight_gtt_amd(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>) -> bool {
+    gpus.iter()
+        .filter(|gpu| {
+            gpu.vendor == pengvin_core::gpu::AMD
+                && wanted.is_none_or(|card| gpu.vendor == card.vendor && gpu.device_id() == Some(card.device))
+        })
+        .any(|gpu| sysfs_bytes(&gpu.sysfs, "mem_info_gtt_total").is_some_and(|gtt| gtt != 0 && gtt <= TIGHT_GTT))
+}
+
+pub(crate) fn cpu_chunks_mib(
+    gpus: &[pengvin_core::gpu::Gpu],
+    wanted: Option<pengvin_gpu::settings::Card>,
+    radv: bool,
+) -> u64 {
+    if shares_ram(gpus, wanted) || (radv && tight_gtt_amd(gpus, wanted)) {
+        CPU_CHUNKS_MOST / MIB
+    } else {
+        0
+    }
 }
 
 pub(crate) fn step_room_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>, available_mib: u64) -> u64 {
@@ -203,17 +250,20 @@ fn read_now(card: &Path) -> Option<Reading> {
 
 pub(crate) fn start(adapter: &pengvin_gpu::vk::context::Adapter) {
     let Some(card) = card_dir(adapter) else {
-        tracing::warn!(
-            vendor = %format_args!("{:#06x}", adapter.vendor),
-            device = %format_args!("{:#06x}", adapter.device),
-            "shared memory: the integrated GPU's memory counts are not readable; the title is not held to the machine's memory"
-        );
+        if adapter.integrated {
+            tracing::warn!(
+                vendor = %format_args!("{:#06x}", adapter.vendor),
+                device = %format_args!("{:#06x}", adapter.device),
+                "shared memory: the integrated GPU's memory counts are not readable; the title is not held to the machine's memory"
+            );
+        }
         return;
     };
     let machine = Machine {
         ram: meminfo_mib("MemTotal") * MIB,
         carve_out: sysfs_bytes(&card, "mem_info_vram_total").unwrap_or(0),
         gtt: sysfs_bytes(&card, "mem_info_gtt_total").unwrap_or(0),
+        integrated: adapter.integrated,
     };
     if machine.ram == 0 || machine.gtt == 0 || read_now(&card).is_none() {
         tracing::warn!(?machine, "shared memory: the machine's memory counts are not readable; the title is not held to them");
@@ -222,14 +272,26 @@ pub(crate) fn start(adapter: &pengvin_gpu::vk::context::Adapter) {
     if SHARED.set(Shared { machine, card }).is_err() {
         return;
     }
-    tracing::info!(
-        ram_mib = machine.ram / MIB,
-        carve_out_mib = machine.carve_out / MIB,
-        gtt_mib = machine.gtt / MIB,
-        shrink_below_mib = machine.shrink_floor() / MIB,
-        stop_below_mib = machine.stop_floor() / MIB,
-        "shared memory: the GPU uses the machine's RAM; the title's streaming shrinks when free RAM or the GPU's share runs low, and the title ends before the RAM runs out"
-    );
+    if machine.integrated {
+        tracing::info!(
+            ram_mib = machine.ram / MIB,
+            carve_out_mib = machine.carve_out / MIB,
+            gtt_mib = machine.gtt / MIB,
+            shrink_below_mib = machine.shrink_floor() / MIB,
+            stop_below_mib = machine.stop_floor() / MIB,
+            "shared memory: the GPU uses the machine's RAM; the title's streaming shrinks when free RAM or the GPU's share runs low, and the title ends before the RAM runs out"
+        );
+    } else {
+        tracing::info!(
+            ram_mib = machine.ram / MIB,
+            vram_mib = machine.carve_out / MIB,
+            gtt_mib = machine.gtt / MIB,
+            gtt_margin_mib = machine.gtt_margin() / MIB,
+            shrink_below_mib = machine.shrink_floor() / MIB,
+            tight_gtt = machine.tight_gtt(),
+            "shared memory: the title's streaming shrinks when free RAM or the kernel's RAM side for the card runs low"
+        );
+    }
     let spawned = std::thread::Builder::new().name("pengvin-memory-guard".into()).spawn(guard);
     if let Err(why) = spawned {
         tracing::warn!(%why, "shared memory: the memory guard's thread could not start");
@@ -241,6 +303,7 @@ fn guard() {
     let mut guard = Guard::new(shared.machine);
     let mut told: Option<(bool, u64, Instant)> = None;
     let mut limit: Option<(u64, Instant)> = None;
+    let mut held = false;
     loop {
         let Some(now) = read_now(&shared.card) else {
             std::thread::sleep(LOOK_EVERY);
@@ -253,11 +316,17 @@ fn guard() {
             limit = Some((pengvin_linux::mem::available() as u64, at));
         }
         let near_limit = limit.is_some_and(|(room, _)| room < shared.machine.stop_floor());
+        let gtt_short = shared.machine.gtt.saturating_sub(now.gtt_used) < shared.machine.gtt_margin();
         RAM_SHORT.store(near_limit || now.available < shared.machine.shrink_floor(), Ordering::Relaxed);
+        GTT_SHORT.store(gtt_short, Ordering::Relaxed);
         match guard.step(now, stream, at) {
             Step::Stop => stop(shared.machine, now, stream),
             Step::Hold(Some(target)) => {
-                crate::stream_pager::startup::hold_stream(target);
+                let limited = stream.is_some_and(|s| target < s.title_budget);
+                if held || limited || short {
+                    crate::stream_pager::startup::hold_stream(target);
+                    held = limited;
+                }
                 let tell = told.is_none_or(|(was_short, was_target, when)| {
                     (short != was_short && at.duration_since(when) >= TELL_EVERY) || target < was_target / 4 * 3
                 });

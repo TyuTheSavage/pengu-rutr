@@ -337,6 +337,7 @@ impl VkCopies {
         let read =
             unsafe { (self.get_semaphore_counter_value)(self.device, self.clock, &mut value) };
         if read == VK_SUCCESS {
+            crate::vk::sent::observed(self.clock, value);
             Ok(value)
         } else {
             Err(read)
@@ -404,7 +405,7 @@ impl VkCopies {
         let begin = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            flags: crate::vk::commands::usage(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
             pInheritanceInfo: std::ptr::null(),
         };
         let begun = unsafe { (self.begin_command_buffer)(cmd, &begin) };

@@ -50,6 +50,17 @@ impl Card {
         }
     }
 
+    pub(super) fn slotted(&self, made: PreparedView, key: &ImageViewKey, extent: [u32; 3]) -> Option<PreparedView> {
+        let Self::Native(native) = self else {
+            return Some(made);
+        };
+        let slotted = native.slotted(made, key, extent);
+        if slotted.is_none() {
+            self.destroy(made);
+        }
+        slotted
+    }
+
     pub(super) fn publish(
         &self,
         host: PreparedView,
@@ -68,8 +79,7 @@ impl Card {
             Self::Indexed(_, slots) => {
                 let format = dxgi_format_info(view.key.dxgi_format).map_or(0, |f| f.vk_format);
                 let words = slots.sampled_image_slot(
-                    host.view, view.key, format, view.desc.sample_count.max(1),
-                    [view.desc.width.min(u64::from(u32::MAX)) as u32, view.desc.height, view.desc.depth_or_array_size.into()],
+                    host.view, view.key, format, view.desc.sample_count.max(1), view.extent(),
                 )?;
                 Some(write(words, &mut |store| {
                     store_words(&words.slot, || slot_map::cleared(at, store))
@@ -83,6 +93,7 @@ impl Card {
             return;
         }
         let ctx = self.ctx();
+        crate::d3d12x::descriptors::indexed::heap::unviewed(prepared.view);
         // SAFETY: a view made here, which no slot holds and no list reads any more.
         unsafe { (ctx.dev.destroy_image_view)(ctx.device, prepared.view, std::ptr::null()) };
     }

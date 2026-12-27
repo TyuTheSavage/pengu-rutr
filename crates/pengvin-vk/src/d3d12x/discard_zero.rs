@@ -235,7 +235,7 @@ fn rows_from(text: &str) -> Vec<Row> {
 const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
 const PERFORMANCE_ROWS: std::ops::RangeInclusive<u32> = 167..=245;
 const QUALITY_1080P: ((u32, u32), (u32, u32)) = ((1280, 720), (1920, 1080));
-const QUALITY_1080P_ONLY_ROWS: std::ops::RangeInclusive<u32> = 275..=286;
+const QUALITY_1080P_ROWS: std::ops::RangeInclusive<u32> = 246..=289;
 
 fn built_in() -> &'static [Row] {
     static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
@@ -253,7 +253,7 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
         if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
             continue;
         }
-        if QUALITY_1080P_ONLY_ROWS.contains(&row.id) && !row.need && (render, output) != QUALITY_1080P {
+        if QUALITY_1080P_ROWS.contains(&row.id) && !row.need && (render, output) != QUALITY_1080P {
             continue;
         }
         for class in row.classes(render, output) {
@@ -429,40 +429,22 @@ pub fn full_reflections(on: bool) {
 
 /// Ray Regeneration stands in for the pass that writes the traced half of the title's full size reflections, and reads
 /// what that pass leaves as empty.
-pub fn regenerated() {
-    TITLE.regenerated.store(true, Ordering::Relaxed);
+pub fn regenerated(on: bool) {
+    TITLE.regenerated.store(on, Ordering::Relaxed);
 }
 
 pub fn sizes() -> ((u32, u32), (u32, u32)) {
     TITLE.sizes()
 }
 
-/// Effective discard-zeroing mode for the Radeon generation `amd` (`None` off AMD).
+/// Whether the discards `need` skips on the Radeon generation `amd` (`None` off AMD) still take their
+/// `UNDEFINED -> GENERAL` barrier (`Act::Reset`).
 ///
-/// Before GFX12, RADV keeps DCC keys in a colour image's binding. A discard `need` skips without its
-/// `UNDEFINED -> GENERAL` transition leaves them, so an aliased target reads keys another texture's bytes left
-/// behind (#2942 on RDNA 3; flashes and coloured blobs on RDNA 2). On GFX11 fall back to `DiscardZero::Fill`
-/// (which clears every discarded texture with batched barriers) unless diagnostic poisoning is explicitly
-/// enabled; on GFX10.3 `need` stays, and the discards it skips keep the transition (`resets_skipped`).
-pub fn effective_mode(
-    configured: DiscardZero,
-    amd: Option<pengvin_shader::HostGfx>,
-    poison: &DiscardPoison,
-) -> DiscardZero {
-    if configured == DiscardZero::Need
-        && amd == Some(pengvin_shader::HostGfx::Gfx11)
-        && *poison == DiscardPoison::None
-    {
-        DiscardZero::Fill
-    } else {
-        configured
-    }
-}
-
-/// Whether the discards `need` skips on the Radeon generation `amd` still take their `UNDEFINED -> GENERAL`
-/// barrier (`Act::Reset`): on GFX10.3 that resets the DCC keys without the clear `fill` pays for.
+/// Before GFX12, RADV keeps DCC keys in a colour image's binding. A discard `need` skips without that transition
+/// leaves them, so an aliased target reads keys another texture's bytes left behind (#2942 on RDNA 3; flashes and
+/// coloured blobs on RDNA 2). On GFX10.3 and GFX11 the transition resets them without the clear `fill` pays for.
 pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
-    amd == Some(pengvin_shader::HostGfx::Gfx10_3)
+    matches!(amd, Some(pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
 }
 
 thread_local! {
@@ -720,23 +702,6 @@ mod tests {
         ];
         for (name, whole, at, bytes, want) in cases {
             assert_eq!(fill_span(whole, at, bytes), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn effective_mode_falls_back_to_fill_for_need_on_gfx11() {
-        use pengvin_shader::HostGfx;
-
-        let cases = [
-            ("need_gfx11_no_poison", DiscardZero::Need, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Fill),
-            ("need_gfx11_with_poison", DiscardZero::Need, Some(HostGfx::Gfx11), DiscardPoison::Skipped, DiscardZero::Need),
-            ("fill_gfx11_no_poison", DiscardZero::Fill, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Fill),
-            ("each_gfx11_no_poison", DiscardZero::Each, Some(HostGfx::Gfx11), DiscardPoison::None, DiscardZero::Each),
-            ("need_gfx12_no_poison", DiscardZero::Need, Some(HostGfx::Gfx12), DiscardPoison::None, DiscardZero::Need),
-            ("need_gfx10_3_no_poison", DiscardZero::Need, Some(HostGfx::Gfx10_3), DiscardPoison::None, DiscardZero::Need),
-        ];
-        for (name, configured, amd, poison, want) in cases {
-            assert_eq!(effective_mode(configured, amd, &poison), want, "case {name}");
         }
     }
 }

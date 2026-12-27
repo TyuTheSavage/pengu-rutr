@@ -142,13 +142,13 @@ macro_rules! choices {
     };
     (@menu $label:literal / $short:literal) => { concat!($short, "\0").as_bytes() };
     (@menu $label:literal) => { concat!($label, "\0").as_bytes() };
-    ($ty:ty { $($value:expr => $label:literal),+ $(,)? }) => {
+    ($ty:ty { $($value:expr => $label:expr),+ $(,)? }) => {
         $crate::choices!(@ $ty, false, $($value => $label),+);
     };
-    (open $ty:ty { $($value:expr => $label:literal),+ $(,)? }) => {
+    (open $ty:ty { $($value:expr => $label:expr),+ $(,)? }) => {
         $crate::choices!(@ $ty, true, $($value => $label),+);
     };
-    (@ $ty:ty, $open:literal, $($value:expr => $label:literal),+) => {
+    (@ $ty:ty, $open:literal, $($value:expr => $label:expr),+) => {
         impl $crate::config::Setting for $ty {
             fn shape() -> $crate::config::Shape {
                 let options: ::std::vec::Vec<(Self, &'static str)> = ::std::vec![$(($value, $label)),+];
@@ -187,13 +187,24 @@ pub const fn en(text: &'static str) -> &'static str {
     text
 }
 
+/// What a setting left to the title shows as its value.
+pub const TITLE_DEFAULT: &str = en("Title Default");
+
+/// The title of a setting that declares none, from its field's name.
 pub fn title(name: &str) -> String {
-    let spaced = name.replace('_', " ");
-    let mut letters = spaced.chars();
-    letters
-        .next()
-        .map(|first| first.to_uppercase().chain(letters).collect())
-        .unwrap_or_default()
+    let words: Vec<String> = name.split('_').enumerate().map(|(at, word)| match word {
+        "rdna1" => "RDNA 1".to_owned(),
+        "fg" => "FG".to_owned(),
+        "gib" => "GiB".to_owned(),
+        "dpad" => "D-pad".to_owned(),
+        "bcpack" => "BCPack".to_owned(),
+        "ms" | "at" | "on" if at > 0 => word.to_owned(),
+        _ => {
+            let mut letters = word.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+        }
+    }).collect();
+    words.join(" ")
 }
 
 pub trait Section: Sized {

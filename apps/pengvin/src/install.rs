@@ -102,6 +102,16 @@ fn channel_of(folder: &Path, commit: &str) -> Channel {
     std::fs::read_to_string(folder.join("channel")).map_or(Channel::Stable, |record| recorded_channel(&record, commit))
 }
 
+/// Whether this process is a stable release, rather than a nightly or a build of one's own.
+pub fn stable_release() -> bool {
+    runs_installed()
+        && installed().is_some_and(|installed| {
+            let record = installed.exe.parent().and_then(|folder| std::fs::read_to_string(folder.join("channel")).ok());
+            let record = record.unwrap_or_default();
+            matches!(record.trim().split_once(' '), Some(("main", full)) if short(full) == installed.commit)
+        })
+}
+
 pub fn runs_installed() -> bool {
     let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     running.is_some() && running == installed().map(|installed| installed.exe)
@@ -221,10 +231,6 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
     if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
         build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
-    }
-    let priority = exe.with_file_name(crate::priority::PROGRAM);
-    if let Ok(program) = File::open(&priority) {
-        build.copy_exe(program, &format!(".partial.{}", unique_temp_suffix()), crate::priority::PROGRAM).at(priority.display())?;
     }
     let mut checkout = args.checkout();
     if let Some((source, _)) = &mut checkout && args.staged {
@@ -491,6 +497,8 @@ pub struct Build {
 pub struct Offer {
     pub commit: String,
     pub notes: String,
+    /// Whether the currently installed commit appears in the channel's release history.
+    pub installed_in_history: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,21 +512,22 @@ fn is_commit(id: &str) -> bool {
     id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Combines a commit's subject and body the way `git show --format=%B` does, for places that do
-/// not already show the subject beside the notes.
-fn full_notes(subject: &str, body: &str) -> String {
-    let subject = subject.trim();
-    let body = body.trim();
-    match (subject.is_empty(), body.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => subject.to_owned(),
-        (true, false) => body.to_owned(),
-        (false, false) => format!("{subject}\n\n{body}"),
+/// Notes shown below the subject when rolling back to an earlier build: the body after a blank
+/// line, or the whole message when a plain multi-line list has no separate title.
+fn previous_notes(message: &str) -> &str {
+    if let Some((_, body)) = message.split_once("\n\n") {
+        body.trim()
+    } else if let Some((_, body)) = message.split_once("\r\n\r\n") {
+        body.trim()
+    } else if message.contains('\n') {
+        message
+    } else {
+        ""
     }
 }
 
 /// `install.sh --check --history` prints the newest release ID on its own line, then one NUL-ended
-/// record per build: commit, date, subject and body, split by tabs.
+/// record per build: commit, date, subject and whole message, split by tabs.
 fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
     let newest = newest.trim_end_matches('\r');
@@ -528,7 +537,9 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     let mut offer = (current != short(newest)).then(|| Offer {
         commit: short(newest).to_owned(),
         notes: String::new(),
+        installed_in_history: false,
     });
+    let mut installed_in_history = false;
     let mut installed_notes = String::new();
     let mut previous = Vec::new();
     for record in history.split('\0') {
@@ -539,21 +550,25 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
         if !is_commit(commit) {
             continue;
         }
-        let body = fields.next().unwrap_or_default().trim();
+        let message = fields.next().unwrap_or_default().trim();
         if short(commit) == current {
-            installed_notes = full_notes(subject, body);
+            installed_in_history = true;
+            installed_notes = message.to_owned();
         } else if commit == newest {
             if let Some(offer) = &mut offer {
-                offer.notes = full_notes(subject, body);
+                offer.notes = message.to_owned();
             }
         } else {
             previous.push(Build {
                 commit: commit.to_owned(),
                 date: date.to_owned(),
                 subject: subject.to_owned(),
-                notes: body.to_owned(),
+                notes: previous_notes(message).to_owned(),
             });
         }
+    }
+    if let Some(offer) = &mut offer {
+        offer.installed_in_history = installed_in_history;
     }
     Ok(Releases { offer, installed_notes, previous })
 }

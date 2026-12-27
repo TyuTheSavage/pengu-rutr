@@ -3,6 +3,7 @@ const ARRAY: u32 = 3;
 const STRUCT: u32 = 4;
 const UNION: u32 = 5;
 const ENUM: u32 = 6;
+pub const TYPEDEF: u32 = 8;
 const VAR: u32 = 14;
 const DATASEC: u32 = 15;
 const ENUM64: u32 = 19;

@@ -3,9 +3,6 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : require
 #include "probe_trace.glsl"
-#ifndef PROBE_TRACE_RAW
-#include "turns.glsl"
-#endif
 
 layout(local_size_x = 32) in;
 
@@ -24,21 +21,20 @@ const uint empty = 0xffffffffu;
 
 uvec4 parameters;
 
+#ifdef PENGVIN_NVK
+#define param(off) cbvLoad1(parameters, off)
+#define value(off) uintBitsToFloat(param(off))
+#else
 uint param(uint off) { return cbvLoad1(parameters, off); }
 float value(uint off) { return uintBitsToFloat(param(off)); }
+#endif
 uint materialFlags(uint index) { return word(scene(608u), index * 116u); }
 
 bool closest(vec3 origin, vec3 direction, float extent, uint phase, inout Volumes volumes, inout Surface surface) {
     uint64_t va = structureAt(phase == 1u ? 96u : 32u);
     if (va == 0ul) return false;
     rayQueryEXT q;
-#ifdef SCREEN_PROBES_FAST
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va),
-                          gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                          0xdau, origin, 0.0, direction, extent);
-    while (rayQueryProceedEXT(q)) {}
-#else
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT,
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS,
                           0xdau, origin, 0.0, direction, extent);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
@@ -73,7 +69,6 @@ bool closest(vec3 origin, vec3 direction, float extent, uint phase, inout Volume
             rayQueryConfirmIntersectionEXT(q);
         }
     }
-#endif
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
     surface.distance = rayQueryGetIntersectionTEXT(q, true);
     surface.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
@@ -96,7 +91,7 @@ bool visibility(vec3 origin, vec3 direction, float distance, out bool inside) {
 #else
     float maxT = 10000.0;
 #endif
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT, 255u, origin, 0.0, direction, maxT);
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 255u, origin, 0.0, direction, maxT);
     float front = maxT;
     float back = maxT;
     while (rayQueryProceedEXT(q)) {
@@ -136,11 +131,7 @@ vec3 directionOf(uint code) {
     float phi = r == 0.0 ? 0.0 : fma(abs(xy.y) - abs(xy.x), 1.0 / r, 1.0) * uintBitsToFloat(0x3f490fdbu);
     float rev = uintBitsToFloat(0x3e22f983u);
     float turns = fma(phi, rev, -trunc(phi * rev));
-#ifdef PROBE_TRACE_RAW
     vec2 circle = vec2(cosine_turns(turns), sine_turns(turns));
-#else
-    vec2 circle = vec2(turns_trig(turns, true), turns_trig(turns, false));
-#endif
     vec3 magnitude = abs(vec3(circle * (sqrt(fma(-r, r, 2.0)) * r), fma(-r, r, 1.0)));
     return mix(magnitude, -magnitude, lessThan(vec3(xy, z), vec3(0.0)));
 }
@@ -166,10 +157,10 @@ void markCells(vec3 p, vec3 dir, bool coarse) {
             chosen = index;
             best = min(score, 1.0);
         } else {
-            putScalar(scene(3776u), index, param(0x74u));
+            putScalar(sceneCell(3776u), index, param(0x74u));
         }
     }
-    if (coarse && chosen != empty) putScalar(pass(288u), chosen, 64u);
+    if (coarse && chosen != empty) putScalar(passCell(288u), chosen, 64u);
 }
 
 float reach(vec3 origin, uint flags) {
@@ -185,9 +176,8 @@ float reach(vec3 origin, uint flags) {
 
 uint emitRay(uint probe, uint ray) {
     uint id = probe * 128u + ray;
-    uint64_t addr = recordAt(pass(224u), probe, 12u);
-    uvec3 info = addr == 0ul ? uvec3(0u) : uvec3(ReadWords(addr).w[0], ReadWords(addr).w[1], ReadWords(addr).w[2]);
-    uint code = recordWord(scene(224u), id);
+    uvec3 info = recordWords3(pass(224u), probe);
+    uint code = recordWord(sceneCell(224u), id);
     float depth = uintBitsToFloat(info.y);
     Surface h = Surface(-1.0, empty, empty, empty, empty, vec2(0.0), false, false);
     bool hit = false;
@@ -207,7 +197,7 @@ uint emitRay(uint probe, uint ray) {
         if (ray > 119u && (flags & 1u) != 0u) {
             offset = partial ? 0.08 : 0.02;
         } else if (partial) {
-            float x = uintBitsToFloat(fmtLoad1(pass(128u), id));
+            float x = uintBitsToFloat(fmtLoad1(passCell(128u), id));
             vec4 ramp = uintBitsToFloat(cbvLoad4(parameters, 0x110u));
             offset = min(x, fma(ramp.y - ramp.x, nclamp(fma(x, ramp.z, ramp.w), 0.0, 1.0), ramp.x));
         }
@@ -274,20 +264,20 @@ uint emitRay(uint probe, uint ray) {
     uint a = (water << 27) | (uv.y << 16) | (uint(sheet) << 15) | (packHalf2x16(vec2(h.distance, 0.0)) & 0x7fffu);
     uint b = (h.instance << 17) | ((boundary & 127u) << 10) | (h.geometry & 1023u);
     uint c = (uint(hit) << 31) | (uint(h.front) << 30) | (uint(h.distant) << 29) | (uint(visible) << 28) | ((h.primitive & 0x1ffffu) << 11) | uv.x;
-    uvec4 records = pass(352u);
+    Cell records = passCell(352u);
     writeWord(records, 3u * id, a);
     writeWord(records, 3u * id + 1u, b);
     writeWord(records, 3u * id + 2u, c);
-    writeWord(pass(384u), id, layer);
-    if (bin != 65535u) putScalar(pass(320u), id, bin);
+    writeWord(passCell(384u), id, layer);
+    if (bin != 65535u) putScalar(passCell(320u), id, bin);
     return bin;
 }
 
 void main() {
-    uint header = recordWord(pass(64u), gl_WorkGroupID.x);
+    uint header = recordWord(passCell(64u), gl_WorkGroupID.x);
     uint lane = gl_LocalInvocationIndex;
     if (lane > (header >> 27) - 1u) return;
-    uint slot = recordWord(pass(0u), (header & 0x7ffffffu) + lane);
+    uint slot = recordWord(passCell(0u), (header & 0x7ffffffu) + lane);
     parameters = pass(448u);
     grid = scene(896u);
     uint bin = emitRay(slot & 65535u, slot >> 16);

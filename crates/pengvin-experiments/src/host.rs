@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS interruptions(
  attempts INTEGER NOT NULL, PRIMARY KEY(participant,experiment)
 );
 CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY, experiment INTEGER NOT NULL REFERENCES experiments, participant TEXT NOT NULL REFERENCES participants, gpu TEXT NOT NULL, outcome TEXT NOT NULL, submitted INTEGER NOT NULL, result BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS execution_failures(id TEXT PRIMARY KEY REFERENCES executions ON DELETE CASCADE, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sample_versions(id TEXT PRIMARY KEY,revision TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempt_versions(
  participant TEXT NOT NULL, experiment INTEGER NOT NULL REFERENCES experiments ON DELETE CASCADE,
@@ -126,7 +127,7 @@ impl Host {
         let mut db = Connection::open(path.join("host.sqlite"))?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
         db.execute_batch(SCHEMA)?;
         Self::index_samples(&mut db)?;
@@ -387,6 +388,37 @@ impl Host {
             more: rows.next()?.is_some(),
         })
     }
+    fn automatic_blocked(db: &Connection, peer: &str, now: i64) -> Result<bool> {
+        let failures: u32 = db.query_row(
+            "SELECT COUNT(DISTINCT e.experiment)
+             FROM executions e
+             LEFT JOIN execution_failures ef ON ef.id = e.id
+             LEFT JOIN sample_versions v ON v.id = e.id
+             WHERE e.participant = ?1
+               AND e.submitted > ?2
+               AND e.outcome = 'failed'
+               AND coalesce(ef.kind, '') != 'Download'
+               AND NOT EXISTS (
+                   SELECT 1 FROM executions e2
+                   JOIN execution_failures ef2 ON ef2.id = e2.id
+                   JOIN sample_versions v2 ON v2.id = e2.id
+                   WHERE e2.experiment = e.experiment
+                     AND v2.revision = v.revision
+                     AND e2.submitted > ?2
+                     AND ef.kind NOT IN ('Gpu', 'Unknown')
+                     AND e2.participant != e.participant
+                     AND e2.outcome = 'failed'
+                     AND ef2.kind = ef.kind
+               )
+               AND e.rowid > coalesce((
+                   SELECT MAX(rowid) FROM executions
+                   WHERE participant = ?1 AND outcome IN ('completed', 'supplemental')
+               ), 0)",
+            params![peer, now - 3600],
+            |row| row.get(0),
+        )?;
+        Ok(failures >= model::SESSION_FAILURE_LIMIT)
+    }
     fn offers(
         db: &Connection,
         peer: &str,
@@ -395,17 +427,8 @@ impl Host {
         requested: Option<i64>,
         renewing: Option<&str>,
     ) -> Result<Vec<Offer>> {
-        if c.until.is_some() && renewing.is_none() {
-            let failures: u32 = db.query_row(
-                "SELECT count(*) FROM (SELECT outcome FROM executions
-                 WHERE participant=?1 AND submitted>?2 ORDER BY rowid DESC LIMIT ?3)
-                 WHERE outcome='failed'",
-                params![peer, now - 3600, model::SESSION_FAILURE_LIMIT],
-                |row| row.get(0),
-            )?;
-            if failures >= model::SESSION_FAILURE_LIMIT {
-                return Ok(Vec::new());
-            }
+        if c.until.is_some() && renewing.is_none() && Self::automatic_blocked(db, peer, now)? {
+            return Ok(Vec::new());
         }
         let mut eligible = Vec::new();
         let schedule: std::collections::HashMap<_, _> =
@@ -469,14 +492,17 @@ impl Host {
                 continue;
             };
             let used: bool = db.query_row(
-                "SELECT count(*) FILTER(WHERE outcome IN ('completed','supplemental'))>0
-                     OR count(*) FILTER(WHERE outcome='failed')
+                "SELECT count(*) FILTER(WHERE e.outcome IN ('completed','supplemental'))>0
+                     OR count(*) FILTER(WHERE e.outcome='failed' AND coalesce(ef.kind, '') != 'Download')
                       + coalesce((SELECT attempts FROM interruptions JOIN attempt_versions USING(participant,experiment)
                                   WHERE experiment=?1 AND participant=?2 AND revision=?6),0)
                       + (SELECT count(*) FROM reservations JOIN sample_versions USING(id)
                           WHERE experiment=?1 AND participant=?2 AND revision=?6
                           AND expires BETWEEN 1 AND ?4 AND id IS NOT ?5) >= ?3
-                 FROM executions JOIN sample_versions USING(id) WHERE experiment=?1 AND participant=?2 AND revision=?6",
+                 FROM executions e
+                 JOIN sample_versions sv ON sv.id = e.id
+                 LEFT JOIN execution_failures ef ON ef.id = e.id
+                 WHERE e.experiment=?1 AND e.participant=?2 AND sv.revision=?6",
                 params![id, peer, model::FAILURE_LIMIT, now, renewing, offer.experiment.revision()],
                 |r| r.get(0),
             )?;
@@ -1230,6 +1256,23 @@ impl Host {
                 zstd::bulk::compress(&serde_json::to_vec(&record)?, 3)?
             ],
         )?;
+        if outcome == "failed" {
+            let kind = if record.execution.transient_download() {
+                "Download".into()
+            } else if record.execution.gpu_failed() {
+                "Gpu".into()
+            } else {
+                record
+                    .execution
+                    .failure
+                    .map(|f| format!("{f:?}"))
+                    .unwrap_or_else(|| "Unknown".into())
+            };
+            tx.execute(
+                "INSERT INTO execution_failures VALUES(?1,?2)",
+                params![lease, kind],
+            )?;
+        }
         tx.execute(
             "INSERT INTO cohort VALUES(?1,?2)",
             params![lease, architecture.as_str()],
@@ -1379,6 +1422,7 @@ pub async fn serve(
     path: PathBuf,
     key: iroh::SecretKey,
     receiver: Option<iroh::EndpointId>,
+    port: u16,
 ) -> Result<()> {
     let host = Arc::new(Mutex::new(Host::open(&path)?));
     let _lock = storage::lock(&path.join("host.lock"))?.context("another host is running")?;
@@ -1389,6 +1433,9 @@ pub async fn serve(
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(key)
         .alpns(protocols)
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port))?
+        .bind_addr_with_opts((std::net::Ipv6Addr::UNSPECIFIED, port), iroh::endpoint::BindOpts::default().set_is_required(false))?
         .bind()
         .await?;
     let _ = tokio::time::timeout(wire::TIMEOUT, endpoint.online()).await;

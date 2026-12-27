@@ -9,7 +9,6 @@ pub(super) mod catalog;
 pub(super) mod family;
 mod kept;
 mod layout;
-pub(super) use layout::set_zero_only;
 mod receipts;
 pub(super) mod translation;
 
@@ -92,6 +91,15 @@ pub(crate) fn io_stats() -> Option<String> {
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static SET_ASIDE: AtomicBool = AtomicBool::new(false);
+static FILLED_BESIDE: AtomicBool = AtomicBool::new(false);
+
+pub fn filled_beside() {
+    FILLED_BESIDE.store(true, Ordering::Relaxed);
+}
+
+fn is_filled_beside() -> bool {
+    FILLED_BESIDE.load(Ordering::Relaxed)
+}
 static KEEPING_STOPPED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,7 +343,9 @@ impl ObjectStore {
     }
 
     fn content(&self, key: &[u8; 32]) -> [u8; 32] {
-        self.verified_spirv(key).unwrap_or_else(|| receipts::exact(key))
+        self.verified_spirv(key)
+            .or_else(|| self.catalog.as_ref()?.late(key))
+            .unwrap_or_else(|| receipts::exact(key))
     }
 
     fn kept(&self, content: &[u8; 32]) -> Option<Vec<u8>> {
@@ -385,12 +395,6 @@ impl ObjectStore {
         self.bytes_loaded
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
         Some(raw)
-    }
-
-    pub(super) fn has_prior_binary(&self, input: &[u8; 32]) -> bool {
-        self.catalog.as_ref().is_some_and(|catalog| {
-            catalog.prior_contents(input).iter().any(|content| self.contains_spirv(content) || self.peer_has_spirv(content))
-        })
     }
 
     pub(super) fn peer_has_spirv(&self, spirv: &[u8; 32]) -> bool {
@@ -510,29 +514,35 @@ impl ObjectStore {
     ) -> std::io::Result<usize> {
         let mut record = merged.to_vec();
         record.extend_from_slice(&variant.to_le_bytes());
-        let input = Self::merged_input(key);
-        let content = if let (Some(catalog), Some(proof)) = (&self.catalog, proof) {
-            let content = *blake3::hash(&record).as_bytes();
-            catalog.associate(&input, std::slice::from_ref(proof), &content);
-            content
-        } else {
-            receipts::exact(&input)
-        };
-        if self.content(&input) != content {
-            return Err(std::io::Error::other("merged program mapping unavailable"));
-        }
-        self.save_in(&self.merged_root, &content, &record)
+        self.keep_record(&Self::merged_input(key), &record, proof)
     }
 
-    /// The merged translation and the variant the object `key` runs as, when one was recorded.
-    pub(crate) fn load_merged(&self, key: &[u8; 32]) -> Option<([u8; 32], u32)> {
+    fn keep_record(&self, input: &[u8; 32], record: &[u8], proof: Option<&[u8; 32]>) -> std::io::Result<usize> {
+        let content = if let (Some(catalog), Some(proof)) = (&self.catalog, proof) {
+            let content = *blake3::hash(record).as_bytes();
+            catalog.associate(input, std::slice::from_ref(proof), &content);
+            content
+        } else {
+            receipts::exact(input)
+        };
+        if self.content(input) != content {
+            return Err(std::io::Error::other("the store could not name a record of its own"));
+        }
+        self.save_in(&self.merged_root, &content, record)
+    }
+
+    fn kept_record(&self, input: &[u8; 32]) -> Option<Vec<u8>> {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
-        let content = self.content(&Self::merged_input(key));
-        let raw = std::fs::read(Self::entry_path_in(&self.merged_root, &content)).ok()?;
+        let mut raw = std::fs::read(Self::entry_path_in(&self.merged_root, &self.content(input))).ok()?;
         check_entry(&raw).ok()?;
-        let record = raw.get(HEADER_LEN..).filter(|r| r.len() == 36)?;
+        raw.drain(..HEADER_LEN);
+        Some(raw)
+    }
+
+    pub(crate) fn load_merged(&self, key: &[u8; 32]) -> Option<([u8; 32], u32)> {
+        let record = self.kept_record(&Self::merged_input(key)).filter(|record| record.len() == 36)?;
         let merged: [u8; 32] = record[..32].try_into().ok()?;
         let variant = u32::from_le_bytes(record[32..].try_into().ok()?);
         (variant < pengvin_shader::merge::MAX_PROGRAMS as u32).then_some((merged, variant))

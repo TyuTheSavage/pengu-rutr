@@ -59,15 +59,45 @@ pub(super) struct Hold {
     oldest: u32,
     oldest_before: u32,
     pressure: f32,
+    let_go_from: f32,
     quota: u32,
+    stride: usize,
+    stride_shift: u8,
+    stride_mul: u64,
 }
 
 impl Hold {
+    fn set_stride(&mut self, stride: usize) {
+        self.stride = stride;
+        if stride.is_power_of_two() {
+            self.stride_shift = stride.trailing_zeros() as u8;
+            self.stride_mul = 0;
+        } else if stride >= 2 && stride <= (1usize << 31) {
+            self.stride_shift = 0;
+            self.stride_mul = (((1u128 << 64) + stride as u128 - 1) / stride as u128) as u64;
+        } else {
+            self.stride_shift = 0;
+            self.stride_mul = 0;
+        }
+    }
+
+    #[inline]
+    fn group_index(&self, diff: usize) -> usize {
+        if self.stride_mul != 0 && (diff as u64) <= u64::from(u32::MAX) {
+            ((u128::from(diff as u64) * u128::from(self.stride_mul)) >> 64) as usize
+        } else if self.stride_mul == 0 && self.stride.is_power_of_two() {
+            diff >> self.stride_shift
+        } else {
+            diff / self.stride
+        }
+    }
+
     fn step(&mut self, now: Instant, used: u64, budget: u64, card: f32) {
         self.walk = self.walk.wrapping_add(1).max(1);
         self.held_before = std::mem::take(&mut self.held);
         self.oldest_before = std::mem::take(&mut self.oldest);
         self.measure(now, used, budget, card);
+        self.let_go_from = self.oldest_before as f32 * (1.0 - self.pressure);
         self.quota = if self.pressure == 0.0 {
             0
         } else {
@@ -98,10 +128,14 @@ impl Hold {
             group.since = self.walk;
             group.returns = if last == 0 { 0 } else { group.returns.saturating_add(1) };
         }
-        let age = self.walk.wrapping_sub(group.since) / (1 + u32::from(group.returns));
+        let span = self.walk.wrapping_sub(group.since);
+        let age = if group.returns == 0 {
+            span
+        } else {
+            span / (1 + u32::from(group.returns))
+        };
         self.oldest = self.oldest.max(age);
-        let let_go_from = self.oldest_before as f32 * (1.0 - self.pressure);
-        if self.quota > 0 && age as f32 >= let_go_from {
+        if self.quota > 0 && age as f32 >= self.let_go_from {
             self.quota -= 1;
             *group = Group::default();
             return false;
@@ -132,6 +166,20 @@ extern "win64" fn group_tier(group: u64) -> u8 {
     if held(t, group as usize) { applied } else { wanted }
 }
 
+#[cold]
+#[inline(never)]
+fn advance_tick(t: &At, hold: &mut Hold, tick: u32, count: usize) {
+    hold.tick = Some(tick);
+    if hold.groups.len() != count {
+        hold.groups.clear();
+        hold.groups.resize(count, Group::default());
+    }
+    let (used, budget) = pool(t);
+    hold.step(Instant::now(), used, budget, t.layer.crowding());
+    pengvin_probe::tally!("streaming: groups kept in more detail than asked", u64::from(hold.held_before));
+}
+
+#[inline(never)]
 fn held(t: &At, group: usize) -> bool {
     let mut hold = locked(&t.state.hold);
     let tick = t.tick();
@@ -140,16 +188,20 @@ fn held(t: &At, group: usize) -> bool {
         (get::<usize>(pool), get::<u32>(pool + GROUP_STRIDE) as usize, get::<u32>(pool + GROUP_COUNT) as usize)
     };
     if hold.tick != Some(tick) {
-        hold.tick = Some(tick);
-        if hold.groups.len() != count {
-            hold.groups.clear();
-            hold.groups.resize(count, Group::default());
-        }
-        let (used, budget) = pool(t);
-        hold.step(Instant::now(), used, budget, t.layer.crowding());
-        pengvin_probe::tally!("streaming: groups kept in more detail than asked", u64::from(hold.held_before));
+        advance_tick(t, &mut hold, tick, count);
     }
-    stride != 0 && hold.keeps(group.wrapping_sub(first) / stride)
+    if stride == 0 {
+        return false;
+    }
+    if hold.stride != stride {
+        hold.set_stride(stride);
+    }
+    let diff = group.wrapping_sub(first);
+    if diff >= count.saturating_mul(stride) {
+        return false;
+    }
+    let idx = hold.group_index(diff);
+    hold.keeps(idx)
 }
 
 pub(super) fn calls(m: &Mips) -> [(&'static str, &CallSite, usize); 1] {

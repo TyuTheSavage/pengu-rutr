@@ -25,6 +25,7 @@ pub fn set_benchmark_uncapped(active: bool) {
 
 #[derive(Default)]
 pub struct DisplayState {
+    pub output: Option<(u32, u32)>,
     pub listed_wide: Option<(u32, u32)>,
     pub interval_ms: Option<f64>,
 }
@@ -113,6 +114,7 @@ pub struct Session {
     pub display: DisplayState,
     pub world_mip_bias: Box<dyn Fn() -> f32 + Send + Sync>,
     pub hud: fn() -> crate::hud::Status,
+    pub external_upscaler: Box<dyn Fn() -> bool + Send + Sync>,
     pub input: fn(Option<(u32, u32)>) -> FrameContext,
     pub hud_inset: fn(u32, u32) -> Option<i32>,
     pub camera: fn() -> Option<[f32; 3]>,
@@ -160,8 +162,17 @@ pub fn phase_name(id: u32) -> Option<&'static str> {
     (SESSION.load().as_ref()?.phase_name)(id)
 }
 
+/// Whether FSR, DLSS or XeSS runs in place of the title's own upscaler.
+pub fn external_upscaler() -> bool {
+    SESSION.load().as_ref().is_some_and(|s| (s.external_upscaler)())
+}
+
 pub fn world_mip_bias() -> f32 {
     SESSION.load().as_ref().map_or_else(|| crate::settings::settings().world_mip_bias, |s| (s.world_mip_bias)())
+}
+
+pub fn output() -> Option<(u32, u32)> {
+    SESSION.load().as_ref()?.display.output
 }
 
 pub fn listed_wide() -> Option<(u32, u32)> {
@@ -938,6 +949,15 @@ pub fn coalesce_title_submissions(mark: PresentMark, merged: u64) {
     }
 }
 
+pub fn split_title_submissions(mark: PresentMark, more: u64) {
+    let mut slot = present_sampler();
+    if let Some(sampler) = slot.as_mut().filter(|sampler| sampler.run.generation == mark.epoch)
+        && let Some(outstanding) = sampler.title_outstanding.get_mut(&mark.boundary)
+    {
+        *outstanding += more;
+    }
+}
+
 pub fn record_title_submission(
     mark: PresentMark,
     graphics: bool,
@@ -1467,8 +1487,9 @@ pub extern "win64" fn wait(
             // SAFETY: as above.
             let flip = unsafe { token.read() };
             let _waiting = crate::frame_cost::wait();
+            let _doing = crate::vk::sent::idle::doing(crate::vk::sent::idle::What::Flip);
             policy.flip(flip, timeout_ms, flags, |point, left| {
-                crate::console_side::wait(&[point], left.unwrap_or(u64::MAX)).unwrap_or(true)
+                crate::console_side::wait(&[crate::pacing::early::point(point)], left.unwrap_or(u64::MAX)).unwrap_or(true)
             })
         }
         _ => E_INVALIDARG,

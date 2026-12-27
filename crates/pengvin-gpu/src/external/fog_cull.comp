@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Kept { uint words[]; };
+layout(push_constant) uniform Push {
+    uvec2 view;
+    uvec2 tiles;
+    uvec2 counts;
+    uvec2 list;
+    uvec2 keptCounts;
+    uvec2 keptList;
+    uint across;
+    // Where the view has how many tiles there are across and down: a class has room for them all.
+    uint places;
+    // Whether these are tiles of 8 by 8 points of the picture, half as wide as those of 8 by 4 rays.
+    uint picture;
+};
+
+// The title's lists of tiles, one after another by class, without the tiles whose rays would show nothing new.
+void main() {
+    uint room = Words(view).words[places] * Words(view).words[places + 1], kind = gl_WorkGroupID.y, at = gl_GlobalInvocationID.x;
+    if (at >= min(Words(counts).words[kind * 8], room)) return;
+    uint tile = Words(list).words[kind * room + at];
+    uvec2 place = picture != 0 ? uvec2(tile >> 17, tile & 0xffffu) : uvec2(tile & 0xffu, (tile >> 8) & 0xffu);
+    if (Words(tiles).words[place.y * across + place.x] == 0) return;
+    Kept(keptList).words[kind * room + atomicAdd(Kept(keptCounts).words[kind * 8], 1)] = tile;
+}

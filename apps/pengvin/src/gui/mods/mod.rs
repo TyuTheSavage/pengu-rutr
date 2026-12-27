@@ -9,6 +9,7 @@ pub(crate) use library::keep_one_kerosene;
 mod offer;
 mod readme;
 mod spotify;
+mod tidy;
 mod update;
 mod villain_wear;
 
@@ -47,6 +48,8 @@ pub(super) struct Shelf {
     reading: u64,
     reader: Reader,
     browser: browser::BrowserState,
+    /// What the open removal dialog asks about.
+    removal: tidy::Removal,
 }
 
 /// What a read of the page found, off the UI thread.
@@ -238,6 +241,7 @@ impl library::Entry {
             options: view::model(self.settings.into_iter().map(option).collect()),
             folder: s(self.data.map(|data| data.display().to_string()).unwrap_or_default()),
             network: self.network,
+            removable: self.removable,
             ..ModEntry::default()
         }
     }
@@ -376,6 +380,11 @@ impl App {
         let (id, fixed_source, asked, fixed_checkout) = {
             let mut shelf = self.mods.borrow_mut();
             shelf.reading += 1;
+            if shelf.root != root {
+                // The removal dialog asks about mods of the folder the page leaves.
+                shelf.removal = tidy::Removal::default();
+                ui.set_remove_open(false);
+            }
             shelf.root = root.clone();
             (shelf.reading, shelf.source.clone(), shelf.refusals.clone(), shelf.checkout.clone())
         };
@@ -476,13 +485,19 @@ impl App {
     fn show_mods(&self, select: Option<String>) {
         let ui = self.mods_ui();
         let query = ui.get_query().to_lowercase();
+        let starred = ui.get_favorites_only();
+        let state = self.state.borrow();
+        let favorites = state.preferences.favorite_mods();
         let shelf = self.mods.borrow();
-        let shown: Vec<ModEntry> = shelf.all.iter().filter(|e| matches(e, &query)).cloned().map(|mut row| {
+        let mut shown: Vec<ModEntry> = shelf.all.iter().filter(|e| matches(e, &query)).cloned().map(|mut row| {
             if let Some(update) = shelf.updates.iter().find(|update| row.file == update.file) {
                 update.mark(&mut row);
             }
+            row.favorite = favorites.contains(row.id.as_str());
             row
-        }).collect();
+        }).filter(|row| row.favorite || !starred).collect();
+        tidy::arrange(&mut shown, state.preferences.enabled_mods_first());
+        ui.set_removable_count(count(shelf.all.iter().filter(|e| tidy::unused(e)).count()));
         ui.set_update_count(count(shelf.updatable().count()));
         ui.set_installed_count(count(shelf.all.iter().filter(|e| !e.offered).count()));
         let mut enabled = shelf.all.iter().filter(|e| e.enabled);
@@ -774,6 +789,7 @@ impl App {
         });
         self.wire_kerosene();
         self.wire_browser();
+        self.wire_tidy();
         let me = self.clone();
         ui.on_launch(move |with_mods| {
             let flags = if with_mods { Vec::new() } else { vec![crate::settings::Flag::without_mods()] };

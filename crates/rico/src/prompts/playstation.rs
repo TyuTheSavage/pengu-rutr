@@ -127,14 +127,12 @@ fn stick(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
     ])
 }
 
+fn trigger(text: &str, fonts: &dyn TextFonts) -> Option<Layers> {
+    Some(vec![(WHITE, vec![rounded(170.0, 80.0, 1110.0, 1200.0, 330.0)?]), label(text, 430.0, (640, 660), fonts)?])
+}
+
 pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
     const STROKE: f64 = 105.0;
-    let trigger = |text: &str| -> Option<Layers> {
-        Some(vec![
-            (WHITE, vec![rounded(170.0, 80.0, 1110.0, 1200.0, 330.0)?]),
-            label(text, 430.0, (640, 660), fonts)?,
-        ])
-    };
     match number {
         30 => face(vec![plus(300.0, STROKE, 45.0)?]),
         31 => face(vec![circle(MID, MID, 290.0)?, circle(MID, MID, 290.0 - STROKE)?]),
@@ -151,8 +149,8 @@ pub(crate) fn art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
         ]),
         34 => shoulder("L1", fonts),
         36 => shoulder("R1", fonts),
-        35 => trigger("L2"),
-        37 => trigger("R2"),
+        35 => trigger("L2", fonts),
+        37 => trigger("R2", fonts),
         16 => stick("L3", fonts),
         25 => stick("R3", fonts),
         // The PS5's Options glyph: the button standing up, a tilted capsule under a cap of three bars, each
@@ -218,6 +216,53 @@ pub(crate) fn nintendo_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers>
         25 => stick("R", fonts),
         39 => face(vec![rounded(330.0, 585.0, 950.0, 695.0, 55.0)?]),
         38 => face(vec![plus(310.0, 110.0, 0.0)?]),
+        _ => None,
+    }
+}
+
+/// The Steam Controller picture of the title's pad picture `number`, as the Steam Deck and the Steam
+/// Controllers label their buttons: A, B, X, Y at the Xbox places, L1 / R1, L2 / R2, the sticks' L3 / R3, and
+/// Steam's View (two overlapping windows) and Menu (three bars).
+pub(crate) fn steam_art(number: u32, fonts: &dyn TextFonts) -> Option<Layers> {
+    let letter = |text: &str| -> Option<Layers> {
+        Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), label(text, 620.0, (640, 640), fonts)?])
+    };
+    match number {
+        30 => letter("A"),
+        31 => letter("B"),
+        32 => letter("X"),
+        33 => letter("Y"),
+        34 => shoulder("L1", fonts),
+        36 => shoulder("R1", fonts),
+        35 => trigger("L2", fonts),
+        37 => trigger("R2", fonts),
+        16 => stick("L3", fonts),
+        25 => stick("R3", fonts),
+        // View: the window behind shows above and right of the one in front, each a black frame; the front
+        // window's white inside hides the frame behind it.
+        39 => {
+            const FRAME: f64 = 70.0;
+            let window = |x: f64, y: f64| -> Option<[Contour; 2]> {
+                Some([
+                    rounded(x, y, x + 470.0, y + 390.0, 60.0)?,
+                    rounded(x + FRAME, y + FRAME, x + 470.0 - FRAME, y + 390.0 - FRAME, 20.0)?,
+                ])
+            };
+            let ([back_out, back_in], [front_out, front_in]) = (window(480.0, 370.0)?, window(330.0, 520.0)?);
+            Some(vec![
+                (WHITE, vec![circle(MID, MID, 600.0)?]),
+                (BLACK, orient(vec![back_out, back_in])),
+                (BLACK, vec![front_out]),
+                (WHITE, vec![front_in]),
+            ])
+        }
+        38 => {
+            let bars = [(430.0, 530.0), (590.0, 690.0), (750.0, 850.0)]
+                .iter()
+                .map(|&(top, bottom)| rounded(370.0, top, 910.0, bottom, 45.0))
+                .collect::<Option<Vec<_>>>()?;
+            Some(vec![(WHITE, vec![circle(MID, MID, 600.0)?]), (BLACK, bars)])
+        }
         _ => None,
     }
 }

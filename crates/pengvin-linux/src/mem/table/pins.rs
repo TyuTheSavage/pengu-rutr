@@ -133,7 +133,11 @@ pub fn pin(at: usize, len: usize, access: Access) -> Result<Pin, Refused> {
 
 pub fn claim(ranges: &[Range<usize>]) -> Claim {
     let (mut held, _inside) = table();
-    while ranges.iter().any(|range| held.held_over(range, |_| true)) {
+    // A thread's own claims never hold it up: what it calls may claim the same pages again.
+    let here = std::thread::current().id();
+    while held.pins.iter().any(|hold| {
+        !(hold.kind == Kind::Claim && hold.thread == here) && ranges.iter().any(|range| overlaps(&hold.range, range))
+    }) {
         held = LET_GO.wait(held).unwrap_or_else(|e| e.into_inner());
     }
     let id = held.held(ranges, Kind::Claim);

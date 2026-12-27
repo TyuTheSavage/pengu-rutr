@@ -10,6 +10,7 @@ use super::backend::{
     VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_VERTEX_BIT,
 };
 use super::compiler::StagePriority;
+use pengvin_shader::spirv::Root;
 use crate::vk::ffi::{VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT, VkCommandBuffer, VkShaderEXT};
 
 pub mod warm;
@@ -128,6 +129,7 @@ struct Compiled {
     spirv_key: Option<[u8; 32]>,
     saved: Option<OnceLock<()>>,
     serial: u64,
+    born: u64,
     registry: Arc<Registry>,
 }
 
@@ -143,7 +145,7 @@ impl Drop for Compiled {
             self.registry.compiled.forget(spirv_key);
         }
         if self.shader != VK_NULL_HANDLE {
-            (self.registry.retire)(self.shader);
+            (self.registry.retire)(self.shader, self.born);
         }
     }
 }
@@ -153,6 +155,7 @@ pub(crate) struct StageObject {
     compiled: Arc<Compiled>,
     stage: u32,
     key: [u8; 32],
+    translation: [u8; 32],
     unstored: AtomicBool,
     registry: Arc<Registry>,
 }
@@ -172,6 +175,10 @@ impl StageObject {
 
     pub(crate) fn key(&self) -> &[u8; 32] {
         &self.key
+    }
+
+    pub(super) fn translation(&self) -> &[u8; 32] {
+        &self.translation
     }
 
     pub(crate) fn spirv_key(&self) -> Option<&[u8; 32]> {
@@ -423,7 +430,7 @@ pub(crate) struct Registry {
     objects: Slots<StageObject>,
     prepared: Slots<Prepared>,
     compiled: Slots<Compiled>,
-    retire: Box<dyn Fn(VkShaderEXT) + Send + Sync>,
+    retire: Box<dyn Fn(VkShaderEXT, u64) + Send + Sync>,
     #[cfg(test)]
     waiting: std::sync::Mutex<usize>,
     #[cfg(test)]
@@ -431,7 +438,7 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    fn new(retire: Box<dyn Fn(VkShaderEXT) + Send + Sync>) -> Arc<Self> {
+    fn new(retire: Box<dyn Fn(VkShaderEXT, u64) + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             objects: Slots::new(),
             prepared: Slots::new(),
@@ -463,7 +470,15 @@ impl Registry {
 
     pub(crate) fn global() -> &'static Arc<Registry> {
         static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
-        REGISTRY.get_or_init(|| Registry::new(Box::new(|shader| crate::d3d12x::sync::retire_submitted(Shader(shader)))))
+        REGISTRY.get_or_init(|| {
+            Registry::new(Box::new(|shader, born| {
+                // Use the shader's creation sequence (`born`) so every command list closed after
+                // the shader existed — including batches already closed and waiting behind a fence
+                // on `pengvin-send` when a shader is swapped — must submit and finish on the GPU
+                // before destroying `VkShaderEXT`.
+                crate::d3d12x::sync::retire_since(Shader(shader), born);
+            }))
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -504,6 +519,7 @@ impl Registry {
             spirv_key,
             saved: writing.then(OnceLock::new),
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            born: crate::d3d12x::sync::now(),
             registry: self.clone(),
         })
     }
@@ -518,7 +534,7 @@ impl Registry {
             let mut unstored = false;
             let (compiled, how) = make(&mut unstored)?;
             let indirect = input.flags() & crate::vk::generated::INDIRECT_BINDABLE != 0;
-            Ok((Arc::new(StageObject { compiled, indirect, stage: input.stage, key, unstored: AtomicBool::new(unstored), registry: self.clone() }), how))
+            Ok((Arc::new(StageObject { compiled, indirect, stage: input.stage, key, translation: input.translation, unstored: AtomicBool::new(unstored), registry: self.clone() }), how))
         })
     }
 }
@@ -536,6 +552,14 @@ impl Maker for backend::VkBackend {
     }
     fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, String> {
         self.create_shader_object(desc).map_err(Into::into)
+    }
+}
+
+struct Unkept<'a>(&'a backend::VkBackend);
+
+impl Maker for Unkept<'_> {
+    fn create(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, String> {
+        self.0.create_shader_object(desc).map_err(Into::into)
     }
 }
 
@@ -575,74 +599,19 @@ impl StageInput {
             flags: self.flags(),
             required_subgroup_size: self.subgroups.required_size,
             code,
+            program: None,
         }
     }
 }
 
-pub(super) fn assembled_stage(
-    vk: &backend::VkBackend,
-    input: &StageInput,
-    module: &super::native::Module,
-) -> Option<Arc<StageObject>> {
-    use crate::vk::ffi::{VkDescriptorSetLayout, VkDevice};
-    type Create = unsafe extern "system" fn(
-        VkDevice, VkDescriptorSetLayout, *const u32, u32, *const u8, u32, *mut VkShaderEXT,
-    ) -> i32;
-    let find = |name: &std::ffi::CStr| unsafe { (vk.ctx.inst.get_device_proc_addr)(vk.device, name.as_ptr()) };
-    let found = [(89, c"vkCreateComputeSm89PENGVIN"), (120, c"vkCreateComputeSm120PENGVIN")]
-        .into_iter().find_map(|(sm, name)| Some((sm, find(name)?)));
-    let (name, image, slots) = module.assembled(found.map_or(120, |(sm, _)| sm))?;
-    let [first, second] = slots else { return None };
-    let (Some((sm, raw)), Some((count, code))) = (found, image.split_first_chunk::<4>()) else {
-        if first_refusal(blake3::hash(name.as_bytes()).as_bytes()) {
-            tracing::info!(name, card_takes_ptxas = found.is_some(), build_has_ptxas = !image.is_empty(), "NVK selected SPIR-V compute");
-        }
-        return None;
-    };
-    let create = unsafe { std::mem::transmute::<crate::vk::ffi::PFN_vkVoidFunction, Create>(raw) };
-    let layout = *vk.descriptors.set_layouts().first()?;
-    let registers = u32::from_le_bytes(*count);
-    let mut identity = blake3::Hasher::new();
-    identity.update(b"sm120-compute");
-    identity.update(&layout.to_le_bytes());
-    identity.update(&StageInput { translation: [0; 32], ..*input }.key());
-    for literal in [first, second] {
-        for word in literal.ssharp {
-            identity.update(&word.to_le_bytes());
-        }
-        identity.update(&[u8::from(literal.compare)]);
-    }
-    identity.update(image);
-    let registry = Registry::global();
-    let key = *identity.finalize().as_bytes();
-    registry.get_or_make(key, input, |_| {
-        let mut samplers = [0; 2];
-        for (place, literal) in samplers.iter_mut().zip([first, second]) {
-            *place = vk.descriptors.literal_sampler_slot(literal.ssharp, literal.compare)
-                .ok_or_else(|| format!("missing sampler for {name}"))?;
-        }
-        let mut shader = VK_NULL_HANDLE;
-        let result = unsafe {
-            create(vk.device, layout, samplers.as_ptr(), code.len() as u32, code.as_ptr(), registers, &mut shader)
-        };
-        if result != 0 || shader == VK_NULL_HANDLE {
-            return Err(format!("{name}: sm{sm} import failed ({result})"));
-        }
-        let ptxas = include_str!(concat!(env!("OUT_DIR"), "/ptxas.version"));
-        tracing::info!(name, ptxas, registers, bytes = code.len(), "NVK selected ptxas compute");
-        Ok((registry.compiled(shader, None), Made::Binary))
-    }).inspect_err(|why| tracing::warn!(%why, "using the Vulkan compute shader"))
-        .ok().map(|p| p.0).inspect(warm::handoff)
-}
-
-pub(super) fn family_stage(
+pub(super) fn stored_stage(
     maker: &dyn Maker,
     input: &StageInput,
     load: impl FnOnce() -> Option<Vec<u8>>,
 ) -> Option<(Arc<StageObject>, Made)> {
     let registry = Registry::global();
     registry.get_or_make(input.key(), input, |_| {
-        let binary = load().ok_or("missing shader family binary")?;
+        let binary = load().ok_or("a binary no longer kept")?;
         let shader = pengvin_core::measurement::instruments::timed("shader.binary_ns", || {
             maker.create(&input.desc(ShaderCode::Binary(&binary)))
         })?;
@@ -662,14 +631,14 @@ impl Spirv {
 
     pub(super) fn recorded(
         words: Vec<u32>,
-        trace: pengvin_shader::dependencies::Trace,
+        trace: &pengvin_shader::dependencies::Trace,
         parents: &[Arc<Self>],
     ) -> Arc<Self> {
         let mut module = Self { words: Ok(words), proofs: Default::default() };
         if parents.iter().all(|parent| !parent.proofs.is_empty())
             && let Some(vk) = backend::initialized()
             && vk.keeps_objects()
-            && let Some(proof) = vk.object_store.catalog.as_ref().and_then(|c| c.retain(&trace))
+            && let Some(proof) = vk.object_store.catalog.as_ref().and_then(|c| c.retain(trace))
         {
             module.proofs.push(proof);
             for parent in parents {
@@ -903,10 +872,12 @@ fn internal_input(vk: &backend::VkBackend, words: &[u32]) -> StageInput {
 
 pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result<Arc<Bound>, String> {
     let input = internal_input(vk, words);
-    let reuse = backend::shader_target().nvk_ir && vk.keeps_objects();
+    let followed = crate::vk::warps::asked();
+    let unkept = Unkept(vk);
+    let reuse = backend::shader_target().nvk_ir && vk.keeps_objects() && !followed;
     let (object, _) = stage_in(
         Registry::global(),
-        vk,
+        if followed { &unkept } else { vk },
         &input,
         &|key| if reuse { vk.stored_object(key) } else { None },
         &|key| if reuse { vk.stored_object_by_spirv(key) } else { None },
@@ -1038,6 +1009,7 @@ pub(super) fn special_compute_program(p: u32) -> bool {
     p != 0
         && (crate::external::raw::step(p).is_some()
             || pengvin_shader::spirv::raw_reflection_program(p)
+            || crate::external::raw::light_program(p)
             || p == BVH_DECOMPRESS
             || matches!(p, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL)
             || super::c2::resolve(p)
@@ -1047,15 +1019,11 @@ pub(super) fn special_compute_program(p: u32) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ComputeVariant([u32; 3]);
+pub(crate) struct ComputeVariant([u32; 1]);
 
 impl ComputeVariant {
-    pub(super) fn has_table(self) -> bool {
-        self.0[1..] != [0, 0]
-    }
-
     pub(super) fn words(&self) -> &[u32] {
-        if self.has_table() { &self.0 } else { &self.0[..1] }
+        &self.0
     }
 }
 
@@ -1066,13 +1034,21 @@ pub(crate) struct Bound {
     id: BoundId,
     variant: Option<ComputeVariant>,
     pub(super) native_compute: bool,
-    pub(super) dispatch_grid: bool,
     pub(super) compute_special: bool,
     pub(super) pending_batch: bool,
     pub(super) timed_pixel: Option<u32>,
     programs: [u32; 4],
+    roots: Arc<[Root]>,
     _objects: Box<[Arc<StageObject>]>,
     stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>,
+    steps: Option<[Arc<StageObject>; 2]>,
+    leaves: Option<Box<Leaves>>,
+}
+
+pub(crate) struct Leaves {
+    pub(super) lay: Bound,
+    pub(super) shade: Bound,
+    pub(super) greater: bool,
 }
 
 impl Bound {
@@ -1085,9 +1061,8 @@ impl Bound {
     }
 
     /// A merged compute object run as program `variant` ([`pengvin_shader::spirv::VARIANT`]).
-    pub(crate) fn merged(object: Arc<StageObject>, variant: u32, table: u64) -> Result<Self, String> {
-        let words = ComputeVariant([variant, table as u32, (table >> 32) as u32]);
-        Ok(Self { variant: Some(words), ..Self::compute(object)? })
+    pub(crate) fn merged(object: Arc<StageObject>, variant: u32) -> Result<Self, String> {
+        Ok(Self { variant: Some(ComputeVariant([variant])), ..Self::compute(object)? })
     }
 
     pub(super) fn indirect_shader(&self) -> Option<&Arc<StageObject>> {
@@ -1120,13 +1095,15 @@ impl Bound {
             id: BoundId(serials),
             variant: None,
             native_compute: false,
-            dispatch_grid: false,
             compute_special: false,
             pending_batch: false,
             timed_pixel: None,
             programs: [0; 4],
+            roots: Arc::default(),
             _objects: objects.into(),
             stream: None,
+            steps: None,
+            leaves: None,
         })
     }
 
@@ -1134,8 +1111,44 @@ impl Bound {
         Self { stream, ..self }
     }
 
+    pub(super) fn with_steps(self, steps: Option<[Arc<StageObject>; 2]>) -> Self {
+        Self { steps, ..self }
+    }
+
+    pub(super) fn with_leaves(self, leaves: Option<Leaves>) -> Self {
+        Self { leaves: leaves.map(Box::new), ..self }
+    }
+
+    #[inline]
+    pub(super) fn leaves(&self) -> Option<&Leaves> {
+        self.leaves.as_deref()
+    }
+
+    pub(crate) fn streams(&self) -> bool {
+        self.stream.is_some()
+    }
+
     pub(crate) fn mesh_stream(&self) -> Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)> {
         self.stream.clone()
+    }
+
+    pub(crate) fn steps(&self) -> Option<[VkShaderEXT; 2]> {
+        self.steps.as_ref().map(|steps| [steps[0].shader(), steps[1].shader()])
+    }
+
+    pub(super) fn with_roots(self, mut roots: Vec<Root>) -> Self {
+        roots.sort_unstable_by_key(|root| (root.user_data, root.table_dword));
+        Self { roots: roots.into(), ..self }
+    }
+
+    #[inline]
+    pub(super) fn roots(&self) -> &Arc<[Root]> {
+        &self.roots
+    }
+
+    pub(super) fn only(&self) -> Option<&StageObject> {
+        let [stage] = &*self._objects else { return None };
+        Some(stage)
     }
 
     pub(crate) fn of_programs(self, programs: [u32; 4]) -> Self {
@@ -1290,7 +1303,7 @@ mod tests {
     }
 
     fn registry() -> Arc<Registry> {
-        Registry::new(Box::new(|_| {}))
+        Registry::new(Box::new(|_, _| {}))
     }
 
     fn input(translation: u8, stage: u32, next_stage: u32) -> StageInput {
@@ -1306,7 +1319,7 @@ mod tests {
         let retired = Arc::new(Mutex::new(Vec::new()));
         let registry = Registry::new(Box::new({
             let retired = retired.clone();
-            move |shader| retired.lock().unwrap().push(shader)
+            move |shader, _| retired.lock().unwrap().push(shader)
         }));
         let fake = Fake::default();
         let none = |_: &[u8; 32]| None;
@@ -1386,13 +1399,15 @@ mod tests {
                 id: BoundId(serials),
                 variant: None,
                 native_compute: false,
-                dispatch_grid: false,
                 compute_special: false,
                 pending_batch: false,
                 timed_pixel: None,
                 programs: [0; 4],
+                roots: Arc::default(),
                 _objects: Box::new([]),
                 stream: None,
+                steps: None,
+                leaves: None,
             }
         };
         let ms1_ps1 = make(&[(4, 0x101, 1), (6, 0x201, 2)]);

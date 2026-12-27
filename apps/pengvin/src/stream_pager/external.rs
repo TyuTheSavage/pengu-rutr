@@ -1,5 +1,10 @@
 //! Physical chunks the card never reads from its own memory, handed out in RAM
-//! (card memory): external allocations' and texture dictionaries'.
+//! (card memory): external allocations', texture dictionaries' and the BVH stores'.
+//!
+//! **BVH stores.** The ray-tracing structure stores' placements are `host_only` too, so they get
+//! no card copy. RDNA 1 uses the title's BVH, so the card reads them at window B. The title also
+//! rewrites them after placement without telling the pager. Their requests are found and handed
+//! out in RAM exactly as a texture dictionary's are.
 //!
 //! **Texture dictionaries.** The texture dictionary store's placements are `host_only`: no card
 //! copy is made of them, because the title's textures are read from the title's own memory (our
@@ -65,9 +70,13 @@ pub(super) enum Store {
     External = 0,
     /// The texture dictionary store: chunks placed `host_only`, never copied to the card.
     Txd = 1,
+    /// The ray-tracing structure store: chunks placed `host_only`. RDNA 1 reads them at window B.
+    Bvh = 2,
+    /// The second store placed through the BVH store's place function, routed the same way.
+    Bvh2 = 3,
 }
 
-const STORES: usize = 2;
+const STORES: usize = 4;
 
 /// The size of the one physical chunk of `map`, if that is all it holds.
 fn one_physical(map: &[u8]) -> Option<u64> {
@@ -89,19 +98,21 @@ fn in_module(index: u32, first: u32, slots: u32) -> bool {
 
 /// The sizes of the physical chunks of the request of `index` with `map` to hand out in RAM, in
 /// the order the allocator allocates them, and whose store the request is: an external
-/// request's one physical chunk, or every physical chunk of a texture dictionary's request.
-/// `ranges` are the stores' (`first`, `slots`), by [`Store`].
+/// request's one physical chunk, or every physical chunk of a texture dictionary's or BVH store's
+/// request. `ranges` are the stores' (`first`, `slots`), by [`Store`]. The title's module ranges
+/// do not overlap. If they did, the first store tested would win.
 fn in_ram(index: u32, map: &[u8], ranges: [(u32, u32); STORES]) -> Option<(Store, Vec<u64>)> {
-    let (external, txd) = (ranges[Store::External as usize], ranges[Store::Txd as usize]);
+    let external = ranges[Store::External as usize];
     if in_module(index, external.0, external.1) {
         return one_physical(map).map(|size| (Store::External, vec![size]));
     }
-    if !in_module(index, txd.0, txd.1) {
-        return None;
-    }
+    let store = [Store::Txd, Store::Bvh, Store::Bvh2].into_iter().find(|&s| {
+        let (first, slots) = ranges[s as usize];
+        in_module(index, first, slots)
+    })?;
     let virtuals = usize::from(*map.first()?);
     let sizes: Vec<u64> = super::map_chunks(map)?.skip(virtuals).map(|(_, size)| size).collect();
-    (!sizes.is_empty()).then_some((Store::Txd, sizes))
+    (!sizes.is_empty()).then_some((store, sizes))
 }
 
 /// What a chunk allocation took of what its thread announced.
@@ -189,6 +200,11 @@ impl Next {
     }
 }
 
+/// The stores' ranges now, by [`Store`].
+fn ranges_now() -> [(u32, u32); STORES] {
+    [Store::External, Store::Txd, Store::Bvh, Store::Bvh2].map(store_range)
+}
+
 thread_local! {
     static NEXT: Next = const { Next::new() };
     static VIRTUALS: Cell<u8> = const { Cell::new(0) };
@@ -227,6 +243,11 @@ fn taken(taken: Taken) -> Option<Store> {
     }
 }
 
+/// Whether any block is in card memory, so that these chunks are to stay out of it.
+pub(super) fn on() -> bool {
+    super::ledger::on() || pengvin_gpu::um::shared()
+}
+
 /// Whose chunk to hand out in RAM `map` is, which the pager's map allocation is given on this
 /// thread, if it is the next chunk announced. Takes the announcement either way.
 pub(super) fn takes_map(map: &[u8]) -> Option<Store> {
@@ -257,12 +278,14 @@ pub(super) fn counts() -> [[u64; 5]; STORES] {
 static STORE_AT: [AtomicUsize; STORES] = [const { AtomicUsize::new(0) }; STORES];
 static STOCK: AtomicUsize = AtomicUsize::new(0);
 
-/// Sets the stores whose requests [`allocating`] looks for (the external allocations' and the
-/// texture dictionaries') and the stock test it runs, before the allocator's first call is
-/// pointed at [`entry`].
-pub(super) fn set_stock(external: usize, txd: usize, slab_test: usize) {
+/// Sets the stores whose requests [`allocating`] looks for (the external allocations', the
+/// texture dictionaries' and the BVH stores') and the stock test it runs, before the allocator's
+/// first call is pointed at [`entry`].
+pub(super) fn set_stock(external: usize, txd: usize, bvh: [usize; 2], slab_test: usize) {
     STORE_AT[Store::External as usize].store(external, Relaxed);
     STORE_AT[Store::Txd as usize].store(txd, Relaxed);
+    STORE_AT[Store::Bvh as usize].store(bvh[0], Relaxed);
+    STORE_AT[Store::Bvh2 as usize].store(bvh[1], Relaxed);
     STOCK.store(slab_test, Relaxed);
 }
 
@@ -300,7 +323,7 @@ extern "win64" fn allocating(map: *const u8) -> u8 {
         (map.sub(REQUEST_MAP).cast::<u32>().read_unaligned(), std::slice::from_raw_parts(map, len))
     };
     VIRTUALS.set(bytes[0]);
-    let announced = in_ram(index, bytes, [store_range(Store::External), store_range(Store::Txd)]);
+    let announced = in_ram(index, bytes, ranges_now());
     if let Some((store, _)) = &announced {
         count(*store, ASKED, 1);
     }
@@ -353,6 +376,8 @@ mod tests {
     /// `+0x10`.
     static EXTERNAL_MODULE: [u32; 6] = [0, 0, 0x5000, 7, 0x200, 0];
     static TXD_MODULE: [u32; 6] = [0, 0, 0x7000, 7, 0x200, 0];
+    static BVH_MODULE: [u32; 6] = [0, 0, 0xB000, 7, 0x200, 0];
+    static BVH2_MODULE: [u32; 6] = [0, 0, 0xD000, 7, 0x200, 0];
 
     /// The stock test's stand-in: tells the map it was given by its first chunk's size.
     extern "win64" fn slab_test(map: *const u8) -> u8 {
@@ -373,7 +398,12 @@ mod tests {
     // The one test on the module's statics (the stores, the counts, the stock function).
     #[test]
     fn from_the_allocators_entry_only_the_announced_stores_chunks_are_handed_out_in_ram() {
-        set_stock(EXTERNAL_MODULE.as_ptr() as usize, TXD_MODULE.as_ptr() as usize, slab_test as *const () as usize);
+        set_stock(
+            EXTERNAL_MODULE.as_ptr() as usize,
+            TXD_MODULE.as_ptr() as usize,
+            [BVH_MODULE.as_ptr() as usize, BVH2_MODULE.as_ptr() as usize],
+            slab_test as *const () as usize,
+        );
         // Three of the external store's requests (a physical chunk, a virtual one, another
         // physical one, the first busy) and a streamed resource's request of the first one's very
         // shape.
@@ -432,5 +462,29 @@ mod tests {
             [ASKED, IN_RAM, IN_RAM_TINY, DROPPED, IN_RAM_BYTES].map(|w| of(Store::Txd, w)),
             [1, 2, 1, 0, 0x50300]
         );
+
+        // BVH store requests: handed out in RAM as a texture dictionary's.
+        let bvh = request(0xB004, map_of(&[0x1000], &[0x20000, 0x400]));
+        assert_eq!(enter_the_allocator(&bvh), 0);
+        assert_eq!(takes_map(&map(false, 0x1000)), None);
+        assert_eq!(takes_map(&map(true, 0x20000)), Some(Store::Bvh));
+        handed_out_in_ram(Store::Bvh, false, 0x20000);
+        assert_eq!(takes_tiny(0x400, true), Some(Store::Bvh));
+        handed_out_in_ram(Store::Bvh, true, 0x400);
+        let bvh2 = request(0xD010, map_of(&[], &[0x10000]));
+        assert_eq!(enter_the_allocator(&bvh2), 0);
+        assert_eq!(takes_map(&map(true, 0x10000)), Some(Store::Bvh2));
+        handed_out_in_ram(Store::Bvh2, false, 0x10000);
+        assert_eq!(enter_the_allocator(&streamed), 0);
+        assert_eq!(takes_map(&map(true, 0x6000)), None);
+        assert_eq!(
+            [ASKED, IN_RAM, IN_RAM_TINY, DROPPED, IN_RAM_BYTES].map(|w| of(Store::Bvh, w)),
+            [1, 1, 1, 0, 0x20400]
+        );
+        assert_eq!(
+            [ASKED, IN_RAM, IN_RAM_TINY, DROPPED, IN_RAM_BYTES].map(|w| of(Store::Bvh2, w)),
+            [1, 1, 0, 0, 0x10000]
+        );
+        assert_eq!(of(Store::Txd, ASKED), 1, "a BVH request is not counted as a texture dictionary's");
     }
 }

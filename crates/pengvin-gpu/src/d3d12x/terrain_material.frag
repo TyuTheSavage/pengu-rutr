@@ -6,7 +6,63 @@
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_quad : require
 
+#ifdef PENGVIN_NVK
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_quad_control : require
+layout(quad_derivatives, full_quads) in;
+#endif
+
 layout(push_constant, std430) uniform Root { uint word[64]; } root;
+#ifdef PENGVIN_NVK
+#include "nvk.glsl"
+// The stage's own words follow the ones of the triangles.
+#define slotWord(slot) root.word[32u + (slot)]
+#define Desc Bytes
+#define Block Constants
+#define bufferAt(slot, offset) bytesOf(tableRow(slotWord(slot), offset), 4u)
+#define blockAt(slot, offset) constantsOf(tableRow(slotWord(slot), offset))
+#define word(d, offset) load1(d, 0u, offset)
+#define pair(d, offset) uintBitsToFloat(load2(d, 0u, offset, 4u))
+#define blockWord(d, offset) constant1(d, offset)
+#define blockPair(d, offset) uintBitsToFloat(constant2(d, offset))
+#define blockVector(d, offset) uintBitsToFloat(constantRow(d, offset))
+#define materialSlots() load3(bufferAt(8, 2752), slotWord(14) & ~3u, 0u, 4u)
+#define View uint
+#define State uint
+#define Half4 vec4
+#define stateAt(offset) tableSampler(slotWord(16), offset)
+#define imageAt(index) heapImage(slotWord(15), index)
+#define sampleMap(view, state, uv) sample2(DIM_2D, view, state, (uv).x, (uv).y)
+#ifdef PENGVIN_NVK_HEAP
+MODULE(0x05) vec2 moduleLevel2(uint how, uint image, uint state, float x, float y);
+#define levelOf(view, state, uv) moduleLevel2(DIM_2D | PLACED, view, state, (uv).x, (uv).y).x
+#else
+MODULE(0x05) vec2 moduleLevel2(uint how, uint image, float x, float y);
+#define levelOf(view, state, uv) moduleLevel2(DIM_2D, (view) | (state), (uv).x, (uv).y).x
+#endif
+// The first two targets hold fewer bits than a half.
+#define halfFma fma
+#define halves(v) v
+// A pixel that shows nothing goes on for the sake of its quad, until the whole quad shows nothing.
+bool shown;
+#define dropIf(gone) { shown = shown && !(gone); if (!subgroupQuadAny(shown)) { demote; return; } }
+#else
+#define dropIf(gone) if (gone) demote
+#define slotWord(slot) root.word[slot]
+#define Desc uvec4
+#define Block uvec4
+#define blockAt bufferAt
+#define blockWord word
+#define blockPair pair
+#define blockVector vector
+#define State uvec4
+#define Half4 f16vec4
+#define stateAt(offset) row(16, offset)
+#define levelOf(view, state, uv) query(0x11u, view, state, vec4(uv, 0, 0)).x
+#define materialSlots() rowAt(0x80009u, bufferAt(8, 2752), 0, root.word[14] & ~3u, 0, 0).xyz
+#define halves(v) vec4(unpackHalf2x16(packHalf2x16((v).xy)), unpackHalf2x16(packHalf2x16((v).zw)))
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
 
 #define View spirv_type(id = 23, uint, 8)
@@ -36,10 +92,6 @@ uint word(uvec4 d, uint offset) {
     return wordAt(0x80009u, d, 0, offset, 0, 0);
 }
 
-float scalar(uvec4 d, uint offset) {
-    return uintBitsToFloat(word(d, offset));
-}
-
 vec2 pair(uvec4 d, uint offset) {
     return uintBitsToFloat(pairAt(0x80009u, d, 0, offset, 0, 0));
 }
@@ -58,9 +110,17 @@ View imageAt(uint index) {
 vec4 sampleMap(View view, uvec4 state, vec2 uv) {
     return tap(1u, view, state, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0);
 }
+#endif
+
+#define scalar(d, offset) uintBitsToFloat(word(d, offset))
+#define blockScalar(d, offset) uintBitsToFloat(blockWord(d, offset))
 
 float sat(float x) {
+#ifdef PENGVIN_NVK
+    return satFast(x);
+#else
     return saturateRange(x, 0.0, 1.0);
+#endif
 }
 
 float inverseLength(vec3 v) {
@@ -73,23 +133,28 @@ vec2 fold(vec2 xy, float z) {
 }
 
 float normalVariance(vec3 n) {
+#ifdef PENGVIN_NVK
+    vec3 x = dFdxCoarse(n), y = dFdyCoarse(n);
+    return fma(y.x, y.x, fma(y.y, y.y, fma(y.z, y.z, fma(x.x, x.x, fma(x.z, x.z, x.y * x.y)))));
+#else
     precise vec3 d = n - subgroupQuadBroadcast(n, 0u);
     vec3 x = subgroupQuadBroadcast(d, 1u);
     vec3 y = subgroupQuadBroadcast(d, 2u);
     precise float sum = fma(x.x, x.x, fma(x.z, x.z, x.y * x.y));
     return fma(y.x, y.x, fma(y.y, y.y, fma(y.z, y.z, sum)));
+#endif
 }
 
 layout(location = 0) in vec4 previousAndUV;
 layout(location = 1) in vec4 positionAndW;
 layout(location = 2) flat in vec4 packedVertex;
-layout(location = 4) in f16vec4 low;
-layout(location = 5) in f16vec4 high;
+layout(location = 4) in Half4 low;
+layout(location = 5) in Half4 high;
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 normal;
 layout(location = 2) out vec4 motion;
 
-float dither(uvec4 frame, vec2 pixel) {
+float dither(Desc frame, vec2 pixel) {
     float phase = float((word(frame, 1520) + 9u) & 63u);
     precise vec2 p = fma(vec2(phase), vec2(uintBitsToFloat(0x40b2d2d8u)), pixel);
     precise float v = fma(p.x, uintBitsToFloat(0x3d897143u), p.y * uintBitsToFloat(0x3bbf4590u));
@@ -126,50 +191,53 @@ vec3 tint(vec3 rgb, float mask, float gain, uint flags) {
 }
 
 void main() {
+#ifdef PENGVIN_NVK
+    shown = !gl_HelperInvocation;
+#endif
 #ifdef PENGVIN_QUAD_MASK
     uvec2 q = uvec2(gl_FragCoord.xy) & 1u;
     if ((root.word[63] & (1u << (q.x + 2u * q.y))) != 0u) demote;
 #endif
-    uvec4 frame = bufferAt(8, 1760);
+    Desc frame = bufferAt(8, 1760);
     vec2 pixel = floor(gl_FragCoord.xy) + 0.5;
     float threshold = dither(frame, pixel);
     float fade = unpackHalf2x16(floatBitsToUint(packedVertex.y)).y;
-    if (fade * fade < threshold) demote;
-    uvec4 material = bufferAt(10, 0);
-    if (word(material, 200) != 0u) {
+    dropIf(fade * fade < threshold);
+    Block material = blockAt(10, 0);
+    if (blockWord(material, 200) != 0u) {
         vec2 range = pair(frame, 1512);
-        if (sat((1.0 / gl_FragCoord.w - range.x) * range.y) < threshold) demote;
+        dropIf(sat((1.0 / gl_FragCoord.w - range.x) * range.y) < threshold);
     }
 
-    uvec4 slots = rowAt(0x80009u, bufferAt(8, 2752), 0, root.word[14] & ~3u, 0, 0);
+    uvec3 slots = materialSlots();
     View base = imageAt(slots.x);
-    uvec4 diffuseState = row(16, 1312);
-    uvec4 surfaceState = row(16, 1072);
+    State diffuseState = stateAt(1312);
+    State surfaceState = stateAt(1072);
     vec2 uv = previousAndUV.zw;
-    float lod = query(0x11u, base, diffuseState, vec4(uv, 0, 0)).x;
+    float lod = levelOf(base, diffuseState, uv);
     vec4 albedo = sampleMap(base, diffuseState, uv);
     vec3 spec = sampleMap(imageAt(slots.y), surfaceState, uv).xyz;
     vec2 bump = sampleMap(imageAt(slots.z), surfaceState, uv).xy;
-    uvec4 alpha = bufferAt(8, 1600);
-    vec2 opacity = pair(material, 184);
+    Desc alpha = bufferAt(8, 1600);
+    vec2 opacity = blockPair(material, 184);
     precise float coverage = sat((opacity.x * albedo.a) * scalar(alpha, 628));
-    if (lod <= 0.0 ? 2.0 * coverage < threshold : coverage < scalar(alpha, 12)) demote;
+    dropIf(lod <= 0.0 ? 2.0 * coverage < threshold : coverage < scalar(alpha, 12));
 
-    uvec4 instance = bufferAt(8, 2528);
+    Desc instance = bufferAt(8, 2528);
     float blend = scalar(instance, 24);
-    vec3 n = worldNormal(bump, scalar(material, 44), blend >= 0.0 ? blend : scalar(material, 176));
-    vec3 view = positionAndW.xyz + vector(bufferAt(9, 288), 192).xyz;
+    vec3 n = worldNormal(bump, blockScalar(material, 44), blend >= 0.0 ? blend : blockScalar(material, 176));
+    vec3 view = positionAndW.xyz + blockVector(blockAt(9, 288), 192).xyz;
     view *= inverseLength(view);
     precise float grazing = 1.0 - sat(fma(-view.x, n.x, fma(-view.y, n.y, -view.z * n.z)));
     float g2 = grazing * grazing;
     float g4 = g2 * g2;
     float roughness = sat(float(high.w) + spec.y);
-    float extra = fma(1.0 + scalar(material, 256), roughness, -roughness);
+    float extra = fma(1.0 + blockScalar(material, 256), roughness, -roughness);
     roughness = fma((g4 * g4) * g2, extra, roughness);
     precise float variance = normalVariance(n) * uintBitsToFloat(0x3e22f983u) * (1.0 + scalar(frame, 1568));
     float smoothness = 1.0 - sat(roughness + sqrt(min(0.18, variance)));
     vec3 rgb = tint(albedo.rgb, spec.z, opacity.y, word(instance, 0));
-    color = vec4(unpackHalf2x16(packHalf2x16(rgb.xy)), unpackHalf2x16(packHalf2x16(vec2(rgb.z, smoothness))));
+    color = halves(vec4(rgb, smoothness));
     vec3 projected = n * (1.0 / (abs(n.x) + abs(n.y) + abs(n.z)));
     vec2 oct = fold(projected.xy, projected.z) * 0.5;
     float retained = unpackHalf2x16(floatBitsToUint(fma(2.0, bump.y, -1.0))).y;
@@ -177,4 +245,8 @@ void main() {
     vec2 delta = fma(previousAndUV.xy, vec2(1.0 / positionAndW.w), -pixel);
     vec2 size = pair(bufferAt(9, 128), 68);
     motion = vec4(halfFma(size.x, 0.5, delta.x), halfFma(size.y, 0.5, delta.y), 0, 0);
+#ifdef PENGVIN_NVK
+    motion.xy = clamp(motion.xy, -65504.0, 65504.0);
+    if (!shown) demote;
+#endif
 }

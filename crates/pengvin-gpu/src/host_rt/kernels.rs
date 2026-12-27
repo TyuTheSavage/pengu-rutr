@@ -10,8 +10,11 @@ pub struct DecodeQuant24Args {
     pub dst_vb: u64,
     pub vertex_count: u32,
     pub src_stride: u32,
+    /// The vertices from here on are not read: they become NaN ones.
+    pub readable: u32,
+    pub _pad: u32,
 }
-const _: () = assert!(size_of::<DecodeQuant24Args>() == 24);
+const _: () = assert!(size_of::<DecodeQuant24Args>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -21,7 +24,8 @@ pub struct DecodeMeshletIbArgs {
     pub tri_count: u32,
     pub vertex_count: u32,
     pub flip_winding: u32,
-    pub _pad: u32,
+    /// How many bytes may be read from the dword `src_ib` is in.
+    pub src_bytes: u32,
 }
 const _: () = assert!(size_of::<DecodeMeshletIbArgs>() == 32);
 
@@ -37,8 +41,10 @@ pub struct RemapInstancesArgs {
     /// Non-zero: unmapped valid BLAS VAs pass through (in-place host structure); zero: they are zeroed as misses.
     pub passthrough_unmapped: u32,
     pub near_radius: u32,
+    pub room: u32,
+    pub _pad: u32,
 }
-const _: () = assert!(size_of::<RemapInstancesArgs>() == 48);
+const _: () = assert!(size_of::<RemapInstancesArgs>() == 56);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemapStats {

@@ -238,6 +238,9 @@ fn maps_the_title() -> bool {
         .is_some_and(|command| command == "title" || command == "bind")
 }
 
+#[global_allocator]
+static REGIONS: pengvin_linux::region::Regions = pengvin_linux::region::Regions;
+
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
@@ -253,6 +256,12 @@ fn main() -> ExitCode {
     }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = crate::logging::init();
+    #[cfg(feature = "launcher")]
+    if window.is_some() {
+        let prefs = gui::preferences::Preferences::load().ok();
+        let code = prefs.as_ref().map_or("", |p| p.language());
+        pengvin_core::hud::set_menu_zh_cn(pengvin_gui::locale::chosen(code).code == "zh_CN");
+    }
     pengvin_linux::sys::register_exit_flush(crate::logging::flush);
     pengvin_linux::crash::register_log_pending(
         crate::logging::pending_flag(),
@@ -298,10 +307,28 @@ fn game(resolved: &settings::Resolved) -> Result<run::plan::GameDir> {
 
 static CHANNEL: std::sync::OnceLock<run::channel::Channel> = std::sync::OnceLock::new();
 
+pub(crate) fn tell(message: &run::channel::Message) {
+    if let Some(channel) = CHANNEL.get() {
+        channel.send(message);
+    }
+}
+
 fn device_lost(why: &str) {
     pengvin_game::constant_heap::at_device_loss();
     if let Some(channel) = CHANNEL.get() {
         channel.send(&run::channel::Message::DeviceLost { why: why.to_owned() });
+    }
+}
+
+fn card_stopped(at: String) {
+    if let Some(channel) = CHANNEL.get() {
+        channel.send(&run::channel::Message::CardStopped { at });
+    }
+}
+
+fn lost_measured() {
+    if let Some(channel) = CHANNEL.get() {
+        channel.flush_instruments();
     }
 }
 
@@ -481,13 +508,21 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                         }
                     });
                 }
+                if inputs.metrics.iter().any(|name| name == "lost.program") {
+                    pengvin_gpu::vk::trail::ask();
+                }
                 let origin = handoff.benchmark.as_ref().map(|b| b.origin_ns);
                 pengvin_core::measurement::instruments::install(inputs, move || match origin {
                     Some(ns) => benchmark::cli::now_ns().saturating_sub(ns) / 1000,
                     None => pengvin_gpu::light::at_us(),
                 });
             }
+            if let Some(round) = handoff.round {
+                benchmark::round::title::install(round);
+            }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
+            pengvin_gpu::d3d12x::on_card_stopped(card_stopped);
+            pengvin_gpu::d3d12x::on_lost_measured(lost_measured);
             pengvin_hle::modules::d3d12x::on_host_failure(refused);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
             pengvin_runtime::route::on_end(route_ended);
@@ -566,6 +601,10 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             pengvin_win32::achievements::set_active_profile(handoff.profile.as_deref());
             pengvin_win32::achievements::set_popups(handoff.settings.title.achievement_popups);
             pengvin_hle::modules::audio::sink::install_achievement_chime();
+            shared_memory::SHARING_MIB.store(handoff.sharing_mib, std::sync::atomic::Ordering::Relaxed);
+            if handoff.shaders_beside {
+                pengvin_gpu::d3d12x::filled_beside();
+            }
             let execution = title::run(&handoff.exe, title::Mode::Execute { play });
             if let Some(channel) = CHANNEL.get() {
                 channel.flush_instruments();

@@ -35,8 +35,11 @@ pub(super) fn parameter(programs: &[(HwStage, CodeBlob, StageInputs)], targets: 
 }
 
 impl Linked<'_> {
-    pub(super) fn knows_row(&self) -> bool {
-        self.recipe.stage != HwStage::Ps || self.recipe.options.row_param.is_some()
+    pub(super) fn takes_row(&self) -> bool {
+        if self.recipe.options.target.nvk_ir {
+            return self.recipe.stage == HwStage::Ms && !self.recipe.options.target.mesh_via_compute && self.translates();
+        }
+        self.recodes() && (self.recipe.stage != HwStage::Ps || self.recipe.options.row_param.is_some())
     }
 }
 
@@ -74,9 +77,11 @@ impl PipelineState {
 }
 
 pub(in crate::d3d12x) fn may_take_rows(pso: &PipelineState, targets: &Targets) -> bool {
+    let target = backend::shader_target();
+    let native = target.nvk_ir && target.lane_ir;
     !targets.masked
         && !targets.mesh_statistics
-        && matches!(backend::shader_target().gfx, HostGfx::Gfx11 | HostGfx::Gfx12)
-        && !backend::shader_target().mesh_via_compute
-        && pso.row_reads().is_some()
+        && (native || matches!(target.gfx, HostGfx::Gfx11 | HostGfx::Gfx12))
+        && !target.mesh_via_compute
+        && pso.row_reads().is_some_and(|reads| !native || reads.pixel.is_none())
 }

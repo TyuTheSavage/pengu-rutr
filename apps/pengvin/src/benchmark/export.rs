@@ -37,13 +37,15 @@ const EVIDENCE_KEYS: [&str; 6] = [
     "launch_snapshot",
     "events",
 ];
-const PROVENANCE_KEYS: [&str; 13] = [
+const PROVENANCE_KEYS: [&str; 15] = [
     "pengvin_revision",
     "pengvin_dirty",
     "title_build_id",
     "cpu",
     "gpu",
     "driver",
+    "radv_pin",
+    "radv_current",
     "kernel_release",
     "cache",
     "shader_object_cache",

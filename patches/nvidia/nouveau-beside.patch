@@ -1,0 +1,1024 @@
+diff --git a/drivers/gpu/drm/nouveau/gv100_fence.c b/drivers/gpu/drm/nouveau/gv100_fence.c
+index 935967b..25b539f 100644
+--- a/drivers/gpu/drm/nouveau/gv100_fence.c
++++ b/drivers/gpu/drm/nouveau/gv100_fence.c
+@@ -22,7 +22,10 @@ gv100_fence_emit32(struct nouveau_channel *chan, u64 virtual, u32 sequence)
+ 	if (ret)
+ 		return ret;
+ 
+-	PUSH_MTHD(push, NVC36F, WFI, NVDEF(NVC36F, WFI, SCOPE, ALL));
++	if (chan->group)
++		PUSH_MTHD(push, NVC36F, WFI, NVDEF(NVC36F, WFI, SCOPE, CURRENT_VEID));
++	else
++		PUSH_MTHD(push, NVC36F, WFI, NVDEF(NVC36F, WFI, SCOPE, ALL));
+ 
+ 	PUSH_MTHD(push, NVC36F, MEM_OP_A, 0,
+ 				MEM_OP_B, 0,
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h b/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h
+index 96c16cf..eef1788 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h
+@@ -38,6 +38,8 @@ struct nvkm_chan {
+ 
+ 	struct {
+ 		struct nvkm_gsp_object object;
++		struct nvkm_gsp_object share;
++		int veid;
+ 		struct {
+ 			dma_addr_t addr;
+ 			void *ptr;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index 1f21a27..4760ff4 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -336,6 +336,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 	case NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS:
+ 		getparam->value = !nvkm_gsp_perf_boost(nvkm_device->gsp);
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE:
++		getparam->value = nouveau_channel_group_supported(cli);
++		break;
+ 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
+ 		getparam->value = 1;
+ 		break;
+@@ -376,6 +379,19 @@ nouveau_abi16_ioctl_get_zcull_info(ABI16_IOCTL_ARGS)
+ 	}
+ }
+ 
++static struct nouveau_abi16_chan *
++nouveau_abi16_chan(struct nouveau_abi16 *abi16, int channel)
++{
++	struct nouveau_abi16_chan *chan;
++
++	list_for_each_entry(chan, &abi16->channels, head) {
++		if (chan->chan->chid == channel)
++			return chan;
++	}
++
++	return NULL;
++}
++
+ int
+ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
+ {
+@@ -385,6 +401,8 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
+ 	struct nouveau_abi16 *abi16 = nouveau_abi16_get(file_priv);
+ 	struct nouveau_abi16_chan *chan;
+ 	struct nvif_device *device = &cli->device;
++	struct nouveau_channel_group *group = NULL;
++	bool lead = false, beside = false;
+ 	u64 engine, runm;
+ 	int ret;
+ 
+@@ -410,6 +428,12 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
+ 			case NOUVEAU_FIFO_ENGINE_GR:
+ 				engine = NV_DEVICE_HOST_RUNLIST_ENGINES_GR;
+ 				break;
++			case NOUVEAU_FIFO_ENGINE_GR_GROUP:
++				lead = true;
++				break;
++			case NOUVEAU_FIFO_ENGINE_GR_BESIDE:
++				beside = true;
++				break;
+ 			case NOUVEAU_FIFO_ENGINE_VP:
+ 				engine = NV_DEVICE_HOST_RUNLIST_ENGINES_MSPDEC;
+ 				break;
+@@ -442,17 +466,36 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
+ 	if (!runm || init->fb_ctxdma_handle == ~0 || init->tt_ctxdma_handle == ~0)
+ 		return nouveau_abi16_put(abi16, -EINVAL);
+ 
++	if (beside) {
++		chan = nouveau_abi16_chan(abi16, init->channel);
++		if (!chan)
++			return nouveau_abi16_put(abi16, -ENOENT);
++		if (!chan->chan->group)
++			return nouveau_abi16_put(abi16, -EINVAL);
++
++		group = chan->chan->group;
++		kref_get(&group->kref);
++	} else
++	if (lead) {
++		ret = nouveau_channel_group_new(cli, runm, &group);
++		if (ret)
++			return nouveau_abi16_put(abi16, ret);
++	}
++
+ 	/* allocate "abi16 channel" data and make up a handle for it */
+ 	chan = kzalloc_obj(*chan);
+-	if (!chan)
++	if (!chan) {
++		nouveau_channel_group_put(group);
+ 		return nouveau_abi16_put(abi16, -ENOMEM);
++	}
+ 
+ 	INIT_LIST_HEAD(&chan->notifiers);
+ 	list_add(&chan->head, &abi16->channels);
+ 
+ 	/* create channel object and initialise dma and fence management */
+-	ret = nouveau_channel_new(cli, false, runm, init->fb_ctxdma_handle,
+-				  init->tt_ctxdma_handle, &chan->chan);
++	ret = nouveau_channel_new_grouped(cli, false, runm, init->fb_ctxdma_handle,
++					  init->tt_ctxdma_handle, group, beside, &chan->chan);
++	nouveau_channel_group_put(group);
+ 	if (ret)
+ 		goto done;
+ 
+@@ -542,19 +585,6 @@ done:
+ 	return nouveau_abi16_put(abi16, ret);
+ }
+ 
+-static struct nouveau_abi16_chan *
+-nouveau_abi16_chan(struct nouveau_abi16 *abi16, int channel)
+-{
+-	struct nouveau_abi16_chan *chan;
+-
+-	list_for_each_entry(chan, &abi16->channels, head) {
+-		if (chan->chan->chid == channel)
+-			return chan;
+-	}
+-
+-	return NULL;
+-}
+-
+ int
+ nouveau_abi16_ioctl_channel_free(ABI16_IOCTL_ARGS)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index f142f63..aa32dfd 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -26,6 +26,7 @@
+ #include <nvif/class.h>
+ #include <nvif/cl0002.h>
+ #include <nvif/if0020.h>
++#include <nvif/if0021.h>
+ 
+ #include "nouveau_drv.h"
+ #include "nouveau_dma.h"
+@@ -36,6 +37,8 @@
+ #include "nouveau_vmm.h"
+ #include "nouveau_svm.h"
+ 
++#include <nvkm/subdev/gsp.h>
++
+ MODULE_PARM_DESC(vram_pushbuf, "Create DMA push buffers in VRAM");
+ int nouveau_vram_pushbuf;
+ module_param_named(vram_pushbuf, nouveau_vram_pushbuf, int, 0400);
+@@ -85,6 +88,68 @@ nouveau_channel_idle(struct nouveau_channel *chan)
+ 	return 0;
+ }
+ 
++static void
++nouveau_channel_group_del(struct kref *kref)
++{
++	struct nouveau_channel_group *group = container_of(kref, typeof(*group), kref);
++
++	nvif_object_dtor(&group->object);
++	kfree(group);
++}
++
++void
++nouveau_channel_group_put(struct nouveau_channel_group *group)
++{
++	if (group)
++		kref_put(&group->kref, nouveau_channel_group_del);
++}
++
++bool
++nouveau_channel_group_supported(struct nouveau_cli *cli)
++{
++	const struct nvif_mclass groups[] = {
++		{ KEPLER_CHANNEL_GROUP_A, 0 },
++		{}
++	};
++
++	return nvkm_gsp_rm(nvxx_device(cli->drm)->gsp) &&
++	       nvif_mclass(&cli->device.object, groups) >= 0;
++}
++
++int
++nouveau_channel_group_new(struct nouveau_cli *cli, u64 runm, struct nouveau_channel_group **pgroup)
++{
++	DEFINE_RAW_FLEX(struct nvif_cgrp_v0, args, name, TASK_COMM_LEN + 16);
++	struct nouveau_channel_group *group;
++	int ret;
++
++	if (!nouveau_channel_group_supported(cli))
++		return -ENOSYS;
++
++	group = kzalloc_obj(*group);
++	if (!group)
++		return -ENOMEM;
++
++	kref_init(&group->kref);
++
++	args->version = 0;
++	args->namelen = __member_size(args->name);
++	args->runlist = __ffs64(runm);
++	args->vmm = nvif_handle(&nouveau_cli_vmm(cli)->vmm.object);
++	snprintf(args->name, __member_size(args->name), "%s[%d]",
++		 current->comm, task_pid_nr(current));
++
++	ret = nvif_object_ctor(&cli->device.object, "abi16ChanGroup", 0, KEPLER_CHANNEL_GROUP_A,
++			       args, __struct_size(args), &group->object);
++	if (ret) {
++		kfree(group);
++		return ret;
++	}
++
++	*pgroup = group;
++	return 0;
++}
++
+ void
+ nouveau_channel_del(struct nouveau_channel **pchan)
+ {
+@@ -109,6 +174,7 @@ nouveau_channel_del(struct nouveau_channel **pchan)
+ 		nvif_object_dtor(&chan->gart);
+ 		nvif_object_dtor(&chan->vram);
+ 		nvif_object_dtor(&chan->user);
++		nouveau_channel_group_put(chan->group);
+ 		nvif_mem_dtor(&chan->mem_userd);
+ 		nouveau_vma_del(&chan->sema.vma);
+ 		nouveau_bo_unpin_del(&chan->sema.bo);
+@@ -253,6 +319,7 @@ nouveau_channel_prep(struct nouveau_cli *cli,
+ 
+ static int
+ nouveau_channel_ctor(struct nouveau_cli *cli, bool priv, u64 runm,
++		     struct nouveau_channel_group *group, int runq,
+ 		     struct nouveau_channel **pchan)
+ {
+ 	const struct nvif_mclass hosts[] = {
+@@ -300,11 +367,16 @@ nouveau_channel_ctor(struct nouveau_cli *cli, bool priv, u64 runm,
+ 	if (ret)
+ 		return ret;
+ 
++	if (group) {
++		kref_get(&group->kref);
++		chan->group = group;
++	}
++
+ 	/* create channel object */
+ 	args->version = 0;
+ 	args->namelen = __member_size(args->name);
+ 	args->runlist = __ffs64(runm);
+-	args->runq = 0;
++	args->runq = runq;
+ 	args->priv = priv;
+ 	args->devm = BIT(0);
+ 	if (hosts[cid].oclass < NV50_CHANNEL_GPFIFO) {
+@@ -343,8 +415,8 @@ nouveau_channel_ctor(struct nouveau_cli *cli, bool priv, u64 runm,
+ 	snprintf(args->name, __member_size(args->name), "%s[%d]",
+ 		 current->comm, task_pid_nr(current));
+ 
+-	ret = nvif_object_ctor(&device->object, "abi16ChanUser", 0, hosts[cid].oclass,
+-			       args, __struct_size(args), &chan->user);
++	ret = nvif_object_ctor(group ? &group->object : &device->object, "abi16ChanUser", 0,
++			       hosts[cid].oclass, args, __struct_size(args), &chan->user);
+ 	if (ret) {
+ 		nouveau_channel_del(pchan);
+ 		return ret;
+@@ -498,12 +570,13 @@ nouveau_channel_init(struct nouveau_channel *chan, u32 vram, u32 gart)
+ }
+ 
+ int
+-nouveau_channel_new(struct nouveau_cli *cli,
+-		    bool priv, u64 runm, u32 vram, u32 gart, struct nouveau_channel **pchan)
++nouveau_channel_new_grouped(struct nouveau_cli *cli, bool priv, u64 runm, u32 vram, u32 gart,
++			    struct nouveau_channel_group *group, int runq,
++			    struct nouveau_channel **pchan)
+ {
+ 	int ret;
+ 
+-	ret = nouveau_channel_ctor(cli, priv, runm, pchan);
++	ret = nouveau_channel_ctor(cli, priv, runm, group, runq, pchan);
+ 	if (ret) {
+ 		NV_PRINTK(dbg, cli, "channel create, %d\n", ret);
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.h b/drivers/gpu/drm/nouveau/nouveau_chan.h
+index bb34b0a..e03b383 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.h
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.h
+@@ -6,9 +6,16 @@
+ #include <nvif/chan.h>
+ struct nvif_device;
+ 
++struct nouveau_channel_group {
++	struct kref kref;
++	struct nvif_object object;
++};
++
+ struct nouveau_channel {
+ 	struct nvif_chan chan;
+ 
++	struct nouveau_channel_group *group;
++
+ 	struct nouveau_cli *cli;
+ 	struct nouveau_vmm *vmm;
+ 
+@@ -56,8 +63,21 @@ struct nouveau_channel {
+ int nouveau_channels_init(struct nouveau_drm *);
+ void nouveau_channels_fini(struct nouveau_drm *);
+ 
+-int  nouveau_channel_new(struct nouveau_cli *, bool priv, u64 runm,
+-			 u32 vram, u32 gart, struct nouveau_channel **);
++bool nouveau_channel_group_supported(struct nouveau_cli *);
++int  nouveau_channel_group_new(struct nouveau_cli *, u64 runm, struct nouveau_channel_group **);
++void nouveau_channel_group_put(struct nouveau_channel_group *);
++
++int  nouveau_channel_new_grouped(struct nouveau_cli *, bool priv, u64 runm, u32 vram, u32 gart,
++				 struct nouveau_channel_group *, int runq,
++				 struct nouveau_channel **);
++
++static inline int
++nouveau_channel_new(struct nouveau_cli *cli, bool priv, u64 runm, u32 vram, u32 gart,
++		    struct nouveau_channel **pchan)
++{
++	return nouveau_channel_new_grouped(cli, priv, runm, vram, gart, NULL, 0, pchan);
++}
++
+ void nouveau_channel_del(struct nouveau_channel **);
+ int  nouveau_channel_idle(struct nouveau_channel *);
+ void nouveau_channel_kill(struct nouveau_channel *);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.c b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.c
+index 7e2d571..0a6c1c3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.c
+@@ -177,6 +177,9 @@ nvkm_cgrp_del(struct kref *kref)
+ 	struct nvkm_cgrp *cgrp = container_of(kref, typeof(*cgrp), kref);
+ 	struct nvkm_runl *runl = cgrp->runl;
+ 
++	if (cgrp->func && cgrp->func->del)
++		cgrp->func->del(cgrp);
++
+ 	if (runl->cgid)
+ 		nvkm_chid_put(runl->cgid, cgrp->id, &cgrp->lock);
+ 
+@@ -224,7 +227,7 @@ nvkm_cgrp_new(struct nvkm_runl *runl, const char *name, struct nvkm_vmm *vmm, bo
+ {
+ 	struct nvkm_cgrp *cgrp;
+ 
+-	if (!(cgrp = *pcgrp = kmalloc_obj(*cgrp)))
++	if (!(cgrp = *pcgrp = kzalloc_obj(*cgrp)))
+ 		return -ENOMEM;
+ 
+ 	cgrp->func = runl->fifo->func->cgrp.func;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.h b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.h
+index 5f6abd5..44444e6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/cgrp.h
+@@ -2,6 +2,7 @@
+ #ifndef __NVKM_CGRP_H__
+ #define __NVKM_CGRP_H__
+ #include <core/os.h>
++#include <subdev/gsp.h>
+ struct nvkm_chan;
+ struct nvkm_client;
+ 
+@@ -29,6 +30,7 @@ struct nvkm_ectx {
+ struct nvkm_cgrp {
+ 	const struct nvkm_cgrp_func {
+ 		void (*preempt)(struct nvkm_cgrp *);
++		void (*del)(struct nvkm_cgrp *);
+ 	} *func;
+ 	char name[64];
+ 	struct nvkm_runl *runl;
+@@ -51,6 +53,20 @@ struct nvkm_cgrp {
+ #define NVKM_CGRP_RC_RUNNING 2
+ 	atomic_t rc;
+ 
++	struct {
++		struct nvkm_gsp_object object;
++		struct {
++			dma_addr_t addr;
++			void *ptr;
++		} mthdbuf;
++		struct nvkm_vctx *grctx;
++		u64 veids;
++		struct {
++			u32 offset;
++			u32 intr;
++		} nonstall;
++	} rm;
++
+ 	struct list_head head;
+ };
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.c b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.c
+index 418a891..ea50549 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.c
+@@ -373,6 +373,7 @@ nvkm_chan_new_(const struct nvkm_chan_func *func, struct nvkm_runl *runl, int ru
+ 	chan->func = func;
+ 	strscpy(chan->name, name, sizeof(chan->name));
+ 	chan->runq = runq;
++	chan->rm.veid = -1;
+ 	chan->id = -1;
+ 	spin_lock_init(&chan->lock);
+ 	atomic_set(&chan->blocked, 1);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h
+index 19e6772..25b1fc4 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h
+@@ -32,6 +32,7 @@ struct nvkm_engn {
+ 	struct {
+ 		u32 desc;
+ 		u32 size;
++		u64 pbdma;
+ 	} rm;
+ 
+ 	struct list_head head;
+@@ -74,6 +75,10 @@ struct nvkm_runl {
+ 	struct nvkm_runq *runq[2];
+ 	int runq_nr;
+ 
++	struct {
++		u64 pbdma[2];
++	} rm;
++
+ 	struct nvkm_inth inth;
+ 
+ 	struct {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
+index a6eec47..5bcc497 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
+@@ -186,7 +186,8 @@ nvkm_uchan_object_new(const struct nvkm_oclass *oclass, void *argv, u32 argc,
+ 					.handle = oclass->handle,
+ 					.object = oclass->object,
+ 					.client = oclass->client,
+-					.parent = uobj->cctx->vctx->ectx->object ?: oclass->parent,
++					.parent = engn->func->ctor2 ? oclass->parent :
++						  uobj->cctx->vctx->ectx->object ?: oclass->parent,
+ 					.engine = engn->engine,
+ 				 }, argv, argc, &uobj->oproxy.object);
+ 	if (ret)
+@@ -215,8 +216,14 @@ nvkm_uchan_sclass(struct nvkm_object *object, int index, struct nvkm_oclass *ocl
+ 		/* Each runqueue, on runlists with multiple, has its own LCE. */
+ 		if (engn->runl->func->runqs) {
+ 			if (engine->subdev.type == NVKM_ENGINE_CE) {
+-				if (chan->runq != runq++)
++				struct nvkm_runl *runl = engn->runl;
++
++				if (engn->rm.pbdma && runl->rm.pbdma[chan->runq]) {
++					if (!(engn->rm.pbdma & runl->rm.pbdma[chan->runq]))
++						continue;
++				} else if (chan->runq != runq++) {
+ 					continue;
++				}
+ 			}
+ 		}
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c
+index 6cc65e1..23e488f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c
+@@ -11,9 +11,9 @@ static int
+ nvkm_rm_gr_obj_ctor(const struct nvkm_oclass *oclass, void *argv, u32 argc,
+ 		    struct nvkm_object **pobject)
+ {
+-	struct r535_gr_chan *chan = container_of(oclass->parent, typeof(*chan), object);
++	struct nvkm_chan *chan = nvkm_uchan_chan(oclass->parent);
+ 
+-	return nvkm_rm_engine_obj_new(&chan->chan->rm.object, chan->chan->id, oclass, pobject);
++	return nvkm_rm_engine_obj_new(&chan->rm.object, chan->id, oclass, pobject);
+ }
+ 
+ static int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h
+index 3bdb5ad..6dffd5a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/handles.h
+@@ -14,5 +14,7 @@
+ #define NVKM_RM_DISP                0x00730000
+ #define NVKM_RM_VASPACE             0x90f10000
+ #define NVKM_RM_CHAN(chid)         (0xf1f00000 | (chid))
++#define NVKM_RM_CGRP(cgid)         (0xa06c0000 | (cgid))
++#define NVKM_RM_SHARE(chid)        (0x90670000 | (chid))
+ #define NVKM_RM_THREED              0x97000000
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+index 76d5846..4b1866c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+@@ -33,6 +33,8 @@
+ 
+ #include <rm/engine.h>
+ 
++#include <nvif/class.h>
++
+ #include <nvhw/drf.h>
+ 
+ #include "nvrm/fifo.h"
+@@ -62,9 +64,17 @@ r535_chan_ramfc_clear(struct nvkm_chan *chan)
+ 	struct nvkm_fifo *fifo = chan->cgrp->runl->fifo;
+ 
+ 	nvkm_gsp_rm_free(&chan->rm.object);
++	nvkm_gsp_rm_free(&chan->rm.share);
++
++	if (chan->rm.veid >= 0) {
++		mutex_lock(&chan->cgrp->mutex);
++		chan->cgrp->rm.veids &= ~BIT_ULL(chan->rm.veid);
++		mutex_unlock(&chan->cgrp->mutex);
++	}
+ 
+-	dma_free_coherent(fifo->engine.subdev.device->dev, fifo->rm.mthdbuf_size,
+-			  chan->rm.mthdbuf.ptr, chan->rm.mthdbuf.addr);
++	if (chan->rm.mthdbuf.ptr)
++		dma_free_coherent(fifo->engine.subdev.device->dev, fifo->rm.mthdbuf_size,
++				  chan->rm.mthdbuf.ptr, chan->rm.mthdbuf.addr);
+ 
+ 	nvkm_cgrp_vctx_put(chan->cgrp, &chan->rm.grctx);
+ }
+@@ -75,7 +85,7 @@ static int
+ r535_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_type, u8 runq,
+ 		bool priv, int chid, u64 inst_addr, u64 userd_addr, u64 mthdbuf_addr,
+ 		struct nvkm_vmm *vmm, u64 gpfifo_offset, u32 gpfifo_length,
+-		struct nvkm_gsp_object *chan)
++		struct nvkm_gsp_object *share, struct nvkm_gsp_object *chan)
+ {
+ 	struct nvkm_gsp *gsp = device->object.client->gsp;
+ 	struct nvkm_fifo *fifo = gsp->subdev.device->fifo;
+@@ -83,7 +93,7 @@ r535_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	const int userd_i = chid % CHID_PER_USERD;
+ 	NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS *args;
+ 
+-	args = nvkm_gsp_rm_alloc_get(&device->object, handle,
++	args = nvkm_gsp_rm_alloc_get(share ? share->parent : &device->object, handle,
+ 				     fifo->func->chan.user.oclass, sizeof(*args), chan);
+ 	if (WARN_ON(IS_ERR(args)))
+ 		return PTR_ERR(args);
+@@ -113,11 +123,17 @@ r535_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	args->flags |= NVDEF(NVOS04, FLAGS, SET_EVICT_LAST_CE_PREFETCH_CHANNEL, FALSE);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, CHANNEL_VGPU_PLUGIN_CONTEXT, FALSE);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, CHANNEL_PBDMA_ACQUIRE_TIMEOUT, FALSE);
+-	args->flags |= NVDEF(NVOS04, FLAGS, GROUP_CHANNEL_THREAD, DEFAULT);
++	if (share && runq)
++		args->flags |= NVDEF(NVOS04, FLAGS, GROUP_CHANNEL_THREAD, ONE);
++	else
++		args->flags |= NVDEF(NVOS04, FLAGS, GROUP_CHANNEL_THREAD, DEFAULT);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, MAP_CHANNEL, FALSE);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, SKIP_CTXBUFFER_ALLOC, FALSE);
+ 
+-	args->hVASpace = vmm->rm.object.handle;
++	if (share)
++		args->hContextShare = share->handle;
++	else
++		args->hVASpace = vmm->rm.object.handle;
+ 	args->engineType = nv2080_engine_type;
+ 
+ 	args->instanceMem.base = inst_addr;
+@@ -150,6 +166,91 @@ r535_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	return nvkm_gsp_rm_alloc_wr(chan, args);
+ }
+ 
++static void
++r535_cgrp_del(struct nvkm_cgrp *cgrp)
++{
++	struct nvkm_fifo *fifo = cgrp->runl->fifo;
++
++	nvkm_gsp_rm_free(&cgrp->rm.object);
++
++	if (cgrp->rm.mthdbuf.ptr)
++		dma_free_coherent(fifo->engine.subdev.device->dev, 2 * fifo->rm.mthdbuf_size,
++				  cgrp->rm.mthdbuf.ptr, cgrp->rm.mthdbuf.addr);
++
++	nvkm_cgrp_vctx_put(cgrp, &cgrp->rm.grctx);
++}
++
++static const struct nvkm_cgrp_func
++r535_cgrp = {
++	.del = r535_cgrp_del,
++};
++
++static int
++r535_cgrp_join(struct nvkm_cgrp *cgrp, struct nvkm_chan *chan, u32 eT)
++{
++	struct nvkm_fifo *fifo = cgrp->runl->fifo;
++	struct nvkm_device *device = fifo->engine.subdev.device;
++	const struct nvkm_rm_api *rmapi = device->gsp->rm->api;
++	const u64 free = ~cgrp->rm.veids & (chan->runq ? ~BIT_ULL(0) : BIT_ULL(0));
++	int ret;
++
++	if (!free)
++		return -EBUSY;
++
++	if (!cgrp->rm.object.client) {
++		if (!cgrp->rm.mthdbuf.ptr)
++			cgrp->rm.mthdbuf.ptr = dma_alloc_coherent(device->dev,
++								  2 * fifo->rm.mthdbuf_size,
++								  &cgrp->rm.mthdbuf.addr,
++								  GFP_KERNEL);
++		if (!cgrp->rm.mthdbuf.ptr)
++			return -ENOMEM;
++
++		ret = rmapi->fifo->cgrp.alloc(&cgrp->vmm->rm.device, NVKM_RM_CGRP(cgrp->id), eT,
++					      cgrp->vmm, cgrp->rm.mthdbuf.addr, &cgrp->rm.object);
++		if (ret)
++			return ret;
++	}
++
++	ret = rmapi->fifo->cgrp.share(&cgrp->rm.object, NVKM_RM_SHARE(chan->id), chan->vmm,
++				      __ffs64(free), &chan->rm.share);
++	if (ret)
++		return ret;
++
++	chan->rm.veid = __ffs64(free);
++	cgrp->rm.veids |= BIT_ULL(chan->rm.veid);
++	chan->rm.mthdbuf.addr = cgrp->rm.mthdbuf.addr + chan->runq * fifo->rm.mthdbuf_size;
++	return 0;
++}
++
++static void
++r535_cgrp_nonstall(struct nvkm_cgrp *cgrp, struct nvkm_chan *chan)
++{
++	static const u32 offsets[] = { 0x0f8, 0x04c };
++	const int vector = cgrp->runl->nonstall.vector;
++
++	nvkm_kmap(chan->inst);
++	if (!chan->runq) {
++		for (int i = 0; vector > 0 && i < ARRAY_SIZE(offsets); i++) {
++			const u32 intr = nvkm_ro32(chan->inst, offsets[i]);
++
++			if ((intr & 0x00000fff) == vector) {
++				cgrp->rm.nonstall.offset = offsets[i];
++				cgrp->rm.nonstall.intr = intr;
++				break;
++			}
++		}
++	} else if (cgrp->rm.nonstall.offset) {
++		const u32 intr = nvkm_ro32(chan->inst, cgrp->rm.nonstall.offset);
++
++		if (intr != cgrp->rm.nonstall.intr) {
++			CGRP_TRACE(cgrp, "nonstall %08x -> %08x", intr, cgrp->rm.nonstall.intr);
++			nvkm_wo32(chan->inst, cgrp->rm.nonstall.offset, cgrp->rm.nonstall.intr);
++		}
++	}
++	nvkm_done(chan->inst);
++}
++
+ static int
+ r535_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm, bool priv)
+ {
+@@ -174,20 +275,31 @@ r535_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm,
+ 	if (WARN_ON(eT == ~0))
+ 		return -EINVAL;
+ 
+-	chan->rm.mthdbuf.ptr = dma_alloc_coherent(fifo->engine.subdev.device->dev,
+-						  fifo->rm.mthdbuf_size,
+-						  &chan->rm.mthdbuf.addr, GFP_KERNEL);
+-	if (!chan->rm.mthdbuf.ptr)
+-		return -ENOMEM;
++	if (chan->cgrp->hw) {
++		mutex_lock(&chan->cgrp->mutex);
++		ret = r535_cgrp_join(chan->cgrp, chan, eT);
++		mutex_unlock(&chan->cgrp->mutex);
++		if (ret)
++			return ret;
++	} else {
++		chan->rm.mthdbuf.ptr = dma_alloc_coherent(fifo->engine.subdev.device->dev,
++							  fifo->rm.mthdbuf_size,
++							  &chan->rm.mthdbuf.addr, GFP_KERNEL);
++		if (!chan->rm.mthdbuf.ptr)
++			return -ENOMEM;
++	}
+ 
+ 	ret = rmapi->fifo->chan.alloc(&chan->vmm->rm.device, NVKM_RM_CHAN(chan->id),
+ 				      eT, chan->runq, priv, chan->id, chan->inst->addr,
+ 				      nvkm_memory_addr(chan->userd.mem) + chan->userd.base,
+ 				      chan->rm.mthdbuf.addr, chan->vmm, offset, length,
+-				      &chan->rm.object);
++				      chan->cgrp->hw ? &chan->rm.share : NULL, &chan->rm.object);
+ 	if (ret)
+ 		return ret;
+ 
++	if (chan->cgrp->hw)
++		r535_cgrp_nonstall(chan->cgrp, chan);
++
+ 	if (1) {
+ 		NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS *ctrl;
+ 
+@@ -263,7 +375,10 @@ r535_gr_ctor(struct nvkm_engn *engn, struct nvkm_vctx *vctx, struct nvkm_chan *c
+ 	 * object has been deleted.
+ 	 */
+ 	refcount_inc(&vctx->refs);
+-	chan->rm.grctx = vctx;
++	if (chan->cgrp->hw)
++		chan->cgrp->rm.grctx = vctx;
++	else
++		chan->rm.grctx = vctx;
+ 	return 0;
+ }
+ 
+@@ -337,6 +452,7 @@ r535_runl_block(struct nvkm_runl *runl, u32 engm)
+ 
+ static const struct nvkm_runl_func
+ r535_runl = {
++	.runqs = 2,
+ 	.block = r535_runl_block,
+ 	.allow = r535_runl_allow,
+ };
+@@ -344,17 +460,27 @@ r535_runl = {
+ void
+ r535_fifo_rc_chid(struct nvkm_fifo *fifo, int chid)
+ {
++	struct nvkm_chid *chids = fifo->chid;
+ 	struct nvkm_chan *chan;
+ 	unsigned long flags;
+ 
+-	chan = nvkm_chan_get_chid(&fifo->engine, chid, &flags);
+-	if (!chan) {
+-		nvkm_error(&fifo->engine.subdev, "rc: chid %d not found!\n", chid);
++	if (WARN_ON(chid < 0 || chid >= chids->nr))
+ 		return;
+-	}
+ 
+-	nvkm_chan_error(chan, false);
+-	nvkm_chan_put(&chan, flags);
++	spin_lock_irqsave(&chids->lock, flags);
++	chan = chids->data[chid];
++	if (!chan)
++		nvkm_error(&fifo->engine.subdev, "rc: chid %d not found!\n", chid);
++	else
++		nvkm_chan_error(chan, false);
++
++	for (int i = 0; chan && chan->cgrp->hw && i < chids->nr; i++) {
++		struct nvkm_chan *peer = chids->data[i];
++
++		if (peer && peer != chan && peer->cgrp == chan->cgrp)
++			nvkm_chan_error(peer, false);
++	}
++	spin_unlock_irqrestore(&chids->lock, flags);
+ }
+ 
+ static int
+@@ -564,6 +690,14 @@ r535_fifo_runl_ctor(struct nvkm_fifo *fifo)
+ 		}
+ 
+ 		engn->rm.desc = ctrl->entries[i].engineData[ENGINE_INFO_TYPE_ENG_DESC];
++
++		for (int p = 0; p < min_t(u32, ctrl->entries[i].numPbdmas, 2); p++) {
++			const u64 pbdma = BIT_ULL(ctrl->entries[i].pbdmaIds[p] & 63);
++
++			engn->rm.pbdma |= pbdma;
++			if (type == NVKM_ENGINE_GR)
++				runl->rm.pbdma[p] = pbdma;
++		}
+ 	}
+ 
+ 	nvkm_gsp_rm_ctrl_done(&gsp->internal.device.subdevice, ctrl);
+@@ -604,6 +738,9 @@ r535_fifo_new(const struct nvkm_fifo_func *hw, struct nvkm_device *device,
+ 	rm->dtor = r535_fifo_dtor;
+ 	rm->runl_ctor = r535_fifo_runl_ctor;
+ 	rm->runl = &r535_runl;
++	rm->cgrp.func = &r535_cgrp;
++	if (device->gsp->rm->api->fifo->cgrp.alloc)
++		rm->cgrp.user.oclass = KEPLER_CHANNEL_GROUP_A;
+ 	rm->chan.user.oclass = gpu->fifo.chan.class;
+ 	rm->chan.func = &r535_chan;
+ 	rm->nonstall = &ga100_fifo_nonstall;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c
+index 034db28..3bb193c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c
+@@ -306,7 +306,7 @@ r535_gr_oneinit(struct nvkm_gr *base)
+ 					nvkm_memory_addr(golden.inst),
+ 					nvkm_memory_addr(golden.inst) + 0x1000,
+ 					nvkm_memory_addr(golden.inst) + 0x2000,
+-					golden.vmm, 0, 0x1000, &golden.chan);
++					golden.vmm, 0, 0x1000, NULL, &golden.chan);
+ 	if (ret)
+ 		goto done;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c
+index 7913280..d5dc473 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c
+@@ -11,6 +11,8 @@
+ 
+ #include "nvhw/drf.h"
+ 
++#include <nvif/class.h>
++
+ #include "nvrm/fifo.h"
+ #include "nvrm/engine.h"
+ 
+@@ -20,7 +22,7 @@ static int
+ r570_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_type, u8 runq,
+ 	        bool priv, int chid, u64 inst_addr, u64 userd_addr, u64 mthdbuf_addr,
+ 		struct nvkm_vmm *vmm, u64 gpfifo_offset, u32 gpfifo_length,
+-		struct nvkm_gsp_object *chan)
++		struct nvkm_gsp_object *share, struct nvkm_gsp_object *chan)
+ {
+ 	struct nvkm_gsp *gsp = device->object.client->gsp;
+ 	struct nvkm_fifo *fifo = gsp->subdev.device->fifo;
+@@ -28,7 +30,7 @@ r570_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	const int userd_i = chid % CHID_PER_USERD;
+ 	NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS *args;
+ 
+-	args = nvkm_gsp_rm_alloc_get(&device->object, handle,
++	args = nvkm_gsp_rm_alloc_get(share ? share->parent : &device->object, handle,
+ 				     fifo->func->chan.user.oclass, sizeof(*args), chan);
+ 	if (WARN_ON(IS_ERR(args)))
+ 		return PTR_ERR(args);
+@@ -58,11 +60,17 @@ r570_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	args->flags |= NVDEF(NVOS04, FLAGS, SET_EVICT_LAST_CE_PREFETCH_CHANNEL, FALSE);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, CHANNEL_VGPU_PLUGIN_CONTEXT, FALSE);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, CHANNEL_PBDMA_ACQUIRE_TIMEOUT, FALSE);
+-	args->flags |= NVDEF(NVOS04, FLAGS, GROUP_CHANNEL_THREAD, DEFAULT);
++	if (share && runq)
++		args->flags |= NVDEF(NVOS04, FLAGS, GROUP_CHANNEL_THREAD, ONE);
++	else
++		args->flags |= NVDEF(NVOS04, FLAGS, GROUP_CHANNEL_THREAD, DEFAULT);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, MAP_CHANNEL, FALSE);
+ 	args->flags |= NVDEF(NVOS04, FLAGS, SKIP_CTXBUFFER_ALLOC, FALSE);
+ 
+-	args->hVASpace = vmm->rm.object.handle;
++	if (share)
++		args->hContextShare = share->handle;
++	else
++		args->hVASpace = vmm->rm.object.handle;
+ 	args->engineType = nv2080_engine_type;
+ 
+ 	args->instanceMem.base = inst_addr;
+@@ -95,6 +103,64 @@ r570_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	return nvkm_gsp_rm_alloc_wr(chan, args);
+ }
+ 
++static int
++r570_cgrp_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_type,
++		struct nvkm_vmm *vmm, u64 mthdbuf_addr, struct nvkm_gsp_object *cgrp)
++{
++	struct nvkm_fifo *fifo = device->object.client->gsp->subdev.device->fifo;
++	NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS *ctrl;
++	NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS *args;
++	int ret;
++
++	args = nvkm_gsp_rm_alloc_get(&device->object, handle, KEPLER_CHANNEL_GROUP_A,
++				     sizeof(*args), cgrp);
++	if (WARN_ON(IS_ERR(args)))
++		return PTR_ERR(args);
++
++	args->hVASpace = vmm->rm.object.handle;
++	args->engineType = nv2080_engine_type;
++
++	ret = nvkm_gsp_rm_alloc_wr(cgrp, args);
++	if (ret)
++		return ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(cgrp, NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
++				    sizeof(*ctrl));
++	if (WARN_ON(IS_ERR(ctrl)))
++		return PTR_ERR(ctrl);
++
++	for (int i = 0; i < ARRAY_SIZE(ctrl->methodBufferMemdesc); i++) {
++		ctrl->methodBufferMemdesc[i].base = mthdbuf_addr + i * fifo->rm.mthdbuf_size;
++		ctrl->methodBufferMemdesc[i].size = fifo->rm.mthdbuf_size;
++		ctrl->methodBufferMemdesc[i].alignment = 1;
++		ctrl->methodBufferMemdesc[i].addressSpace = 1;
++		ctrl->methodBufferMemdesc[i].cpuCacheAttrib = 0;
++	}
++	ctrl->numValidEntries = ARRAY_SIZE(ctrl->methodBufferMemdesc);
++
++	return nvkm_gsp_rm_ctrl_wr(cgrp, ctrl);
++}
++
++static int
++r570_cgrp_share(struct nvkm_gsp_object *cgrp, u32 handle, struct nvkm_vmm *vmm, int veid,
++		struct nvkm_gsp_object *share)
++{
++	NV_CTXSHARE_ALLOCATION_PARAMETERS *args;
++
++	args = nvkm_gsp_rm_alloc_get(cgrp, handle, FERMI_CONTEXT_SHARE_A, sizeof(*args), share);
++	if (WARN_ON(IS_ERR(args)))
++		return PTR_ERR(args);
++
++	args->hVASpace = vmm->rm.object.handle;
++	if (veid)
++		args->flags = NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SPECIFIED;
++	else
++		args->flags = NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC;
++	args->subctxId = veid;
++
++	return nvkm_gsp_rm_alloc_wr(share, args);
++}
++
+ static int
+ r570_fifo_rc_triggered(void *priv, u32 fn, void *repv, u32 repc)
+ {
+@@ -214,4 +280,8 @@ r570_fifo = {
+ 	.chan = {
+ 		.alloc = r570_chan_alloc,
+ 	},
++	.cgrp = {
++		.alloc = r570_cgrp_alloc,
++		.share = r570_cgrp_share,
++	},
+ };
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c
+index 8dd4552..83de7ab 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c
+@@ -135,7 +135,7 @@ r570_gr_scrubber_init(struct r535_gr *gr)
+ 					nvkm_memory_addr(gr->scrubber.inst),
+ 					nvkm_memory_addr(gr->scrubber.inst) + 0x1000,
+ 					nvkm_memory_addr(gr->scrubber.inst) + 0x2000,
+-					gr->scrubber.vmm, 0, 0x1000, &gr->scrubber.chan);
++					gr->scrubber.vmm, 0, 0x1000, NULL, &gr->scrubber.chan);
+ 	if (ret)
+ 		goto done;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h
+index 2b002ca..29b6e5d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h
+@@ -172,6 +172,47 @@ typedef enum {
+ #define NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_UVM_OWNED_NO                    0x0
+ #define NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_UVM_OWNED_YES                   0x1
+ 
++#define FERMI_CONTEXT_SHARE_A (0x00009067)
++
++typedef struct
++{
++    NvHandle hObjectError;
++    NvHandle hObjectEccError;
++    NvHandle hVASpace;
++    NvU32    engineType;
++    NvBool   bIsCallingContextVgpuPlugin;
++} NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS;
++
++typedef struct
++{
++    NvHandle hVASpace;
++    NvU32    flags;
++    NvU32    subctxId;
++} NV_CTXSHARE_ALLOCATION_PARAMETERS;
++
++#define NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC                 (0x00000000)
++#define NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC                (0x00000001)
++#define NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SPECIFIED            (0x00000002)
++#define NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC_PREFER_LOWER   (0x00000003)
++
++typedef struct NV2080_CTRL_INTERNAL_MEMDESC_INFO {
++    NV_DECLARE_ALIGNED(NvU64 base, 8);
++    NV_DECLARE_ALIGNED(NvU64 size, 8);
++    NV_DECLARE_ALIGNED(NvU64 alignment, 8);
++    NvU32 addressSpace;
++    NvU32 cpuCacheAttrib;
++} NV2080_CTRL_INTERNAL_MEMDESC_INFO;
++
++#define NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS           (0xa06c010a)
++
++#define NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_MAX_RUNQUEUES 0x2
++
++typedef struct NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS {
++    NV_DECLARE_ALIGNED(NV2080_CTRL_INTERNAL_MEMDESC_INFO methodBufferMemdesc[NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_MAX_RUNQUEUES], 8);
++    NV_DECLARE_ALIGNED(NvU64 bar2Addr[NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_MAX_RUNQUEUES], 8);
++    NvU32 numValidEntries;
++} NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS;
++
+ typedef struct rpc_rc_triggered_v17_02
+ {
+     NvU32      nv2080EngineType;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index 927f19d..a713192 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -121,8 +121,15 @@ struct nvkm_rm_api {
+ 				     u32 nv2080_engine_type, u8 runq, bool priv, int chid,
+ 				     u64 inst_addr, u64 userd_addr, u64 mthdbuf_addr,
+ 				     struct nvkm_vmm *, u64 gpfifo_offset, u32 gpfifo_length,
+-				     struct nvkm_gsp_object *);
++				     struct nvkm_gsp_object *share, struct nvkm_gsp_object *);
+ 		} chan;
++		struct {
++			int (*alloc)(struct nvkm_gsp_device *, u32 handle, u32 nv2080_engine_type,
++				     struct nvkm_vmm *, u64 mthdbuf_addr,
++				     struct nvkm_gsp_object *);
++			int (*share)(struct nvkm_gsp_object *cgrp, u32 handle, struct nvkm_vmm *,
++				     int veid, struct nvkm_gsp_object *);
++		} cgrp;
+ 	} *fifo;
+ 
+ 	const struct nvkm_rm_api_engine {
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index 14eab2b..b08cf9e 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -78,6 +78,7 @@ extern "C" {
+ #define NOUVEAU_GEM_PLACE_VERSION 3
+ #define NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES 0x50564702
+ #define NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS 0x50564703
++#define NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE 0x50564704
+ #define NOUVEAU_GEM_PLACE_MAX 32
+ 
+ struct drm_nouveau_getparam {
+@@ -90,6 +91,8 @@ struct drm_nouveau_getparam {
+  * This goes into drm_nouveau_channel_alloc::tt_ctxdma_handle
+  */
+ #define NOUVEAU_FIFO_ENGINE_GR  0x01
++#define NOUVEAU_FIFO_ENGINE_GR_GROUP  0x1001
++#define NOUVEAU_FIFO_ENGINE_GR_BESIDE 0x1002
+ #define NOUVEAU_FIFO_ENGINE_VP  0x02
+ #define NOUVEAU_FIFO_ENGINE_PPP 0x04
+ #define NOUVEAU_FIFO_ENGINE_BSP 0x08

@@ -1,11 +1,14 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::d3d12x::accounts::{BudgetSample, margin};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+
+pengvin_core::switch!(SLIM_RESERVE = "dev.gpu.slim_reserve", Nvk, Live,
+    "Keeps a twelfth of an 8 or 12 GB card's memory free instead of an eighth, so more of the title's geometry leaves RAM.");
 
 static LENT: AtomicU64 = AtomicU64::new(0);
 
@@ -17,11 +20,42 @@ fn lent() -> u64 {
     LENT.load(Relaxed)
 }
 
+const FIRMWARE_AND_TABLES: u64 = 320 * MIB;
+const STRAYS_AT_ONCE: u64 = 256 * MIB;
+
+static COUNTS_ALL: AtomicBool = AtomicBool::new(false);
+static STRAYS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_strays(bytes: Option<u64>) {
+    COUNTS_ALL.store(bytes.is_some(), Relaxed);
+    STRAYS.store(bytes.unwrap_or(0), Relaxed);
+}
+
+pub fn kept_in_ram(card: &BudgetSample) -> u64 {
+    card.evicted_vram.max(STRAYS.load(Relaxed))
+}
+
+pub(crate) fn headroom(plain: u64) -> u64 {
+    if COUNTS_ALL.load(Relaxed) { plain / 2 } else { plain }
+}
+
+fn for_strays() -> u64 {
+    STRAYS.load(Relaxed).min(STRAYS_AT_ONCE)
+}
+
 /// How much of the card's memory stays free. A 4 GB card keeps less: 1280 MiB is a third of it, and a run
 /// needs more than the rest, so memory would always count as low.
 pub fn reserve(total: u64) -> u64 {
+    let counted = if COUNTS_ALL.load(Relaxed) { FIRMWARE_AND_TABLES } else { 0 };
+    plain_reserve(total).saturating_sub(counted).saturating_add(for_strays()).min(total)
+}
+
+fn plain_reserve(total: u64) -> u64 {
     if total == 0 {
         return 0;
+    }
+    if total < 15 * GIB && SLIM_RESERVE.on() {
+        return (total / 12).max(512 * MIB);
     }
     let least = if total >= 15 * GIB {
         2 * GIB
@@ -119,15 +153,26 @@ impl HeapBudget {
         }
     }
 
+    pub fn least(self) -> u64 {
+        (self.reserve / 2).max(2 * self.headroom)
+    }
+
     pub fn available(self) -> u64 {
         self.free.saturating_sub(self.headroom)
     }
 
+    /// What may still be taken with `reserve` left free and the card's evicted bytes back on it.
+    /// The kernel can leave a few evicted bytes in RAM for good, so they cost their own size and
+    /// not all the room.
+    pub fn beyond(self, sample: BudgetSample, reserve: u64) -> u64 {
+        sample.card_free(self.free).saturating_sub(reserve).saturating_sub(sample.evicted_vram)
+    }
+
     pub fn optional(self, sample: BudgetSample) -> u64 {
-        if sample.evicted_vram != 0 || sample.gtt_deficit() != 0 {
+        if sample.gtt_deficit() != 0 {
             return 0;
         }
-        sample.card_free(self.free).saturating_sub(self.reserve)
+        self.beyond(sample, self.reserve)
     }
 
     pub fn lendable(self, sample: BudgetSample) -> u64 {
@@ -231,7 +276,8 @@ impl Load {
         self.note(open);
         let reserve = headroom
             .saturating_add(self.burst)
-            .clamp(2 * headroom, 4 * headroom);
+            .clamp(2 * headroom, 4 * headroom)
+            .saturating_add(for_strays());
         let urgent = free < headroom / 2;
         let seen = if free < headroom {
             open

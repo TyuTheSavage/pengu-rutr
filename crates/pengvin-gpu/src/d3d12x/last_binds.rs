@@ -1,13 +1,16 @@
 //! A fetch fault (`SQC (inst)`) names no work; these are the candidates.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, TryLockError, Weak};
 
+use pengvin_core::diagnostics::gpu::{BINDS, Bind};
 use pengvin_probe::Mutex;
 
 const SLOTS: usize = 16;
 const CLOSES: usize = 4;
-const TOLD: usize = 32;
+const OLDEST: usize = BINDS / 2;
 const RECORDING: u64 = u64::MAX;
 const GRAPHICS: u32 = 1 << 31;
 
@@ -114,24 +117,24 @@ pub(crate) fn at_crash() -> Option<String> {
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return Some("the recent stage object binds are held by a thread, not listed".into()),
     };
-    summary(&newest(lists.iter().filter_map(Weak::upgrade).collect()), &Default::default())
+    let unfinished = super::sync::unconfirmed_closes();
+    summary(&told(newest(lists.iter().filter_map(Weak::upgrade).collect()), &unfinished), &unfinished)
 }
 
-pub(crate) fn tell(what: &str, why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
+pub(crate) fn tell(what: &str, why: &str) -> Vec<Bind> {
     if let Some(stood) = super::stood::tell(what, why) {
         return stood;
     }
     let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    let mut binds = newest(lists);
     let unfinished = super::sync::unconfirmed_closes();
-    binds.sort_by_key(|b| (b.closed == RECORDING, !unfinished.contains_key(&b.closed)));
+    let binds = told(newest(lists), &unfinished);
     if let Some(text) = summary(&binds, &unfinished) {
         tracing::error!(why, "{what}: {text}");
     }
     binds
         .iter()
-        .take(TOLD.min(pengvin_core::diagnostics::gpu::BINDS))
-        .map(|b| pengvin_core::diagnostics::gpu::Bind {
+        .take(BINDS)
+        .map(|b| Bind {
             graphics: b.graphics,
             list: b.list.min(usize::from(u16::MAX)) as u16,
             recording: b.closed == RECORDING,
@@ -140,6 +143,24 @@ pub(crate) fn tell(what: &str, why: &str) -> Vec<pengvin_core::diagnostics::gpu:
             programs: b.ids,
         })
         .collect()
+}
+
+pub(super) fn waiting() -> Vec<u32> {
+    let lists = match LISTS.try_lock() {
+        Ok(lists) => lists,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let unfinished = super::sync::unconfirmed_closes();
+    let mut ids: Vec<u32> = told(newest(lists.iter().filter_map(Weak::upgrade).collect()), &unfinished)
+        .iter()
+        .take_while(|bind| unfinished.contains_key(&bind.closed))
+        .take(OLDEST)
+        .flat_map(|bind| bind.ids)
+        .filter(|&id| id != 0)
+        .collect();
+    ids.dedup();
+    ids
 }
 
 fn newest(lists: Vec<Arc<Binds>>) -> Vec<Recent> {
@@ -151,12 +172,33 @@ fn newest(lists: Vec<Arc<Binds>>) -> Vec<Recent> {
     binds
 }
 
-fn summary(binds: &[Recent], unfinished: &std::collections::HashMap<u64, u16>) -> Option<String> {
+fn told(binds: Vec<Recent>, unfinished: &HashMap<u64, u16>) -> Vec<Recent> {
+    let (waiting, mut rest): (Vec<_>, Vec<_>) =
+        binds.into_iter().partition(|b| unfinished.contains_key(&b.closed));
+    rest.sort_by_key(|b| b.closed == RECORDING);
+    let mut taken = HashMap::<u16, usize>::new();
+    let mut oldest: Vec<(usize, Recent)> = waiting
+        .into_iter()
+        .rev()
+        .map(|b| {
+            let turn = taken.entry(unfinished[&b.closed]).or_default();
+            *turn += 1;
+            (*turn, b)
+        })
+        .collect();
+    oldest.sort_by_key(|(turn, _)| *turn);
+    let mut newest = oldest.split_off(oldest.len().min(OLDEST));
+    oldest.sort_by_key(|(_, b)| b.closed);
+    newest.sort_by_key(|(_, b)| (Reverse(b.closed), b.list, b.back));
+    oldest.into_iter().chain(newest).map(|(_, b)| b).chain(rest).collect()
+}
+
+fn summary(binds: &[Recent], unfinished: &HashMap<u64, u16>) -> Option<String> {
     if binds.is_empty() {
         return None;
     }
     let mut text = String::new();
-    for b in binds.iter().take(TOLD) {
+    for b in binds.iter().take(BINDS) {
         let ids: Vec<String> = b.ids.iter().filter(|i| **i != 0).map(|i| format!("{i:08x}")).collect();
         let closed = if b.closed == RECORDING {
             "recording".to_owned()
@@ -175,7 +217,7 @@ fn summary(binds: &[Recent], unfinished: &std::collections::HashMap<u64, u16>) -
     }
     Some(format!(
         "showing {} of {} recent stage object binds:{text}",
-        binds.len().min(TOLD),
+        binds.len().min(BINDS),
         binds.len()
     ))
 }

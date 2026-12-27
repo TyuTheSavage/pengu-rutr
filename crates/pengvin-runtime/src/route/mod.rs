@@ -14,12 +14,15 @@ pub mod downtown;
 pub(crate) mod flight;
 pub(crate) mod hold;
 pub(crate) mod rush_hour;
-pub use rush_hour::driver_pad;
 pub mod scene;
 pub(crate) mod tour;
 pub(crate) mod view_phase;
 
 pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
+
+pub fn driver_pad() -> Option<pengvin_mod::input::Pad> {
+    rush_hour::driver_pad().or_else(scene::walking)
+}
 
 const CAMERA_INTERVAL_MS: u128 = 10_000;
 const CAMERA_NUDGE_MS: u128 = 200;
@@ -383,12 +386,16 @@ pub(crate) trait World {
     fn observe(&self, _scene: Scene) -> Result<(), String> {
         Ok(())
     }
+    fn camera(&self) -> Option<[[f32; 3]; 2]> {
+        None
+    }
     fn player(&self) -> Ped {
         [0; 2]
     }
     fn coords(&self, _ped: Ped) -> [f32; 3] {
         [0.0; 3]
     }
+    fn on_foot(&self, _ped: Ped) -> bool { false }
     fn freeze(&self, _ped: Ped, _on: bool) {}
     fn request_collision(&self, _at: [f32; 3]) {}
     fn max_wanted_level(&self, _level: i32) {}
@@ -453,11 +460,17 @@ impl World for Natives<'_> {
     fn observe(&self, scene: Scene) -> Result<(), String> {
         observe(self, scene, None)
     }
+    fn camera(&self) -> Option<[[f32; 3]; 2]> {
+        rendered_camera(self).map(|[at, _, _, forward]| [at, forward])
+    }
     fn player(&self) -> Ped {
         call(self, Native::PlayerPedId, &[], 2)
     }
     fn coords(&self, ped: Ped) -> [f32; 3] {
         located(self, ped, true)
+    }
+    fn on_foot(&self, ped: Ped) -> bool {
+        ped[0] != 0 && vehicle_of(self, ped)[0] == 0
     }
     fn freeze(&self, [a, b]: Ped, on: bool) {
         call(self, Native::FreezeEntityPosition, &[a, b, u64::from(on)], 0);

@@ -68,10 +68,25 @@ struct Gap {
     at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Load {
+    pub block: usize,
+    pub class: Class,
+    pub used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Among {
+    First,
+    Fullest,
+    Held,
+}
+
 struct Block {
     key: Key,
     spilled: bool,
     retired: bool,
+    draining: bool,
     used: u64,
     by_offset: BTreeMap<u64, u64>,
     by_size: BTreeSet<(u64, u64)>,
@@ -83,6 +98,7 @@ impl Block {
             key,
             spilled,
             retired: false,
+            draining: false,
             used: 0,
             by_offset: BTreeMap::new(),
             by_size: BTreeSet::new(),
@@ -207,11 +223,28 @@ impl Ranges {
     }
 
     pub fn fit(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
-        self.place(memory_type, size, align, false)
+        self.place(memory_type, size, align, Among::First)
     }
 
     pub(super) fn pack(&mut self, memory_type: u32, size: u64, align: u64) -> Fit {
-        self.place(memory_type, size, align, true)
+        self.place(memory_type, size, align, Among::Fullest)
+    }
+
+    pub(super) fn pack_held(&mut self, memory_type: u32, size: u64, align: u64) -> Option<Place> {
+        match self.place(memory_type, size, align, Among::Held) {
+            Fit::Placed(place) => Some(place),
+            Fit::NewBlock(_) | Fit::Own => None,
+        }
+    }
+
+    pub(super) fn drain(&mut self, block: usize, on: bool) {
+        self.blocks[block].draining = on;
+    }
+
+    pub(super) fn loads(&self) -> impl Iterator<Item = Load> + '_ {
+        self.blocks.iter().enumerate().filter_map(|(block, b)| {
+            (!b.retired && !b.spilled && !b.draining && b.used != 0).then_some(Load { block, class: b.key.class, used: b.used })
+        })
     }
 
     pub(super) fn pack_any_class(
@@ -221,7 +254,7 @@ impl Ranges {
         align: u64,
     ) -> Option<Place> {
         self.blocks.iter_mut().enumerate().find_map(|(block, b)| {
-            if b.retired || b.key.memory_type != memory_type {
+            if b.retired || b.draining || b.key.memory_type != memory_type {
                 return None;
             }
             let offset = b.take(size, align.max(1))?;
@@ -233,7 +266,8 @@ impl Ranges {
         })
     }
 
-    fn place(&mut self, memory_type: u32, size: u64, align: u64, pack: bool) -> Fit {
+    fn place(&mut self, memory_type: u32, size: u64, align: u64, among: Among) -> Fit {
+        let pack = among != Among::First;
         if size > self.block {
             return Fit::Own;
         }
@@ -245,7 +279,10 @@ impl Ranges {
         let mut best = None;
         let mut fullest = 0;
         for (block, b) in self.blocks.iter().enumerate() {
-            if b.retired || b.key.memory_type != memory_type || self.block - b.used < size {
+            if b.retired || b.draining || b.key.memory_type != memory_type || self.block - b.used < size {
+                continue;
+            }
+            if among == Among::Held && b.used == 0 {
                 continue;
             }
             if b.key.class != key.class && !(pack && b.used == 0) {

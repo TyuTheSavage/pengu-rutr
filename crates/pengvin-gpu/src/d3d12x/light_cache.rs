@@ -112,6 +112,7 @@ impl Pass {
                 flags: group.flags,
                 required_subgroup_size: group.required_size,
                 code: ShaderCode::Spirv(&crate::shader_words(self.code)),
+                program: None,
             })
             .map_err(|why| unavailable(String::from(why)))
             .ok()
@@ -326,7 +327,7 @@ fn take<T>(queue: &mut VecDeque<T>, wanted: impl Fn(&T) -> bool) -> Option<T> {
     queue.drain(..=at).next_back()
 }
 
-fn descriptor(table: u32, slot: u32) -> Option<(u64, [u32; 4])> {
+pub(super) fn descriptor(table: u32, slot: u32) -> Option<(u64, [u32; 4])> {
     let mut bytes = [0; 16];
     crumbs::peek(u64::from(table) + u64::from(slot) * 32, &mut bytes).then_some(())?;
     let words = std::array::from_fn(|at| u32::from_le_bytes(bytes[at * 4..][..4].try_into().unwrap()));
@@ -454,15 +455,9 @@ enum Groups {
 
 fn dispatch(vk: &VkBackend, cmd: VkCommandBuffer, shader: VkShaderEXT, push: &[u32], groups: Groups) {
     vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
+    vk.descriptors.regain(cmd, &mut None);
+    super::list::push_words(vk, cmd, 0, push);
     unsafe {
-        (vk.ctx.dev.cmd_push_constants)(
-            cmd,
-            vk.pipeline_layout,
-            VK_SHADER_STAGE_ALL,
-            0,
-            size_of_val(push) as u32,
-            push.as_ptr().cast(),
-        );
         match groups {
             Groups::Direct([x, y, z]) => (vk.ctx.dev.cmd_dispatch)(cmd, x, y, z),
             Groups::Indirect(address) => {

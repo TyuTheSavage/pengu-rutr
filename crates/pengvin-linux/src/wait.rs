@@ -80,12 +80,24 @@ pub trait Waitable: Sync {
 }
 
 #[derive(Debug, Default)]
-struct Notification(AtomicU32);
+struct Notification {
+    seq: AtomicU32,
+    sleepers: AtomicU32,
+}
 
 impl Notification {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            sleepers: AtomicU32::new(0),
+        }
+    }
+
     fn publish(&self, n: u32) {
-        self.0.fetch_add(1, Ordering::Release);
-        futex::wake(&self.0, n);
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            futex::wake(&self.seq, n);
+        }
     }
 }
 
@@ -194,7 +206,7 @@ pub struct Semaphore {
 impl Semaphore {
     pub const fn new(count: u32, max: u32) -> Self {
         Self {
-            changed: Notification(AtomicU32::new(0)),
+            changed: Notification::new(),
             count: AtomicU32::new(count),
             max,
             by: pengvin_probe::By::new(),
@@ -227,8 +239,12 @@ impl Semaphore {
 }
 
 impl Waitable for Semaphore {
+    fn sleepers(&self) -> Option<&AtomicU32> {
+        Some(&self.changed.sleepers)
+    }
+
     fn word(&self) -> &AtomicU32 {
-        &self.changed.0
+        &self.changed.seq
     }
 
     fn kind(&self) -> Kind {
@@ -331,8 +347,12 @@ impl Mutex {
 }
 
 impl Waitable for Mutex {
+    fn sleepers(&self) -> Option<&AtomicU32> {
+        Some(&self.changed.sleepers)
+    }
+
     fn word(&self) -> &AtomicU32 {
-        &self.changed.0
+        &self.changed.seq
     }
 
     fn holder(&self) -> u32 {

@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,8 @@ use pengvin_runtime::mods::packages::Manifest;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CATALOG_FILE, Catalog, CatalogMod, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
-    git_run, is_safe_relative, is_safe_segment,
+    CATALOG_FILE, Cancelled, Catalog, CatalogMod, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind,
+    git_output, git_run, is_safe_relative, is_safe_segment,
 };
 
 pub const DEFAULT_RADICLE_SEED: &str = "seed.radicle.garden";
@@ -737,6 +737,9 @@ pub(super) fn prepare_checkout(checkout: &Path) -> Result<()> {
 /// Whether `why` looks like local repository/index corruption rather than a cancellation, timeout,
 /// or network/remote failure.
 pub(super) fn looks_like_local_corruption(why: &anyhow::Error) -> bool {
+    if super::is_cancelled(why) {
+        return false;
+    }
     let msg = format!("{why:#}").to_ascii_lowercase();
     if msg.contains("stopped") || msg.contains("timed out") {
         return false;
@@ -769,13 +772,27 @@ pub(super) fn sync(
     github_token: bool,
     cancel: &AtomicBool,
 ) -> Result<String> {
-    let attempt = || -> Result<String> {
+    sync_with_progress(checkout, link, github_token, cancel, &mut |_, _| {})
+}
+
+/// Like [`sync`], also reporting parsed `git fetch --progress` updates.
+pub(super) fn sync_with_progress(
+    checkout: &Path,
+    link: &SourceLink,
+    github_token: bool,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(String, Option<f32>),
+) -> Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow::Error::new(Cancelled));
+    }
+    let attempt = |on_progress: &mut dyn FnMut(String, Option<f32>)| -> Result<String> {
         prepare_checkout(checkout)?;
         clear_sync_marker(checkout);
         let want = if link.git_ref.is_empty() { "HEAD" } else { link.git_ref.as_str() };
         let use_gh = matches!(link.host, Host::GitHub { .. }) && github_token;
         let url = link.fetch_url();
-        fetch_bounded(checkout, &fetch_args(link, &url, want), use_gh, cancel)
+        fetch_streamed(checkout, &fetch_args(link, &url, want), use_gh, cancel, on_progress)
             .with_context(|| format!("could not fetch {}", link.label()))?;
         git_run(checkout, &guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false)?;
         git_run(checkout, &guarded(&["clean", "-q", "-ffdx"]), false)?;
@@ -783,11 +800,11 @@ pub(super) fn sync(
         write_sync_marker(checkout, &head, None)?;
         Ok(head)
     };
-    match attempt() {
+    match attempt(on_progress) {
         Ok(head) => Ok(head),
         Err(why) if !cancel.load(Ordering::Relaxed) && looks_like_local_corruption(&why) => {
             let _ = fs::remove_dir_all(checkout);
-            attempt()
+            attempt(on_progress)
         }
         Err(why) => Err(why),
     }
@@ -806,7 +823,7 @@ fn fetch_args<'a>(link: &SourceLink, url: &'a str, want: &'a str) -> Vec<&'a str
     if !link.is_github() {
         args.extend(["-c", "http.followRedirects=false"]);
     }
-    args.extend(["fetch", "--depth", "1", "--no-tags", "--", url, want]);
+    args.extend(["fetch", "--progress", "--depth", "1", "--no-tags", "--", url, want]);
     args
 }
 
@@ -856,7 +873,7 @@ fn wait_group_gone(group: i32, limit: Duration) {
 
 /// Stops `child` and every process it started (git runs `git-remote-http`, which holds the
 /// connection): first asking, so git removes its lock files, then by force.
-fn stop_group(child: &mut Child) {
+pub(super) fn stop_group(child: &mut Child) {
     let Ok(group) = i32::try_from(child.id()).map(|pid| -pid) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -879,14 +896,14 @@ fn stop_group(child: &mut Child) {
 /// Tracks an active fetch process group in [`ACTIVE_PGIDS`] and runs a tiny async-signal-safe
 /// pipe watchdog child so that even if PengVIn is `SIGKILL`ed or crashes, the entire git process
 /// group (including `git-remote-http` and lazy-blob child fetches) is terminated immediately.
-struct GroupWatchdog {
+pub(super) struct GroupWatchdog {
     pgid: i32,
     /// `(watchdog_pid, write_fd)` while armed; cleared once disarmed and reaped.
     watchdog: Option<(libc::pid_t, i32)>,
 }
 
 impl GroupWatchdog {
-    fn start(pgid: i32) -> Self {
+    pub(super) fn start(pgid: i32) -> Self {
         if let Ok(mut active) = ACTIVE_PGIDS.lock() {
             active.push(pgid);
         }
@@ -965,7 +982,7 @@ impl GroupWatchdog {
         Some((pid, write_fd))
     }
 
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         // Disarm and reap the watchdog BEFORE removing `pgid` from `ACTIVE_PGIDS` so
         // `shutdown_fetches()` never sees an empty list while a watchdog is still armed.
         if let Some((pid, write_fd)) = self.watchdog.take() {
@@ -1041,10 +1058,82 @@ fn extract_git_error(stderr: &str) -> &str {
         .unwrap_or("git fetch failed")
 }
 
-/// Runs a git command that may talk to the network with [`GIT_GUARDS`], stopping it after
-/// [`FETCH_TIMEOUT`], once `cancel` is set, or if the launcher process exits/dies.
-pub(super) fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, cancel: &AtomicBool) -> Result<()> {
-    let stderr = tempfile::tempfile().context("creating a temporary file")?;
+/// Strips ANSI CSI escape sequences (such as git's `\x1b[K` clear-to-EOL) from a line.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Parses a single `\r`/`\n`-delimited line from `git fetch --progress` or `git checkout --progress`
+/// stderr.
+///
+/// Setup phases (`Enumerating`, `Counting`, `Compressing`) report an indeterminate fraction
+/// (`None`) so the progress bar does not jump from 0% to 100% repeatedly before transfer.
+pub(super) fn parse_git_progress(line: &str) -> Option<(String, Option<f32>)> {
+    let stripped = strip_ansi(line);
+    let mut text = stripped.trim();
+    if let Some(rest) = text.strip_prefix("remote:") {
+        text = rest.trim();
+    }
+    if let Some(rest) = text.strip_suffix(", done.") {
+        text = rest.trim();
+    }
+    const INDETERMINATE: [&str; 3] = [
+        "Enumerating objects:",
+        "Counting objects:",
+        "Compressing objects:",
+    ];
+    if INDETERMINATE.iter().any(|prefix| text.starts_with(prefix)) {
+        return Some((text.to_owned(), None));
+    }
+    const DETERMINATE: [&str; 3] = [
+        "Receiving objects:",
+        "Resolving deltas:",
+        "Updating files:",
+    ];
+    for prefix in DETERMINATE {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let fraction = rest
+                .trim_start()
+                .split_once('%')
+                .and_then(|(num, _)| num.trim().parse::<u32>().ok())
+                .map(|pct| (pct.min(100) as f32) / 100.0);
+            return Some((text.to_owned(), fraction));
+        }
+    }
+    None
+}
+
+fn progress_stage_prefix(text: &str) -> &str {
+    text.split_once(':').map_or(text, |(prefix, _)| prefix)
+}
+
+/// Runs a git command that may talk to the network with [`GIT_GUARDS`], streaming parsed
+/// `--progress` updates from stderr, stopping it after [`FETCH_TIMEOUT`], once `cancel` is set, or
+/// if the launcher process exits/dies.
+pub(super) fn fetch_streamed(
+    cwd: &Path,
+    args: &[&str],
+    use_gh_credential: bool,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(String, Option<f32>),
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow::Error::new(Cancelled));
+    }
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0").args(GIT_GUARDS);
     isolate_git_env(&mut cmd, cwd.parent());
@@ -1075,12 +1164,90 @@ pub(super) fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, 
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr.try_clone().context("git")?)
+        .stderr(Stdio::piped())
         .spawn()
         .context("git")?;
     let mut watchdog = i32::try_from(child.id()).ok().map(GroupWatchdog::start);
+
+    let stderr = child.stderr.take().context("git stderr")?;
+    let (tx, rx) = mpsc::channel::<(String, Option<f32>)>();
+    let reader = std::thread::spawn(move || {
+        const MAX_ERR_BYTES: usize = 64 << 10;
+        let mut reader = stderr;
+        let mut buf = [0u8; 4096];
+        let mut line_buf = Vec::<u8>::new();
+        let mut err_buf = String::new();
+        let mut handle_line = |raw: &[u8]| {
+            if raw.is_empty() {
+                return;
+            }
+            let text = String::from_utf8_lossy(raw);
+            if let Some(parsed) = parse_git_progress(&text) {
+                let _ = tx.send(parsed);
+            } else {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && err_buf.len() < MAX_ERR_BYTES {
+                    if !err_buf.is_empty() {
+                        err_buf.push('\n');
+                    }
+                    let room = MAX_ERR_BYTES - err_buf.len();
+                    let take = trimmed.len().min(room);
+                    let end = trimmed.floor_char_boundary(take);
+                    err_buf.push_str(&trimmed[..end]);
+                }
+            }
+        };
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    handle_line(&line_buf);
+                    line_buf.clear();
+                } else {
+                    line_buf.push(b);
+                }
+            }
+        }
+        handle_line(&line_buf);
+        err_buf
+    });
+
     let deadline = Instant::now() + FETCH_TIMEOUT;
+    let mut last_emit: Option<Instant> = None;
+    let mut last_stage = String::new();
+    let mut pending: Option<(String, Option<f32>)> = None;
+    let emit_interval = Duration::from_millis(150);
+
+    let mut drain = |flush: bool| {
+        while let Ok(update) = rx.try_recv() {
+            let stage = progress_stage_prefix(&update.0);
+            let immediate = stage != last_stage
+                || update.1 == Some(1.0)
+                || last_emit.is_none_or(|t| t.elapsed() >= emit_interval);
+            if immediate {
+                last_stage = stage.to_owned();
+                last_emit = Some(Instant::now());
+                pending = None;
+                on_progress(update.0, update.1);
+            } else {
+                pending = Some(update);
+            }
+        }
+        if let Some(update) = pending.take() {
+            if flush || last_emit.is_none_or(|t| t.elapsed() >= emit_interval) {
+                last_stage = progress_stage_prefix(&update.0).to_owned();
+                last_emit = Some(Instant::now());
+                on_progress(update.0, update.1);
+            } else {
+                pending = Some(update);
+            }
+        }
+    };
+
     let status = loop {
+        drain(false);
         if let Some(status) = child.try_wait().context("git")? {
             break status;
         }
@@ -1089,14 +1256,16 @@ pub(super) fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, 
             if let Some(w) = watchdog.as_mut() {
                 w.finish();
             }
+            let _ = reader.join();
             clear_interrupted_git(cwd);
-            bail!("stopped");
+            return Err(anyhow::Error::new(Cancelled));
         }
         if Instant::now() >= deadline {
             stop_group(&mut child);
             if let Some(w) = watchdog.as_mut() {
                 w.finish();
             }
+            let _ = reader.join();
             clear_interrupted_git(cwd);
             bail!("timed out after {} minutes", FETCH_TIMEOUT.as_secs() / 60);
         }
@@ -1105,14 +1274,12 @@ pub(super) fn fetch_bounded(cwd: &Path, args: &[&str], use_gh_credential: bool, 
     if let Some(w) = watchdog.as_mut() {
         w.finish();
     }
+    let err_buf = reader.join().unwrap_or_default();
     if !status.success() {
         clear_interrupted_git(cwd);
-        let mut text = String::new();
-        let mut stderr = stderr;
-        let _ = io::Seek::rewind(&mut stderr);
-        let _ = stderr.take(64 << 10).read_to_string(&mut text);
-        bail!("{}", extract_git_error(&text));
+        bail!("{}", extract_git_error(&err_buf));
     }
+    drain(true);
     Ok(())
 }
 

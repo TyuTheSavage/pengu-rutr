@@ -62,7 +62,7 @@ const RUN_PHASE_CALL: usize = 0x43c_3f6e;
 const EXPECT_LIST: usize = 0x55a_cf10;
 const EXPECT_LIST_CALL: usize = 0x43c_3d4f;
 
-const BATCH: usize = 32;
+const BATCH: usize = 64;
 
 type CopyTables = unsafe extern "win64" fn(usize, usize, usize);
 type Refresh = unsafe extern "win64" fn(usize, usize, usize, usize) -> usize;
@@ -341,8 +341,11 @@ impl Pending {
     #[inline(always)]
     unsafe fn push(&mut self, holder: usize, slot: usize) {
         unsafe { _mm_prefetch::<_MM_HINT_T0>(holder as *const i8) };
-        self.holders[self.count].write(holder);
-        self.slots[self.count].write(slot);
+        // SAFETY: `self.count` starts at 0 and is reset to 0 whenever it reaches `BATCH`.
+        unsafe {
+            self.holders.get_unchecked_mut(self.count).write(holder);
+            self.slots.get_unchecked_mut(self.count).write(slot);
+        }
         self.count += 1;
         if self.count == BATCH {
             unsafe { self.flush() };
@@ -359,22 +362,24 @@ impl Pending {
                 *source = read::<usize>(*source);
                 _mm_prefetch::<_MM_HINT_T0>(*source as *const i8);
             }
-            self.lane.copy(
-                held,
-                std::slice::from_raw_parts(self.slots.as_ptr().cast::<usize>(), count),
+            OwnLane::copy_win64(
+                self.lane.raw(),
+                held.as_ptr(),
+                self.slots.as_ptr().cast::<usize>(),
+                count,
             );
         }
     }
 }
 
 #[inline(always)]
-fn null_view(entry: u32, nulls: usize) -> usize {
+fn null_view(base: usize, entry: u32, nulls: usize) -> usize {
     let kind = if entry & 0x8000 != 0 {
         4
     } else {
         entry >> 12 & 3
     };
-    title(nulls) + 8 * kind as usize
+    base + nulls + 8 * kind as usize
 }
 
 #[target_feature(enable = "avx2")]
@@ -384,6 +389,7 @@ unsafe extern "win64" fn copy_tables(owner: usize, layout: usize, table: usize) 
             let original: CopyTables = std::mem::transmute(COPY_TABLES.load(Ordering::Relaxed));
             return original(owner, layout, table);
         };
+        let base = BASE.load(Ordering::Relaxed);
         let mut pending = Pending {
             lane,
             count: 0,
@@ -395,7 +401,11 @@ unsafe extern "win64" fn copy_tables(owner: usize, layout: usize, table: usize) 
         let [shader, storage, constant] =
             [0xb, 0xd, 0xf].map(|at| usize::from(read::<u8>(layout + at)));
         let mut at = layout + 0x18;
-        for _ in 0..shader {
+        for k in 0..shader {
+            if k + 4 < shader {
+                let ahead_i = index(read::<u32>(at + 16));
+                _mm_prefetch::<_MM_HINT_T0>((owner + 8 * ahead_i - SHADER_VIEWS) as *const i8);
+            }
             let entry: u32 = read(at);
             at += 4;
             let i = index(entry);
@@ -412,12 +422,16 @@ unsafe extern "win64" fn copy_tables(owner: usize, layout: usize, table: usize) 
                 if object != 0 {
                     object + VIEW_SLOT
                 } else {
-                    null_view(entry, NULL_SHADER_VIEWS)
+                    null_view(base, entry, NULL_SHADER_VIEWS)
                 },
                 slot(entry),
             );
         }
-        for _ in 0..storage {
+        for k in 0..storage {
+            if k + 4 < storage {
+                let ahead_i = index(read::<u32>(at + 16));
+                _mm_prefetch::<_MM_HINT_T0>((owner + 8 * ahead_i - STORAGE_VIEWS) as *const i8);
+            }
             let entry: u32 = read(at);
             at += 4;
             let object: usize = read(owner + 8 * index(entry) - STORAGE_VIEWS);
@@ -425,12 +439,18 @@ unsafe extern "win64" fn copy_tables(owner: usize, layout: usize, table: usize) 
                 if object != 0 {
                     object + VIEW_SLOT
                 } else {
-                    null_view(entry, NULL_STORAGE_VIEWS)
+                    null_view(base, entry, NULL_STORAGE_VIEWS)
                 },
                 slot(entry),
             );
         }
-        for _ in 0..constant {
+        let null_const = base + NULL_CONSTANTS;
+        let refresh_const: Refresh = std::mem::transmute(base + REFRESH_CONSTANTS);
+        for k in 0..constant {
+            if k + 4 < constant {
+                let ahead_i = index(read::<u32>(at + 16));
+                _mm_prefetch::<_MM_HINT_T0>((owner + 8 * ahead_i - CONSTANT_VIEWS) as *const i8);
+            }
             let entry: u32 = read(at);
             at += 4;
             let i = index(entry);
@@ -440,15 +460,14 @@ unsafe extern "win64" fn copy_tables(owner: usize, layout: usize, table: usize) 
             let size: u16 = read(dynamic);
             if size != 0 {
                 write(dynamic, 0u16);
-                let refresh: Refresh = std::mem::transmute(title(REFRESH_CONSTANTS));
-                object = refresh(owner, i, object, usize::from(size));
+                object = refresh_const(owner, i, object, usize::from(size));
                 write(held, object);
             }
             pending.push(
                 if object != 0 {
                     object + CONSTANT_SLOT
                 } else {
-                    title(NULL_CONSTANTS)
+                    null_const
                 },
                 slot(entry),
             );
@@ -790,7 +809,7 @@ unsafe extern "win64" fn close_barriers(first: usize) {
 }
 
 #[inline(never)]
-unsafe fn expect_group(owner: usize, resource: usize) {
+unsafe extern "win64" fn expect_group(owner: usize, resource: usize) {
     unsafe {
         if read::<u8>(resource + 0x10) & 4 != 0 {
             return;

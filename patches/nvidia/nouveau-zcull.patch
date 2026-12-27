@@ -1,0 +1,173 @@
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c
+index 23e488f..210651d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.c
+@@ -5,6 +5,7 @@
+ #include "gr.h"
+ 
+ #include <engine/fifo.h>
++#include <engine/fifo/cgrp.h>
+ #include <engine/gr/priv.h>
+ 
+ static int
+@@ -12,8 +13,22 @@ nvkm_rm_gr_obj_ctor(const struct nvkm_oclass *oclass, void *argv, u32 argc,
+ 		    struct nvkm_object **pobject)
+ {
+ 	struct nvkm_chan *chan = nvkm_uchan_chan(oclass->parent);
++	struct nvkm_gr *gr = nvkm_gr(oclass->engine);
++	struct nvkm_subdev *subdev = &gr->engine.subdev;
++	struct nvkm_rm *rm = subdev->device->gsp->rm;
++	struct nvkm_vctx *grctx = chan->cgrp->hw ? chan->cgrp->rm.grctx : chan->rm.grctx;
++	int ret;
++
++	ret = nvkm_rm_engine_obj_new(&chan->rm.object, chan->id, oclass, pobject);
++	if (ret || oclass->base.oclass != rm->gpu->gr.class.threed ||
++	    !rm->api->gr->keep_zcull || !grctx)
++		return ret;
+ 
+-	return nvkm_rm_engine_obj_new(&chan->rm.object, chan->id, oclass, pobject);
++	ret = rm->api->gr->keep_zcull(gr, grctx->ectx->object, chan);
++	if (ret)
++		nvkm_warn(subdev, "coarse depth is lost when the card switches work: %d\n", ret);
++
++	return 0;
+ }
+ 
+ static int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.h
+index 24980f2..fb7df2b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/gr.h
+@@ -17,6 +17,11 @@ struct r535_gr_chan {
+ 
+ 	struct nvkm_memory *mem[R515_GR_MAX_CTXBUFS];
+ 	struct nvkm_vma    *vma[R515_GR_MAX_CTXBUFS];
++
++	struct {
++		struct nvkm_memory *mem;
++		struct nvkm_vma *vma;
++	} zcull;
+ };
+ 
+ struct r535_gr {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c
+index 3bb193c..3934cf6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gr.c
+@@ -47,6 +47,9 @@ r535_gr_chan_dtor(struct nvkm_object *object)
+ 		nvkm_memory_unref(&grc->mem[i]);
+ 	}
+ 
++	nvkm_vmm_put(grc->vmm, &grc->zcull.vma);
++	nvkm_memory_unref(&grc->zcull.mem);
++
+ 	nvkm_vmm_unref(&grc->vmm);
+ 	return grc;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c
+index 83de7ab..0325205 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gr.c
+@@ -4,7 +4,7 @@
+  */
+ #include <rm/gr.h>
+ 
+-#include <subdev/mmu.h>
++#include <subdev/mmu/vmm.h>
+ #include <engine/fifo.h>
+ #include <engine/fifo/chid.h>
+ #include <engine/gr/priv.h>
+@@ -213,9 +213,59 @@ r570_gr_get_ctxbufs_and_zcull_info(struct r535_gr *gr)
+ 	return 0;
+ }
+ 
++static int
++r570_gr_keep_zcull(struct nvkm_gr *gr, struct nvkm_object *grctx, struct nvkm_chan *chan)
++{
++	struct r535_gr_chan *grc = container_of(grctx, typeof(*grc), object);
++	NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS *ctrl;
++	struct nvkm_vmm *vmm = grc->vmm;
++	const u32 size = gr->zcull_info.ctxsw_size;
++	const u32 align = max_t(u32, gr->zcull_info.ctxsw_align, size >= 1 << 16 ? 1 << 16 : 1 << 12);
++	int ret;
++
++	if (!gr->has_zcull_info || !size)
++		return 0;
++
++	if (!grc->zcull.vma) {
++		ret = nvkm_memory_new(gr->engine.subdev.device, NVKM_MEM_TARGET_INST,
++				      ALIGN(size, align), align, true, &grc->zcull.mem);
++		if (ret)
++			goto fail;
++
++		mutex_lock(&vmm->mutex.vmm);
++		ret = nvkm_vmm_get_locked(vmm, false, true, false, 0, order_base_2(align),
++					  nvkm_memory_size(grc->zcull.mem), &grc->zcull.vma);
++		mutex_unlock(&vmm->mutex.vmm);
++		if (ret)
++			goto fail;
++
++		ret = nvkm_memory_map(grc->zcull.mem, 0, vmm, grc->zcull.vma, NULL, 0);
++		if (ret)
++			goto fail;
++	}
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&vmm->rm.device.subdevice,
++				    NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->hClient = vmm->rm.client.object.handle;
++	ctrl->hChannel = chan->rm.object.handle;
++	ctrl->vMemPtr = grc->zcull.vma->addr;
++	ctrl->zcullMode = NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER;
++
++	return nvkm_gsp_rm_ctrl_wr(&vmm->rm.device.subdevice, ctrl);
++
++fail:
++	nvkm_vmm_put(vmm, &grc->zcull.vma);
++	nvkm_memory_unref(&grc->zcull.mem);
++	return ret;
++}
++
+ const struct nvkm_rm_api_gr
+ r570_gr = {
+ 	.get_ctxbufs_and_zcull_info = r570_gr_get_ctxbufs_and_zcull_info,
++	.keep_zcull = r570_gr_keep_zcull,
+ 	.scrubber.init = r570_gr_scrubber_init,
+ 	.scrubber.fini = r570_gr_scrubber_fini,
+ };
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/gr.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/gr.h
+index a7a15a4..bb5c21f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/gr.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/gr.h
+@@ -95,4 +95,17 @@ typedef struct NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS {
+     NvU32 subregionHeightAlignPixels;
+ } NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS;
+ 
++#define NV2080_CTRL_CTXSW_ZCULL_MODE_GLOBAL          (0x00000000U)
++#define NV2080_CTRL_CTXSW_ZCULL_MODE_NO_CTXSW        (0x00000001U)
++#define NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER (0x00000002U)
++
++#define NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND        (0x20801208U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GR_INTERFACE_ID << 8) | NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS_MESSAGE_ID" */
++
++typedef struct NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS {
++    NvHandle hClient;
++    NvHandle hChannel;
++    NV_DECLARE_ALIGNED(NvU64 vMemPtr, 8);
++    NvU32    zcullMode;
++} NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS;
++
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index 869723a..f5da269 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -138,6 +138,7 @@ struct nvkm_rm_api {
+ 
+ 	const struct nvkm_rm_api_gr {
+ 		int (*get_ctxbufs_and_zcull_info)(struct r535_gr *);
++		int (*keep_zcull)(struct nvkm_gr *, struct nvkm_object *grctx, struct nvkm_chan *);
+ 		struct {
+ 			int (*init)(struct r535_gr *);
+ 			void (*fini)(struct r535_gr *);

@@ -36,6 +36,7 @@ pub fn compile(source: &Path, out: &Path) {
         let mapped = data_uri(url);
         Box::pin(async move { mapped })
     }));
+    println!("cargo:rerun-if-changed={}", source.display());
     let mut diagnostics = BuildDiagnostics::default();
     let text = std::fs::read_to_string(source).unwrap();
     let syntax = parser::parse(text, Some(SourcePath::new(source)), &mut diagnostics);

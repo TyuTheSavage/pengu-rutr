@@ -34,6 +34,16 @@ fn device_fault(title: &Title) {
     }
 }
 
+fn fault_note(note: String) {
+    if let Some(channel) = crate::CHANNEL.get() {
+        channel.send(&Message::Note { note });
+    }
+}
+
+fn missing_import(name: &str) {
+    fault_note(format!("{name} was called, and PengVIn doesn't have it"));
+}
+
 impl Handoff {
     pub fn install(self) {
         if let Some(fd) = self.frames
@@ -46,6 +56,8 @@ impl Handoff {
         }
         if self.stability {
             pengvin_gpu::d3d12x::on_device_fault(device_fault);
+            pengvin_gpu::d3d12x::on_fault_note(fault_note);
+            pengvin_loader::on_unresolved(missing_import);
         }
         if let Some(fd) = self.crash
             && let Err(error) = pengvin_linux::crash::external::install(fd)
@@ -608,7 +620,7 @@ impl Recorder {
         let mut report = stability(outcome);
         record_exit(&mut report, exit);
         report.gpu = gpu.fault;
-        let mut notes: Vec<String> = file_notes(evidence.said).chain(gpu.stood).collect();
+        let mut notes: Vec<String> = title_notes(evidence.said).chain(gpu.stood).collect();
         if let Some(collector) = self.crash.take() {
             notes.extend(collector.stops());
             if frames.is_none() {
@@ -671,13 +683,21 @@ impl Recorder {
             self.logs.performance(frames.finish(abnormal), true);
         }
         add_notes(&mut report, notes);
+        crate::run::driver::hud_ended(report.crash.as_ref().is_some_and(by_hud));
         self.logs.stability(report, true);
     }
 }
 
-fn file_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
+fn by_hud(crash: &Crash) -> bool {
+    let crashed = crash.threads.iter().find(|thread| thread.crashed);
+    crashed
+        .and_then(|thread| safe::significant(&thread.frames).find(|frame| !frame.module.starts_with("libc.")))
+        .is_some_and(|frame| frame.module.contains("MangoHud"))
+}
+
+fn title_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
     said.iter().filter_map(|message| match message {
-        Message::FileNote { note } => Some(note.clone()),
+        Message::Note { note } => Some(note.clone()),
         _ => None,
     })
 }

@@ -92,6 +92,11 @@ pub(super) fn access_of(prot: c_int) -> Access {
     }
 }
 
+/// The page-aligned `PT_LOAD` segment of the host image that holds `at`.
+pub fn host_segment(at: usize) -> Option<Range<usize>> {
+    image_at(at).map(|(_, segment)| segment)
+}
+
 /// The run of a host image's pages that `at` is in. It asks the kernel, as a segment's access is
 /// not what its header says once it is relocated.
 pub fn host_run(at: usize) -> Option<HostRun> {

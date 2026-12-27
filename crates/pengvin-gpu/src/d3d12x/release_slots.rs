@@ -58,6 +58,16 @@ impl ViewGens {
     }
 }
 
+#[inline]
+pub(crate) fn known_gen(shard: usize) -> u64 {
+    VIEW_GEN[shard].load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn any_gen(shard: usize) -> u64 {
+    VIEW_ANY_GEN[shard].load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 pub(crate) fn view_gens() -> (u64, u64) {
     let sum = |gens: &[AtomicU64]| gens.iter().map(|g| g.load(Ordering::Acquire)).sum();
@@ -137,6 +147,11 @@ pub(crate) fn resolved_by_half() -> u64 {
     BY_HALF.load(Ordering::Relaxed)
 }
 
+pub(super) fn try_exact_view(words: &Tsharp) -> Option<View> {
+    let table = view_shards()[view_shard_index(&half(words))].0.try_read().ok()?;
+    table.views.get(words).copied()
+}
+
 pub(crate) fn exact_view(words: &Tsharp) -> Option<View> {
     lookup(words, false)
 }
@@ -202,19 +217,18 @@ pub(crate) fn view_written(words: &Tsharp, address: u64, first: u32, image: u64)
 
 pub(crate) fn unrecord(words: &Tsharp) {
     let h = half(words);
-    let shard_lock = &view_shards()[view_shard_index(&h)].0;
+    let shard = view_shard_index(&h);
+    let shard_lock = &view_shards()[shard].0;
     {
         let shard = shard_lock.read().unwrap_or_else(|e| e.into_inner());
         if !shard.views.contains_key(words) && !shard.halves.contains_key(&h) {
             return;
         }
     }
-    if remove(shard_lock, *words, None) {
-        changed(view_shard_index(&h), true);
-    }
+    remove(shard_lock, shard, *words, None);
 }
 
-fn remove(lock: &RwLock<ViewShard>, words: Tsharp, owner: Option<u64>) -> bool {
+fn remove(lock: &RwLock<ViewShard>, shard_idx: usize, words: Tsharp, owner: Option<u64>) -> bool {
     fn erase<K>(entry: Entry<'_, K, View>, owner: Option<u64>) -> bool {
         if let Entry::Occupied(entry) = entry
             && owner.is_none_or(|id| entry.get().2 == id)
@@ -228,7 +242,12 @@ fn remove(lock: &RwLock<ViewShard>, words: Tsharp, owner: Option<u64>) -> bool {
     let mut shard = lock.write().unwrap_or_else(|e| e.into_inner());
     let whole = erase(shard.views.entry(words), owner);
     let partial = erase(shard.halves.entry(half(&words)), owner);
-    whole || partial
+    if whole || partial {
+        changed(shard_idx, true);
+        true
+    } else {
+        false
+    }
 }
 
 pub(crate) fn forget(ids: &[u64]) {
@@ -248,9 +267,7 @@ pub(crate) fn forget(ids: &[u64]) {
     for (id, list) in pending {
         for words in list {
             let shard = view_shard_index(&half(&words));
-            if remove(&view_shards()[shard].0, words, Some(id)) {
-                changed(shard, true);
-            }
+            remove(&view_shards()[shard].0, shard, words, Some(id));
         }
     }
 }

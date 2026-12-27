@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::exec::Program;
-use super::effects::{self, Vgprs};
-use super::{Fields, Instruction, NULL, Operand, blocks};
+use super::effects::{self, Sgprs, Vgprs};
+use super::{Fields, ImageOp, Instruction, NULL, Operand, blocks};
 
 /// The sampler fields that decide how a point sampler rounds its coordinates, from a GFX10 S#.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -215,7 +215,7 @@ impl Op {
 /// Where an unknown value originated, so distinct unknown writes are never equated in XOR
 /// cancellation while one unknown value XORed with itself (or across an XOR swap) still cancels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Site {
+pub(super) enum Site {
     Inst(usize, u16),
     Join(usize, u16),
     StartScc,
@@ -223,7 +223,7 @@ enum Site {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Const(u32),
     Start(u8),
     /// The dword at `(hi & 0xffff) << 32 | lo`, plus `soffset` and `imm`, dword aligned. With
@@ -284,6 +284,10 @@ impl Value {
             Some(why) if !self.0.identifiable => Self::unknown_at(why, site),
             _ => self,
         }
+    }
+
+    pub(super) fn kind(&self) -> &Kind {
+        &self.0.kind
     }
 
     pub fn as_const(&self) -> Option<u32> {
@@ -438,8 +442,8 @@ fn eval(
             Ok(op.apply(&vals))
         }
         Kind::Load { lo, hi, soffset, imm, buffer } => (|| {
-            let base = u64::from(eval(hi, start, read, known)? & 0xFFFF) << 32 | u64::from(eval(lo, start, read, known)?);
-            let within = i64::from(eval(soffset, start, read, known)?) + i64::from(*imm);
+            let base = u64::from(eval(hi, start, read, known)? & 0xFFFF) << 32 | u64::from(eval(lo, start, read, known)? & !3);
+            let within = i64::from(eval(soffset, start, read, known)? & !3) + i64::from(*imm & !3);
             if let Some((w1, w2)) = buffer {
                 let (stride, records) = (eval(w1, start, read, known)? >> 16 & 0x3FFF, eval(w2, start, read, known)?);
                 let range = if stride == 0 { u64::from(records) } else { u64::from(records) * u64::from(stride) };
@@ -450,7 +454,7 @@ fn eval(
             if base == 0 {
                 return Err(Unresolved::Null);
             }
-            let at = (base as i64).wrapping_add(within) as u64 & !3;
+            let at = (base as i64).wrapping_add(within) as u64;
             read(at).ok_or(Unresolved::Unreadable)
         })(),
     };
@@ -525,14 +529,26 @@ impl LaneMap {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     s: Vec<Value>,
     scc: Value,
     lanes: Vec<Value>,
 }
 
+fn followed(inst: &Instruction, fields: &Fields, lane_map: &LaneMap, wave64: bool) -> bool {
+    let name = inst.name().unwrap_or("");
+    let lanes = || {
+        let written = effects::vgprs(fields, name).write;
+        written == Vgprs::ALL || written.regs().any(|reg| lane_map.by_vgpr.contains_key(&reg))
+    };
+    matches!(fields, Fields::Sop { .. } | Fields::Smem { .. })
+        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || effects::sgprs(fields, name, wave64).write != Sgprs::NONE
+        || !lane_map.by_vgpr.is_empty() && lanes()
+}
+
 impl State {
-    fn get(&self, op: &Operand) -> Value {
+    pub(super) fn get(&self, op: &Operand) -> Value {
         match *op {
             Operand::Scalar { code: NULL, .. } => Value::constant(0),
             Operand::Scalar { code, .. } => self.s.get(usize::from(code)).cloned().unwrap_or(Value::unknown(Cause::NotFollowed("register"))),
@@ -851,7 +867,63 @@ pub fn sampler_uses(program: &Program) -> Vec<SamplerUse> {
     uses
 }
 
-fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&State, Cause>)) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageStore {
+    Slot { user: u8, offset: u32 },
+    Words(Box<[Value; 8]>),
+    Unknown(Why),
+}
+
+impl ImageStore {
+    fn of(words: [Value; 8]) -> Self {
+        if let Some(why) = words.iter().find_map(Value::why) {
+            return Self::Unknown(why);
+        }
+        let slot = |value: &Value| match &value.0.kind {
+            Kind::Load { lo, hi, soffset, imm, buffer: None } if hi.as_const() == Some(0) && soffset.as_const() == Some(0) => {
+                match lo.0.kind {
+                    Kind::Start(user) => Some((user, u32::try_from(*imm).ok()?)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match slot(&words[0]) {
+            Some((user, offset)) if words.iter().zip(0..).all(|(word, k)| slot(word) == Some((user, offset + 4 * k))) => {
+                Self::Slot { user, offset }
+            }
+            _ => Self::Words(Box::new(words)),
+        }
+    }
+}
+
+pub fn stores_an_image(code: &[u8]) -> bool {
+    code.as_chunks::<4>().0.iter().any(|word| {
+        let word = u32::from_le_bytes(*word);
+        word >> 26 == 0x3c && word & 1 == 0 && matches!(word >> 18 & 0x7f, 8..=11 | 15..=31)
+    })
+}
+
+pub fn image_stores(program: &Program) -> Vec<ImageStore> {
+    let mut stores = Vec::new();
+    walk(program, |_, fields, state| {
+        let Fields::Image { op: ImageOp::Store { .. } | ImageOp::Atomic, rsrc, r128, .. } = fields else { return };
+        let store = match (state, rsrc) {
+            (Err(Cause::Unreached), _) => return,
+            (Err(why), _) => ImageStore::Unknown(why.into()),
+            (Ok(s), Operand::Scalar { code, .. }) if !r128 => {
+                ImageStore::of(std::array::from_fn(|w| s.get(&Operand::Scalar { code: code + w as u8, dwords: 1 })))
+            }
+            _ => ImageStore::Unknown(Cause::NotFollowed("a short image descriptor").into()),
+        };
+        if !stores.contains(&store) {
+            stores.push(store);
+        }
+    });
+    stores
+}
+
+pub(super) fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&State, Cause>)) {
     let Ok(blocks) = blocks::split(&program.insts, program.code.len(), program.wave64) else {
         for (inst, fields) in program.insts.iter().zip(&program.fields) {
             visit(inst, fields, Err(Cause::Unsettled));
@@ -860,6 +932,8 @@ fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&
     };
     let returns = blocks::Terminator::returns(blocks.iter().map(|block| &block.term));
     let lane_map = LaneMap::of(program);
+    let follows: Vec<bool> =
+        program.insts.iter().zip(&program.fields).map(|(inst, fields)| followed(inst, fields, &lane_map, program.wave64)).collect();
     let start = State {
         s: (0..128).map(|r| Value::start(r as u8)).collect(),
         scc: Value::unknown_at(Cause::NotFollowed("SCC at the start"), Site::StartScc),
@@ -868,13 +942,13 @@ fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&
     let mut flow = blocks::Forward::new(blocks.len(), start, join);
     let mut settled = true;
     let mut remaining = (130 + lane_map.len()) * blocks.len() + 64;
-    while let Some((b, mut state)) = flow.next() {
+    while let Some((b, mut state)) = flow.earliest() {
         if remaining == 0 {
             settled = false;
             break;
         }
         remaining -= 1;
-        for k in blocks[b].range.clone() {
+        for k in blocks[b].range.clone().filter(|&k| follows[k]) {
             state.step(k, &program.insts[k], &program.fields[k], &lane_map, program.wave64);
         }
         for next in blocks[b].term.outgoing(&returns) {
@@ -890,7 +964,7 @@ fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Fields, Result<&
                 Some(s) => Ok(s),
             };
             visit(inst, fields, here);
-            if let Some(s) = &mut state {
+            if let Some(s) = state.as_mut().filter(|_| follows[k]) {
                 s.step(k, inst, fields, &lane_map, program.wave64);
             }
         }

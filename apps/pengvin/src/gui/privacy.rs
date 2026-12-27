@@ -363,6 +363,7 @@ pub(super) fn system_rows(
             "ray_tracing" => en("Ray tracing"),
             "window_system" => en("Window system"),
             "shader_cache" => en("Shader cache"),
+            "test_settings" => en("Test settings"),
             other => other,
         };
         if matches!(row.label.as_str(), "render" | "output") {
@@ -699,7 +700,7 @@ impl App {
     }
 
     /// Makes `change` off the UI thread; a failure says `what`, English with the error in place of {error}.
-    fn changed_diagnostics(
+    pub(super) fn changed_diagnostics(
         &self,
         what: &'static str,
 

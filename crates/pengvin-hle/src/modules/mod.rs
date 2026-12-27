@@ -10,7 +10,7 @@ pub mod fidelityfx;
 #[path = "files_linux.rs"]
 pub mod files;
 pub(crate) mod gameinput;
-pub use gameinput::{rumble_strength, set_rumble_strength};
+pub use gameinput::{rumble_strength, set_aim_sensitivity, set_background_gamepad, set_mouse_sensitivity, set_rumble_strength};
 pub(crate) mod gdi32;
 pub(crate) mod kernel;
 pub use kernel::{Awaited, set_awaited};

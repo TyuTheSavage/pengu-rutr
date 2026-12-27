@@ -115,6 +115,6 @@ pub fn set_parts_off(mask: u32) {
     crate::d3d12x::rq_null_tlas::write_parts_off(mask);
 }
 
-pub(crate) fn parts_off() -> u32 {
+pub fn parts_off() -> u32 {
     OFF.or_launch(|| crate::settings::settings().ray_tracing_parts_off)
 }

@@ -1,5 +1,12 @@
 use crate::install::{Channel, Offer};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckMode {
+    Notify,
+    Manual,
+    AutoUpdate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     Idle,

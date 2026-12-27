@@ -9,19 +9,8 @@ pub(in crate::d3d12x) fn revalidate_compute(
 ) -> bool {
     let recipe = Recipe::compute(cs, counted);
     let input = recipe.input(vk);
-    if let Program::Native(module) = &recipe.program {
-        if !scan.live_only && recipe.options.target.nvk_ir && !recipe.options.dispatch_grid
-            && objects::assembled_stage(vk, &input, module).is_some()
-        {
-            scan.imported += 1;
-            return true;
-        }
-        scan.fallback = true;
-    }
-    scan.revalidate(vk, &input, recipe.id,
-        |live| update::anticipate(vk, &recipe, &input, live),
-        || cached(&recipe, input.translation),
-    )
+    scan.fallback |= matches!(recipe.program, Program::Native(_));
+    scan.revalidate(vk, &input, recipe.id, || cached(&recipe, input.translation))
 }
 
 impl Shipped {
@@ -42,22 +31,13 @@ impl PipelineState {
         let plan = staging.plan(vk);
         let mut ready = !plan.is_empty();
         for stage in plan {
-            if vk.graphics_families_active(stage.input.stage) && pixel::prepared(vk, &staging.staged, &stage) {
-                scan.fallback = true;
-                ready = false;
-                continue;
-            }
             let program = match stage.source {
                 Source::Title(at) | Source::MeshVertex(at) => staging.staged[at].recipe.id,
                 Source::Rect { .. } => 0,
             };
-            ready &= scan.revalidate(vk, &stage.input, program,
-                |live| {
-                    let Source::Title(at) = stage.source else { return None };
-                    update::anticipate(vk, &staging.staged[at].recipe, &stage.input, live)
-                },
-                || planned_spirv(&staging.staged, stage.source).unwrap_or_else(|_| objects::Spirv::plain(Err(String::new()))),
-            );
+            ready &= scan.revalidate(vk, &stage.input, program, || {
+                planned_spirv(&staging.staged, stage.source).unwrap_or_else(|_| objects::Spirv::plain(Err(String::new())))
+            });
         }
         ready
     }
@@ -71,7 +51,7 @@ pub(in crate::d3d12x) fn precompile_object(vk: &backend::VkBackend, stage: Missi
     });
     let start = std::time::Instant::now();
     let result = objects::stage(
-        vk,
+        &OfProgram { vk, program },
         &input,
         &|key| vk.stored_object(key),
         &|content| vk.stored_object_by_spirv(content),

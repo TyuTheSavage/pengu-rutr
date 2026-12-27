@@ -125,11 +125,12 @@ fn live_shown(number: i32) -> i32 {
             .or_else(|| super::control_scheme_picture(axis))
             .unwrap_or(number);
     }
-    let pad = match (events::pad_first(), events::playstation(), events::nintendo()) {
+    let pad = match (events::pad_first(), events::playstation(), events::nintendo(), events::steam()) {
         (false, ..) => 0u8,
-        (true, true, _) => 2,
-        (true, false, true) => 3,
-        (true, false, false) => 1,
+        (true, true, ..) => 2,
+        (true, false, true, _) => 3,
+        (true, false, false, true) => 4,
+        (true, false, false, false) => 1,
     };
     // The cache is keyed by picture and device, not by action. Never reuse
     // quick equip's Tab for pickup, or cache the pickup key for the next LB.

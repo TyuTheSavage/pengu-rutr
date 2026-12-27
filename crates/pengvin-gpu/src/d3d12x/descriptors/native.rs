@@ -7,10 +7,12 @@ use crate::d3d12x::backend::{
 use crate::d3d12x::textures::{self, ImageViewKey};
 use crate::resource::{self, ResourceDesc};
 use crate::vk::VkContext;
+use pengvin_shader::indexed_abi::{CELL_MISSED, CELL_SLOT, CELL_STATE};
 use crate::vk::ffi::{VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE, VkDescriptorSetLayout};
 
 const RAW_BUFFER_FLAG: u32 = 1;
 const STRUCTURE_VIEW: u32 = 11;
+const R32_UINT: u32 = 42;
 
 const SSHARP_TRUNC_COORD: u32 = 1 << 27;
 const SSHARP_DISABLE_CUBE_WRAP: u32 = 1 << 28;
@@ -33,19 +35,10 @@ impl NativeDescriptors {
     }
 
     pub(crate) fn sampled_image_tsharp(&self, view: VkImageView) -> Option<[u32; 8]> {
-        self.tsharp(view, false)
-    }
-
-    fn tsharp(&self, view: VkImageView, storage: bool) -> Option<[u32; 8]> {
         if view == VK_NULL_HANDLE || !self.ctx.descriptors().is_supported() {
             return None;
         }
-        Some(if storage {
-            self.ctx.storage_image_tsharp(view, VK_IMAGE_LAYOUT_GENERAL)
-        } else {
-            self.ctx
-                .sampled_image_tsharp(view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        })
+        Some(self.ctx.sampled_image_tsharp(view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
     }
 
     pub(crate) fn zero_image_slot(
@@ -70,12 +63,16 @@ impl NativeDescriptors {
     pub(crate) fn storage_image_slot(
         &self,
         view: VkImageView,
-        _atomic_view: Option<VkImageView>,
+        atomic_view: Option<VkImageView>,
         _key: ImageViewKey,
         _vk_format: VkFormat,
         _samples: u32,
     ) -> Option<ImageSlotWords> {
-        self.tsharp(view, true).map(|slot| ImageSlotWords { slot })
+        if view == VK_NULL_HANDLE || !self.ctx.descriptors().is_supported() {
+            return None;
+        }
+        let atomics = atomic_view.unwrap_or(view);
+        Some(ImageSlotWords { slot: self.ctx.descriptors().written_image_tsharp(view, atomics, VK_IMAGE_LAYOUT_GENERAL) })
     }
 
     pub(crate) fn sampler_slot(
@@ -129,23 +126,48 @@ pub(crate) fn merge_guest_ssharp_bits(ssharp: [u32; 4], fallback: [u32; 4]) -> [
     out
 }
 
+#[inline(always)]
 fn card_buffers() -> bool {
-    static CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match CARD.get() {
-        Some(&card) => card,
-        None => backend::initialized().is_some() && *CARD.get_or_init(|| backend::shader_target().card_buffers()),
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uninitialized, 1 = false, 2 = true. Fast relaxed load keeps win64 callers free of
+    // SysV OnceLock init calls (which otherwise force 10 callee-saved XMM spills per call).
+    static CARD: AtomicU8 = AtomicU8::new(0);
+    match CARD.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_card_buffers(&CARD),
     }
 }
 
-fn for_card(words: [u32; 4]) -> [u32; 4] {
-    if card_buffers() { card_vsharp(words) } else { words }
+#[cold]
+#[inline(never)]
+extern "win64" fn init_card_buffers(slot: &std::sync::atomic::AtomicU8) -> bool {
+    if backend::initialized().is_none() {
+        return false;
+    }
+    let card = backend::shader_target().card_buffers();
+    slot.store(if card { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    card
 }
 
-fn card_vsharp([base, stride, records, kind]: [u32; 4]) -> [u32; 4] {
+#[inline(always)]
+fn for_card(words: [u32; 4]) -> [u32; 4] {
+    if card_buffers() {
+        let mut out = words;
+        card_vsharp_in_place(&mut out);
+        out
+    } else {
+        words
+    }
+}
+
+#[inline(never)]
+extern "win64" fn card_vsharp_in_place(words: &mut [u32; 4]) {
     const FORMAT: u32 = 0x7f << 12;
     const RESOURCE_LEVEL: u32 = 1 << 24;
+    let kind = words[3];
     let format = pengvin_shader::spirv::gfx11_buffer_format(kind >> 12 & 0x7f);
-    [base, stride, records, kind & !(FORMAT | RESOURCE_LEVEL) | format << 12]
+    words[3] = kind & !(FORMAT | RESOURCE_LEVEL) | format << 12;
 }
 
 #[inline]
@@ -181,14 +203,25 @@ pub fn encode_typed_buffer_vsharp(
     dxgi_format: u32,
     mapping: u32,
 ) -> [u32; 4] {
+    for_card(console_typed_vsharp(va, num_records, stride, dxgi_format, mapping))
+}
+
+#[inline]
+fn console_typed_vsharp(
+    va: u64,
+    num_records: u32,
+    stride: u32,
+    dxgi_format: u32,
+    mapping: u32,
+) -> [u32; 4] {
     let (gfx_fmt, selects) = dxgi_to_gfx10_buf_format(dxgi_format);
     let dst_sel = apply_component_mapping(selects, mapping);
-    for_card([
+    [
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         dst_sel | (gfx_fmt << 12) | (1 << 24) | (1 << 28),
-    ])
+    ]
 }
 
 pub fn encode_vertex_buffer_vsharp(va: u64, size_in_bytes: u32, stride: u32) -> [u32; 4] {
@@ -306,7 +339,7 @@ fn reach(at: u64, len: u64, start: u64) -> Reach {
 pub(crate) fn available_bytes(what: &'static str, at: u64, len: u64, words: &[u32]) -> u64 {
     let reach = reach(at, len, crate::um::SPACE.0 as u64);
     if reach != Reach::Inside {
-        tell_outside_space(what, at, reach, words);
+        tell_outside_space(what.as_ptr(), what.len(), at, reach as u8, words.as_ptr(), words.len());
         return 0;
     }
     TITLE_SPACE - at
@@ -326,14 +359,23 @@ pub(crate) fn records_within(available: u64, stride: u32, width: u64, count: u32
 
 #[cold]
 #[inline(never)]
-fn tell_outside_space(what: &'static str, at: u64, reach: Reach, words: &[u32]) {
+extern "win64" fn tell_outside_space(
+    what_ptr: *const u8,
+    what_len: usize,
+    at: u64,
+    reach: u8,
+    words_ptr: *const u32,
+    words_len: usize,
+) {
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static BELOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let (counter, message) = match reach {
-        Reach::Inside => return,
-        Reach::Above => (&TOLD, "a view above the title's space is empty"),
-        Reach::Below => (&BELOW, "a view below the title's space is empty"),
+        1 => (&TOLD, "a view above the title's space is empty"),
+        2 => (&BELOW, "a view below the title's space is empty"),
+        _ => return,
     };
+    let what = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(what_ptr, what_len)) };
+    let words = unsafe { std::slice::from_raw_parts(words_ptr, words_len) };
     let times = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if times <= 16 || times.is_power_of_two() {
         tracing::error!(
@@ -346,12 +388,41 @@ fn tell_outside_space(what: &'static str, at: u64, reach: Reach, words: &[u32]) 
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Unusual {
+    ConstantStep,
+    TypedStride,
+    StructuredStep,
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn tell_unusual_view(what: Unusual, at: u64, words: &[u32]) {
+    static TOLD: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+    let times = TOLD[what as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if times <= 16 || times.is_power_of_two() {
+        let what = match what {
+            Unusual::ConstantStep => "constant buffer view off a 16-byte step",
+            Unusual::TypedStride => "typed view with a stride of its own",
+            Unusual::StructuredStep => "structured view off its stride's own step",
+        };
+        tracing::error!(
+            what,
+            at = format_args!("{at:#x}"),
+            words = format_args!("{words:x?}"),
+            times,
+            "a buffer view the card's own descriptors do not hold"
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BufferPublication {
     pub words: [u32; 8],
     pub va: u64,
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_buffer_view(
     address: u64,
@@ -390,14 +461,43 @@ pub(crate) fn encode_buffer_view(
         tell_untyped(va, format, step);
         return BufferPublication { words: [0; 8], va: 0 };
     }
+    if structured && !raw && crate::d3d12x::backend::CARD_WINDOWS.on() && !va.is_multiple_of(1 << stride.trailing_zeros().min(4)) {
+        tell_untyped(va, format, step);
+        return BufferPublication { words: [0; 8], va: 0 };
+    }
+    if structured && card_buffers() && va & u64::from((1 << step.trailing_zeros().min(4)) - 1u32) != 0 {
+        tell_unusual_view(Unusual::StructuredStep, va, &[format, count, stride, flags]);
+    }
     let words = if raw {
         encode_raw_buffer_vsharp(va, count.min(u32::MAX / 4) * 4)
     } else if structured {
         encode_structured_buffer_vsharp(va, count, stride)
     } else {
-        encode_typed_buffer_vsharp(va, count, step, format, mapping)
+        let mut words = console_typed_vsharp(va, count, step, format, mapping);
+        if card_buffers() {
+            if !super::mirror::buffer::holds(words) {
+                tell_unusual_view(Unusual::TypedStride, va, &[format, count, stride, flags]);
+            }
+            card_vsharp_in_place(&mut words);
+        }
+        words
     };
-    BufferPublication { words: widen(words), va }
+    let mut words = widen(words);
+    if !raw && (!structured || step == 4)
+        && let Some(cells) = backend::initialized().and_then(|vk| vk.descriptors.cells())
+    {
+        let format = if structured { R32_UINT } else { format };
+        let placed = (structured || in_order(mapping)).then(|| cells.words(format, elem, step, va, count)).flatten();
+        if placed.is_none() {
+            tell_untyped(va, format, step);
+        }
+        words[CELL_SLOT..=CELL_STATE].copy_from_slice(&placed.unwrap_or([0, 0, 0, CELL_MISSED]));
+    }
+    BufferPublication { words, va }
+}
+
+fn in_order(mapping: u32) -> bool {
+    (0..4).all(|channel| mapping >> (3 * channel) & 7 == channel)
 }
 
 fn card_reads_typed(va: u64, step: u32, elem: u32) -> bool {
@@ -407,10 +507,10 @@ fn card_reads_typed(va: u64, step: u32, elem: u32) -> bool {
 
 #[cold]
 #[inline(never)]
-fn tell_untyped(va: u64, format: u32, step: u32) {
+extern "win64" fn tell_untyped(va: u64, format: u32, step: u32) {
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-        tracing::error!(at = format_args!("{va:#x}"), format, step, "a typed buffer view the card cannot read is empty");
+        tracing::error!(at = format_args!("{va:#x}"), format, step, "a buffer view the card cannot read is empty");
     }
 }
 
@@ -464,7 +564,8 @@ pub(crate) fn read_uav_buffer_range(descriptor: u64) -> Option<(u64, u64, u32)> 
     if descriptor == 0 {
         return None;
     }
-    let v = unsafe { (descriptor as *const [u32; 4]).read_unaligned() };
+    let part = |at: u64| unsafe { (at as *const [u32; 4]).read_unaligned() };
+    let v = super::mirror::buffer::view(part(descriptor), || part(descriptor + 16));
     if v[3] >> 30 != 0 {
         return None;
     }

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ed25519-dalek.workspace = true
 libc.workspace = true
 
 [lints]

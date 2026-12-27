@@ -25,6 +25,12 @@ pub(crate) struct HandleView {
     pub desc: ResourceDesc,
 }
 
+impl HandleView {
+    fn extent(&self) -> [u32; 3] {
+        [self.desc.width.min(u64::from(u32::MAX)) as u32, self.desc.height, self.desc.depth_or_array_size.into()]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     Shape,

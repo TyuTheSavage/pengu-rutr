@@ -6,11 +6,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use object::read::{ReadCache, elf::ElfFile64};
@@ -326,6 +329,10 @@ pub struct CatalogMod {
     pub name: String,
     #[serde(default)]
     pub version: String,
+    /// When this version came out, as `2026-12-24` or a full RFC 3339 time. A mod whose code the catalog
+    /// doesn't carry needs it to be dated: the others are dated by their folder ([`changed_folders`]).
+    #[serde(default)]
+    pub updated: String,
     #[serde(default)]
     pub author: String,
     #[serde(default)]
@@ -1032,6 +1039,41 @@ impl std::fmt::Display for Unreachable {
 
 impl std::error::Error for Unreachable {}
 
+/// Progress update emitted while syncing, downloading, building, or installing a mod.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InstallProgress {
+    pub stage: String,
+    pub detail: String,
+    pub fraction: Option<f32>,
+}
+
+impl InstallProgress {
+    pub fn stage(stage: impl Into<String>) -> Self {
+        Self { stage: stage.into(), detail: String::new(), fraction: None }
+    }
+
+    pub fn with_detail(stage: impl Into<String>, detail: impl Into<String>, fraction: Option<f32>) -> Self {
+        Self { stage: stage.into(), detail: detail.into(), fraction }
+    }
+}
+
+/// Marker error returned when the user cancels a mod browser install or update.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancelled.")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Whether `why` (or any source in its anyhow chain) is a [`Cancelled`] error.
+pub fn is_cancelled(why: &anyhow::Error) -> bool {
+    why.chain().any(|cause| cause.is::<Cancelled>())
+}
+
 /// Whether curl's exit `code` means it got no answer: a name it could not resolve, a connection it
 /// could not make or that dropped, or its time running out.
 fn unanswered(code: Option<i32>) -> bool {
@@ -1095,41 +1137,144 @@ fn curl_get(url: &str, accept: &str, bearer: Option<&str>) -> Result<(u16, Strin
     Ok((status, body.to_owned()))
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= MIB {
+        format!("{:.1} MB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0} KB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_download_progress(downloaded: u64, total: u64, bytes_per_sec: f64) -> (String, Option<f32>) {
+    let size_part = if total > 0 {
+        format!("{} / {}", format_bytes(downloaded), format_bytes(total))
+    } else {
+        format_bytes(downloaded)
+    };
+    let detail = if bytes_per_sec >= 1.0 {
+        format!("{size_part} · {}/s", format_bytes(bytes_per_sec as u64))
+    } else {
+        size_part
+    };
+    let fraction = (total > 0).then(|| (downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32);
+    (detail, fraction)
+}
+
 /// Public unauthenticated HTTPS download for third-party releases. Never sends dev tokens. Gives up
 /// on a transfer that stays under 10 KB/s for a minute rather than on a total time, so large asset
 /// archives finish on slow connections.
-fn curl_download_public(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
+fn curl_download_public(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    expected_size: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(String, Option<f32>),
+) -> Result<()> {
     ensure!(url.starts_with("https://"), "download URL must use HTTPS");
-    let output = Command::new("curl")
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--speed-limit",
-            "10240",
-            "--speed-time",
-            "60",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--user-agent",
-            "PengVIn",
-            "-o",
-        ])
-        .arg(dest)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow::Error::new(Cancelled));
+    }
+    let stderr = tempfile::tempfile().context("creating a temporary file")?;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--speed-limit",
+        "10240",
+        "--speed-time",
+        "60",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--user-agent",
+        "PengVIn",
+        "-o",
+    ])
+    .arg(dest)
+    .arg(url)
+    .process_group(0)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(stderr.try_clone().context("curl")?);
+    let parent_pid = std::process::id();
+    // SAFETY: `pre_exec` runs between `fork` and `exec` and calls only async-signal-safe libc
+    // syscalls (`prctl`, `getppid`, `raise`).
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != parent_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
         .context("curl is required to download prebuilt mods")?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let mut watchdog = i32::try_from(child.id()).ok().map(sources::GroupWatchdog::start);
+
+    let mut last_sample = Instant::now();
+    let mut last_bytes = fs::metadata(dest).map_or(0, |m| m.len());
+    let mut last_emit = Instant::now();
+    let mut speed = 0.0_f64;
+
+    let status = loop {
+        if let Some(status) = child.try_wait().context("curl")? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            sources::stop_group(&mut child);
+            if let Some(w) = watchdog.as_mut() {
+                w.finish();
+            }
+            let _ = fs::remove_file(dest);
+            return Err(anyhow::Error::new(Cancelled));
+        }
+        if last_emit.elapsed() >= Duration::from_millis(250) {
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(last_sample).as_secs_f64();
+            let downloaded = fs::metadata(dest).map_or(0, |m| m.len());
+            if dt >= 0.25 {
+                let delta = downloaded.saturating_sub(last_bytes) as f64;
+                let instant_speed = delta / dt;
+                speed = if speed <= 0.0 {
+                    instant_speed
+                } else {
+                    speed * 0.6 + instant_speed * 0.4
+                };
+                last_sample = now;
+                last_bytes = downloaded;
+            }
+            if downloaded > 0 {
+                let (detail, fraction) = format_download_progress(downloaded, expected_size, speed);
+                on_progress(detail, fraction);
+            }
+            last_emit = now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(w) = watchdog.as_mut() {
+        w.finish();
+    }
+    if !status.success() {
+        let _ = fs::remove_file(dest);
+        let mut text = String::new();
+        let mut stderr = stderr;
+        let _ = io::Seek::rewind(&mut stderr);
+        let _ = stderr.take(64 << 10).read_to_string(&mut text);
+        let err = text.trim();
         bail!(
             "download failed: {}",
-            if err.is_empty() { format!("curl {}", output.status) } else { err }
+            if err.is_empty() { format!("curl {status}") } else { err.to_owned() }
         );
     }
     Ok(())
@@ -1159,8 +1304,47 @@ struct GtaHubCommit {
     id: String,
 }
 
+#[derive(Deserialize)]
+struct GtaHubEntry {
+    path: String,
+    last_commit_when: Option<String>,
+}
+
+fn gtahub_api() -> String {
+    format!("https://{}/api/v1/repos/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST)
+}
+
+/// When each folder of the built-in catalog's repository last changed as of `commit`, by its path, in
+/// seconds since 1970. The forge walks its history to answer, which takes longer than the catalog
+/// itself, so the catalog is shown without waiting for this.
+pub fn changed_folders(commit: &str) -> Result<HashMap<String, u64>> {
+    let (status, body) = curl_get(&format!("{}/contents?ref={commit}", gtahub_api()), "Accept: application/json", None)
+        .context("GTAHub folder dates")?;
+    ensure!(status == 200, "GTAHub returned HTTP {status} for the folder dates.");
+    let entries: Vec<GtaHubEntry> = serde_json::from_str(&body).context("unexpected GTAHub contents response")?;
+    Ok(entries.into_iter().filter_map(|entry| Some((entry.path, moment(&entry.last_commit_when?)?))).collect())
+}
+
+/// The seconds since 1970 of a date (its midnight, UTC) or an RFC 3339 time; `None` for anything else.
+pub fn moment(text: &str) -> Option<u64> {
+    let parsed: toml::value::Datetime = text.trim().parse().ok()?;
+    let date = parsed.date?;
+    // Years counted from March, so a leap day is a year's last.
+    let (year, month) = (i64::from(date.year), i64::from(date.month));
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + i64::from(date.day) - 719_469;
+    let clock = parsed.time.map_or(0, |time| {
+        i64::from(time.hour) * 3600 + i64::from(time.minute) * 60 + i64::from(time.second.unwrap_or(0))
+    });
+    let ahead = match parsed.offset {
+        Some(toml::value::Offset::Custom { minutes }) => i64::from(minutes) * 60,
+        _ => 0,
+    };
+    u64::try_from(days * 86_400 + clock - ahead).ok()
+}
+
 fn fetch_catalog_gtahub() -> Result<CatalogSnapshot> {
-    let api = format!("https://{}/api/v1/repos/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST);
+    let api = gtahub_api();
     let (status, body) = curl_get(&format!("{api}/branches/{GTAHUB_BRANCH}"), "Accept: application/json", None)
         .context("GTAHub mod catalog")?;
     match status {
@@ -1509,42 +1693,48 @@ fn sync_sparse_from(
     workspace: bool,
     allow_file: bool,
     cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(String, Option<f32>),
 ) -> Result<String> {
     if cancel.load(Ordering::Relaxed) {
-        bail!("stopped");
+        return Err(anyhow::Error::new(Cancelled));
     }
     let guard_flag = if allow_file {
         "protocol.file.allow=always"
     } else {
         "http.followRedirects=false"
     };
-    let bounded_checkout = |target: &str| {
-        sources::fetch_bounded(
+    let bounded_checkout = |target: &str, on_progress: &mut dyn FnMut(String, Option<f32>)| {
+        sources::fetch_streamed(
             checkout,
-            &["-c", guard_flag, "checkout", "-q", "--force", "--detach", target],
+            &["-c", guard_flag, "checkout", "--progress", "--force", "--detach", target],
             false,
             cancel,
+            on_progress,
         )
     };
-    let ensure_workspace_members = |current_dirs: &[String]| -> Result<Vec<String>> {
-        if !workspace {
-            return Ok(current_dirs.to_vec());
-        }
-        let extra: Vec<String> = workspace_member_dirs(checkout)
-            .into_iter()
-            .filter(|m| !current_dirs.iter().any(|d| d == m || m.starts_with(&format!("{d}/"))))
-            .collect();
-        if extra.is_empty() {
-            return Ok(current_dirs.to_vec());
-        }
-        let mut all = current_dirs.to_vec();
-        all.extend(extra);
-        let written = write_sparse_cone(checkout, &all)?;
-        bounded_checkout("HEAD")?;
-        Ok(written)
+    let complete = || {
+        git_output(checkout, &sources::guarded(&["ls-files", "--deleted"])).is_ok_and(|missing| missing.is_empty())
     };
+    let ensure_workspace_members =
+        |current_dirs: &[String], on_progress: &mut dyn FnMut(String, Option<f32>)| -> Result<Vec<String>> {
+            if !workspace {
+                return Ok(current_dirs.to_vec());
+            }
+            let extra: Vec<String> = workspace_member_dirs(checkout)
+                .into_iter()
+                .filter(|m| !current_dirs.iter().any(|d| d == m || m.starts_with(&format!("{d}/"))))
+                .collect();
+            if extra.is_empty() {
+                return Ok(current_dirs.to_vec());
+            }
+            let mut all = current_dirs.to_vec();
+            all.extend(extra);
+            let written = write_sparse_cone(checkout, &all)?;
+            bounded_checkout("HEAD", on_progress)?;
+            Ok(written)
+        };
 
-    let attempt = || -> Result<String> {
+    let attempt = |on_progress: &mut dyn FnMut(String, Option<f32>)| -> Result<String> {
         let wanted = normalize_sparse_dirs(dirs)?;
         let had_index_lock = checkout.join(".git").join("index.lock").exists();
         if checkout.join(".git").exists() {
@@ -1563,17 +1753,17 @@ fn sync_sparse_from(
                     needed = normalize_sparse_dirs(&needed)?;
                 }
                 match marker.dirs {
-                    None => return Ok(expected_commit.to_owned()),
-                    Some(ref covered) if dirs_covered_by(covered, &needed) => {
+                    None if complete() => return Ok(expected_commit.to_owned()),
+                    Some(ref covered) if dirs_covered_by(covered, &needed) && complete() => {
                         return Ok(expected_commit.to_owned());
                     }
-                    Some(_) => {
-                        // Same commit, just need blobs for another mod directory in the sparse cone.
+                    _ => {
+                        // Same commit: widen the cone to another mod directory, or restore missing files.
                         sources::clear_sync_marker(checkout);
                         ensure_origin_remote(checkout, url)?;
                         let written = write_sparse_cone(checkout, &needed)?;
-                        bounded_checkout("HEAD")?;
-                        let final_dirs = ensure_workspace_members(&written)?;
+                        bounded_checkout("HEAD", on_progress)?;
+                        let final_dirs = ensure_workspace_members(&written, on_progress)?;
                         git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
                         sources::write_sync_marker(checkout, expected_commit, Some(final_dirs))?;
                         return Ok(expected_commit.to_owned());
@@ -1585,12 +1775,13 @@ fn sync_sparse_from(
         sources::prepare_checkout(checkout)?;
         sources::clear_sync_marker(checkout);
         ensure_origin_remote(checkout, url)?;
-        sources::fetch_bounded(
+        sources::fetch_streamed(
             checkout,
             &[
                 "-c",
                 guard_flag,
                 "fetch",
+                "--progress",
                 "--depth",
                 "1",
                 "--filter=blob:none",
@@ -1600,21 +1791,27 @@ fn sync_sparse_from(
             ],
             false,
             cancel,
+            on_progress,
         )?;
         let written = write_sparse_cone(checkout, &wanted)?;
-        bounded_checkout("FETCH_HEAD")?;
-        let final_dirs = ensure_workspace_members(&written)?;
+        bounded_checkout("FETCH_HEAD", on_progress)?;
+        // Where the commit adds a file to a directory new to the cone, git leaves out unchanged
+        // files after it and still succeeds. A second checkout restores them.
+        if !complete() {
+            bounded_checkout("HEAD", on_progress)?;
+        }
+        let final_dirs = ensure_workspace_members(&written, on_progress)?;
         git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
         let head = git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned();
         sources::write_sync_marker(checkout, &head, Some(final_dirs))?;
         Ok(head)
     };
 
-    match attempt() {
+    match attempt(on_progress) {
         Ok(head) => Ok(head),
         Err(why) if !cancel.load(Ordering::Relaxed) && sources::looks_like_local_corruption(&why) => {
             let _ = fs::remove_dir_all(checkout);
-            attempt()
+            attempt(on_progress)
         }
         Err(why) => Err(why),
     }
@@ -1630,20 +1827,31 @@ fn sync_source(
     sparse_dirs: Option<&[String]>,
     workspace: bool,
     cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(String, Option<f32>),
 ) -> Result<String> {
     if cancel.load(Ordering::Relaxed) {
-        bail!("stopped");
+        return Err(anyhow::Error::new(Cancelled));
     }
     if source == SourceKind::GtaHub
         && let Some(dirs) = sparse_dirs
     {
         let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
         let refspec = format!("refs/heads/{GTAHUB_BRANCH}");
-        return sync_sparse_from(checkout, &url, &refspec, expected_commit, dirs, workspace, false, cancel)
-            .context("fetching mods from GTAHub");
+        return sync_sparse_from(
+            checkout,
+            &url,
+            &refspec,
+            expected_commit,
+            dirs,
+            workspace,
+            false,
+            cancel,
+            on_progress,
+        )
+        .context("fetching mods from GTAHub");
     }
 
-    let attempt = || -> Result<String> {
+    let attempt = |on_progress: &mut dyn FnMut(String, Option<f32>)| -> Result<String> {
         let had_index_lock = checkout.join(".git").join("index.lock").exists();
         if checkout.join(".git").exists() {
             sources::clear_interrupted_git(checkout);
@@ -1666,12 +1874,13 @@ fn sync_source(
         match source {
             SourceKind::GtaHub => {
                 let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
-                sources::fetch_bounded(
+                sources::fetch_streamed(
                     checkout,
                     &[
                         "-c",
                         "http.followRedirects=false",
                         "fetch",
+                        "--progress",
                         "--depth",
                         "1",
                         "--no-tags",
@@ -1681,6 +1890,7 @@ fn sync_source(
                     ],
                     false,
                     cancel,
+                    on_progress,
                 )
                 .context("fetching mods from GTAHub")?;
             }
@@ -1688,64 +1898,74 @@ fn sync_source(
             SourceKind::Radicle => {
                 let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
                 let branch_ref = format!("refs/heads/{MODS_BRANCH}");
-                let local_ok = local_radicle_store().is_some_and(|store| {
+                let mut local_ok = false;
+                if let Some(store) = local_radicle_store() {
                     let store_str = store.to_string_lossy().into_owned();
-                    let fetch_local = |refspec: &str| {
-                        sources::fetch_bounded(
-                            checkout,
-                            &[
-                                "-c",
-                                "protocol.file.allow=always",
-                                "fetch",
-                                "--depth",
-                                "1",
-                                "--no-tags",
-                                "--",
-                                &store_str,
-                                refspec,
-                            ],
-                            false,
-                            cancel,
-                        )
-                    };
-                    fetch_local(&delegate_ref)
-                        .or_else(|_| {
-                            if cancel.load(Ordering::Relaxed) {
-                                bail!("stopped");
-                            }
-                            fetch_local(&branch_ref)
-                        })
-                        .is_ok()
-                });
+                    let fetch_local =
+                        |refspec: &str, on_progress: &mut dyn FnMut(String, Option<f32>)| {
+                            sources::fetch_streamed(
+                                checkout,
+                                &[
+                                    "-c",
+                                    "protocol.file.allow=always",
+                                    "fetch",
+                                    "--progress",
+                                    "--depth",
+                                    "1",
+                                    "--no-tags",
+                                    "--",
+                                    &store_str,
+                                    refspec,
+                                ],
+                                false,
+                                cancel,
+                                on_progress,
+                            )
+                        };
+                    let res = fetch_local(&delegate_ref, on_progress).or_else(|err| {
+                        if is_cancelled(&err) || cancel.load(Ordering::Relaxed) {
+                            return Err(anyhow::Error::new(Cancelled));
+                        }
+                        fetch_local(&branch_ref, on_progress)
+                    });
+                    match res {
+                        Ok(()) => local_ok = true,
+                        Err(err) if is_cancelled(&err) => return Err(err),
+                        Err(_) => {}
+                    }
+                }
                 if cancel.load(Ordering::Relaxed) {
-                    bail!("stopped");
+                    return Err(anyhow::Error::new(Cancelled));
                 }
                 if !local_ok {
                     let seed_git = format!("{RADICLE_SEED}/{RADICLE_RID}.git");
-                    let fetch_seed = |refspec: &str| {
-                        sources::fetch_bounded(
-                            checkout,
-                            &[
-                                "-c",
-                                "http.followRedirects=false",
-                                "fetch",
-                                "--depth",
-                                "1",
-                                "--no-tags",
-                                "--",
-                                &seed_git,
-                                refspec,
-                            ],
-                            false,
-                            cancel,
-                        )
-                    };
-                    fetch_seed(&delegate_ref)
-                        .or_else(|_| {
-                            if cancel.load(Ordering::Relaxed) {
-                                bail!("stopped");
+                    let fetch_seed =
+                        |refspec: &str, on_progress: &mut dyn FnMut(String, Option<f32>)| {
+                            sources::fetch_streamed(
+                                checkout,
+                                &[
+                                    "-c",
+                                    "http.followRedirects=false",
+                                    "fetch",
+                                    "--progress",
+                                    "--depth",
+                                    "1",
+                                    "--no-tags",
+                                    "--",
+                                    &seed_git,
+                                    refspec,
+                                ],
+                                false,
+                                cancel,
+                                on_progress,
+                            )
+                        };
+                    fetch_seed(&delegate_ref, on_progress)
+                        .or_else(|err| {
+                            if is_cancelled(&err) || cancel.load(Ordering::Relaxed) {
+                                return Err(anyhow::Error::new(Cancelled));
                             }
-                            fetch_seed(&branch_ref)
+                            fetch_seed(&branch_ref, on_progress)
                         })
                         .context("fetching mods branch from Radicle")?;
                 }
@@ -1760,11 +1980,11 @@ fn sync_source(
         Ok(head)
     };
 
-    match attempt() {
+    match attempt(on_progress) {
         Ok(head) => Ok(head),
         Err(why) if !cancel.load(Ordering::Relaxed) && sources::looks_like_local_corruption(&why) => {
             let _ = fs::remove_dir_all(checkout);
-            attempt()
+            attempt(on_progress)
         }
         Err(why) => Err(why),
     }
@@ -1797,14 +2017,21 @@ fn on_path(tool: &str, path: &OsString) -> bool {
     std::env::split_paths(path).any(|dir| dir.join(tool).is_file())
 }
 
-fn last_error(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with("error") || line.starts_with("Error"))
-        .or_else(|| text.lines().rev().map(str::trim).find(|line| !line.is_empty()))
+/// The Rust version PengVIn is built with, which its installer sets up without making it Rustup's default.
+fn rust_channel() -> Result<String> {
+    let toolchain: toml::Table = toml::from_str(include_str!("../../../rust-toolchain.toml"))?;
+    toolchain["toolchain"]["channel"]
+        .as_str()
         .map(str::to_owned)
+        .context("missing Rust toolchain")
+}
+
+/// Whether the source or the user's environment picks the toolchain Rustup runs in `checkout`.
+fn picks_toolchain(checkout: &Path) -> bool {
+    std::env::var_os("RUSTUP_TOOLCHAIN").is_some()
+        || ["rust-toolchain.toml", "rust-toolchain"]
+            .iter()
+            .any(|name| checkout.join(name).is_file())
 }
 
 #[derive(Deserialize)]
@@ -1819,6 +2046,8 @@ struct CargoMessage {
 
 #[derive(Deserialize)]
 struct CargoTarget {
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     crate_types: Vec<String>,
 }
@@ -1860,7 +2089,12 @@ fn build_mod_artifact(
     item: &CatalogMod,
     profile: &str,
     log: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(String, Option<f32>),
 ) -> Result<PathBuf> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow::Error::new(Cancelled));
+    }
     ensure!(item.has_source(), "{} does not include source code in the mods branch", item.name);
     let path = search_path();
     ensure!(
@@ -1894,6 +2128,9 @@ fn build_mod_artifact(
         .current_dir(checkout)
         .env("PATH", &path)
         .args(["build", "--profile", profile, "--message-format=json-render-diagnostics"]);
+    if !picks_toolchain(checkout) {
+        cargo.env("RUSTUP_TOOLCHAIN", rust_channel()?);
+    }
     if has_lockfile {
         cargo.arg("--locked");
     }
@@ -1905,18 +2142,112 @@ fn build_mod_artifact(
     if item.workspace {
         cargo.args(["-p", &item.id]);
     }
-    cargo
+    let parent_pid = std::process::id();
+    // SAFETY: `pre_exec` runs between `fork` and `exec` and calls only async-signal-safe libc
+    // syscalls (`prctl`, `getppid`, `raise`).
+    unsafe {
+        cargo.pre_exec(move || {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != parent_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cargo
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(log_file);
+        .stderr(log_file)
+        .spawn()
+        .context("cargo")?;
+    let mut watchdog = i32::try_from(child.id()).ok().map(sources::GroupWatchdog::start);
 
-    let output = cargo.output().context("cargo")?;
-    if !output.status.success() {
-        let why = last_error(log).unwrap_or_else(|| format!("cargo {}", output.status));
+    let stdout_pipe = child.stdout.take().context("cargo stdout")?;
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout_pipe).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut last_event = started;
+    let mut last_emit: Option<Instant> = None;
+    let mut compiled = 0usize;
+    let mut pending_detail: Option<String> = None;
+    let mut stdout = String::new();
+    let emit_interval = Duration::from_millis(150);
+
+    let status = loop {
+        while let Ok(line) = rx.try_recv() {
+            if let Ok(msg) = serde_json::from_str::<CargoMessage>(&line)
+                && msg.reason == "compiler-artifact"
+            {
+                compiled += 1;
+                last_event = Instant::now();
+                let crate_name = msg
+                    .target
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("crate");
+                let detail = format!("Compiled {crate_name} ({compiled})…");
+                if last_emit.is_none_or(|t| t.elapsed() >= emit_interval) {
+                    last_emit = Some(Instant::now());
+                    pending_detail = None;
+                    on_progress(detail, None);
+                } else {
+                    pending_detail = Some(detail);
+                }
+            }
+            stdout.push_str(&line);
+            stdout.push('\n');
+        }
+        if let Some(detail) = pending_detail.take() {
+            if last_emit.is_none_or(|t| t.elapsed() >= emit_interval) {
+                last_emit = Some(Instant::now());
+                on_progress(detail, None);
+            } else {
+                pending_detail = Some(detail);
+            }
+        } else if last_event.elapsed() >= Duration::from_secs(5)
+            && last_emit.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            let secs = started.elapsed().as_secs();
+            let detail = format!("Compiling… ({:02}:{:02})", secs / 60, secs % 60);
+            last_emit = Some(Instant::now());
+            on_progress(detail, None);
+        }
+        if let Some(status) = child.try_wait().context("cargo")? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            sources::stop_group(&mut child);
+            if let Some(w) = watchdog.as_mut() {
+                w.finish();
+            }
+            let _ = reader.join();
+            return Err(anyhow::Error::new(Cancelled));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(w) = watchdog.as_mut() {
+        w.finish();
+    }
+    let _ = reader.join();
+    while let Ok(line) = rx.try_recv() {
+        stdout.push_str(&line);
+        stdout.push('\n');
+    }
+
+    if !status.success() {
+        let why = crate::mod_builds::build_error(log).unwrap_or_else(|| format!("cargo {status}"));
         bail!("{} did not build: {why}. Build log: {}", item.name, log.display());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let discovered = parse_cargo_cdylib_artifact(&stdout, &item.library);
     let expected = target_dir.join(profile).join(&item.library);
     let artifact = discovered
@@ -2384,7 +2715,8 @@ fn merge_move(src: &Path, dst: &Path) -> Result<()> {
 fn fetch_assets(
     item: &CatalogMod,
     cache: &Path,
-    on_progress: &mut impl FnMut(String),
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(InstallProgress),
     (step, total): (usize, usize),
 ) -> Result<Option<tempfile::TempDir>> {
     if item.assets.is_empty() {
@@ -2395,6 +2727,9 @@ fn fetch_assets(
     let laid_out = tempfile::tempdir_in(cache).with_context(|| cache.display().to_string())?;
     let mut kept = HashSet::new();
     for pack in &item.assets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::Error::new(Cancelled));
+        }
         let archive = &pack.archive;
         let ext = match archive.format()? {
             PrebuiltFormat::TarGz => "tar.gz",
@@ -2408,13 +2743,23 @@ fn fetch_assets(
         if !cached {
             let size = archive.format_size();
             let size = if size.is_empty() { size } else { format!(" ({size})") };
-            on_progress(format!(
+            let stage = format!(
                 "Downloading {} files{size} from {} ({step}/{total})…",
                 item.name,
                 archive.source_label()
-            ));
+            );
+            on_progress(InstallProgress::stage(&stage));
             let part = store.join(format!(".{name}.part"));
-            curl_download_public(&archive.download_url()?, &part, MAX_ASSET_BYTES)?;
+            curl_download_public(
+                &archive.download_url()?,
+                &part,
+                MAX_ASSET_BYTES,
+                archive.size,
+                cancel,
+                &mut |detail, fraction| {
+                    on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+                },
+            )?;
             let got = crate::setup::tool::sha256_of(&part).with_context(|| part.display().to_string())?;
             if got != sha {
                 let _ = fs::remove_file(&part);
@@ -2422,7 +2767,10 @@ fn fetch_assets(
             }
             fs::rename(&part, &path).with_context(|| path.display().to_string())?;
         }
-        on_progress(format!("Unpacking {} files ({step}/{total})…", item.name));
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::Error::new(Cancelled));
+        }
+        on_progress(InstallProgress::stage(format!("Unpacking {} files ({step}/{total})…", item.name)));
         lay_out_assets(&path, item, pack, laid_out.path())?;
         kept.insert(name);
     }
@@ -2640,13 +2988,14 @@ fn sync_pinned(
     link: &SourceLink,
     github_token: impl FnOnce() -> bool,
     cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(String, Option<f32>),
 ) -> Result<(PathBuf, PathBuf, String)> {
     let repo = sources::pinned_dir(cache, link);
     let pinned = link.git_ref.to_ascii_lowercase();
     let commit = if full_checkout_ready(&repo, &pinned) {
         pinned.clone()
     } else {
-        sources::sync(&repo, link, github_token(), cancel)?
+        sources::sync_with_progress(&repo, link, github_token(), cancel, on_progress)?
     };
     ensure!(commit == pinned, "{} gave commit {commit}, not the {pinned} the catalog names.", link.label());
     let root = if link.subpath.is_empty() { repo.clone() } else { repo.join(&link.subpath) };
@@ -2664,14 +3013,14 @@ fn select_prebuilt(item: &CatalogMod, mode: InstallMode) -> Option<&PrebuiltRele
 
 /// Installs `target_id` (plus missing/outdated dependencies) using third-party prebuilt releases
 /// when available and preferred, or building locally from the `mods` branch source. Setting
-/// `cancel` stops in-flight git syncs cleanly.
+/// `cancel` stops in-flight git syncs, downloads, and builds cleanly.
 pub fn install_mod(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
     mode: InstallMode,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(String),
+    mut on_progress: impl FnMut(InstallProgress),
 ) -> Result<Vec<String>> {
     let plan = resolve_install_plan(&snapshot.catalog, target, mods_root)?;
     for item in &plan.build_order {
@@ -2681,7 +3030,7 @@ pub fn install_mod(
     let cache = browser_cache_dir();
     let _lock = BuildLock::acquire(&cache)?;
     if cancel.load(Ordering::Relaxed) {
-        bail!("stopped");
+        return Err(anyhow::Error::new(Cancelled));
     }
     let pins: Vec<&SourceLink> = snapshot.catalog.mods.iter().filter_map(|m| m.source_link.as_ref()).collect();
     sources::prune_pinned(&cache, &pins);
@@ -2719,18 +3068,25 @@ pub fn install_mod(
     let mut token: Option<bool> = None;
     for item in &plan.build_order {
         if cancel.load(Ordering::Relaxed) {
-            bail!("stopped");
+            return Err(anyhow::Error::new(Cancelled));
         }
         let from = BuildSource::of(item);
         if select_prebuilt(item, mode).is_some() || synced.contains_key(&from) {
             continue;
         }
         if let Some(link) = &item.source_link {
-            on_progress(format!("Syncing {}…", link.label()));
-            synced.insert(
-                from,
-                sync_pinned(&cache, link, || *token.get_or_insert_with(|| github_token().is_some()), cancel)?,
-            );
+            let stage = format!("Syncing {}…", link.label());
+            on_progress(InstallProgress::stage(&stage));
+            let res = sync_pinned(
+                &cache,
+                link,
+                || *token.get_or_insert_with(|| github_token().is_some()),
+                cancel,
+                &mut |detail, fraction| {
+                    on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+                },
+            )?;
+            synced.insert(from, res);
             continue;
         }
         let origin = snapshot
@@ -2738,7 +3094,8 @@ pub fn install_mod(
             .with_context(|| format!("{} has no source", item.name))?;
         let synced_root = match &origin.link {
             None => {
-                on_progress(format!("Syncing mods from {}…", snapshot.source.label()));
+                let stage = format!("Syncing mods from {}…", snapshot.source.label());
+                on_progress(InstallProgress::stage(&stage));
                 let commit = sync_source(
                     snapshot.source,
                     &checkout,
@@ -2746,17 +3103,23 @@ pub fn install_mod(
                     sparse_dirs.as_deref(),
                     builtin_workspace,
                     cancel,
+                    &mut |detail, fraction| {
+                        on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+                    },
                 )?;
                 (checkout.clone(), checkout.clone(), commit)
             }
             Some(link) => {
-                on_progress(format!("Syncing {}…", link.label()));
+                let stage = format!("Syncing {}…", link.label());
+                on_progress(InstallProgress::stage(&stage));
                 let repo = sources::checkout_dir(&cache, link);
                 let commit = if full_checkout_ready(&repo, &origin.commit) {
                     origin.commit.clone()
                 } else {
                     let token = *token.get_or_insert_with(|| github_token().is_some());
-                    sources::sync(&repo, link, token, cancel)?
+                    sources::sync_with_progress(&repo, link, token, cancel, &mut |detail, fraction| {
+                        on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+                    })?
                 };
                 let root = origin.root.clone().unwrap_or_else(|| repo.clone());
                 (repo, root, commit)
@@ -2769,7 +3132,7 @@ pub fn install_mod(
     let mut installed_names = Vec::with_capacity(total);
     for (idx, item) in plan.build_order.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            bail!("stopped");
+            return Err(anyhow::Error::new(Cancelled));
         }
         let origin = snapshot.origin_of(item);
         let origin_key = item.origin_key.clone();
@@ -2781,13 +3144,14 @@ pub fn install_mod(
         let origin_commit = origin.map_or(snapshot.commit.as_str(), |o| o.commit.as_str());
         if let Some(prebuilt) = select_prebuilt(item, mode) {
             let url = prebuilt.download_url()?;
-            on_progress(format!(
+            let stage = format!(
                 "Downloading {} from {} ({}/{})…",
                 item.name,
                 prebuilt.source_label(),
                 idx + 1,
                 total
-            ));
+            );
+            on_progress(InstallProgress::stage(&stage));
             let dl_dir = tempfile::tempdir_in(&cache).with_context(|| cache.display().to_string())?;
             let ext = match prebuilt.format()? {
                 PrebuiltFormat::TarGz => "tar.gz",
@@ -2795,9 +3159,26 @@ pub fn install_mod(
                 PrebuiltFormat::RawSo => "so",
             };
             let downloaded = dl_dir.path().join(format!("{}.{ext}", item.id));
-            curl_download_public(&url, &downloaded, MAX_ARCHIVE_BYTES)?;
-            let assets = fetch_assets(item, &cache, &mut on_progress, (idx + 1, total))?;
-            on_progress(format!("Verifying & installing {} ({}/{})…", item.name, idx + 1, total));
+            curl_download_public(
+                &url,
+                &downloaded,
+                MAX_ARCHIVE_BYTES,
+                prebuilt.size,
+                cancel,
+                &mut |detail, fraction| {
+                    on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+                },
+            )?;
+            let assets = fetch_assets(item, &cache, cancel, &mut on_progress, (idx + 1, total))?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow::Error::new(Cancelled));
+            }
+            on_progress(InstallProgress::stage(format!(
+                "Verifying & installing {} ({}/{})…",
+                item.name,
+                idx + 1,
+                total
+            )));
             let from = Provenance { commit: origin_commit, source: origin_kind, origin: &origin_key };
             install_prebuilt_file(&downloaded, item, prebuilt, mods_root, from, assets.as_ref().map(|d| d.path()))?;
         } else {
@@ -2810,14 +3191,33 @@ pub fn install_mod(
             sources::contained(repo, &mod_dir.join("mod.toml"))?;
             let cargo_dir = if item.workspace { root.as_path() } else { mod_dir.as_path() };
             sources::contained(repo, &cargo_dir.join("Cargo.toml"))?;
-            on_progress(format!("Building {} ({}/{})…", item.name, idx + 1, total));
+            let stage = format!("Building {} ({}/{})…", item.name, idx + 1, total);
+            on_progress(InstallProgress::stage(&stage));
             let log = cache.join(format!("build-{}.log", item.id));
             let in_mods_branch = origin_key.is_empty() && item.source_link.is_none();
             let profile = if in_mods_branch { BUILD_PROFILE } else { "release" };
-            let artifact = build_mod_artifact(root, &target_dir, item, profile, &log)?;
+            let artifact = build_mod_artifact(
+                root,
+                &target_dir,
+                item,
+                profile,
+                &log,
+                cancel,
+                &mut |detail, fraction| {
+                    on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+                },
+            )?;
             let source_tree = resolve_source_tree(repo, root, item);
-            let assets = fetch_assets(item, &cache, &mut on_progress, (idx + 1, total))?;
-            on_progress(format!("Installing {} ({}/{})…", item.name, idx + 1, total));
+            let assets = fetch_assets(item, &cache, cancel, &mut on_progress, (idx + 1, total))?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow::Error::new(Cancelled));
+            }
+            on_progress(InstallProgress::stage(format!(
+                "Installing {} ({}/{})…",
+                item.name,
+                idx + 1,
+                total
+            )));
             let from = Provenance { commit, source: origin_kind, origin: &origin_key };
             stage_package(&mod_dir, &artifact, item, mods_root, &source_tree, from, assets.as_ref().map(|d| d.path()))?;
         }
@@ -2842,7 +3242,7 @@ pub fn update_mod(
     target: &str,
     mods_root: &Path,
     cancel: &AtomicBool,
-    on_progress: impl FnMut(String),
+    on_progress: impl FnMut(InstallProgress),
 ) -> Result<Vec<String>> {
     let mode = match read_record(mods_root, key_id(target)).map(|record| record.method) {
         Some(InstallMethod::Source) => InstallMode::SourceOnly,
@@ -2871,7 +3271,7 @@ pub fn migrate_old_kerosene(
     target: &str,
     mods_root: &Path,
     cancel: &AtomicBool,
-    on_progress: impl FnMut(String),
+    on_progress: impl FnMut(InstallProgress),
 ) -> Result<Vec<String>> {
     move_off_old_kerosene(mods_root, key_id(target), || {
         install_mod(snapshot, target, mods_root, InstallMode::PrebuiltPreferred, cancel, on_progress)
@@ -2931,6 +3331,15 @@ fn kept_off(catalog: &Catalog, target: &str, mods_root: &Path) -> Result<Vec<Str
         .filter(|(id, key)| statuses.get(key).is_some_and(ModStatus::is_installed) && !switched_on(id))
         .map(|(id, _)| id)
         .collect())
+}
+
+/// Whether [`remove_mod`] would remove the package `id`: Browse installed it, so Browse can bring it back.
+pub fn removable(mods_root: &Path, id: &str) -> bool {
+    let folder = mods_root.join(id);
+    is_safe_segment(id)
+        && fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+        && !folder.join(BUILTIN_MARK).is_file()
+        && folder.join(RECORD_FILE).is_file()
 }
 
 /// Removes a mod package the browser installed from `mods_root` while keeping its
@@ -3276,7 +3685,18 @@ mod tests {
         fs::create_dir_all(checkout.join(".git")).unwrap();
         let dirs = sparse_dirs_for_plan(&["mod-a".to_owned()], false).unwrap();
         let url = format!("file://{}", src.display());
-        let got = sync_sparse_from(&checkout, &url, "HEAD", "", &dirs, false, true, &AtomicBool::new(false)).unwrap();
+        let got = sync_sparse_from(
+            &checkout,
+            &url,
+            "HEAD",
+            "",
+            &dirs,
+            false,
+            true,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert_eq!(got, src_head);
         assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
 

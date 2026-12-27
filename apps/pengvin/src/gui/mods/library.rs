@@ -52,6 +52,8 @@ pub(super) struct Entry {
     pub data: Option<PathBuf>,
     /// Its programs may use the network.
     pub network: bool,
+    /// Browse installed it, so it can be removed here and installed again from there.
+    pub removable: bool,
     /// Its package's icon, or the one PengVIn keeps for a mod it builds.
     pub icon: Option<super::icon::Icon>,
     /// The name the title keeps its settings under, when it has one.
@@ -198,7 +200,8 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
     let icon = own.or_else(|| built_in.map(|spec| super::icon::Icon::built_in(spec.icon)));
     let id = item.mod_id.unwrap_or_default();
     let settings = mods::saved_settings(root, &id);
-    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, icon, id, settings }
+    let removable = item.packaged && crate::mod_browser::removable(root, &id);
+    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, removable, icon, id, settings }
 }
 
 #[derive(Default)]

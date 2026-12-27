@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use pengvin_pe::ImageInfo;
@@ -171,7 +172,8 @@ fn resolve_n02(dll: &str, function: &str) -> Option<*const c_void> {
         "RtlPcToFileHeader" => Some(crate::native_loader::pc_to_file_header as *const c_void),
         _ => crate::teb_peb::last_error_export(function)
             .or_else(|| crate::seh::export(function))
-            .or_else(|| pengvin_win32::loader::resolve(dll, function).map(|a| a as *const c_void)),
+            .or_else(|| pengvin_win32::loader::resolve(dll, function).map(|a| a as *const c_void))
+            .or_else(|| pengvin_win32::resource::resolve(dll, function).map(|a| a as *const c_void)),
     }
 }
 
@@ -226,6 +228,12 @@ fn generate_stub(dll: &str, function: &str) -> Result<*const c_void> {
     Ok(at as *const c_void)
 }
 
+static ON_UNRESOLVED: OnceLock<fn(&str)> = OnceLock::new();
+
+pub fn on_unresolved(tell: fn(&str)) {
+    let _ = ON_UNRESOLVED.set(tell);
+}
+
 extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
     // SAFETY: the stub passes a leaked, NUL-terminated name.
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
@@ -234,6 +242,9 @@ extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
         crate::native_loader::place(site)
     );
     crate::seh::fault::signal_write(line.as_bytes());
+    if let Some(tell) = ON_UNRESOLVED.get() {
+        tell(&name);
+    }
     pengvin_linux::sys::abort_now()
 }
 
@@ -258,6 +269,15 @@ mod tests {
             ("KERNEL32.dll", "GetPrivateProfileStringA"),
             ("KERNEL32.dll", "WritePrivateProfileStringA"),
             ("KERNEL32.dll", "GetModuleHandleExA"),
+            ("KERNEL32.dll", "FindResourceW"),
+            ("KERNEL32.dll", "FindResourceA"),
+            ("KERNEL32.dll", "FindResourceExW"),
+            ("KERNEL32.dll", "FindResourceExA"),
+            ("KERNEL32.dll", "LoadResource"),
+            ("KERNEL32.dll", "LockResource"),
+            ("KERNEL32.dll", "SizeofResource"),
+            ("KERNEL32.dll", "FreeResource"),
+            ("api-ms-win-core-libraryloader-l1-2-0.dll", "FindResourceExW"),
             ("KERNEL32.dll", "SetThreadStackGuarantee"),
             ("KERNEL32.dll", "CreateWaitableTimerExW"),
             ("KERNEL32.dll", "SetWaitableTimer"),

@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_GOOGLE_include_directive : require
+#include "records.glsl"
+
+layout(local_size_x = 32) in;
+#ifdef TABLE
+layout(push_constant, std430) uniform Input { Table table; } pc;
+#else
+layout(push_constant, std430) uniform Input { Record draw; } pc;
+#endif
+
+void main() {
+#ifdef TABLE
+    Record draw = pc.table.entry[gl_WorkGroupID.y];
+#else
+    Record draw = pc.draw;
+#endif
+    uint total = 0u;
+    for (uint base = 0u; base < draw.maxDraws; base += 32u) {
+        uint i = base + gl_SubgroupInvocationID;
+        Words src = Words(draw.source + uint64_t(i) * draw.stride);
+        uvec2 size = uvec2(0u);
+        if (i < draw.maxDraws) size = uvec2(src.word[0], src.word[1]);
+        bool keep = size.x != 0u && size.y != 0u;
+        uvec4 mask = subgroupBallot(keep);
+        uint slot = total + subgroupBallotExclusiveBitCount(mask);
+        total += subgroupBallotBitCount(mask);
+        if (keep) {
+            Result dst = Result(draw.destination + uint64_t(slot) * DRAW_RECORD);
+            dst.word[0] = size.x;
+            dst.word[1] = size.y;
+            dst.word[2] = src.word[2];
+            dst.word[3] = src.word[3];
+            if (draw.most == 5u) dst.word[4] = src.word[4];
+        }
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        Result count = Result(draw.destination + uint64_t(draw.maxDraws) * DRAW_RECORD);
+        count.word[0] = total;
+        Stats stats = Stats(draw.stats);
+        atomicAdd(stats.word[CANDIDATES + draw.gridRows], draw.maxDraws);
+        atomicAdd(stats.word[VISIBLE + draw.gridRows], total);
+    }
+}

@@ -26,23 +26,32 @@ pub struct NativeLoadedImage {
 
 impl NativeLoadedImage {
     pub fn promote_code_pages(&self) {
-        use object::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
+        use object::pe::IMAGE_SCN_MEM_DISCARDABLE;
         const LARGE_PAGE: usize = 2 << 20;
-        let mask = (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE).0;
         for section in &self.info.sections {
-            if section.characteristics & mask != IMAGE_SCN_MEM_EXECUTE.0 {
+            if section.characteristics & IMAGE_SCN_MEM_DISCARDABLE.0 != 0 {
                 continue;
             }
             let offset = section.rva as usize;
-            let bytes = section.file_size.min(section.virtual_size) as usize;
-            if offset + bytes > self.size_of_image {
+            let virtual_bytes = section.virtual_size as usize;
+            if offset.saturating_add(virtual_bytes) > self.size_of_image {
                 continue;
             }
             let at = self.reservation.0 + offset;
-            let start = at.next_multiple_of(LARGE_PAGE);
-            let end = (at + bytes) / LARGE_PAGE * LARGE_PAGE;
-            if start < end {
-                unsafe { libc::madvise(start as *mut c_void, end - start, libc::MADV_COLLAPSE) };
+            // Advise 2 MiB THP across the whole resident section (.text, .rdata, .data, .bss)
+            // so future faults in zero-initialized tails also land on 2 MiB huge pages.
+            let adv_start = at.next_multiple_of(LARGE_PAGE);
+            let adv_end = (at + virtual_bytes) / LARGE_PAGE * LARGE_PAGE;
+            if adv_start < adv_end {
+                unsafe { libc::madvise(adv_start as *mut c_void, adv_end - adv_start, libc::MADV_HUGEPAGE) };
+            }
+            // Eagerly collapse already-populated pages (code, .rdata, initialized .data)
+            // into 2 MiB huge pages before title threads start.
+            let populated = (section.file_size as usize).min(virtual_bytes);
+            let col_start = at.next_multiple_of(LARGE_PAGE);
+            let col_end = (at + populated) / LARGE_PAGE * LARGE_PAGE;
+            if col_start < col_end {
+                unsafe { libc::madvise(col_start as *mut c_void, col_end - col_start, libc::MADV_COLLAPSE) };
             }
         }
     }

@@ -84,7 +84,7 @@ impl Types {
     }
 }
 
-fn scan(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
+fn spirv_outputs(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
     let bad = RectGsError::Malformed;
     if vs.len() < 5 || vs[0] != SPIRV_MAGIC {
         return Err(bad("no SPIR-V header"));
@@ -152,60 +152,93 @@ fn scan(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
             return Err(bad("an output of no pointer type"));
         };
         let decos = decorations.remove(&id).unwrap_or_default();
-        let operand = |dec: u32| {
-            decos
-                .iter()
-                .find(|d| d[0] == dec)
-                .map(|d| d.get(1).copied())
-        };
-        let kind = match (operand(DEC_BUILTIN), operand(DEC_LOCATION)) {
-            (Some(Some(BUILTIN_POSITION)), None) => {
-                if types.vec4_width(pointee) != Some(32) {
-                    return Err(RectGsError::Unsupported(
-                        "a Position that is not a vec4 of f32",
-                    ));
-                }
-                Kind::Position
-            }
-            (Some(Some(builtin @ (BUILTIN_CLIP_DISTANCE | BUILTIN_CULL_DISTANCE))), None) => {
-                let len = match types.f32_array_len(pointee) {
-                    Some(len @ 1..=MAX_DISTANCES) => len,
-                    _ => {
-                        return Err(RectGsError::Unsupported(
-                            "a ClipDistance or CullDistance that is not an array of 1 to 8 f32",
-                        ));
-                    }
-                };
-                if builtin == BUILTIN_CLIP_DISTANCE {
-                    Kind::Clip(len)
-                } else {
-                    Kind::Cull(len)
-                }
-            }
-            (Some(_), _) => {
+        outs.push(output(decos, types.vec4_width(pointee), types.f32_array_len(pointee))?);
+    }
+    Ok(outs)
+}
+
+fn output(decos: Vec<Vec<u32>>, width: Option<u32>, array_len: Option<u32>) -> Result<Out, RectGsError> {
+    let bad = RectGsError::Malformed;
+    let operand = |dec: u32| {
+        decos
+            .iter()
+            .find(|d| d[0] == dec)
+            .map(|d| d.get(1).copied())
+    };
+    let kind = match (operand(DEC_BUILTIN), operand(DEC_LOCATION)) {
+        (Some(Some(BUILTIN_POSITION)), None) => {
+            if width != Some(32) {
                 return Err(RectGsError::Unsupported(
-                    "a built-in output other than Position, ClipDistance and CullDistance",
+                    "a Position that is not a vec4 of f32",
                 ));
             }
-            (None, Some(Some(location))) => match types.vec4_width(pointee) {
-                Some(32) => Kind::Location(location, false),
-                Some(16) => Kind::Location(location, true),
+            Kind::Position
+        }
+        (Some(Some(builtin @ (BUILTIN_CLIP_DISTANCE | BUILTIN_CULL_DISTANCE))), None) => {
+            let len = match array_len {
+                Some(len @ 1..=MAX_DISTANCES) => len,
                 _ => {
                     return Err(RectGsError::Unsupported(
-                        "a Location output that is not a vec4 of f32 or f16",
+                        "a ClipDistance or CullDistance that is not an array of 1 to 8 f32",
                     ));
                 }
-            },
-            (None, Some(None)) => return Err(bad("a Location without a number")),
-            (None, None) => {
+            };
+            if builtin == BUILTIN_CLIP_DISTANCE {
+                Kind::Clip(len)
+            } else {
+                Kind::Cull(len)
+            }
+        }
+        (Some(_), _) => {
+            return Err(RectGsError::Unsupported(
+                "a built-in output other than Position, ClipDistance and CullDistance",
+            ));
+        }
+        (None, Some(Some(location))) => match width {
+            Some(32) => Kind::Location(location, false),
+            Some(16) => Kind::Location(location, true),
+            _ => {
                 return Err(RectGsError::Unsupported(
-                    "an output with neither a Location nor a built-in",
+                    "a Location output that is not a vec4 of f32 or f16",
                 ));
             }
-        };
-        outs.push(Out { kind, decos });
-    }
+        },
+        (None, Some(None)) => return Err(bad("a Location without a number")),
+        (None, None) => {
+            return Err(RectGsError::Unsupported(
+                "an output with neither a Location nor a built-in",
+            ));
+        }
+    };
+    Ok(Out { kind, decos })
+}
 
+fn scan(vs: &[u32]) -> Result<Vec<Out>, RectGsError> {
+    let outs = if super::is_nir(vs) {
+        let vars = crate::ir::nir::interface(vs, SC_OUTPUT).map_err(RectGsError::Malformed)?;
+        let mut outs = Vec::with_capacity(vars.len());
+        for var in vars {
+            let mut decos: Vec<_> = var.decorations.into_iter().map(|d| vec![d]).collect();
+            if let Some(location) = var.location {
+                decos.push(vec![DEC_LOCATION, location]);
+            }
+            if let Some(builtin) = var.builtin {
+                decos.push(vec![DEC_BUILTIN, builtin]);
+            }
+            if var.component != 0 {
+                decos.push(vec![DEC_COMPONENT, var.component]);
+            }
+            let width = (var.float && var.channels == 4 && var.dimensions.is_empty()).then_some(var.width);
+            let len = match var.dimensions {
+                &[len] if var.float && var.width == 32 && var.channels == 1 => Some(len),
+                _ => None,
+            };
+            outs.push(output(decos, width, len)?);
+        }
+        outs
+    } else {
+        spirv_outputs(vs)?
+    };
     let mut scalars = 0u32;
     for (i, o) in outs.iter().enumerate() {
         if outs[..i].iter().any(|p| match (p.kind, o.kind) {
@@ -483,6 +516,19 @@ pub struct PixelReads {
 
 pub fn pixel_reads(ps_words: &[u32]) -> Result<PixelReads, RectGsError> {
     let bad = RectGsError::Malformed;
+    if super::is_nir(ps_words) {
+        let mut reads = PixelReads::default();
+        for var in crate::ir::nir::interface(ps_words, SC_INPUT).map_err(bad)? {
+            if var.decorations.contains(&DEC_FLAT) {
+                reads.copy.extend(var.location);
+            }
+            reads.per_vertex |= var.decorations.contains(&DEC_PER_VERTEX_KHR);
+            reads.per_primitive |= var.decorations.contains(&DEC_PER_PRIMITIVE_EXT);
+        }
+        reads.copy.sort_unstable();
+        reads.copy.dedup();
+        return Ok(reads);
+    }
     if ps_words.len() < 5 || ps_words[0] != SPIRV_MAGIC {
         return Err(bad("no SPIR-V header"));
     }

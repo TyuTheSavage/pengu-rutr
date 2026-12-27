@@ -54,6 +54,23 @@ bool descendant(uint32_t child, uint32_t parent) {
     }
     return false;
 }
+struct Sandbox {
+    std::string app, instance;
+    bool operator==(const Sandbox& other) const {
+        return !app.empty() && app==other.app &&
+            (instance.empty() || other.instance.empty() || instance==other.instance);
+    }
+};
+Sandbox sandbox(uint32_t pid) {
+    std::ifstream info("/proc/" + std::to_string(pid) + "/root/.flatpak-info");
+    Sandbox found; std::string line, group;
+    while (std::getline(info, line)) {
+        if (line.starts_with('[')) group=line;
+        else if (group=="[Application]" && line.starts_with("name=")) found.app=line.substr(5);
+        else if (group=="[Instance]" && line.starts_with("instance-id=")) found.instance=line.substr(12);
+    }
+    return found;
+}
 struct LoopLock {
     pw_thread_loop *loop;
     explicit LoopLock(pw_thread_loop *p) : loop(p) { pw_thread_loop_lock(loop); }
@@ -94,6 +111,7 @@ struct PipeWireAudio::Impl {
         pw_client *proxy{};
         spa_hook listener{};
         uint32_t pid{};
+        Sandbox sandbox;
         ~Client() { if (proxy) { spa_hook_remove(&listener); pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy)); } }
     };
     struct Route {
@@ -130,6 +148,7 @@ struct PipeWireAudio::Impl {
     std::atomic<bool> streamError{false};
     std::atomic<bool> hardMute{true};
     const std::atomic<bool> *emergencyMute{}, *hostPaused{};
+    std::pair<uint32_t,Sandbox> player{};
 
     explicit Impl(const AudioConfig& c, sr_output out, const std::atomic<bool> *mute, const std::atomic<bool> *paused) : config(c), output(out), dsp(c.spatial, rate), emergencyMute(mute), hostPaused(paused) {
         static std::once_flag init;
@@ -225,8 +244,10 @@ struct PipeWireAudio::Impl {
         if (!info->props) return;
         // Native PipeWire streams may omit application.process.id. The server
         // authenticates their owning client's PID; never infer it from a name.
-        const auto *pid=spa_dict_lookup(info->props,PW_KEY_SEC_PID);
-        static_cast<Client*>(data)->pid=pid ? integer(pid) : 0;
+        auto& client=*static_cast<Client*>(data);
+        const auto prop=[&](const char* key) {const char* p=spa_dict_lookup(info->props,key);return std::string(p ? p : "");};
+        client.pid=integer(prop(PW_KEY_SEC_PID));
+        client.sandbox={prop("pipewire.access.portal.app_id"),prop("pipewire.access.portal.instance_id")};
     }
     static void global(void *data, uint32_t id, uint32_t, const char *type, uint32_t version, const spa_dict *props) {
         auto& self = *static_cast<Impl*>(data);
@@ -628,6 +649,7 @@ struct PipeWireAudio::Impl {
         if (sink==nodes.end() || sink->second->props[PW_KEY_OBJECT_SERIAL].empty()) return stats;
         const auto sinkSerial=sink->second->props[PW_KEY_OBJECT_SERIAL];
         restoreCaptures(true);
+        if (player.first!=pid) player={pid,sandbox(pid)};
         const bool reconcile=std::exchange(graphChanged,false);
         bool verified=true, manual=false;
         for (auto& [id,node]:nodes) {
@@ -638,13 +660,15 @@ struct PipeWireAudio::Impl {
                 std::string name=p[PW_KEY_APP_NAME], binary=p[PW_KEY_APP_PROCESS_BINARY];
                 std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(std::tolower(c));});
                 uint32_t process{};
+                const auto client=clients.find(integer(p[PW_KEY_CLIENT_ID]));
                 if (const auto at=p.find(PW_KEY_APP_PROCESS_ID); at!=p.end()) {
                     // Keep per-stream identity for bridges such as PulseAudio.
                     process=integer(at->second);
-                } else if (const auto at=clients.find(integer(p[PW_KEY_CLIENT_ID])); at!=clients.end()) {
-                    process=at->second->pid;
+                } else if (client!=clients.end()) {
+                    process=client->second->pid;
                 }
-                selected=(name=="spotify" || binary=="spotify") && descendant(process,pid);
+                const bool boxed=client!=clients.end() && client->second->sandbox==player.second;
+                selected=(name=="spotify" || binary=="spotify") && (boxed || descendant(process,pid));
             }
             if (!selected) continue;
             auto it=routes.find(id);

@@ -32,7 +32,9 @@ impl Readback {
         self.tails.push(cmd);
         vk.ctx.begin_commands(cmd, ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT).ok()?;
         unsafe { group.record(vk.ctx, cmd, buffer) };
-        (unsafe { (vk.ctx.dev.end_command_buffer)(cmd) } == ffi::VK_SUCCESS).then_some(cmd)
+        let ended = unsafe { (vk.ctx.dev.end_command_buffer)(cmd) };
+        stock::ended(cmd);
+        (ended == ffi::VK_SUCCESS).then_some(cmd)
     }
 }
 
@@ -41,8 +43,9 @@ impl Drop for Readback {
         if let Some(buffer) = self.staging.take() {
             for run in &self.runs {
                 let Some((list, offset, count)) = run.ticks(buffer.size) else { continue };
-                let ticks = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>().add(offset), count) };
-                pengvin_probe::emit!(Stamps { list, first: 0 }, ticks);
+                let words = unsafe { std::slice::from_raw_parts(buffer.mapped.cast::<u64>().add(offset), buffer.size as usize / 8 - offset) };
+                pengvin_probe::emit!(Stamps { list, first: 0 }, &words[..count]);
+                run.pixels(list, words);
             }
         }
         stock::give(self.family, std::mem::take(&mut self.tails));

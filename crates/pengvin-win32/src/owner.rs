@@ -121,6 +121,11 @@ const NAME_RULES: &[(&[&str], &[&str], Slice)] = &[
             "GetProcAddress",
             "GetModule",
             "FreeLibrary",
+            "FindResource",
+            "LoadResource",
+            "LockResource",
+            "SizeofResource",
+            "FreeResource",
             "DisableThreadLibraryCalls",
             "Rtl",
             "AddVectored",
@@ -307,7 +312,9 @@ mod tests {
 
     fn resolve_in_slice(slice: Slice, dll: &str, name: &str) -> Option<usize> {
         match slice {
-            Slice::N02 => crate::loader::resolve(dll, name),
+            Slice::N02 => {
+                crate::loader::resolve(dll, name).or_else(|| crate::resource::resolve(dll, name))
+            }
             Slice::N03 => crate::winmem::resolve(dll, name),
             Slice::N04 => crate::sync::resolve(dll, name)
                 .or_else(|| crate::thread::resolve(dll, name))
@@ -322,6 +329,7 @@ mod tests {
     fn mixed_dll_exports_route_to_implementing_slice() {
         let sources: &[(Slice, &str, &str)] = &[
             (Slice::N02, "loader.rs", include_str!("loader.rs")),
+            (Slice::N02, "resource.rs", include_str!("resource.rs")),
             (Slice::N03, "winmem.rs", include_str!("winmem.rs")),
             (Slice::N04, "sync.rs", include_str!("sync.rs")),
             (Slice::N04, "thread.rs", include_str!("thread.rs")),

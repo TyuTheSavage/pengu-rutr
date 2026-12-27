@@ -134,6 +134,8 @@ pub struct Hold {
     pub(super) memory: Option<Arc<Memory>>,
     pub(super) from: usize,
     pub(super) len: usize,
+    /// When the reading worker stamped this buffer complete (instrumentation).
+    run_end: Option<std::time::Instant>,
 }
 
 impl Hold {
@@ -141,6 +143,14 @@ impl Hold {
         self.memory
             .as_ref()
             .map_or(std::ptr::null_mut(), |m| m.at.wrapping_add(self.from))
+    }
+
+    pub fn stamp_run_end(&mut self) {
+        self.run_end = Some(std::time::Instant::now());
+    }
+
+    pub fn run_end(&self) -> Option<std::time::Instant> {
+        self.run_end
     }
 
     pub fn len(&self) -> usize {
@@ -390,6 +400,7 @@ impl Shelf {
                 memory: Some(b.memory.clone()),
                 from: at - start,
                 len,
+                run_end: None,
             }));
         }
         match self.past(at, end) {

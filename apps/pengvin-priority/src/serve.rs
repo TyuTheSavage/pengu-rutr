@@ -1,12 +1,22 @@
+use std::fs::File;
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::caller::{self, Caller};
 use crate::memory::Memory;
+use crate::power::Docked;
 use crate::scheduler::Scheduler;
+use crate::setup;
 
 const HELLO: &[u8] = b"title 1";
+const UPDATE: &[u8] = b"update 1";
+const DOCKED: &[u8] = b"docked";
+const LARGEST_UPDATE: u64 = 16 << 20;
+const AGAIN: &str = "again";
+const UPDATED: &str = "updated";
 const LISTENER: RawFd = 3;
 const PATIENCE_MS: i32 = 1000;
 
@@ -24,12 +34,12 @@ fn say(client: &OwnedFd, text: &str, hints: Option<&OwnedFd>) {
     message.msg_iovlen = 1;
     if let Some(hints) = hints {
         message.msg_control = space.as_mut_ptr().cast();
-        message.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as usize;
+        message.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
         unsafe {
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(4) as usize;
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
             libc::CMSG_DATA(header).cast::<i32>().write_unaligned(hints.as_raw_fd());
         }
     }
@@ -49,6 +59,38 @@ fn hear(client: &OwnedFd) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn take(client: &OwnedFd) -> Option<(Vec<u8>, Option<OwnedFd>)> {
+    let mut bytes = vec![0; 256];
+    let mut space = [0u64; 3];
+    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = space.as_mut_ptr().cast();
+    message.msg_controllen = unsafe { libc::CMSG_LEN(4) } as _;
+    let got = unsafe { libc::recvmsg(client.as_raw_fd(), &mut message, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+    bytes.truncate(usize::try_from(got).ok()?);
+    let file = unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (!header.is_null() && (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS)
+            .then(|| OwnedFd::from_raw_fd(libc::CMSG_DATA(header).cast::<i32>().read_unaligned()))
+    };
+    Some((bytes, file))
+}
+
+fn unchanging(file: OwnedFd) -> Option<Vec<u8>> {
+    let sealed = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK;
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    if seals < 0 || seals & sealed != sealed {
+        return None;
+    }
+    let file = File::from(file);
+    let size = file.metadata().ok().map(|file| file.len()).filter(|&size| size <= LARGEST_UPDATE)?;
+    let mut bytes = vec![0; size as usize];
+    file.read_exact_at(&mut bytes, 0).ok()?;
+    Some(bytes)
+}
+
 fn accept() -> Option<OwnedFd> {
     let client = unsafe { libc::accept4(LISTENER, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
     (client >= 0).then(|| unsafe { OwnedFd::from_raw_fd(client) })
@@ -63,77 +105,92 @@ fn limited(title: u32) -> bool {
     })
 }
 
-fn title(client: &OwnedFd) -> Result<u32, String> {
-    let mut who = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-    let asked = unsafe { libc::getsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut who).cast(), &mut size) };
-    if asked != 0 || who.pid <= 0 {
-        return Err("the title could not be told apart".into());
+enum Asked {
+    Title(Caller),
+    Update(Vec<u8>),
+}
+
+fn asked(client: &OwnedFd) -> Result<Asked, String> {
+    let title = Caller::of(client).ok_or("the title could not be told apart")?;
+    if !title.is_the_launcher().map_err(|error| format!("the title could not be told apart: {error}"))? {
+        hear(client);
+        return Err("it was not turned on in this PengVIn".into());
     }
-    if !wait(&[client.as_raw_fd()], PATIENCE_MS)[0] || hear(client).as_deref() != Some(HELLO) {
-        return Err("another version of PengVIn asked".into());
+    let heard = wait(&[client.as_raw_fd()], PATIENCE_MS)[0].then(|| take(client)).flatten();
+    match heard {
+        Some((said, _)) if said == HELLO => {}
+        Some((said, Some(file))) if said == UPDATE => return unchanging(file).map(Asked::Update).ok_or_else(|| "the new version could still change".into()),
+        _ => return Err("another version of PengVIn asked".into()),
     }
-    let status = std::fs::read_to_string(format!("/proc/{}/status", who.pid)).map_err(|error| error.to_string())?;
+    let status = std::fs::read_to_string(format!("/proc/{}/status", title.pid)).map_err(|error| error.to_string())?;
     let numbers = status.lines().find_map(|line| line.strip_prefix("NSpid:")).map_or(1, |numbers| numbers.split_whitespace().count());
     if numbers > 1 {
         return Err("the title runs in a container that numbers its own threads".into());
     }
-    if limited(who.pid as u32) {
+    if limited(title.pid) {
         return Err("the title runs in a group with a CPU limit".into());
     }
-    Ok(who.pid as u32)
-}
-
-fn play(client: &OwnedFd) {
-    let title = match title(client) {
-        Ok(title) => title,
-        Err(why) => return say(client, &format!("off {why}"), None),
-    };
-    let mut memory = Memory::keep(title);
-    let mut follow = move || memory.iter_mut().for_each(Memory::follow);
-    let mut scheduler = match Scheduler::start(title) {
-        Ok(scheduler) => scheduler,
-        Err(why) => {
-            eprintln!("{why}");
-            say(client, &format!("off {}", why.lines().next().unwrap_or_default()), None);
-            hold(client, || {
-                follow();
-                false
-            });
-            return;
-        }
-    };
-    say(client, "on", Some(&scheduler.hints));
-    loop {
-        let mut ended = None;
-        hold(client, || {
-            follow();
-            ended = scheduler.ended();
-            ended.is_some()
-        });
-        let Some(ending) = ended else { return };
-        eprintln!("the scheduler stopped: {}", ending.why);
-        if ending.again && let Ok(next) = Scheduler::start(title) {
-            scheduler = next;
-            say(client, "on", Some(&scheduler.hints));
-            continue;
-        }
-        say(client, &format!("off {}", ending.why), None);
-        hold(client, || {
-            follow();
-            false
-        });
-        return;
+    if wait(&[title.process.as_raw_fd()], 0)[0] {
+        return Err("the title closed".into());
     }
+    Ok(Asked::Title(title))
 }
 
-fn hold(client: &OwnedFd, mut over: impl FnMut() -> bool) {
+fn play(client: &OwnedFd, title: &Caller) {
+    let mut memory = Memory::keep(title.pid);
+    let mut follow = move || memory.iter_mut().for_each(Memory::follow);
+    let scheduler = Scheduler::start(title.pid);
+    let mut docked = Docked::here();
+    if let Err(error) = caller::give_up_root() {
+        return say(client, &format!("off it could not give up its privileges: {error}"), None);
+    }
+    let why = match &scheduler {
+        Ok(scheduler) => {
+            say(client, "on", Some(&scheduler.hints));
+            let mut ended = None;
+            hold(client, title, &mut docked, || {
+                follow();
+                ended = scheduler.ended();
+                ended.is_some()
+            });
+            match ended {
+                None => return,
+                Some(ending) if ending.again => return say(client, AGAIN, None),
+                Some(ending) => format!("the scheduler stopped: {}", ending.why),
+            }
+        }
+        Err(why) => why.clone(),
+    };
+    eprintln!("{why}");
+    say(client, &format!("off {}", why.lines().next().unwrap_or_default()), None);
+    hold(client, title, &mut docked, || {
+        follow();
+        false
+    });
+}
+
+fn hold(client: &OwnedFd, title: &Caller, docked: &mut Option<Docked>, mut over: impl FnMut() -> bool) {
     while !STOPPED.load(Ordering::Relaxed) && !over() {
-        let ready = wait(&[client.as_raw_fd(), LISTENER], PATIENCE_MS);
-        if ready[0] && hear(client).is_none_or(|heard| heard.is_empty()) {
+        match docked.as_mut().and_then(Docked::follow) {
+            Some(Ok(watts)) => say(client, &format!("docked {watts}"), None),
+            Some(Err(why)) => {
+                eprintln!("{why}");
+                say(client, &format!("undocked {why}"), None);
+            }
+            None => {}
+        }
+        let ready = wait(&[client.as_raw_fd(), title.process.as_raw_fd(), LISTENER], PATIENCE_MS);
+        if ready[1] {
             return;
         }
-        if ready[1] && let Some(other) = accept() {
+        if ready[0] {
+            match (hear(client), docked.as_mut()) {
+                (Some(heard), Some(docked)) if heard == DOCKED => docked.ask(),
+                (Some(heard), _) if !heard.is_empty() => {}
+                _ => return,
+            }
+        }
+        if ready[2] && let Some(other) = accept() {
             if wait(&[other.as_raw_fd()], PATIENCE_MS)[0] {
                 hear(&other);
             }
@@ -148,8 +205,19 @@ pub fn serve() -> Result<(), String> {
             return Err(Error::last_os_error().to_string());
         }
     }
-    if wait(&[LISTENER], PATIENCE_MS)[0] && let Some(client) = accept() {
-        play(&client);
+    while !STOPPED.load(Ordering::Relaxed) && wait(&[LISTENER], PATIENCE_MS)[0] {
+        let Some(client) = accept() else { continue };
+        let done = asked(&client).and_then(|asked| match asked {
+            Asked::Title(title) => {
+                play(&client, &title);
+                Ok(())
+            }
+            Asked::Update(program) => setup::update(&program).inspect(|()| say(&client, UPDATED, None)),
+        });
+        match done {
+            Ok(()) => break,
+            Err(why) => say(&client, &format!("off {why}"), None),
+        }
     }
     Ok(())
 }

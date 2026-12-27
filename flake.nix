@@ -101,6 +101,7 @@
       # What is opened by name at run time: the Vulkan loader, the window system and the audio sinks.
       runLibs = with pkgs; [
         alsa-lib
+        dbus
         fontconfig
         libglvnd
         libpulseaudio

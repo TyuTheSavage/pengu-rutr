@@ -119,9 +119,9 @@ fn stepper_label(sid: u32, at: usize) -> Option<&'static [u8]> {
         return mods::lookup_mod_choice_label(sid, at);
     }
     if is_graphics_sid(sid) {
-        return graphics::row(sid)?.labels.into_iter().nth(at).map(|label| intern(&label));
+        return graphics::row(sid)?.labels.into_iter().nth(at).map(|label| intern(&zh::translate(&label)));
     }
-    tabs::find(sid)?.label(at)
+    tabs::find(sid)?.label(at).map(zh::label)
 }
 
 fn is_stepper_numerator(node: usize) -> bool {
@@ -339,7 +339,7 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         return text;
     }
 
-    if s == "Run benchmark"
+    if matches!(s, "Run Benchmark" | "运行基准测试")
         && tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG)
         && !BENCHMARK_ACCEPT_ROW_TRACED.load(Ordering::Relaxed)
         && let Some(row) = find_exact_row_node(node)
@@ -361,12 +361,27 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         return None;
     }
 
+    if matches!(s, "Off" | "On" | "Auto")
+        && pengvin_core::hud::menu_zh_cn()
+        && matches!(
+            ACTIVE_TAB_ID.load(Ordering::Acquire),
+            TAB_GENERAL_ID
+                | TAB_DISPLAY_ID
+                | TAB_GRAPHICS_ID
+                | TAB_INPUT_ID
+                | TAB_OVERLAYS_ID
+                | TAB_ADVANCED_ID
+                | TAB_MODS_ID
+        )
+    {
+        return Some(intern(&zh::translate(s)));
+    }
     let position: f32 = s.parse().ok()?;
     let sid = row_sid(node);
     // The Frame Rate Limit slider stands at an index into its caps: it shows the cap's FPS, and Off past the top. The
     // value column is about 3 digits wide, so the word is short.
     match sid.and_then(tabs::find).map(|setting| &setting.kind) {
-        Some(Kind::Rate(_)) => return Some(shared::slider_label(position)),
+        Some(Kind::Rate(_)) => return Some(zh::label(shared::slider_label(position))),
         Some(Kind::Slider { percent: true, .. }) => {
             if let Some(percent) = percent_text(s) {
                 return Some(intern(&percent));

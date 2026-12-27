@@ -1,4 +1,4 @@
-use super::{constants, dlss::guides, raw::{self, Layer, SURFACE}, words};
+use super::{constants, dlss::guides, every::Step, raw::{self, Layer, SURFACE}, words};
 use crate::d3d12x::{backend, release_slots, sync, textures};
 use crate::host_rt::{
     self,
@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,14 @@ pub(crate) enum Role {
     Raw(Layer),
     /// Half size reflections of glass.
     Panes,
+    /// Those of water.
+    Waves,
+    /// Fog and smoke, after the title's own pass, and how many places further that one has its images.
+    Fog(u8),
+    /// A pass that leads up to those.
+    FogRays(Step),
+    /// The pass that lays them over the picture.
+    FogOver,
     Light(Light),
     Shadows,
 }
@@ -44,21 +52,25 @@ impl Role {
             0x47d5_ac13 => Self::Resolving,
             0xb4ff_554d | 0x1c6b_5e12 => Self::Settling,
             0xcf9a_cf21 => Self::Panes,
+            0x1aa8_68fc => Self::Waves,
+            0xe2c9_b517 | 0x192e_ea33 => Self::Fog(0),
+            0x5633_f1ab => Self::Fog(1),
+            0x6b90_7872 | 0x8dec_20b3 => Self::FogOver,
             0x0fd6_e973 | 0xebd6_852d | 0xec00_f895 | 0x106b_e9ce | 0x49fe_ac3c | 0x7092_fb0d | 0x6214_2fc4
             | 0x07a7_2baf => Self::Rays(Part::Lighting),
             0x845c_3237 | 0x20bf_e5a6 => light(15, 27, false),
             0xbae8_096a | 0x33f4_6662 => light(15, 27, true),
             0xde16_4000 | 0x052d_394a => light(16, 28, true),
             // Keep the title's own distant shadow filter (avoids swaying-foliage boiling with AMD's AO denoiser).
-            _ => return None,
+            _ => return Step::of(program).map(Self::FogRays),
         })
     }
 
     fn part(self) -> Part {
         match self {
             Self::Rays(part) => part,
-            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes => Part::Reflections,
-            Self::Light(_) => Part::Lighting,
+            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes | Self::Waves => Part::Reflections,
+            Self::Light(_) | Self::Fog(_) | Self::FogRays(_) | Self::FogOver => Part::Lighting,
             Self::Shadows => Part::Shadows,
         }
     }
@@ -143,12 +155,15 @@ pub(crate) fn trace_only(code: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn installed() -> bool {
-    PROVIDER.get().is_some()
-}
-
 pub(crate) fn wants(role: Role) -> bool {
-    active(role.part()) && (installed() || role == Role::Reflections && guides::native_enabled())
+    match role {
+        Role::Waves => return super::water::enabled(),
+        Role::Fog(_) => return super::fog::enabled(),
+        Role::FogOver => return super::fog::enabled() && super::every::takes_tables(),
+        Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
+        _ => {}
+    }
+    active(role.part()) && (attached() && on() || role == Role::Reflections && guides::native_enabled())
 }
 
 pub(super) fn active(part: Part) -> bool {
@@ -157,17 +172,87 @@ pub(super) fn active(part: Part) -> bool {
 
 const RAYS: u32 = 3;
 const PANES: u32 = 6;
-/// Full size rays filtered at half size.
+/// Full size rays filtered at less than full size.
 const PICKED: u32 = 7;
 
-static FULL_SIZE: AtomicBool = AtomicBool::new(false);
+/// In hundredths.
+static SCALE: AtomicU32 = AtomicU32::new(50);
 
-/// Whether full size rays are filtered at full size too.
-pub fn filter_full_size(on: bool) {
-    FULL_SIZE.store(on, Ordering::Relaxed);
+/// The share of each side of the picture that full size rays are filtered at.
+pub fn filter_scale(scale: f32) {
+    SCALE.store(hundredths(scale), Ordering::Relaxed);
 }
 
-type Refusal = Cow<'static, str>;
+pub fn filters_at(scale: f32) -> bool {
+    SCALE.load(Ordering::Relaxed) == hundredths(scale)
+}
+
+fn hundredths(scale: f32) -> u32 {
+    (scale * 100.0).round() as u32
+}
+
+/// Whether the filter runs. The title's own do while it is off.
+static ON: AtomicBool = AtomicBool::new(false);
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+pub fn switch(on: bool) {
+    if ON.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    crate::d3d12x::discard_zero::regenerated(on);
+    // What it keeps of the picture is out of date by the time it runs again, and takes much of the card's memory.
+    let released = provider().map(|mut state| state.effects.each_mut().map(Effect::release));
+    drop(released);
+    *halved() = None;
+    *enlarged() = None;
+    tracing::info!(on, "AMD Ray Regeneration switched");
+}
+
+/// Whether the filter is there to run.
+pub fn attached() -> bool {
+    PROVIDER.get().is_some()
+}
+
+/// How much windows look like real glass.
+#[derive(Clone, Copy, Debug)]
+pub struct Glass {
+    pub on: bool,
+    pub strength: f32,
+    /// From how many meters on what they show gets all of it.
+    pub meters: f32,
+}
+
+static GLASS: Mutex<Glass> = Mutex::new(Glass { on: false, strength: 0.0, meters: 0.0 });
+
+pub fn glass() -> Glass {
+    *GLASS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_glass(change: impl FnOnce(&mut Glass)) {
+    change(&mut GLASS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// How much car paint looks like real clear coat.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    pub on: bool,
+    pub strength: f32,
+}
+
+static PAINT: Mutex<Paint> = Mutex::new(Paint { on: false, strength: 0.0 });
+
+pub fn paint() -> Paint {
+    *PAINT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_paint(change: impl FnOnce(&mut Paint)) {
+    change(&mut PAINT.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+pub(super) type Refusal = Cow<'static, str>;
 
 pub const DLL: &str = "amd_fidelityfx_denoiser_dx12.dll";
 pub const LIB: &str = "libpengvin_rr.so";
@@ -186,6 +271,7 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    f32,
     u32,
     usize,
     &mut usize,
@@ -228,7 +314,6 @@ impl Bridge {
 
     pub fn install(self, api: Api) -> Result<(), String> {
         let _ = crate::hud::RAY_REGENERATION.set(shown);
-        crate::d3d12x::discard_zero::regenerated();
         PROVIDER
             .set(Mutex::new(Provider {
                 bridge: self,
@@ -245,6 +330,8 @@ struct Context {
     destroy: Destroy,
     signal: u32,
     size: [u32; 2],
+    /// Of the filter's picture, in hundredths. Only `PICKED` has one of its own.
+    scale: u32,
 }
 
 impl Drop for Context {
@@ -362,6 +449,9 @@ pub fn unavailable() {
 }
 
 fn shown() -> Option<(&'static str, &'static str)> {
+    if PROVIDER.get().is_some() && !on() {
+        return None;
+    }
     if PROVIDER.get().is_none() {
         return UNAVAILABLE.load(Ordering::Relaxed).then_some(("Unavailable", ""));
     }
@@ -421,7 +511,7 @@ pub fn shortfall() -> Option<String> {
 
 type Matrix = [[f32; 4]; 4];
 #[repr(C)]
-struct Frame {
+pub(super) struct Frame {
     inputs: [VkImageView; 8],
     output: VkImageView,
     view: Matrix,
@@ -435,10 +525,35 @@ struct Frame {
     glare: VkImageView,
     weight: u64,
     enlarged: [VkImageView; 2],
+    /// The strength of the look of real glass, 0 for none, and its distance in meters.
+    glass: [f32; 2],
+    /// Where the camera is, or NaN.
+    place: [f32; 3],
+    /// How strong the look of real clear coat is, 0 for none.
+    painted: f32,
+}
+
+impl Frame {
+    /// What a shader places the pixels of this frame and of the last by.
+    pub(super) fn geometry(&self) -> [f32; 28] {
+        let (view, clip) = (&self.view, &self.projection);
+        let scale = [1.0 / clip[0][0], 1.0 / clip[1][1]];
+        let axis = |at: usize, scale: f32| [view[0][at] * scale, view[1][at] * scale, view[2][at] * scale, 0.0];
+        let rows = [
+            [scale[0], scale[1], clip[2][2], clip[3][2]],
+            self.previous[0],
+            self.previous[1],
+            self.previous[2],
+            axis(0, scale[0]),
+            axis(1, scale[1]),
+            axis(2, 1.0),
+        ];
+        std::array::from_fn(|i| rows[i / 4][i % 4])
+    }
 }
 
 const _: () = {
-    assert!(size_of::<Frame>() == 320);
+    assert!(size_of::<Frame>() == 344);
     assert!(std::mem::offset_of!(Frame, output) == 64);
     assert!(std::mem::offset_of!(Frame, view) == 72);
     assert!(std::mem::offset_of!(Frame, projection) == 136);
@@ -450,6 +565,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, exposure) == 280);
     assert!(std::mem::offset_of!(Frame, glare) == 288);
     assert!(std::mem::offset_of!(Frame, enlarged) == 304);
+    assert!(std::mem::offset_of!(Frame, glass) == 320);
 };
 
 /// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
@@ -464,7 +580,7 @@ fn follows(last: u64, next: u64) -> bool {
     next.checked_sub(last).is_some_and(|gap| gap <= FRAME_JITTER)
 }
 
-struct Camera {
+pub(super) struct Camera {
     number: u64,
     position: Option<[f32; 3]>,
     axes: [[f32; 3]; 3],
@@ -546,6 +662,12 @@ impl Before {
     }
 }
 
+/// Where the camera of a pass is, from its view. The script's camera may already be that of the next frame.
+fn place(view: u64) -> Option<[f32; 3]> {
+    let [x, y, z, one] = words::<4>(view + 0xc0)?.map(f32::from_bits);
+    (one == 1.0).then_some([-x, -y, -z])
+}
+
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -558,7 +680,7 @@ fn unit(a: [f32; 3]) -> [f32; 3] {
     a.map(|v| v / dot(a, a).sqrt())
 }
 
-fn bound(table: u32, slot: u64) -> Option<Arc<NativeImage>> {
+pub(crate) fn bound(table: u32, slot: u64) -> Option<Arc<NativeImage>> {
     let (va, 0, id) = release_slots::view_of(&words(u64::from(table) + slot * 32)?)? else {
         return None;
     };
@@ -586,17 +708,17 @@ fn shadow_pattern(global: u32) -> Option<u32> {
     words::<1>(constants(global, 10)? + 0x5f0).map(|[frame]| frame & 3)
 }
 
-struct Inputs {
+pub(super) struct Inputs {
     signal: u32,
-    size: [u32; 2],
-    camera: Camera,
+    pub(super) size: [u32; 2],
+    pub(super) camera: Camera,
     before: Option<Before>,
-    images: [Arc<NativeImage>; 8],
-    output: VkImageView,
-    written: Option<Arc<NativeImage>>,
+    pub(super) images: [Arc<NativeImage>; 8],
+    pub(super) output: VkImageView,
+    pub(super) written: Option<Arc<NativeImage>>,
     pattern: u32,
-    exposure: u64,
-    glare: Option<(Arc<NativeImage>, u64)>,
+    pub(super) exposure: u64,
+    pub(super) glare: Option<(Arc<NativeImage>, u64)>,
     /// What bringing half size reflections to full size reads and writes besides, or the light in thin surfaces.
     enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
     /// The title's own light where it sent no ray.
@@ -614,15 +736,16 @@ fn skipped_tiles(global: u32) -> Option<Arc<NativeImage>> {
 }
 
 impl Inputs {
-    fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
+    pub(super) fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
         let (projection, view_slot) = match role {
             Role::Reflections => (1, 11),
             Role::Raw(Layer::Opaque) => (1, 18),
             Role::Raw(_) => (1, 12),
             Role::Panes => (1, 20),
+            Role::Waves => (1, 19),
             Role::Light(light) => (0, light.view),
             Role::Shadows => (4, 12),
-            Role::Rays(_) | Role::Resolving | Role::Settling => return Err("it only traces".into()),
+            Role::Rays(_) | Role::Resolving | Role::Settling | Role::Fog(_) | Role::FogRays(_) | Role::FogOver => return Err("it only traces".into()),
         };
         let cb = constants(pass, projection).and_then(words::<19>).ok_or("its projection is not bound")?.map(f32::from_bits);
         let [w, h] = [cb[17] as u32, cb[18] as u32];
@@ -641,7 +764,7 @@ impl Inputs {
         let size = if matches!(role, Role::Raw(_)) { full } else { [w / 2, h / 2] };
         let number = crate::frame::current();
         let (surface, velocity) = match role {
-            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes => (None, None),
+            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes | Role::Waves => (None, None),
             Role::Light(_) => (Some(image(global, 86, &[20], full, "scene depth")?), None),
             Role::Shadows => (None, Some(image(pass, 9, &[34], full, "motion")?)),
             _ => (Some(image(global, 56, &[20], full, "scene depth")?), Some(image(global, 66, &[34], full, "motion")?)),
@@ -698,6 +821,22 @@ impl Inputs {
                     image(pass, 2, &[34], size, "hit distance")?,
                     light,
                     surface,
+                ]
+            }
+            (Role::Waves, _) => {
+                let (scale, held) = raw::exposure(global)?;
+                (exposure, glare) = (scale, Some(held));
+                written = Some(image(pass, 18, &[42], full, "output")?);
+                let light = image(pass, 13, &[26], size, "light")?;
+                [
+                    image(pass, 6, &[42], size, "rays")?,
+                    image(pass, 12, SURFACE, full, "surface")?,
+                    image(pass, 4, raw::DEPTH, full, "depth")?,
+                    image(pass, 10, SURFACE, full, "last surface")?,
+                    light.clone(),
+                    image(pass, 2, &[34], size, "hit distance")?,
+                    light.clone(),
+                    light,
                 ]
             }
             (Role::Light(light), Some(depth)) => {
@@ -776,7 +915,7 @@ impl Inputs {
         }
         let camera = Camera {
             number,
-            position: crate::frame::camera().filter(|p| p.iter().all(|v| v.is_finite())),
+            position: place(viewport).filter(|_| role != Role::Shadows).or_else(crate::frame::camera).filter(|p| p.iter().all(|v| v.is_finite())),
             axes: [up, right, forward],
             scale: [cb[0], cb[1]],
             near: cb[13],
@@ -785,7 +924,7 @@ impl Inputs {
         };
         Ok(Self {
             signal: match role {
-                Role::Raw(Layer::Opaque) if !FULL_SIZE.load(Ordering::Relaxed) => PICKED,
+                Role::Raw(Layer::Opaque) if SCALE.load(Ordering::Relaxed) < 100 => PICKED,
                 Role::Raw(layer) => RAYS + layer as u32,
                 Role::Panes => PANES,
                 role => role.part() as u32,
@@ -819,7 +958,7 @@ impl Inputs {
         before.cut(now).map_or(Ok(before), Err)
     }
 
-    fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
+    pub(super) fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
         let now = &self.camera;
         let [up, right, forward] = now.axes;
         let view = dlssg::invert(&dlssg::view_to_world(&[[0.0; 3], up, right, forward], [0.0; 3]))?;
@@ -847,6 +986,8 @@ impl Inputs {
             [dot(right, axis), dot(up, axis), dot(forward, axis), dot(before.moved, axis)].map(|v| v / scale)
         };
         let [above, aside, ahead] = before.axes;
+        let glass = glass();
+        let paint = paint();
         let frame = Frame {
             inputs: self
                 .images
@@ -864,6 +1005,9 @@ impl Inputs {
             glare: self.glare.as_ref().map_or(self.images[0].default_view, |(image, _)| image.default_view),
             weight: self.glare.as_ref().map_or(0, |&(_, weight)| weight),
             enlarged: self.enlarged.as_ref().map_or_else(Default::default, |&(views, _)| views),
+            glass: [if glass.on { glass.strength } else { 0.0 }, glass.meters],
+            place: now.position.unwrap_or([f32::NAN; 3]),
+            painted: if paint.on { paint.strength } else { 0.0 },
         };
         Some((frame, lost))
     }
@@ -931,6 +1075,15 @@ impl Effect {
         }
     }
 
+    /// Forgets what it knows of the picture. The context goes once no work of the card needs it.
+    fn release(&mut self) -> (Option<Arc<Context>>, Option<Inputs>) {
+        self.previous = None;
+        self.unresolved = 0;
+        self.refused = 0;
+        self.reported = None;
+        (self.current.take(), self.unfinished.take())
+    }
+
     fn fail(&mut self, why: &Refusal) {
         self.api = Err(why.clone());
         self.current = None;
@@ -971,7 +1124,8 @@ impl Effect {
             return Err("it needs FP8 cooperative matrices or mixed dot products, linear derivatives, full subgroups of a chosen size and push descriptors".into());
         }
         let Inputs { size, signal, .. } = input;
-        if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal) {
+        let scale = if signal == PICKED { SCALE.load(Ordering::Relaxed) } else { 100 };
+        if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal || c.scale != scale) {
             let mut handle = 0;
             tracing::info!(?size, part, matrices, "AMD Ray Regeneration: creating context");
             let created = check(unsafe {
@@ -982,6 +1136,7 @@ impl Effect {
                     size[0],
                     size[1],
                     signal,
+                    scale as f32 / 100.0,
                     u32::from(matrices),
                     sibling.map_or(0, |context| context.handle),
                     &mut handle,
@@ -991,7 +1146,7 @@ impl Effect {
                 self.fail(&why);
                 return Err(why);
             }
-            self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size }));
+            self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size, scale }));
             self.previous = None;
         }
         let (frame, lost) = input.frame(self.previous.as_ref()).ok_or("its camera cannot be inverted")?;
@@ -1035,7 +1190,7 @@ fn capture_hit(cmd: VkCommandBuffer, global: u32, pass: u32) -> Option<()> {
 }
 
 pub(super) fn rebuilds() -> bool {
-    provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
+    on() && provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
 }
 
 pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer, traced: impl FnOnce() -> Result<Traced, String>) -> bool {
@@ -1043,14 +1198,14 @@ pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer
 }
 
 pub(crate) fn traced(part: Part) {
-    if let Some(mut state) = provider() {
+    if on() && let Some(mut state) = provider() {
         state.effects[part as usize].trace();
     }
 }
 
 /// Whether the title's own pass has nothing left to do after the filter.
 pub(crate) fn replaces(role: Role) -> bool {
-    matches!(role, Role::Shadows | Role::Resolving | Role::Panes) || role == Role::Reflections && !guides::native_enabled()
+    matches!(role, Role::Shadows | Role::Resolving | Role::Panes | Role::Waves) || role == Role::Reflections && !guides::native_enabled()
 }
 
 /// The rays of half size reflections, or why they cannot be filtered, until the title has added its own light where it sent
@@ -1109,11 +1264,17 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
         *enlarged() = written.filter(|_| done);
         return done;
     }
+    match role {
+        Role::Waves => return super::water::record(cmd, global, pass),
+        Role::Fog(moved) => return super::fog::record(cmd, pass, moved.into()),
+        Role::FogRays(_) | Role::FogOver => return false,
+        _ => {}
+    }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))
 }
 
 fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()>, &'static str>, read: impl FnOnce() -> Result<Inputs, Refusal>) -> bool {
-    let Some(mut state) = provider() else {
+    let Some(mut state) = provider().filter(|_| on()) else {
         return false;
     };
     let Provider { bridge, effects, .. } = &mut *state;

@@ -4,13 +4,17 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use pengvin_core::config::Source;
+use pengvin_gpu::console::Console;
 use pengvin_gui::locale::en;
 use toml::Value;
 
 use super::view::{s, short, strings};
 use super::{Activity, App, worded};
+use crate::graphics_ui::suggested::Suggested;
 use crate::run::plan::{GAME_EXE, SHADERS};
 use crate::settings;
+use crate::setup::{State, Step};
 
 #[derive(Default)]
 pub(super) struct Welcome {
@@ -22,7 +26,9 @@ pub(super) struct Welcome {
     /// 0 matches the display; above, one of `sizes`, counted from 1.
     resolution: usize,
     sizes: Vec<(u32, u32)>,
-    series_x: bool,
+    saved_series_x: bool,
+    picked_series_x: Option<bool>,
+    suggested: Option<Suggested>,
 }
 
 /// What is missing from a title folder, if anything.
@@ -41,12 +47,18 @@ pub(super) fn sizes_for((width, height): (u32, u32)) -> Vec<(u32, u32)> {
 }
 
 impl Welcome {
+    fn series_x(&self) -> bool {
+        self.picked_series_x
+            .or_else(|| self.suggested.map(|suggested| suggested.console == Console::SeriesX))
+            .unwrap_or(self.saved_series_x)
+    }
+
     pub(super) fn screenshot(gpu: usize) -> Self {
         Self {
             game: Some(pengvin_core::paths::home().join("Games/title")),
             saves: vec![pengvin_core::paths::home().join(".local/share/other-emulator/saves")],
             gpu,
-            series_x: true,
+            saved_series_x: true,
             ..Self::default()
         }
     }
@@ -69,8 +81,9 @@ impl App {
             let welcome = {
                 let state = self.state.borrow();
                 let loaded = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok());
-                let console = loaded.map(|loaded| loaded.resolved.settings.title.console);
-                Welcome { gpu: state.gpu, series_x: console != Some(pengvin_gpu::console::Console::SeriesS), ..Welcome::default() }
+                let series_x = loaded.is_none_or(|loaded| loaded.resolved.settings.title.console == Console::SeriesX);
+                let set = state.snapshot.as_ref().and_then(|snapshot| snapshot.entry("title.console")).is_some_and(|entry| entry.source != Source::Default);
+                Welcome { gpu: state.gpu, saved_series_x: series_x, picked_series_x: set.then_some(series_x), ..Welcome::default() }
             };
             self.state.borrow_mut().welcome = Some(welcome);
             self.app().set_welcome_step(0);
@@ -81,6 +94,7 @@ impl App {
 
     pub(super) fn fill_welcome(&self) {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         let display = state.welcome.as_ref().map_or(0, |welcome| welcome.monitor);
         // The monitor picked, else the first: the compositor's choice is not known ahead.
         let size = state.monitor_sizes.get(display.saturating_sub(1)).copied().flatten();
@@ -88,6 +102,13 @@ impl App {
         let app = self.app();
         welcome.sizes = size.map(sizes_for).unwrap_or_default();
         welcome.resolution = welcome.resolution.min(welcome.sizes.len());
+        let dlss = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()).is_some_and(|loaded| {
+            loaded.native_dlss && loaded.components.iter().any(|status| status.step == Step::Dlss && matches!(status.state, State::Current))
+        });
+        let output = welcome.resolution.checked_sub(1).and_then(|i| welcome.sizes.get(i).copied()).or(size).unwrap_or_default();
+        let card = state.gpus.get(welcome.gpu);
+        let chosen = welcome.picked_series_x.map(|series_x| if series_x { Console::SeriesX } else { Console::SeriesS });
+        welcome.suggested = card.and_then(|card| Suggested::of(card, output, dlss, chosen));
         let (game, note, ok) = match &welcome.game {
             None => (String::new(), String::new(), false),
             Some(game) => {
@@ -113,7 +134,11 @@ impl App {
         let sizes = welcome.sizes.iter().map(|(width, height)| format!("{width} × {height}"));
         app.set_welcome_resolutions(strings(std::iter::once(matched).chain(sizes)));
         app.set_welcome_resolution(i32::try_from(welcome.resolution).unwrap_or(0));
-        app.set_welcome_console(i32::from(welcome.series_x));
+        app.set_welcome_console(i32::from(welcome.series_x()));
+        let suggested = welcome.suggested.filter(|suggested| (suggested.console == Console::SeriesX) == welcome.series_x());
+        app.set_welcome_console_card(s(suggested.and(card).map(|card| super::gpu_label(card, None)).unwrap_or_default()));
+        app.set_welcome_upscaler(s(welcome.suggested.map(|suggested| suggested.upscaler.label()).unwrap_or_default()));
+        app.set_welcome_quality(s(welcome.suggested.map(|suggested| suggested.quality.label(suggested.upscaler)).unwrap_or_default()));
     }
 
     fn welcome_edit(&self, edit: impl FnOnce(&mut Welcome)) {
@@ -130,12 +155,17 @@ impl App {
         }
         let Some(welcome) = self.state.borrow_mut().welcome.take() else { return };
         let Some(game) = welcome.game.clone() else { return };
-        let (file, profile, monitor, console) = {
+        let (file, profile, monitor, console, suggested) = {
             let state = self.state.borrow();
             let Some(snapshot) = state.snapshot.as_ref() else { return };
             let monitor = welcome.monitor.checked_sub(1).and_then(|i| state.monitors.get(i)).map(|(name, _)| Value::String(name.clone()));
-            let console = Self::console_value(snapshot, if welcome.series_x { "series-x" } else { "series-s" });
-            (snapshot.file(), snapshot.profile.clone(), monitor, console)
+            let console = Self::console_value(snapshot, if welcome.series_x() { "series-x" } else { "series-s" });
+            let suggested: Vec<_> = ["display.upscaler", "display.upscaler_quality", "display.dlss_preset"]
+                .into_iter()
+                .filter_map(|key| Some((key, welcome.suggested?.value(key)?)))
+                .filter(|(key, value)| snapshot.entry(key).is_none_or(|entry| entry.source == Source::Default && entry.value.as_ref() != Some(value)))
+                .collect();
+            (snapshot.file(), snapshot.profile.clone(), monitor, console, suggested)
         };
         let game_value = Value::String(game.display().to_string());
         let output = welcome.resolution.checked_sub(1).and_then(|i| welcome.sizes.get(i)).map(|(width, height)| Value::String(format!("{width}x{height}")));
@@ -143,6 +173,7 @@ impl App {
         if let Some(console) = &console {
             changes.push(("title.console", Some(console)));
         }
+        changes.extend(suggested.iter().map(|(key, value)| (*key, Some(value))));
         if let Err(failure) = settings::write_all(&file, profile.as_deref(), &changes) {
             self.state.borrow_mut().welcome = Some(welcome);
             return self.app().set_message(s(failure.message()));
@@ -235,7 +266,7 @@ impl App {
         let me = self.clone();
         app.on_welcome_pick_resolution(move |index| me.welcome_edit(|welcome| welcome.resolution = usize::try_from(index).unwrap_or(0)));
         let me = self.clone();
-        app.on_welcome_pick_console(move |index| me.welcome_edit(|welcome| welcome.series_x = index == 1));
+        app.on_welcome_pick_console(move |index| me.welcome_edit(|welcome| welcome.picked_series_x = Some(index == 1)));
         let me = self.clone();
         app.on_welcome_finish(move || me.finish_welcome());
     }

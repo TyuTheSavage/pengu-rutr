@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use pengvin_core::config::en;
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pengvin_gpu::vk::dlssg::xefg;
 use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
@@ -181,6 +182,76 @@ pub fn verified(path: &Path, digest: &str) -> bool {
     matches
 }
 
+/// How many times in a row a download is tried again without getting any further.
+const IDLE: u32 = 3;
+
+fn stamp(path: &Path) -> Option<(u64, u64, i64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::metadata(path).ok()?;
+    Some((file.dev(), file.ino(), file.ctime(), file.ctime_nsec(), file.len()))
+}
+
+fn wait(pause: Duration) -> bool {
+    let deadline = Instant::now() + pause;
+    while !crate::run::child::stopped() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+    false
+}
+
+/// Runs a download to `path`, continuing from where it stopped whenever the connection breaks midway
+/// and retrying up to `IDLE` times in a row when a run makes no progress.
+/// curl's own `--retry` does not retry mid-transfer breaks, and `--retry-all-errors` starts the file
+/// over from zero, `-C -` or not.
+fn resumed(
+    digest: &str,
+    path: &Path,
+    pause: Duration,
+    mut run: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let before = stamp(path);
+    let size = || std::fs::metadata(path).map_or(0, |file| file.len());
+    let mut continuing = false;
+    let mut had = 0;
+    let mut idle = 0;
+    loop {
+        let Err(error) = run(continuing) else {
+            return Ok(());
+        };
+        if crate::run::child::stopped() {
+            return Err(error);
+        }
+        let now = size();
+        let progressed = if continuing {
+            now > had
+        } else if now > 0 && stamp(path) != before {
+            continuing = true;
+            true
+        } else {
+            false
+        };
+        if progressed {
+            had = now;
+            idle = 0;
+        } else {
+            if idle == 0 && continuing && tool::sha256_of(path).is_ok_and(|found| found == digest) {
+                // It broke after the last byte, so there was nothing left to ask for.
+                return Ok(());
+            }
+            idle += 1;
+            if idle >= IDLE {
+                return Err(error);
+            }
+        }
+        if !wait(pause) {
+            return Err(error);
+        }
+    }
+}
+
 pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Result<(), Failure> {
     if let Some(found) = local(digest) {
         reporter.note(&format!("using {}", found.display()));
@@ -188,24 +259,28 @@ pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Resul
         return Ok(());
     }
     tool::require("download", &CURL)?;
-    let mut curl = Command::new("curl");
-    curl.args([
-        "-q",
-        "-fL",
-        "--proto",
-        "=https",
-        "--retry",
-        "3",
-        "--connect-timeout",
-        "30",
-        // A terminal gets curl's bar; a window its meter, read for the step's ring; anything else stays quiet.
-        if reporter.terminal() { "-#" } else if reporter.listens() { "-S" } else { "-sS" },
-        "-o",
-    ])
-    .arg(path)
-    .arg(url);
     let what = path.file_name().map_or_else(|| url.to_owned(), |name| name.to_string_lossy().into_owned());
-    tool::downloaded(&mut curl, &what, reporter).map_err(|error| {
+    resumed(digest, path, Duration::from_secs(2), |continuing| {
+        let mut curl = Command::new("curl");
+        curl.args([
+            "-q",
+            "-fL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "30",
+            // A terminal gets curl's bar; a window its meter, read for the step's ring; anything else stays quiet.
+            if reporter.terminal() { "-#" } else if reporter.listens() { "-S" } else { "-sS" },
+        ]);
+        if continuing {
+            curl.args(["-C", "-"]);
+        }
+        curl.arg("-o").arg(path).arg("--").arg(url);
+        tool::downloaded(&mut curl, &what, reporter)
+    })
+    .map_err(|error| {
         let folder = LOCAL.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
         Failure::Fetch(match folder {
             Some(folder) => format!(

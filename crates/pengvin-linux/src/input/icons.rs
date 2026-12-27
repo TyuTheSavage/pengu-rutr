@@ -8,6 +8,8 @@ pub enum Family {
     Xbox,
     PlayStation,
     Nintendo,
+    /// Valve's: the Steam Controllers and the Steam Deck.
+    Steam,
 }
 
 /// The player's choice: the family each controller's ids name, or one family for every controller.
@@ -19,6 +21,7 @@ pub enum Icons {
     Xbox,
     PlayStation,
     Nintendo,
+    Steam,
 }
 
 static CHOSEN: AtomicU8 = AtomicU8::new(Icons::Auto as u8);
@@ -34,6 +37,7 @@ fn chosen() -> Icons {
         1 => Icons::Xbox,
         2 => Icons::PlayStation,
         3 => Icons::Nintendo,
+        4 => Icons::Steam,
         _ => Icons::Auto,
     }
 }
@@ -49,5 +53,6 @@ fn shown_with(icons: Icons, named: Family) -> Family {
         Icons::Xbox => Family::Xbox,
         Icons::PlayStation => Family::PlayStation,
         Icons::Nintendo => Family::Nintendo,
+        Icons::Steam => Family::Steam,
     }
 }

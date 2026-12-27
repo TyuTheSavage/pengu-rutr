@@ -15,7 +15,8 @@ use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
 
 use crate::replay::Export;
-use crate::run::driver::{Driver, gpus};
+use crate::run::driver::{Driver, FrameGenerationKernels, gpus};
+use crate::run::plan::nvxrt_env;
 use crate::run::spec::driver_variable;
 use crate::settings::Settings;
 
@@ -53,7 +54,7 @@ pub struct Args {
 fn replay_vulkan(
     settings: &Settings,
     driver: &Driver,
-    need_dlssg: bool,
+    dlssg_modes: &[Mode],
     inherited: impl Iterator<Item = (OsString, OsString)>,
 ) -> Result<(GpuSettings, BTreeMap<String, Option<OsString>>)> {
     if let Some(problem) = driver.problem(settings) {
@@ -71,8 +72,8 @@ fn replay_vulkan(
         }
     }
     let folder = settings.paths.dlssg();
-    if need_dlssg && folder.is_dir() {
-        let use_nvxrt = !driver.is_proprietary_nvidia(settings);
+    if !dlssg_modes.is_empty() && folder.is_dir() {
+        let use_nvxrt = driver.frame_generation_kernels(settings, &gpus()) == FrameGenerationKernels::Nvxrt;
         let layer = folder.join(dlssg::LAYER_FOLDER);
         if use_nvxrt && layer.is_dir() {
             let mut paths = vec![layer];
@@ -82,7 +83,7 @@ fn replay_vulkan(
             if let Ok(joined) = std::env::join_paths(paths) {
                 env.insert("VK_ADD_LAYER_PATH".to_owned(), Some(joined));
             }
-            env.insert("NVXRT_CACHE".to_owned(), Some(crate::setup::dlssg_cache(settings).into_os_string()));
+            env.extend(nvxrt_env(settings).into_iter().map(|(key, value)| (key, Some(value.into()))));
         }
         gpu.dlssg = Some(dlssg::Asked { use_nvxrt, mode: Mode::Full, shown: Shown::new(6).unwrap(), folder });
     }
@@ -269,14 +270,14 @@ pub fn run(args: Args) -> Result<()> {
     let settings = &resolved.settings;
 
     let need_xefg = specs.iter().any(|s| s.mode == Mode::Xefg);
-    let need_dlssg = specs.iter().any(|s| matches!(s.mode, Mode::Full | Mode::Lite));
+    let dlssg_modes: Vec<Mode> = specs.iter().map(|s| s.mode).filter(|m| matches!(m, Mode::Full | Mode::Lite)).collect();
     let need_apex = specs.iter().any(|s| s.mode == Mode::Apex);
 
     let xefg_dir = settings.paths.xefg();
     let apex_dir = settings.paths.apex_nr();
 
     let driver = Driver::choose(settings, &gpus());
-    let (mut gpu, env) = replay_vulkan(settings, &driver, need_dlssg, std::env::vars_os())?;
+    let (mut gpu, env) = replay_vulkan(settings, &driver, &dlssg_modes, std::env::vars_os())?;
     for (key, value) in env {
         // SAFETY: replay defers the log writer and has not started Vulkan or worker threads.
         unsafe {

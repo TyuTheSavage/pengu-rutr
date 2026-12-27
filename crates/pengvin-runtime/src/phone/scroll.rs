@@ -1,5 +1,6 @@
-//! The home screen's rows past those on the grid: the arrows that scroll to them, and the bar under
-//! the apps that shows there are more.
+//! The home screen's rows past those on the grid: the arrows that scroll to them. And what is painted
+//! on the title's own home: the bar under the apps that shows there are more, and the hints at the
+//! foot.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -9,16 +10,28 @@ use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style};
 use pengvin_mod::overlay::Overlay;
 
 use super::desk::Rows;
+use super::hint::{self, Hints};
 use super::lock;
 use super::open::{DOWN, LEFT, RIGHT, UP};
+use super::shape::{Pen, UPRIGHT};
 use super::{COLUMNS, HOME_GONE, SCREEN, now_ms, screen};
 
-/// The bar's place on the phone's screen: under the ring of the last row's apps and over the name.
-const BAR: Rect = Rect {
-    x: 208,
-    y: 796,
-    width: 96,
-    height: 40,
+/// The place of the hints on the phone's screen, at the foot; and from where to where they go, and
+/// their middle.
+pub(super) const FOOT: Rect = Rect {
+    x: 24,
+    y: 948,
+    width: 464,
+    height: 48,
+};
+const HINTS: [f32; 3] = [38.0, 474.0, 972.0];
+/// With the bar, which is under the ring of the last row's apps and over the name: there is one paint
+/// to a screen.
+const TOP: u32 = 796;
+pub(super) const BOTH: Rect = Rect {
+    y: TOP,
+    height: FOOT.y + FOOT.height - TOP,
+    ..FOOT
 };
 
 const MIDDLE: (f32, f32) = (256.0, 816.0);
@@ -60,18 +73,32 @@ struct Bar {
     below: bool,
 }
 
+/// What is painted on the home.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Marks {
+    bar: Option<Bar>,
+    hints: Hints,
+}
+
+impl Marks {
+    /// The part of the screen they take.
+    fn place(self) -> Rect {
+        if self.bar.is_some() { BOTH } else { FOOT }
+    }
+}
+
 #[derive(Default)]
 struct State {
-    bar: Bar,
-    /// 0 while the bar does not show.
+    marks: Marks,
+    /// 0 while there are none.
     watcher: u64,
-    /// The phone's screen: the first drawn since the bar shows; and what is painted on it.
+    /// The phone's screen: the first drawn since there are any; and what is painted on it.
     screen: Option<u64>,
-    painted: Option<Bar>,
+    painted: Option<Marks>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
-/// When the home last had the bar on it, as [`now_ms`] says.
+/// When the home last had them on it, as [`now_ms`] says.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> MutexGuard<'static, State> {
@@ -81,7 +108,7 @@ fn state() -> MutexGuard<'static, State> {
 pub(super) struct Watch;
 
 impl ScreenWatch for Watch {
-    /// The phone's screen was drawn: paints the bar when it is another than it was.
+    /// The phone's screen was drawn: paints the marks when they are others than they were.
     fn read(&self, screen: u64, _: &[u8]) {
         let mut state = state();
         // The last one can come while it is being hidden.
@@ -90,7 +117,7 @@ impl ScreenWatch for Watch {
         }
         // The script can stop with the home still up, as when the title is paused.
         let gone = now_ms().saturating_sub(SEEN.load(Ordering::Acquire)) >= HOME_GONE;
-        let wanted = (!gone).then_some(state.bar);
+        let wanted = (!gone).then_some(state.marks);
         if state.painted == wanted {
             return;
         }
@@ -98,29 +125,32 @@ impl ScreenWatch for Watch {
             blend: true,
             ..Style::default()
         };
-        let paint = wanted.map(|bar| (picture(bar), style));
-        screens::paint(state.watcher, screen, BAR, paint);
+        let place = wanted.unwrap_or_default().place();
+        let paint = wanted.map(|marks| (picture(marks), style));
+        screens::paint(state.watcher, screen, place, paint);
         state.painted = wanted;
     }
 }
 
-/// The home shows `rows`, each frame; it needs no bar when those are all.
-pub(super) fn show(rows: Rows) {
-    if !rows.above && !rows.below {
-        return hide();
-    }
-    SEEN.store(now_ms(), Ordering::Release);
-    let mut state = state();
-    state.bar = Bar {
+/// The home shows `rows`, each frame, and has the `hints`. It needs no bar when those rows are all.
+pub(super) fn show(rows: Rows, hints: Hints) {
+    let bar = Bar {
         above: rows.above,
         below: rows.below,
     };
+    let marks = Marks {
+        bar: (bar != Bar::default()).then_some(bar),
+        hints,
+    };
+    SEEN.store(now_ms(), Ordering::Release);
+    let mut state = state();
+    state.marks = marks;
     if state.watcher == 0 {
         state.watcher = screen::watch(Watch);
     }
 }
 
-/// The home is not on the screen, or all of it shows.
+/// The home is not on the screen, or has no use for them.
 pub(super) fn hide() {
     let gone = {
         let mut state = state();
@@ -133,29 +163,35 @@ pub(super) fn hide() {
     }
 }
 
-/// The bar's pixels.
-fn picture(bar: Bar) -> Box<dyn Memory> {
-    let mut memory = screens::memory(Paint::bytes(BAR, 0));
-    memory.bytes_mut().copy_from_slice(&pixels(bar));
+/// The pixels of their place.
+fn picture(marks: Marks) -> Box<dyn Memory> {
+    let mut memory = screens::memory(Paint::bytes(marks.place(), 0));
+    memory.bytes_mut().copy_from_slice(&pixels(marks));
     memory
 }
 
-fn pixels(bar: Bar) -> Vec<u8> {
-    let mut rgba = vec![0; BAR.bytes()];
+fn pixels(marks: Marks) -> Vec<u8> {
+    let place = marks.place();
+    let mut rgba = vec![0; place.bytes()];
     let mut canvas = ModCanvas::default();
-    let Some(frame) = canvas.render(SCREEN, |o| draw(o, bar)) else {
+    let Some(frame) = canvas.render(SCREEN, |o| {
+        if let Some(bar) = marks.bar {
+            draw(o, bar);
+        }
+        hint::draw(&Pen::new(&UPRIGHT, o), marks.hints, &hint::LEFT, HINTS);
+    }) else {
         return rgba;
     };
     let across = frame.size.0.max(1) as usize;
     for (y, row) in (frame.origin.1..).zip(frame.pixels.chunks_exact(across)) {
         for (x, &[r, g, b, a]) in (frame.origin.0..).zip(row) {
-            let (left, top) = (x.wrapping_sub(BAR.x), y.wrapping_sub(BAR.y));
-            if a == 0 || left >= BAR.width || top >= BAR.height {
+            let (left, top) = (x.wrapping_sub(place.x), y.wrapping_sub(place.y));
+            if a == 0 || left >= place.width || top >= place.height {
                 continue;
             }
             // The canvas has its alpha in its colours already; the screen's paints do not.
             let whole = |c: u8| (u32::from(c) * 255 / u32::from(a)).min(255) as u8;
-            let at = (top * BAR.width + left) as usize * 4;
+            let at = (top * place.width + left) as usize * 4;
             rgba[at..at + 4].copy_from_slice(&[whole(r), whole(g), whole(b), a]);
         }
     }

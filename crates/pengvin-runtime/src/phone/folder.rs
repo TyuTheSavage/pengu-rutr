@@ -7,19 +7,18 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use super::backgrounds::{self, Behind};
 use super::draw;
+use super::hint::Hints;
 use super::layout::Tile;
 use super::lock;
 use super::penguins::{COLORS, Look, PENGUINS};
 use super::places::{Background, Place, Setup, USUAL_NAME, View};
-use super::state::{MAX_FOLDERS, folder_number};
-use super::{ACCEPT, App, BACK, DOWN, FIRST, Icon, LEFT, RIGHT, SCREEN, SECOND, UP, Why, files};
+use super::shape::{SIDE, Shape, UPRIGHT};
+use super::side::{self, Home};
+use super::state::{FOLDERS, SIDE_ID, folder_number};
+use super::{ACCEPT, App, BACK, DOWN, FIRST, Icon, LEFT, RIGHT, SECOND, UP, Why, files};
 
 /// The longest name.
 pub(super) const MOST_NAME: u32 = 24;
-pub(super) const COLUMNS: usize = 3;
-/// The rows that show at once.
-pub(super) const APP_ROWS: usize = 3;
-pub(super) const PICTURE_ROWS: usize = 2;
 /// The icon page's colors and penguins across.
 pub(super) const SWATCHES: usize = 6;
 pub(super) const BIRDS: usize = 4;
@@ -32,13 +31,13 @@ const BACKGROUND_ROW: usize = 2;
 const LAST_ROW: usize = 3;
 
 /// The number of the folder the player is making, which no other has.
-pub(super) const NEW: u32 = MAX_FOLDERS;
+pub(super) const NEW: u32 = FOLDERS;
 
 /// How far a press moves a picture, in percent of the way, and zooms it, in percent.
 const STEP: i32 = 5;
 const ZOOM: i32 = 20;
 /// The windows kept drawn without what is in them, and the folders that are made ready.
-const MOST_KEPT: usize = 4;
+const MOST_KEPT: usize = 6;
 const READY: usize = 3;
 
 /// The picture of an app in a folder.
@@ -60,6 +59,18 @@ pub(super) struct Entry {
     pub enabled: bool,
 }
 
+impl Entry {
+    /// What choosing it does. A mod's app hears of that also while it is locked.
+    fn chosen(&self) -> Act {
+        let heard = self.enabled || matches!(self.app, Tile::App(_));
+        if heard {
+            Act::Open(self.app)
+        } else {
+            Act::Nothing
+        }
+    }
+}
+
 /// What is selected in a grid, and the first row that shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Spot {
@@ -68,20 +79,20 @@ pub(super) struct Spot {
 }
 
 impl Spot {
-    /// `press` among `count` things, `rows` rows of which show at once.
-    fn moved(self, press: u8, count: usize, rows: usize) -> Self {
+    /// `press` among `count` things in `columns`, `rows` rows of which show at once.
+    pub(super) fn moved(self, press: u8, count: usize, columns: usize, rows: usize) -> Self {
         let last = count.saturating_sub(1);
-        let row = self.at / COLUMNS;
+        let row = self.at / columns;
         let at = match press {
             LEFT => self.at.saturating_sub(1),
             RIGHT => self.at + 1,
-            UP if row > 0 => self.at - COLUMNS,
+            UP if row > 0 => self.at - columns,
             // The last row can be short: down goes to its end.
-            DOWN if row < last / COLUMNS => self.at + COLUMNS,
+            DOWN if row < last / columns => self.at + columns,
             _ => self.at,
         }
         .min(last);
-        let row = at / COLUMNS;
+        let row = at / columns;
         Self {
             at,
             top: self.top.clamp((row + 1).saturating_sub(rows), row),
@@ -125,12 +136,11 @@ pub(super) enum Of {
     Phone,
 }
 
-/// Whether an app can go to a place.
+/// Whether an app can go to a place, or is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
     Free,
     Here,
-    Full,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +160,8 @@ pub(super) enum On {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Page {
+    /// The home screen of the phone on its side, under every other page there.
+    Side,
     /// A folder's apps.
     Apps(u32),
     Settings {
@@ -213,6 +225,8 @@ impl Page {
 enum Act {
     Nothing,
     Open(Tile),
+    /// The title's own list of its reminders.
+    Remind,
     Rename(u32),
     Wear(u32, Look),
     /// The player's pictures may have changed.
@@ -266,9 +280,21 @@ pub(super) struct Inside {
     /// The key of the title's own picture on the phone's home screen, and the player's over it.
     pub title: Option<u64>,
     pub phone: Option<(String, View)>,
+    /// The phone is on its side.
+    pub side: bool,
+    pub home: Home,
 }
 
 impl Inside {
+    pub(super) fn shape(&self) -> &'static Shape {
+        if self.side { &SIDE } else { &UPRIGHT }
+    }
+
+    /// Whether the page that shows has the whole screen, the phone's background on it.
+    pub(super) fn whole(&self) -> bool {
+        matches!(self.page(), Some(Page::Position { of: Of::Phone, .. }))
+    }
+
     pub(super) fn page(&self) -> Option<&Page> {
         self.pages.last()
     }
@@ -344,12 +370,11 @@ impl Inside {
         };
         match page {
             Some(Page::Position {
-                of: whose,
-                background,
-                view,
+                background, view, ..
             }) => Ground {
                 picture: of(background, *view),
-                whole: *whose == Of::Phone,
+                whole: self.whole(),
+                side: self.side,
             },
             _ => Ground {
                 picture: folder.and_then(|number| {
@@ -357,7 +382,22 @@ impl Inside {
                     of(&background, view)
                 }),
                 whole: false,
+                side: self.side,
             },
+        }
+    }
+
+    /// What is behind the home screen on its side.
+    fn wall(&self) -> Ground {
+        if self.whole() {
+            return self.ground();
+        }
+        let view = self.phone.as_ref().map(|(_, view)| *view);
+        let behind = self.behind(&Background::Phone);
+        Ground {
+            picture: behind.map(|behind| (behind, view.unwrap_or_default())),
+            whole: true,
+            side: true,
         }
     }
 
@@ -395,7 +435,8 @@ impl Inside {
             at: at.unwrap_or(0),
             top: 0,
         };
-        spot.moved(0, count, PICTURE_ROWS)
+        let shape = self.shape();
+        spot.moved(0, count, shape.columns, shape.picture_rows)
     }
 
     /// The player's pictures are `files` now: a page that offers them starts over.
@@ -417,10 +458,14 @@ impl Inside {
             return Act::Nothing;
         };
         if press == BACK {
-            self.back();
+            // The title's own home has Back there.
+            if *page != Page::Side {
+                self.back();
+            }
             return Act::Nothing;
         }
         match page {
+            Page::Side => return self.press_side(press),
             Page::Apps(folder) => {
                 let folder = *folder;
                 return self.press_apps(folder, press);
@@ -466,7 +511,8 @@ impl Inside {
             Page::Backgrounds { of, spot } => {
                 let (of, now) = (*of, *spot);
                 if press != ACCEPT {
-                    let moved = now.moved(press, self.backgrounds(of), PICTURE_ROWS);
+                    let (shape, count) = (self.shape(), self.backgrounds(of));
+                    let moved = now.moved(press, count, shape.columns, shape.picture_rows);
                     if let Some(Page::Backgrounds { spot, .. }) = self.pages.last_mut() {
                         *spot = moved;
                     }
@@ -549,7 +595,33 @@ impl Inside {
         Act::Nothing
     }
 
+    fn press_side(&mut self, press: u8) -> Act {
+        let item = self.home.selected();
+        let app = item.map(|i| i.entry.app);
+        match press {
+            ACCEPT if self.home.bar => return Act::Remind,
+            ACCEPT => match app {
+                Some(Tile::Folder(number)) => self.pages.push(Page::Apps(number)),
+                _ => return item.map_or(Act::Nothing, |i| i.entry.chosen()),
+            },
+            SECOND => {
+                let on = match item.map(|i| &i.entry) {
+                    Some(entry) => match entry.app {
+                        Tile::Folder(number) => On::Folder(number),
+                        app => On::App(app, entry.name.clone()),
+                    },
+                    None => On::Nothing,
+                };
+                self.pages.push(Page::Home { on, row: 0 });
+            }
+            FIRST => {}
+            _ => self.home.moved(press),
+        }
+        Act::Nothing
+    }
+
     fn press_apps(&mut self, number: u32, press: u8) -> Act {
+        let shape = self.shape();
         let mut folders = self.folders.iter_mut();
         let Some(folder) = folders.find(|f| f.number == number) else {
             return Act::Nothing;
@@ -561,18 +633,21 @@ impl Inside {
                 row: NAME_ROW,
             }),
             ACCEPT => {
-                return app
-                    .filter(|e| e.enabled)
-                    .map_or(Act::Nothing, |e| Act::Open(e.app));
+                return app.map_or(Act::Nothing, Entry::chosen);
             }
             SECOND if !folder.gear => return app.map_or(Act::Nothing, |e| Act::Ask(e.app)),
             FIRST | SECOND => {}
             DOWN | RIGHT if folder.gear => folder.gear = false,
             // The button is over the first row, and before the first app.
-            UP if folder.spot.at < COLUMNS => folder.gear = true,
+            UP if folder.spot.at < shape.columns => folder.gear = true,
             LEFT if folder.spot.at == 0 => folder.gear = true,
             _ if folder.gear => {}
-            _ => folder.spot = folder.spot.moved(press, folder.entries.len(), APP_ROWS),
+            _ => {
+                let count = folder.entries.len();
+                folder.spot = folder
+                    .spot
+                    .moved(press, count, shape.columns, shape.app_rows);
+            }
         }
         Act::Nothing
     }
@@ -580,10 +655,12 @@ impl Inside {
     /// The folders are these from now on. The app last chosen in each stays selected, if it is
     /// still there, and pages of folders that went go.
     fn set_folders(&mut self, folders: Vec<Window>) {
+        let shape = self.shape();
         let old = std::mem::replace(&mut self.folders, folders);
         for folder in &mut self.folders {
             if let Some(old) = old.iter().find(|f| f.number == folder.number) {
-                folder.spot = old.spot.moved(0, folder.entries.len(), APP_ROWS);
+                let count = folder.entries.len();
+                folder.spot = old.spot.moved(0, count, shape.columns, shape.app_rows);
                 folder.gear = old.gear;
             }
         }
@@ -607,6 +684,7 @@ impl Inside {
 struct Ground {
     picture: Option<(Behind, View)>,
     whole: bool,
+    side: bool,
 }
 
 /// The windows, as an app.
@@ -658,10 +736,68 @@ impl Folder {
     pub(super) fn enter(&self, id: u32, on: On) {
         let page = match folder_number(id) {
             Some(number) => Page::Apps(number),
+            None if id == SIDE_ID => Page::Side,
             None => Page::Home { on, row: 0 },
         };
-        self.inside().pages = vec![page];
+        let mut inside = self.inside();
+        inside.side = id == SIDE_ID;
+        inside.pages = vec![page];
+        drop(inside);
         *lock(&self.door) = Some(id);
+    }
+
+    /// The tiles of the home, `selected` the one selected on the title's own when it comes up on its
+    /// side.
+    pub(super) fn set_home(&self, items: Vec<side::Item>, selected: Option<Tile>) {
+        let mut inside = self.inside();
+        inside.home.set(items);
+        if let Some(tile) = selected {
+            inside.home.select(tile);
+        }
+    }
+
+    /// What the bar of the home on its side says; whether that changed.
+    pub(super) fn set_status(&self, status: side::Status) -> bool {
+        let mut inside = self.inside();
+        let changed = inside.home.status != status;
+        if changed {
+            inside.home.bar &= status.reminders != 0;
+            inside.home.status = status;
+        }
+        changed
+    }
+
+    /// The hints at the foot of the home on its side; whether they changed.
+    pub(super) fn set_hints(&self, hints: Hints) -> bool {
+        let mut inside = self.inside();
+        std::mem::replace(&mut inside.home.hints, hints) != hints
+    }
+
+    /// Selects the reminders on the home on its side, if there are any.
+    pub(super) fn select_reminders(&self) {
+        let home = &mut self.inside().home;
+        home.bar = home.status.reminders != 0;
+    }
+
+    /// Whether the home on its side shows with nothing over it: Back is the title's then.
+    pub(super) fn at_home(&self) -> bool {
+        matches!(self.inside().page(), Some(Page::Side))
+    }
+
+    /// The tile selected on the home on its side, and its place.
+    pub(super) fn selected(&self) -> Option<(Tile, usize)> {
+        let inside = self.inside();
+        let item = inside.home.selected();
+        item.map(|i| (i.entry.app, inside.home.spot.at))
+    }
+
+    /// The presses the page that shows on the phone's side has no use for.
+    pub(super) fn leaves(&self) -> u8 {
+        match self.inside().page() {
+            Some(Page::Side) => BACK | FIRST,
+            Some(Page::Position { .. }) => 0,
+            _ => FIRST,
+        }
     }
 
     /// Whether no page is left to show.
@@ -693,6 +829,7 @@ impl Folder {
                 self.ground(&Ground {
                     picture: now.behind(&background).map(|behind| (behind, view)),
                     whole: false,
+                    side: now.side,
                 });
                 draw::ready(folder);
             }
@@ -703,12 +840,22 @@ impl Folder {
             if now.pages.is_empty() {
                 return;
             }
-            let ground = self.ground(&now.ground());
-            super::paint(id, &draw::page(&ground, &now));
+            super::paint(id, &self.drawn(&now));
             // Small backgrounds are made one by one, each shown as it comes.
             let Some(missing) = missing(&now) else { return };
-            backgrounds::make_small(&missing, draw::PICTURE);
+            backgrounds::make_small(&missing, now.shape().picture);
         }
+    }
+
+    /// The picture of the page that shows.
+    pub(super) fn drawn(&self, now: &Inside) -> Vec<u8> {
+        if !now.side {
+            return draw::page(&self.ground(&now.ground()), now);
+        }
+        let wall = self.ground(&now.wall());
+        let over = !now.whole() && now.page() != Some(&Page::Side);
+        let ground = over.then(|| self.ground(&now.ground()));
+        draw::page_on_side(&wall, ground.as_ref().map(|g| g.as_slice()), now)
     }
 
     fn ground(&self, of: &Ground) -> Arc<Vec<u8>> {
@@ -720,14 +867,23 @@ impl Folder {
         if let Some(made) = find(&kept) {
             return made;
         }
-        let size = if of.whole { SCREEN } else { draw::WINDOW };
+        let shape = if of.side { &SIDE } else { &UPRIGHT };
+        let size = match of.whole {
+            true => shape.pixels(),
+            false => shape.window_pixels(),
+        };
         let picture = of.picture.as_ref().and_then(|(behind, view)| {
-            backgrounds::source(behind).map(|p| backgrounds::backdrop(&p, size, *view))
+            let source = backgrounds::source(behind)?;
+            Some(match behind {
+                // Made for the screen upright, whose pixels are wider than they are high.
+                Behind::Title(_) if of.side => backgrounds::cover_on_side(&source, size, *view),
+                _ => backgrounds::backdrop(&source, size, *view),
+            })
         });
         let made = Arc::new(if of.whole {
-            draw::whole(picture)
+            draw::whole(shape, picture)
         } else {
-            draw::window(picture.as_ref())
+            draw::window(shape, picture.as_ref())
         });
         if kept.len() >= MOST_KEPT {
             kept.remove(0);
@@ -749,12 +905,14 @@ fn missing(now: &Inside) -> Option<Behind> {
     let Some(&Page::Backgrounds { of, spot }) = now.page() else {
         return None;
     };
-    let first = spot.top * COLUMNS;
-    let shown = (first..first + PICTURE_ROWS * COLUMNS).filter_map(|at| now.background(of, at));
+    let shape = now.shape();
+    let first = spot.top * shape.columns;
+    let shown = first..first + shape.picture_rows * shape.columns;
+    let shown = shown.filter_map(|at| now.background(of, at));
     shown
         .filter(|b| matches!(b, Background::Title(_) | Background::File(_)))
         .filter_map(|b| now.behind(&b))
-        .find(|behind| backgrounds::small(behind).is_none())
+        .find(|behind| backgrounds::small(behind, shape.picture).is_none())
 }
 
 /// Does what takes too long for the script thread: writing the places, reading and drawing
@@ -812,6 +970,10 @@ impl App for Folder {
                 return true;
             }
             Act::Open(Tile::Folder(_)) => {}
+            Act::Remind => {
+                super::open_reminders();
+                return true;
+            }
             Act::Rename(folder) => super::rename_folder(folder),
             Act::Wear(folder, look) => self.set_up(folder, |setup| setup.icon = look),
             Act::Look => self.look.store(true, Ordering::Release),
@@ -869,6 +1031,7 @@ impl App for Folder {
         let mut inside = self.inside();
         inside.pages.clear();
         inside.new = None;
+        inside.side = false;
         for folder in &mut inside.folders {
             folder.gear = false;
         }

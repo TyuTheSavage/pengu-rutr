@@ -73,11 +73,11 @@ const M0: u8 = 124;
 /// Whether a 64-lane `program` runs as two plain 32-lane waves (see the module).
 pub(super) fn can_split(
     cfg: &Cfg, options: &ShaderOptions, uniform_rfl: &HashSet<usize>, pair_fences: bool,
-) -> bool {
+) -> Result<(), &'static str> {
     // The VGPRs past the allocation are shared: lanes n and n + 32 read and write one register,
     // which two separate halves cannot.
     if options.vgprs != 0 && cfg.max_vgpr > options.vgprs {
-        return false;
+        return Err("shared registers");
     }
     // A branch on vcc: the console tests all 64 bits and the whole wave takes one path; split,
     // each half would go by its own 32 bits, and a vcc bit says nothing about which lanes are
@@ -85,7 +85,7 @@ pub(super) fn can_split(
     if cfg.blocks.iter().any(|b| {
         matches!(b.term, Terminator::Branch { cond_op: Cond::Op(cond_op), .. } if cond_op.starts_with("s_cbranch_vcc"))
     }) {
-        return false;
+        return Err("branch on vcc");
     }
     let warp32 = options.nvk_ir();
     let exec_branch = cfg.blocks.iter().any(|b| {
@@ -93,11 +93,11 @@ pub(super) fn can_split(
             if cond_op.starts_with("s_cbranch_exec"))
     });
     if pair_fences && exec_branch {
-        return false;
+        return Err("fences behind an exec branch");
     }
     if exec_branch && !(warp32 && independent_exits(cfg)) {
         if cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| writes_exec(i) || writes_scalar(i)) {
-            return false;
+            return Err("exec or scalar written around an exec branch");
         }
         // Every loop has a branch back, to its own block or an earlier one.
         if (0..cfg.blocks.len()).any(|b| {
@@ -105,7 +105,7 @@ pub(super) fn can_split(
                 .into_iter()
                 .any(|t| cfg.blocks[t].offset <= cfg.blocks[b].offset)
         }) {
-            return false;
+            return Err("loop on exec");
         }
     }
     let insts = || cfg.blocks.iter().flat_map(|b| &b.insts);
@@ -131,7 +131,7 @@ pub(super) fn can_split(
             .iter()
             .any(|&s| !MASKS.contains(&s) && entry.regs.has(usize::from(s)))
     }) {
-        return false;
+        return Err("mask from the start");
     }
     // Whether a buffer access may add the lane to its index (ADD_TID_ENABLE): only on the card's
     // raw descriptors, and only where its descriptor's modes (`buffer_modes`) leave it possible.
@@ -151,7 +151,7 @@ pub(super) fn can_split(
                 scc_branch |= cond_op.starts_with("s_cbranch_scc");
             }
             Terminator::Call { .. } | Terminator::IndirectJump { .. } => {
-                return false;
+                return Err("call");
             }
             Terminator::Branch { .. } | Terminator::Jump(_) | Terminator::End => {}
         }
@@ -159,13 +159,13 @@ pub(super) fn can_split(
     for inst in insts() {
         let name = inst.name().unwrap_or("");
         if crosses_by_name(name) && !(warp32 && matches!(name, "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32")) {
-            return false;
+            return Err("crosses");
         }
         if matches!(inst.fields(true), Fields::Ds { gds: true, .. }) {
-            return false;
+            return Err("global memory");
         }
         if name == "v_readfirstlane_b32" && !uniform_rfl.contains(&inst.offset) {
-            return false;
+            return Err("first lane read");
         }
         if name == "s_barrier" {
             barrier = true;
@@ -192,21 +192,21 @@ pub(super) fn can_split(
                     // 32-bit words, and a pair that only overlaps a mask's would read one mask's
                     // word in another's place.
                     if src.iter().any(|o| !is_mask(&pairs, o)) {
-                        return false;
+                        return Err("data as a mask");
                     }
                     if linear && let Some(out) = dst {
                         add_pair(&mut pairs, &mut masks, out);
                     }
                 } else if uses_mask {
                     // A 32-bit saveexec reads and writes exec's low word as data.
-                    return false;
+                    return Err("mask as data");
                 }
                 // A write to a mask's SGPR writes its whole pair, as a mask: a mask operation, or
                 // a select of 0 or -1.
                 if dst.is_some_and(|o| {
                     writes(&masks, &o) && !((mask_op(name) || uniform_mask) && is_mask(&pairs, &o))
                 }) {
-                    return false;
+                    return Err("mask register written");
                 }
             }
             Fields::Smem {
@@ -216,7 +216,7 @@ pub(super) fn can_split(
                 ..
             } => {
                 if [base, soffset].iter().any(|o| reads(&masks, o)) {
-                    return false;
+                    return Err("mask as data");
                 }
                 if linear && (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
                     && let Some(Operand::Scalar { code, dwords }) = data
@@ -230,13 +230,13 @@ pub(super) fn can_split(
                     }
                 }
                 if data.is_some_and(|o| writes(&masks, &o)) {
-                    return false;
+                    return Err("mask register written");
                 }
             }
             // A memory instruction's SGPRs are data: a descriptor, an offset or a base.
             Fields::Buffer { rsrc, soffset, .. } => {
                 if [rsrc, soffset].iter().any(|o| reads(&masks, o)) {
-                    return false;
+                    return Err("mask as data");
                 }
 
                 // On the card's raw descriptors ADD_TID_ENABLE adds the lane to the index, with or
@@ -248,7 +248,7 @@ pub(super) fn can_split(
                     && known.add_tid != Some(false)
                     && !known.ignores_index()
                 {
-                    return false;
+                    return Err("lane added to an index");
                 }
             }
             Fields::Image { rsrc, sampler, .. } => {
@@ -256,7 +256,7 @@ pub(super) fn can_split(
                     .chain(sampler)
                     .any(|o| reads(&masks, &o))
                 {
-                    return false;
+                    return Err("mask as data");
                 }
             }
             // `off`, no SGPR base, is the null SGPR, whose pair would reach EXEC.
@@ -264,7 +264,7 @@ pub(super) fn can_split(
                 if saddr.is_some_and(|o| {
                     !matches!(o, Operand::Scalar { code: NULL, .. }) && reads(&masks, &o)
                 }) {
-                    return false;
+                    return Err("mask as data");
                 }
             }
             Fields::Valu(v) => {
@@ -275,7 +275,7 @@ pub(super) fn can_split(
                     && (dpp.wave_step().is_some() || matches!(ctrl, 0x142 | 0x143)
                         || (row_mask & 3) != (row_mask >> 2))
                 {
-                    return false;
+                    return Err("row shift");
                 }
 
                 let select = lane_select(name);
@@ -286,18 +286,15 @@ pub(super) fn can_split(
                         reads(&masks, o)
                     };
                     if wrong {
-                        return false;
+                        return Err("mask as data");
                     }
                 }
                 if !name.starts_with("v_cmp") && v.dst.is_some_and(|o| writes(&masks, &o)) {
-                    return false;
+                    return Err("mask register written");
                 }
                 if linear {
-                    let cmp = v.dst.filter(|_| name.starts_with("v_cmp"));
+                    let cmp = v.dst.filter(|_| name.starts_with("v_cmp_"));
                     for out in [v.carry, cmp].into_iter().flatten() {
-                        if name.starts_with("v_cmpx") && matches!(out, Operand::Scalar { code: NULL, .. }) {
-                            continue;
-                        }
                         add_pair(&mut pairs, &mut masks, out);
                     }
                 }
@@ -305,7 +302,7 @@ pub(super) fn can_split(
             _ => {}
         }
         if linear && pairs.iter().any(|r| pairs.contains(&r.saturating_add(1))) {
-            return false;
+            return Err("masks overlap");
         }
     }
     // A mask is one pair, read and written whole. Two pairs that share an SGPR leave one mask's
@@ -316,29 +313,29 @@ pub(super) fn can_split(
         .iter()
         .any(|&b| b.checked_add(1).is_some_and(|next| pairs.contains(&next)))
     {
-        return false;
+        return Err("masks overlap");
     }
     if masks.contains(&M0) {
-        return false;
+        return Err("mask in m0");
     }
     if mask_scc && scc_data {
-        return false;
+        return Err("mask scc as data");
     }
     // The SCC of a mask operation says whether all 64 bits are 0; each half would test its own
     // 32. Found over the whole program, like `scc_data`.
     if mask_scc && scc_branch {
-        return false;
+        return Err("branch on mask scc");
     }
     if barrier && mask_branch {
-        return false;
+        return Err("barrier behind a mask branch");
     }
     // Barriers the waves of a group may reach at different instructions: the console counts them
     // as one barrier, but SPIR-V's must be reached in uniform control flow, so `Wave64::Paired`
     // lowers them cooperatively (`has_nonuniform_barrier`).
     if barrier && super::wave64::has_nonuniform_barrier(cfg) {
-        return false;
+        return Err("uneven barriers");
     }
-    true
+    Ok(())
 }
 
 fn expand_masks(cfg: &Cfg, masks: &mut HashSet<u8>, pairs: &mut HashSet<u8>) {
@@ -350,15 +347,7 @@ fn expand_masks(cfg: &Cfg, masks: &mut HashSet<u8>, pairs: &mut HashSet<u8>) {
             let name = inst.name().unwrap_or("");
             match inst.fields(true) {
                 Fields::Valu(v) => {
-                    // A `v_cmpx` writes its destination besides exec unless that is exec or
-                    // `null`.
-                    let compare = match v.dst {
-                        Some(Operand::Scalar {
-                            code: NULL | 126, ..
-                        }) if name.starts_with("v_cmpx") => None,
-                        dst if name.starts_with("v_cmp") => dst,
-                        _ => None,
-                    };
+                    let compare = v.dst.filter(|_| name.starts_with("v_cmp_"));
                     for o in [v.carry, compare].into_iter().flatten() {
                         add_pair(pairs, masks, o);
                     }
@@ -456,7 +445,7 @@ fn lane_select(name: &str) -> bool {
 /// `s_wqm_b64` is lowered through each lane's bit of its source and a ballot, which in a half
 /// sees 32 of the 64 bits. The console reads the clock once for the wave; each half would read
 /// it on its own.
-fn crosses_by_name(name: &str) -> bool {
+pub(super) fn crosses_by_name(name: &str) -> bool {
     name.starts_with("v_mbcnt")
         || matches!(
             name,

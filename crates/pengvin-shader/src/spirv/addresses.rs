@@ -80,6 +80,9 @@ impl LoweringCtx<'_> {
     fn rebased_checked_bytes(&mut self, address: u32, bytes: u32) -> (u32, u32) {
         let u64_ty = self.b.ty_u64();
         let (offset, inside) = self.arena_offset(address, bytes);
+        if self.opts.null_window() {
+            return (self.window_address(address), inside);
+        }
         if self.opts.target.addresses == Addresses::Direct {
             return (offset, inside);
         }

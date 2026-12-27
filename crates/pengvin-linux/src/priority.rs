@@ -1,4 +1,5 @@
-use std::io::{Error, Result};
+use std::fs::File;
+use std::io::{Error, Result, Write};
 use std::mem::offset_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -10,6 +11,10 @@ use crate::thread::{self, Class};
 
 const TIDS: usize = 1 << 22;
 const HELLO: &[u8] = b"title 1";
+const UPDATE: &[u8] = b"update 1";
+const DOCKED: &[u8] = b"docked";
+const AGAIN: &str = "again";
+const UPDATED: &str = "updated";
 
 pub const FOLDERS: [&str; 2] = ["/run/pengvin-priority", "/run/host/run/pengvin-priority"];
 
@@ -77,7 +82,7 @@ pub fn socket(folder: &str) -> PathBuf {
     Path::new(folder).join(format!("{}.sock", unsafe { libc::getuid() }))
 }
 
-fn connect(path: &Path) -> Result<OwnedFd> {
+fn connect(path: &Path, message: &[u8], file: Option<&OwnedFd>) -> Result<OwnedFd> {
     // SAFETY: plain integers; a new descriptor or -1.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -100,11 +105,31 @@ fn connect(path: &Path) -> Result<OwnedFd> {
     if unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length) } < 0 {
         return Err(Error::last_os_error());
     }
-    // SAFETY: `HELLO` is `HELLO.len()` readable bytes.
-    if unsafe { libc::send(socket.as_raw_fd(), HELLO.as_ptr().cast(), HELLO.len(), libc::MSG_NOSIGNAL) } < 0 {
+    say(&socket, message, file)?;
+    Ok(socket)
+}
+
+fn say(socket: &OwnedFd, text: &[u8], file: Option<&OwnedFd>) -> Result<()> {
+    let mut space = [0u64; 4];
+    let mut iov = libc::iovec { iov_base: text.as_ptr().cast_mut().cast(), iov_len: text.len() };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    if let Some(file) = file {
+        message.msg_control = space.as_mut_ptr().cast();
+        unsafe {
+            message.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+            libc::CMSG_DATA(header).cast::<i32>().write_unaligned(file.as_raw_fd());
+        }
+    }
+    if unsafe { libc::sendmsg(socket.as_raw_fd(), &message, libc::MSG_NOSIGNAL) } < 0 {
         return Err(Error::last_os_error());
     }
-    Ok(socket)
+    Ok(())
 }
 
 fn hear(socket: &OwnedFd) -> Option<(String, Option<OwnedFd>)> {
@@ -153,21 +178,46 @@ fn adopt(hints: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-fn keep() {
-    let Some(socket) = FOLDERS.iter().find_map(|folder| connect(&socket(folder)).ok()) else {
-        tracing::debug!("CPU priority is not turned on");
-        return;
-    };
-    while let Some((said, hints)) = hear(&socket) {
+fn follow(socket: &OwnedFd) -> bool {
+    let mut again = false;
+    while let Some((said, hints)) = hear(socket) {
+        if let Some(watts) = said.strip_prefix("docked ") {
+            match watts {
+                "0" => tracing::info!("docked power: back to the usual limit until the handheld is plugged in"),
+                watts => tracing::info!(watts, "docked power: on"),
+            }
+            continue;
+        }
+        if let Some(why) = said.strip_prefix("undocked ") {
+            tracing::warn!(why, "docked power: off");
+            continue;
+        }
         match (said.strip_prefix("off "), hints) {
             (None, Some(hints)) => match adopt(&hints) {
                 Ok(()) => tracing::info!("CPU priority: on"),
                 Err(error) => tracing::warn!(%error, "CPU priority: the title could not say which threads come first"),
             },
+            (None, None) if said == AGAIN => again = true,
             (why, _) => {
                 ON.store(false, Ordering::Release);
                 tracing::warn!(why = why.unwrap_or(&said), "CPU priority: off");
             }
+        }
+    }
+    again
+}
+
+fn keep(docked: bool) {
+    loop {
+        let Some(socket) = FOLDERS.iter().find_map(|folder| connect(&socket(folder), HELLO, None).ok()) else {
+            tracing::debug!("CPU priority is not turned on");
+            break;
+        };
+        if docked && let Err(error) = say(&socket, DOCKED, None) {
+            tracing::warn!(%error, "docked power was not asked for");
+        }
+        if !follow(&socket) {
+            break;
         }
     }
     if ON.swap(false, Ordering::AcqRel) {
@@ -175,6 +225,32 @@ fn keep() {
     }
 }
 
-pub fn ask() -> Result<()> {
-    thread::spawn(Class::Background, "priority", 0, keep).map(drop)
+pub fn update(program: &[u8]) -> std::result::Result<(), String> {
+    let program = sealed(program).map_err(|error| error.to_string())?;
+    let path = FOLDERS.iter().map(|folder| socket(folder)).find(|path| path.exists()).ok_or("it is not turned on")?;
+    let socket = connect(&path, UPDATE, Some(&program)).map_err(|error| error.to_string())?;
+    match hear(&socket) {
+        Some((said, _)) if said == UPDATED => Ok(()),
+        Some((said, _)) => Err(said.strip_prefix("off ").unwrap_or(&said).to_owned()),
+        None => Err("its service stopped".into()),
+    }
+}
+
+fn sealed(bytes: &[u8]) -> Result<OwnedFd> {
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    let fd = unsafe { libc::memfd_create(c"pengvin-priority".as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(bytes)?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(file.into())
+}
+
+pub fn ask(docked: bool) -> Result<()> {
+    thread::spawn(Class::Background, "priority", 0, move || keep(docked)).map(drop)
 }

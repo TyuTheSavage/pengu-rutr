@@ -1,0 +1,847 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if000c.h b/drivers/gpu/drm/nouveau/include/nvif/if000c.h
+index e2d1d74..a49ddff 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if000c.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if000c.h
+@@ -78,6 +78,7 @@ struct nvif_vmm_raw_v0 {
+ #define NVIF_VMM_RAW_V0_UNMAP	0x3
+ #define NVIF_VMM_RAW_V0_SPARSE	0x4
+ #define NVIF_VMM_RAW_V0_FLUSH	0x5
++#define NVIF_VMM_RAW_V0_FAULT	0x6
+ 	__u8  op;
+ 	__u8  sparse;
+ 	__u8  ref;
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/vmm.h b/drivers/gpu/drm/nouveau/include/nvif/vmm.h
+index b7b222a..14a5425 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/vmm.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/vmm.h
+@@ -54,5 +54,6 @@ int nvif_vmm_raw_map(struct nvif_vmm *vmm, u64 addr, u64 size, u8 shift,
+ int nvif_vmm_raw_unmap(struct nvif_vmm *vmm, u64 addr, u64 size,
+ 		       u8 shift, bool sparse);
+ int nvif_vmm_raw_flush(struct nvif_vmm *vmm);
++bool nvif_vmm_raw_fault(struct nvif_vmm *vmm, u64 *addr);
+ int nvif_vmm_raw_sparse(struct nvif_vmm *vmm, u64 addr, u64 size, bool ref);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
+index e11c1b0..d6b3a28 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
+@@ -66,6 +66,8 @@ struct nvkm_vmm {
+ 
+ 	bool replay;
+ 
++	struct nvkm_vmm_trail *trail;
++
+ 	struct {
+ 		u64 bar2_pdb;
+ 
+@@ -87,6 +89,7 @@ int nvkm_vmm_join(struct nvkm_vmm *, struct nvkm_memory *inst);
+ void nvkm_vmm_part(struct nvkm_vmm *, struct nvkm_memory *inst);
+ int nvkm_vmm_get(struct nvkm_vmm *, u8 page, u64 size, struct nvkm_vma **);
+ void nvkm_vmm_put(struct nvkm_vmm *, struct nvkm_vma **);
++void nvkm_vmm_fault(struct nvkm_vmm *vmm, int chid, u64 addr);
+ 
+ struct nvkm_vmm_map {
+ 	struct nvkm_memory *memory;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index 534fadb..9703d7c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -341,6 +341,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 				  !READ_ONCE(cli->uvmm.small_pages) &&
+ 				  drm->client.device.info.family >= NV_DEVICE_INFO_V0_TURING;
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_UNMAPS:
++		getparam->value = nouveau_uvmm_unmaps(cli, getparam->value);
++		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS:
+ 		getparam->value = !nvkm_gsp_perf_boost(nvkm_device->gsp);
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index aa32dfd..078d918 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -51,6 +51,14 @@ nouveau_channel_kill(struct nouveau_channel *chan)
+ 		nouveau_fence_context_kill(chan->fence, -ENODEV);
+ }
+ 
++static void
++nouveau_channel_fault(struct work_struct *work)
++{
++	struct nouveau_channel *chan = container_of(work, typeof(*chan), fault);
++
++	nouveau_uvmm_fault(chan->cli);
++}
++
+ static int
+ nouveau_channel_killed(struct nvif_event *event, void *repv, u32 repc)
+ {
+@@ -58,6 +66,7 @@ nouveau_channel_killed(struct nvif_event *event, void *repv, u32 repc)
+ 	struct nouveau_cli *cli = chan->cli;
+ 
+ 	NV_PRINTK(warn, cli, "channel %d killed!\n", chan->chid);
++	queue_work(system_highpri_wq, &chan->fault);
+ 
+ 	if (unlikely(!atomic_read(&chan->killed)))
+ 		nouveau_channel_kill(chan);
+@@ -162,6 +171,7 @@ nouveau_channel_del(struct nouveau_channel **pchan)
+ 		 * a window for a use-after-free.
+ 		 */
+ 		nvif_event_dtor(&chan->kill);
++		cancel_work_sync(&chan->fault);
+ 
+ 		if (chan->fence)
+ 			nouveau_fence(chan->cli->drm)->context_del(chan);
+@@ -226,6 +236,7 @@ nouveau_channel_prep(struct nouveau_cli *cli,
+ 	if (!chan)
+ 		return -ENOMEM;
+ 
++	INIT_WORK(&chan->fault, nouveau_channel_fault);
+ 	chan->cli = cli;
+ 	chan->vmm = nouveau_cli_vmm(cli);
+ 	atomic_set(&chan->killed, 0);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.h b/drivers/gpu/drm/nouveau/nouveau_chan.h
+index e03b383..f135291 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.h
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.h
+@@ -56,6 +56,7 @@ struct nouveau_channel {
+ 	struct nvif_object user;
+ 	struct nvif_object blit;
+ 
++	struct work_struct fault;
+ 	struct nvif_event kill;
+ 	atomic_t killed;
+ };
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index 61306c6..d8bc08b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -95,6 +95,9 @@ nouveau_uvmm_vmm_sparse_ref(struct nouveau_uvmm *uvmm,
+ {
+ 	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
+ 
++	if (addr < uvmm->zero_end)
++		return 0;
++
+ 	return nvif_vmm_raw_sparse(vmm, addr, range, true);
+ }
+ 
+@@ -104,6 +107,9 @@ nouveau_uvmm_vmm_sparse_unref(struct nouveau_uvmm *uvmm,
+ {
+ 	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
+ 
++	if (addr < uvmm->zero_end)
++		return 0;
++
+ 	return nvif_vmm_raw_sparse(vmm, addr, range, false);
+ }
+ 
+@@ -131,7 +137,8 @@ nouveau_uvmm_vmm_unmap(struct nouveau_uvmm *uvmm,
+ {
+ 	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
+ 
+-	return nvif_vmm_raw_unmap(vmm, addr, range, page_shift, sparse);
++	return nvif_vmm_raw_unmap(vmm, addr, range, page_shift,
++				  sparse || addr < uvmm->zero_end);
+ }
+ 
+ MODULE_PARM_DESC(ram_in_l2, "Keep the title's memory that is in RAM in the card's L2 between uses (default: disabled)");
+@@ -200,6 +207,48 @@ nouveau_uvmm_mapped(struct nouveau_cli *cli, u8 shift)
+ 	return bytes;
+ }
+ 
++MODULE_PARM_DESC(late_unmaps, "Clear a page only once the card has run every job sent before (default: disabled)");
++static bool nouveau_late_unmaps;
++module_param_named(late_unmaps, nouveau_late_unmaps, bool, 0600);
++
++MODULE_PARM_DESC(zero_unmapped, "Let the card read zeros where a title has no page instead of losing the channel (default: disabled)");
++static bool nouveau_zero_unmapped;
++module_param_named(zero_unmapped, nouveau_zero_unmapped, bool, 0600);
++
++static void
++nouveau_uvmm_zero_unmapped(struct nouveau_uvmm *uvmm)
++{
++	const u64 end = uvmm->base.kernel_alloc_node.va.addr;
++
++	/* A mapping leaves the VM once its unmap is submitted, but its page tables
++	 * stay in use until that job is cleaned up: an empty VM can still have some.
++	 */
++	if (uvmm->zero_end || !end || uvmm->bound)
++		return;
++
++	if (!nvif_vmm_raw_sparse(&uvmm->vmm.vmm, 0, end, true))
++		uvmm->zero_end = end;
++}
++
++u64
++nouveau_uvmm_unmaps(struct nouveau_cli *cli, u64 flags)
++{
++	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
++
++	if (!uvmm)
++		return 0;
++
++	nouveau_uvmm_lock(uvmm);
++	if (flags & NOUVEAU_UNMAPS_LATE)
++		WRITE_ONCE(uvmm->late_unmaps, true);
++	if (flags & NOUVEAU_UNMAPS_READ_ZERO)
++		nouveau_uvmm_zero_unmapped(uvmm);
++	flags = (uvmm->late_unmaps ? NOUVEAU_UNMAPS_LATE : 0) |
++		(uvmm->zero_end ? NOUVEAU_UNMAPS_READ_ZERO : 0);
++	nouveau_uvmm_unlock(uvmm);
++	return flags;
++}
++
+ static int
+ nouveau_uvma_region_sparse_unref(struct nouveau_uvma_region *reg)
+ {
+@@ -1399,6 +1448,28 @@ bind_resizes_live(struct nouveau_uvmm_bind_job *bind_job)
+ 	return false;
+ }
+ 
++static bool
++bind_unmaps(struct nouveau_uvmm_bind_job *bind_job)
++{
++	struct bind_job_op *op;
++
++	list_for_each_op(op, &bind_job->ops) {
++		struct drm_gpuva_op *va_op;
++
++		if (op->op == OP_UNMAP_SPARSE)
++			return true;
++		if (!op->ops)
++			continue;
++
++		drm_gpuva_for_each_op(va_op, op->ops) {
++			if (va_op->op != DRM_GPUVA_OP_MAP)
++				return true;
++		}
++	}
++
++	return false;
++}
++
+ static int
+ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 			     struct drm_gpuvm_exec *vme)
+@@ -1407,7 +1478,7 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 	struct nouveau_uvmm_bind_job *bind_job = to_uvmm_bind_job(job);
+ 	struct drm_exec *exec = &vme->exec;
+ 	struct bind_job_op *op;
+-	bool resizes = false;
++	bool resizes = false, waits = false;
+ 	int ret;
+ 
+ 	list_for_each_op(op, &bind_job->ops) {
+@@ -1447,6 +1518,7 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 	 * unwind all GPU VA space changes on failure.
+ 	 */
+ 	nouveau_uvmm_lock(uvmm);
++	uvmm->bound = true;
+ 
+ 	list_for_each_op(op, &bind_job->ops) {
+ 		switch (op->op) {
+@@ -1568,7 +1640,8 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 	drm_exec_until_all_locked(exec) {
+ 		ret = bind_lock_validate(job, exec, vme->num_fences);
+ 		resizes = !ret && bind_resizes_live(bind_job);
+-		if (resizes)
++		waits = resizes || (!ret && uvmm->late_unmaps && bind_unmaps(bind_job));
++		if (waits)
+ 			ret = drm_gpuvm_prepare_vm(&uvmm->base, exec,
+ 						   vme->num_fences);
+ 		drm_exec_retry_on_contention(exec);
+@@ -1578,7 +1651,7 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 		}
+ 	}
+ 
+-	if (resizes) {
++	if (waits) {
+ 		ret = drm_sched_job_add_resv_dependencies(&job->base,
+ 							  drm_gpuvm_resv(&uvmm->base),
+ 							  DMA_RESV_USAGE_BOOKKEEP);
+@@ -1586,6 +1659,9 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 			op = list_last_op(&bind_job->ops);
+ 			goto unwind;
+ 		}
++	}
++
++	if (resizes) {
+ 		job->resv_usage = DMA_RESV_USAGE_KERNEL;
+ 		uvmm->placements = true;
+ 	}
+@@ -2045,6 +2121,52 @@ nouveau_uvmm_bo_unmap_all(struct nouveau_bo *nvbo)
+ 	}
+ }
+ 
++void
++nouveau_uvmm_fault(struct nouveau_cli *cli)
++{
++	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
++	struct drm_gpuva *va, *prev = NULL, *next = NULL;
++	struct nouveau_uvma *uvma;
++	struct nouveau_bo *nvbo;
++	const char *sparse;
++	u64 addr;
++
++	if (!uvmm || !nvif_vmm_raw_fault(&uvmm->vmm.vmm, &addr))
++		return;
++
++	nouveau_uvmm_lock(uvmm);
++	sparse = nouveau_uvma_region_find_first(uvmm, addr, 1) ? "sparse" : "plain";
++	drm_gpuvm_for_each_va(va, &uvmm->base) {
++		if (va->va.addr > addr) {
++			next = va;
++			break;
++		}
++		prev = va;
++	}
++
++	if (prev && prev != &uvmm->base.kernel_alloc_node &&
++	    addr - prev->va.addr < prev->va.range) {
++		uvma = uvma_from_va(prev);
++		nvbo = nouveau_gem_object(prev->gem.obj);
++		NV_PRINTK(err, cli,
++			  "fault: %llx is %s, in %llx+%llx from byte %llx of %llx in %s memory, kind %02x, sizes %x, %s in pages of 2^%d\n",
++			  addr, sparse, prev->va.addr, prev->va.range,
++			  prev->gem.offset, (u64)nvbo->bo.base.size,
++			  nvbo->resident == TTM_PL_VRAM ? "card" : "system",
++			  uvma->kind, uvma->shifts,
++			  uvma->mapped_shift ? "mapped" : "not mapped", uvma->mapped_shift);
++	} else {
++		NV_PRINTK(err, cli,
++			  "fault: %llx is %s and in no mapping, %llx after %llx+%llx, %llx before %llx+%llx\n",
++			  addr, sparse,
++			  prev ? addr - prev->va.addr - prev->va.range : 0,
++			  prev ? prev->va.addr : 0, prev ? prev->va.range : 0,
++			  next ? next->va.addr - addr : 0,
++			  next ? next->va.addr : 0, next ? next->va.range : 0);
++	}
++	nouveau_uvmm_unlock(uvmm);
++}
++
+ static void
+ nouveau_uvmm_free(struct drm_gpuvm *gpuvm)
+ {
+@@ -2130,6 +2252,9 @@ nouveau_uvmm_ioctl_vm_init(struct drm_device *dev,
+ 		goto out_gpuvm_fini;
+ 
+ 	uvmm->vmm.cli = cli;
++	uvmm->late_unmaps = nouveau_late_unmaps;
++	if (nouveau_zero_unmapped)
++		nouveau_uvmm_zero_unmapped(uvmm);
+ 	cli->uvmm.ptr = uvmm;
+ 	mutex_unlock(&cli->mutex);
+ 
+@@ -2181,6 +2306,8 @@ nouveau_uvmm_fini(struct nouveau_uvmm *uvmm)
+ 	WARN(!mtree_empty(&uvmm->region_mt),
+ 	     "nouveau_uvma_region tree not empty, potentially leaking memory.");
+ 	__mt_destroy(&uvmm->region_mt);
++	if (uvmm->zero_end)
++		nvif_vmm_raw_sparse(&uvmm->vmm.vmm, 0, uvmm->zero_end, false);
+ 	nouveau_uvmm_unlock(uvmm);
+ 
+ 	mutex_lock(&cli->mutex);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index 87d0671..1fc7ff6 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -14,6 +14,9 @@ struct nouveau_uvmm {
+ 	struct mutex mutex;
+ 	bool placements;
+ 	bool ram_in_l2;
++	bool late_unmaps;
++	bool bound;
++	u64 zero_end;
+ };
+ 
+ struct nouveau_uvma_region {
+@@ -90,6 +93,8 @@ int nouveau_uvmm_ioctl_vm_bind(struct drm_device *dev, void *data,
+ 			       struct drm_file *file_priv);
+ 
+ u64 nouveau_uvmm_mapped(struct nouveau_cli *cli, u8 shift);
++u64 nouveau_uvmm_unmaps(struct nouveau_cli *cli, u64 flags);
++void nouveau_uvmm_fault(struct nouveau_cli *cli);
+ 
+ static inline void nouveau_uvmm_lock(struct nouveau_uvmm *uvmm)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvif/vmm.c b/drivers/gpu/drm/nouveau/nvif/vmm.c
+index ad6fa06..9b41299 100644
+--- a/drivers/gpu/drm/nouveau/nvif/vmm.c
++++ b/drivers/gpu/drm/nouveau/nvif/vmm.c
+@@ -187,6 +187,21 @@ nvif_vmm_raw_flush(struct nvif_vmm *vmm)
+ 				&args, sizeof(args));
+ }
+ 
++bool
++nvif_vmm_raw_fault(struct nvif_vmm *vmm, u64 *addr)
++{
++	struct nvif_vmm_raw_v0 args = {
++		.version = 0,
++		.op = NVIF_VMM_RAW_V0_FAULT,
++	};
++
++	if (nvif_object_mthd(&vmm->object, NVIF_VMM_V0_RAW, &args, sizeof(args)))
++		return false;
++
++	*addr = args.addr;
++	return args.size;
++}
++
+ int
+ nvif_vmm_raw_sparse(struct nvif_vmm *vmm, u64 addr, u64 size, bool ref)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c
+index d5dc473..34e7669 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fifo.c
+@@ -7,6 +7,7 @@
+ #include <subdev/mmu.h>
+ #include <engine/fifo/priv.h>
+ #include <engine/fifo/chan.h>
++#include <engine/fifo/chid.h>
+ #include <engine/fifo/runl.h>
+ 
+ #include "nvhw/drf.h"
+@@ -161,6 +162,47 @@ r570_cgrp_share(struct nvkm_gsp_object *cgrp, u32 handle, struct nvkm_vmm *vmm,
+ 	return nvkm_gsp_rm_alloc_wr(share, args);
+ }
+ 
++struct r570_fifo_vmm {
++	struct work_struct put;
++	struct nvkm_vmm *vmm;
++};
++
++static void
++r570_fifo_vmm_put(struct work_struct *work)
++{
++	struct r570_fifo_vmm *held = container_of(work, typeof(*held), put);
++
++	nvkm_vmm_unref(&held->vmm);
++	kfree(held);
++}
++
++static void
++r570_fifo_fault(struct nvkm_fifo *fifo, int chid, u64 addr)
++{
++	struct nvkm_chid *chids = fifo->chid;
++	struct r570_fifo_vmm *held;
++	struct nvkm_chan *chan;
++	unsigned long flags;
++
++	if (chid < 0 || chid >= chids->nr)
++		return;
++
++	held = kzalloc(sizeof(*held), GFP_KERNEL);
++	if (!held)
++		return;
++	INIT_WORK(&held->put, r570_fifo_vmm_put);
++
++	spin_lock_irqsave(&chids->lock, flags);
++	chan = chids->data[chid];
++	if (chan && chan->vmm)
++		held->vmm = nvkm_vmm_ref(chan->vmm);
++	spin_unlock_irqrestore(&chids->lock, flags);
++
++	if (held->vmm)
++		nvkm_vmm_fault(held->vmm, chid, addr);
++	schedule_work(&held->put);
++}
++
+ static int
+ r570_fifo_rc_triggered(void *priv, u32 fn, void *repv, u32 repc)
+ {
+@@ -176,6 +218,10 @@ r570_fifo_rc_triggered(void *priv, u32 fn, void *repv, u32 repc)
+ 		   msg->scope, msg->partitionAttributionId,
+ 		   msg->mmuFaultAddrHi, msg->mmuFaultAddrLo, msg->mmuFaultType);
+ 
++	if (msg->exceptType == ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT)
++		r570_fifo_fault(gsp->subdev.device->fifo, msg->chid,
++				(u64)msg->mmuFaultAddrHi << 32 | msg->mmuFaultAddrLo);
++
+ 	r535_fifo_rc_chid(gsp->subdev.device->fifo, msg->chid);
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h
+index 29b6e5d..1524d15 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/fifo.h
+@@ -213,6 +213,8 @@ typedef struct NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS {
+     NvU32 numValidEntries;
+ } NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS;
+ 
++#define ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT           (31)
++
+ typedef struct rpc_rc_triggered_v17_02
+ {
+     NvU32      nv2080EngineType;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c
+index 551023c..7e2659a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c
+@@ -485,6 +485,9 @@ nvkm_uvmm_mthd_raw(struct nvkm_uvmm *uvmm, void *argv, u32 argc)
+ 	case NVIF_VMM_RAW_V0_FLUSH:
+ 		nvkm_vmm_raw_flush(uvmm->vmm);
+ 		return 0;
++	case NVIF_VMM_RAW_V0_FAULT:
++		args->v0.size = nvkm_vmm_faulted(uvmm->vmm, &args->v0.addr);
++		return 0;
+ 	case NVIF_VMM_RAW_V0_SPARSE:
+ 		return nvkm_uvmm_mthd_raw_sparse(uvmm, &args->v0);
+ 	default:
+@@ -575,6 +578,8 @@ nvkm_uvmm_new(const struct nvkm_oclass *oclass, void *argv, u32 argc,
+ 		uvmm->vmm = nvkm_vmm_ref(mmu->vmm);
+ 	}
+ 	uvmm->vmm->managed.raw = raw;
++	if (raw)
++		nvkm_vmm_trail_new(uvmm->vmm);
+ 
+ 	if (mmu->func->promote_vmm) {
+ 		ret = mmu->func->promote_vmm(uvmm->vmm);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c
+index a9daa5a..a2939ce 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c
+@@ -24,6 +24,8 @@
+ 
+ #include <subdev/fb.h>
+ 
++#include <linux/ktime.h>
++
+ static void
+ nvkm_vmm_pt_del(struct nvkm_vmm_pt **ppgt)
+ {
+@@ -1669,6 +1671,263 @@ nvkm_vmm_map_locked(struct nvkm_vmm *vmm, struct nvkm_vma *vma,
+ 	return 0;
+ }
+ 
++enum nvkm_vmm_change_type {
++	NVKM_VMM_MAPPED_VRAM,
++	NVKM_VMM_MAPPED_HOST,
++	NVKM_VMM_CLEARED,
++	NVKM_VMM_MADE_SPARSE,
++	NVKM_VMM_LEFT_SPARSE,
++};
++
++struct nvkm_vmm_change {
++	u64 time;
++	u64 addr;
++	u64 size;
++	u8 shift;
++	u8 type;
++};
++
++struct nvkm_vmm_trail {
++	spinlock_t lock;
++	bool faulted;
++	u64 fault;
++	struct nvkm_vmm_changes {
++		u32 count;
++		struct nvkm_vmm_change at[16384];
++	} maps, clears;
++};
++
++void
++nvkm_vmm_trail_new(struct nvkm_vmm *vmm)
++{
++	if (vmm->trail)
++		return;
++
++	vmm->trail = kvzalloc(sizeof(*vmm->trail), GFP_KERNEL);
++	if (vmm->trail)
++		spin_lock_init(&vmm->trail->lock);
++}
++
++static void
++nvkm_vmm_trail_add(struct nvkm_vmm *vmm, enum nvkm_vmm_change_type type,
++		   u64 addr, u64 size, u8 shift)
++{
++	struct nvkm_vmm_trail *trail = vmm->trail;
++	struct nvkm_vmm_changes *changes;
++
++	if (!trail)
++		return;
++
++	changes = type < NVKM_VMM_CLEARED ? &trail->maps : &trail->clears;
++	spin_lock(&trail->lock);
++	changes->at[changes->count++ % ARRAY_SIZE(changes->at)] = (struct nvkm_vmm_change) {
++		.time = ktime_get_ns(),
++		.addr = addr,
++		.size = size,
++		.shift = shift,
++		.type = type,
++	};
++	spin_unlock(&trail->lock);
++}
++
++static const struct nvkm_vmm_change *
++nvkm_vmm_trail_before(const struct nvkm_vmm_changes *changes, u32 *left, u64 addr)
++{
++	while (*left) {
++		const u32 i = changes->count - 1 -
++			      (min_t(u32, changes->count, ARRAY_SIZE(changes->at)) - *left);
++		const struct nvkm_vmm_change *change = &changes->at[i % ARRAY_SIZE(changes->at)];
++
++		--*left;
++		if (addr >= change->addr && addr - change->addr < change->size)
++			return change;
++	}
++	return NULL;
++}
++
++static void
++nvkm_vmm_trail_print(struct nvkm_vmm *vmm, u64 addr, u64 now)
++{
++	static const char *const did[] = {
++		[NVKM_VMM_MAPPED_VRAM] = "mapped to the card's memory",
++		[NVKM_VMM_MAPPED_HOST] = "mapped to system memory",
++		[NVKM_VMM_CLEARED] = "cleared",
++		[NVKM_VMM_MADE_SPARSE] = "made sparse",
++		[NVKM_VMM_LEFT_SPARSE] = "no longer sparse",
++	};
++	struct nvkm_subdev *subdev = &vmm->mmu->subdev;
++	struct nvkm_vmm_trail *trail = vmm->trail;
++	const struct nvkm_vmm_change *map, *clear;
++	struct nvkm_vmm_change found[6];
++	u32 maps, clears, nr = 0;
++	u64 oldest = 0;
++
++	spin_lock(&trail->lock);
++	maps = min_t(u32, trail->maps.count, ARRAY_SIZE(trail->maps.at));
++	clears = min_t(u32, trail->clears.count, ARRAY_SIZE(trail->clears.at));
++	if (clears == ARRAY_SIZE(trail->clears.at))
++		oldest = trail->clears.at[trail->clears.count % clears].time;
++
++	map = nvkm_vmm_trail_before(&trail->maps, &maps, addr);
++	clear = nvkm_vmm_trail_before(&trail->clears, &clears, addr);
++	while (nr < ARRAY_SIZE(found) && (map || clear)) {
++		if (map && (!clear || map->time > clear->time)) {
++			found[nr++] = *map;
++			map = nvkm_vmm_trail_before(&trail->maps, &maps, addr);
++		} else {
++			found[nr++] = *clear;
++			clear = nvkm_vmm_trail_before(&trail->clears, &clears, addr);
++		}
++	}
++	spin_unlock(&trail->lock);
++
++	for (u32 i = 0; i < nr; i++) {
++		const s64 us = div_s64((s64)(now - found[i].time), 1000);
++
++		nvkm_error(subdev, "fault: %016llx+%llx %s in pages of 2^%d, %lld us %s\n",
++			   found[i].addr, found[i].size, did[found[i].type], found[i].shift,
++			   abs(us), us < 0 ? "after" : "before");
++	}
++	if (!nr && oldest)
++		nvkm_error(subdev, "fault: nothing cleared it in the last %lld ms\n",
++			   div_s64((s64)(now - oldest), NSEC_PER_MSEC));
++	else if (!nr)
++		nvkm_error(subdev, "fault: nothing ever mapped or cleared it\n");
++}
++
++static void
++nvkm_vmm_read(struct nvkm_mmu_pt *pt, u32 index, u32 size, u64 *data)
++{
++	u32 i;
++
++	nvkm_kmap(pt->memory);
++	for (i = 0; i < size / 8; i++) {
++		const u64 at = pt->base + (u64)index * size + i * 8;
++
++		data[i] = nvkm_ro32(pt->memory, at) |
++			  (u64)nvkm_ro32(pt->memory, at + 4) << 32;
++	}
++	nvkm_done(pt->memory);
++}
++
++static void
++nvkm_vmm_tables_print(struct nvkm_vmm *vmm, int chid, u64 addr)
++{
++	struct nvkm_subdev *subdev = &vmm->mmu->subdev;
++	const struct nvkm_vmm_page *page = vmm->func->page;
++	const struct nvkm_vmm_desc *desc;
++	struct nvkm_vmm_pt *pgt = vmm->pd;
++	u32 index[NVKM_VMM_LEVELS_MAX];
++	u64 data[2], pte[2] = {};
++	char dirs[160] = "";
++	bool sparse = false;
++	int len = 0, lvl;
++	u8 shift = 0;
++	u64 bits;
++
++	while (page[1].shift)
++		page++;
++	desc = page->desc;
++
++	bits = addr >> page->shift;
++	for (lvl = 0; desc[lvl].bits; lvl++) {
++		index[lvl] = bits & ((1 << desc[lvl].bits) - 1);
++		bits >>= desc[lvl].bits;
++	}
++
++	for (lvl--; lvl > 0; lvl--) {
++		/* A directory is listed before it gets its memory. */
++		if (!pgt->pt[0]) {
++			sparse = pgt->sparse;
++			pgt = NULL;
++			break;
++		}
++		nvkm_vmm_read(pgt->pt[0], index[lvl], desc[lvl].size, data);
++		len += scnprintf(dirs + len, sizeof(dirs) - len, " %llx", data[0]);
++		if (desc[lvl].size == 16)
++			len += scnprintf(dirs + len, sizeof(dirs) - len, ":%llx", data[1]);
++		if (nvkm_vmm_pde_leaf(pgt, index[lvl]))
++			shift = page->shift + desc[0].bits;
++		sparse = NVKM_VMM_PDE_SPARSED(pgt->pde[index[lvl]]);
++		pgt = pgt->pde[index[lvl]];
++		if (NVKM_VMM_PDE_INVALID(pgt)) {
++			pgt = NULL;
++			break;
++		}
++	}
++
++	if (pgt) {
++		const u32 sptb = desc[0].bits - page[-1].desc->bits;
++		const union nvkm_pte_tracker *track = &pgt->pte[index[0] >> sptb];
++
++		if (pgt->pt[0])
++			nvkm_vmm_read(pgt->pt[0], index[0] >> sptb, page[-1].desc->size, &pte[0]);
++		if (pgt->pt[1])
++			nvkm_vmm_read(pgt->pt[1], index[0], desc[0].size, &pte[1]);
++		sparse = pgt->sparse || track->s.sparse;
++		if (!shift && pte[0] & 1)
++			shift = page[-1].shift;
++		else if (!shift && !pte[0] && pte[1] & 1)
++			shift = page->shift;
++
++		len += scnprintf(dirs + len, sizeof(dirs) - len, ", 64K %s%llx, 4K %s%llx, %d in use",
++				 pgt->pt[0] ? "" : "none ", pte[0],
++				 pgt->pt[1] ? "" : "none ", pte[1], track->s.sptes);
++	}
++
++	if (shift)
++		nvkm_error(subdev, "fault: channel %d at %llx, which now has a page of 2^%d\n",
++			   chid, addr, shift);
++	else
++		nvkm_error(subdev, "fault: channel %d at %llx, which has no page%s\n",
++			   chid, addr, sparse ? " but is sparse" : "");
++	nvkm_error(subdev, "fault: tables%s\n", dirs);
++}
++
++void
++nvkm_vmm_fault(struct nvkm_vmm *vmm, int chid, u64 addr)
++{
++	struct nvkm_vmm_trail *trail = vmm->trail;
++	const u64 now = ktime_get_ns();
++	bool held;
++	int i;
++
++	for (i = 0; !(held = mutex_trylock(&vmm->mutex.map)) && i < 200; i++)
++		usleep_range(200, 500);
++	if (held) {
++		nvkm_vmm_tables_print(vmm, chid, addr);
++		mutex_unlock(&vmm->mutex.map);
++	} else {
++		nvkm_error(&vmm->mmu->subdev, "fault: channel %d at %llx, tables busy\n",
++			   chid, addr);
++	}
++
++	if (trail) {
++		nvkm_vmm_trail_print(vmm, addr, now);
++		spin_lock(&trail->lock);
++		trail->fault = addr;
++		trail->faulted = true;
++		spin_unlock(&trail->lock);
++	}
++}
++
++bool
++nvkm_vmm_faulted(struct nvkm_vmm *vmm, u64 *addr)
++{
++	struct nvkm_vmm_trail *trail = vmm->trail;
++	bool faulted;
++
++	if (!trail)
++		return false;
++
++	spin_lock(&trail->lock);
++	faulted = trail->faulted;
++	trail->faulted = false;
++	*addr = trail->fault;
++	spin_unlock(&trail->lock);
++	return faulted;
++}
++
+ int
+ nvkm_vmm_map(struct nvkm_vmm *vmm, struct nvkm_vma *vma, void *argv, u32 argc,
+ 	     struct nvkm_vmm_map *map)
+@@ -1676,8 +1935,15 @@ nvkm_vmm_map(struct nvkm_vmm *vmm, struct nvkm_vma *vma, void *argv, u32 argc,
+ 	int ret;
+ 
+ 	if (nvkm_vmm_in_managed_range(vmm, vma->addr, vma->size) &&
+-	    vmm->managed.raw)
+-		return nvkm_vmm_map_locked(vmm, vma, argv, argc, map);
++	    vmm->managed.raw) {
++		ret = nvkm_vmm_map_locked(vmm, vma, argv, argc, map);
++		if (!ret)
++			nvkm_vmm_trail_add(vmm, nvkm_memory_target(map->memory) ==
++					   NVKM_MEM_TARGET_VRAM ? NVKM_VMM_MAPPED_VRAM :
++								  NVKM_VMM_MAPPED_HOST,
++					   vma->addr, vma->size, map->page->shift);
++		return ret;
++	}
+ 
+ 	mutex_lock(&vmm->mutex.vmm);
+ 	ret = nvkm_vmm_map_locked(vmm, vma, argv, argc, map);
+@@ -1961,6 +2227,7 @@ nvkm_vmm_raw_unmap(struct nvkm_vmm *vmm, u64 addr, u64 size,
+ 		      sparse ? func->sparse : func->invalid ? func->invalid :
+ 							      func->unmap);
+ 	mutex_unlock(&vmm->mutex.map);
++	nvkm_vmm_trail_add(vmm, NVKM_VMM_CLEARED, addr, size, page->shift);
+ }
+ 
+ void
+@@ -2001,6 +2268,9 @@ nvkm_vmm_raw_sparse(struct nvkm_vmm *vmm, u64 addr, u64 size, bool ref)
+ 	mutex_lock(&vmm->mutex.ref);
+ 	ret = nvkm_vmm_ptes_sparse(vmm, addr, size, ref);
+ 	mutex_unlock(&vmm->mutex.ref);
++	if (!ret)
++		nvkm_vmm_trail_add(vmm, ref ? NVKM_VMM_MADE_SPARSE : NVKM_VMM_LEFT_SPARSE,
++				   addr, size, PAGE_SHIFT);
+ 
+ 	return ret;
+ }
+@@ -2067,6 +2337,7 @@ nvkm_vmm_del(struct kref *kref)
+ {
+ 	struct nvkm_vmm *vmm = container_of(kref, typeof(*vmm), kref);
+ 	nvkm_vmm_dtor(vmm);
++	kvfree(vmm->trail);
+ 	kfree(vmm);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h
+index 4faf3fe..08e80d3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h
+@@ -192,6 +192,8 @@ void nvkm_vmm_raw_unmap(struct nvkm_vmm *vmm, u64 addr, u64 size,
+ 			bool sparse, u8 refd, bool defer);
+ void nvkm_vmm_raw_flush(struct nvkm_vmm *vmm);
+ int nvkm_vmm_raw_sparse(struct nvkm_vmm *, u64 addr, u64 size, bool ref);
++void nvkm_vmm_trail_new(struct nvkm_vmm *vmm);
++bool nvkm_vmm_faulted(struct nvkm_vmm *vmm, u64 *addr);
+ 
+ static inline bool
+ nvkm_vmm_in_managed_range(struct nvkm_vmm *vmm, u64 start, u64 size)
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index 56fab64..d101db9 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -78,6 +78,9 @@ extern "C" {
+ #define NOUVEAU_GEM_PLACE_VERSION 3
+ #define NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES 0x50564702
+ #define NOUVEAU_LIVE_PAGES_OFF 0x534d
++#define NOUVEAU_GETPARAM_PENGVIN_UNMAPS 0x50564706
++#define NOUVEAU_UNMAPS_LATE (1 << 0)
++#define NOUVEAU_UNMAPS_READ_ZERO (1 << 1)
+ #define NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS 0x50564703
+ #define NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE 0x50564704
+ #define NOUVEAU_GEM_PLACE_MAX 32

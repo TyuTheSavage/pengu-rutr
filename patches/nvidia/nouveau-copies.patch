@@ -1,0 +1,389 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
+index ed5c6e0..4ad20ed 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/gsp.h
+@@ -237,6 +237,11 @@ struct nvkm_gsp {
+ 		u8 tpcs;
+ 	} gr;
+ 
++	struct {
++		u32 stubbed;
++	} ce;
++
++
+ 	struct nvkm_rm *rm;
+ 
+ 	struct {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 422c0ac..7820d20 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -1019,7 +1019,8 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	 * software copy, which might take several minutes to finish.
+ 	 */
+ 	if (!placing)
+-		nouveau_fence_wait(fence, false, false);
++		nouveau_fence_wait(fence, drm->client.device.info.family >= NV_DEVICE_INFO_V0_AMPERE,
++				   false);
+ 	ret = ttm_bo_move_accel_cleanup(bo, &fence->base, evict, false,
+ 					new_reg);
+ 	if (ret && placing)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_boa0b5.c b/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+index dff2ae0..5d77dc5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
++++ b/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+@@ -28,4 +28,5 @@
+  */
++#include "nouveau_drv.h"
+ #include "nouveau_bo.h"
+ #include "nouveau_dma.h"
+ #include "nouveau_mem.h"
+@@ -34,6 +35,52 @@
+ 
+ #include <nvhw/class/cla0b5.h>
+ 
++#define NVE0_BO_MOVE_SPAN SZ_1G
++
++static int
++nve0_bo_move_linear(struct nouveau_channel *chan, u64 src, u64 dst, u64 size)
++{
++	struct nvif_push *push = &chan->chan.push;
++	int ret;
++
++	while (size) {
++		const u32 span = min_t(u64, size, NVE0_BO_MOVE_SPAN);
++
++		ret = PUSH_WAIT(push, 9);
++		if (ret)
++			return ret;
++
++		PUSH_MTHD(push, NVA0B5, OFFSET_IN_UPPER,
++			  NVVAL(NVA0B5, OFFSET_IN_UPPER, UPPER, upper_32_bits(src)),
++
++					OFFSET_IN_LOWER, lower_32_bits(src),
++
++					OFFSET_OUT_UPPER,
++			  NVVAL(NVA0B5, OFFSET_OUT_UPPER, UPPER, upper_32_bits(dst)),
++
++					OFFSET_OUT_LOWER, lower_32_bits(dst));
++		PUSH_MTHD(push, NVA0B5, LINE_LENGTH_IN, span);
++
++		PUSH_IMMD(push, NVA0B5, LAUNCH_DMA,
++			  NVDEF(NVA0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE, NON_PIPELINED) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, FLUSH_ENABLE, TRUE) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, SEMAPHORE_TYPE, NONE) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, INTERRUPT_TYPE, NONE) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, SRC_MEMORY_LAYOUT, PITCH) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, DST_MEMORY_LAYOUT, PITCH) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, MULTI_LINE_ENABLE, FALSE) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, REMAP_ENABLE, FALSE) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, BYPASS_L2, USE_PTE_SETTING) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, SRC_TYPE, VIRTUAL) |
++			  NVDEF(NVA0B5, LAUNCH_DMA, DST_TYPE, VIRTUAL));
++
++		src += span;
++		dst += span;
++		size -= span;
++	}
++	return 0;
++}
++
+ int
+ nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+ 		  struct ttm_resource *old_reg, struct ttm_resource *new_reg)
+@@ -42,6 +89,10 @@ nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+ 	struct nvif_push *push = &chan->chan.push;
+ 	int ret;
+ 
++	if (chan->cli->device.info.family >= NV_DEVICE_INFO_V0_PASCAL)
++		return nve0_bo_move_linear(chan, mem->vma[0].addr, mem->vma[1].addr,
++					   ALIGN((u64)new_reg->size, PAGE_SIZE));
++
+ 	ret = PUSH_WAIT(push, 10);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+index 76ee938..76d5846 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+@@ -523,6 +523,13 @@ r535_fifo_runl_ctor(struct nvkm_fifo *fifo)
+ 			continue;
+ 		}
+ 
++		if (type == NVKM_ENGINE_CE && gsp->ce.stubbed & BIT(inst) &&
++		    !nvkm_runl_find_engn(engn, runl, engn->engine->subdev.type == NVKM_ENGINE_GR)) {
++			RUNL_DEBUG(runl, "skip LCE %d - no PCE", inst);
++			nvkm_runl_del(runl);
++			continue;
++		}
++
+ 		ret = nvkm_rm_engine_new(gsp->rm, type, inst);
+ 		if (ret) {
+ 			nvkm_runl_del(runl);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
+index fe590a0..4473f7e 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
+@@ -1824,11 +1824,12 @@ done:
+ 		nvkm_gsp_mem_dtor(&gsp->sr.meta);
+ 		nvkm_gsp_radix3_dtor(gsp, &gsp->sr.radix3);
+ 		nvkm_gsp_sg_free(gsp->subdev.device, &gsp->sr.sgt);
+-		return ret;
++	} else if (ret == 0) {
++		ret = r535_gsp_postinit(gsp);
+ 	}
+ 
+-	if (ret == 0)
+-		ret = r535_gsp_postinit(gsp);
++	if (ret == 0 && gsp->rm->api->gsp->load)
++		gsp->rm->api->gsp->load(gsp);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild
+index 5db0e70..18644ad 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/Kbuild
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: MIT
+ nvkm-y += nvkm/subdev/gsp/rm/r570/rm.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/gsp.o
++nvkm-y += nvkm/subdev/gsp/rm/r570/ce.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/client.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/fbsr.o
+ nvkm-y += nvkm/subdev/gsp/rm/r570/disp.o
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c
+new file mode 100644
+index 0000000..8dcdd8c
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c
+@@ -0,0 +1,135 @@
++/* SPDX-License-Identifier: MIT */
++#include <rm/rm.h>
++
++#include <core/option.h>
++
++#include "nvrm/ce.h"
++#include "nvrm/engine.h"
++
++#include <nvhw/drf.h>
++
++static void
++r570_ce_show(struct nvkm_gsp *gsp, const char *when, unsigned long lces)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	NV2080_CTRL_CE_GET_CE_PCE_MASK_PARAMS *ctrl;
++	char text[128] = "";
++	int inst, len = 0;
++
++	for_each_set_bit(inst, &lces, 32) {
++		ctrl = nvkm_gsp_rm_ctrl_get(subdevice, NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK,
++					    sizeof(*ctrl));
++		if (IS_ERR(ctrl))
++			return;
++
++		ctrl->ceEngineType = NV2080_ENGINE_TYPE_COPY0 + inst;
++		if (nvkm_gsp_rm_ctrl_push(subdevice, &ctrl, sizeof(*ctrl)) == 0 && ctrl->pceMask)
++			len += scnprintf(text + len, sizeof(text) - len, " %d:%x",
++					 inst, ctrl->pceMask);
++		if (!IS_ERR_OR_NULL(ctrl))
++			nvkm_gsp_rm_ctrl_done(subdevice, ctrl);
++	}
++
++	nvkm_info(&gsp->subdev, "copy engines %s:%s\n", when, text);
++}
++
++static int
++r570_ce_split(struct nvkm_gsp *gsp, NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_V2_PARAMS *map)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	NV2080_CTRL_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE_PARAMS *ctrl;
++	unsigned long pces, lces;
++	u32 shared = 0;
++	int ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(subdevice,
++				    NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	ctrl->lceType = NV2080_CTRL_CE_LCE_TYPE_SCRUB;
++	ret = nvkm_gsp_rm_ctrl_push(subdevice, &ctrl, sizeof(*ctrl));
++	if (ret) {
++		nvkm_gsp_rm_ctrl_done(subdevice, ctrl);
++		return ret;
++	}
++
++	pces = ctrl->supportedPceMask;
++	lces = ctrl->supportedLceMask & ~0xfu;
++	if (!ctrl->numPces || !ctrl->numLces ||
++	    ctrl->numPces * ctrl->numLces > hweight_long(pces) ||
++	    ctrl->numLces > hweight_long(lces))
++		ret = -EINVAL;
++
++	for (int i = 0; i < NV2080_CTRL_MAX_PCES; i++)
++		map->pceLceMap[i] = NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_INVALID_LCE;
++
++	for (u32 i = 0; !ret && i < ctrl->numLces; i++) {
++		const u32 lce = __ffs(lces);
++
++		for (u32 j = 0; j < ctrl->numPces; j++) {
++			map->pceLceMap[__ffs(pces)] = lce;
++			pces &= pces - 1;
++		}
++		if (!shared && lce & 1)
++			shared = lce;
++		map->exposeCeMask |= BIT(lce);
++		lces &= lces - 1;
++	}
++	nvkm_gsp_rm_ctrl_done(subdevice, ctrl);
++
++	map->grceConfig[0] = NVVAL(NV_CE_BASE, GRCE_CONFIG, SHARED, 1) |
++			     NVVAL(NV_CE_BASE, GRCE_CONFIG, SHARED_LCE, shared);
++	map->bUpdateNvlinkPceLce = true;
++	return ret;
++}
++
++void
++r570_ce_load(struct nvkm_gsp *gsp)
++{
++	struct nvkm_gsp_object *subdevice = &gsp->internal.device.subdevice;
++	NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_V2_PARAMS map = {}, *ctrl;
++	NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS *stubs;
++	int ret;
++
++	if (!nvkm_boolopt(gsp->subdev.device->cfgopt, "NvCopyEngines", true))
++		return;
++
++	if (gsp->subdev.device->card_type >= GH100 && gsp->subdev.device->card_type < GB20x)
++		return;
++
++	if (gsp->subdev.device->card_type >= GB20x) {
++		ret = r570_ce_split(gsp, &map);
++		if (ret)
++			goto fail;
++	}
++
++	r570_ce_show(gsp, "before", map.exposeCeMask ? map.exposeCeMask | BIT(0) : 0x1f);
++
++	ctrl = nvkm_gsp_rm_ctrl_get(subdevice, NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl)) {
++		ret = PTR_ERR(ctrl);
++		goto fail;
++	}
++
++	*ctrl = map;
++	ret = nvkm_gsp_rm_ctrl_wr(subdevice, ctrl);
++	if (ret)
++		goto fail;
++
++	stubs = nvkm_gsp_rm_ctrl_rd(subdevice, NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB, sizeof(*stubs));
++	if (IS_ERR(stubs)) {
++		ret = PTR_ERR(stubs);
++		goto fail;
++	}
++	gsp->ce.stubbed = stubs->stubbedCeMask;
++	nvkm_gsp_rm_ctrl_done(subdevice, stubs);
++
++	r570_ce_show(gsp, "after", map.exposeCeMask ? map.exposeCeMask | BIT(0) : 0x1f);
++	return;
++
++fail:
++	nvkm_warn(&gsp->subdev, "copy engines left as the card booted: %d\n", ret);
++}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
+index ea38a94..46c47ea 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
+@@ -253,6 +253,7 @@ r570_gsp_gcx_ready(struct nvkm_gsp *gsp)
+ const struct nvkm_rm_api_gsp
+ r570_gsp = {
+ 	.set_rmargs = r570_gsp_set_rmargs,
++	.load = r570_ce_load,
+ 	.set_system_info = r570_gsp_set_system_info,
+ 	.get_static_info = r570_gsp_get_static_info,
+ 	.xlat_mc_engine_idx = r570_gsp_xlat_mc_engine_idx,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/ce.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/ce.h
+new file mode 100644
+index 0000000..230c393
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/ce.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: MIT */
++
++/* Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved. */
++
++#ifndef __NVRM_CE_R570_H__
++#define __NVRM_CE_R570_H__
++#include <nvrm/nvtypes.h>
++
++/* Excerpt of RM headers from open-gpu-kernel-modules 570.144 */
++
++#define NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK (0x20802a02)
++
++typedef struct NV2080_CTRL_CE_GET_CE_PCE_MASK_PARAMS {
++    NvU32 ceEngineType;
++    NvU32 pceMask;
++} NV2080_CTRL_CE_GET_CE_PCE_MASK_PARAMS;
++
++#define NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB (0x20802a06)
++
++typedef struct NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS {
++    NvU32 stubbedCeMask;
++} NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS;
++
++#define NV2080_CTRL_MAX_PCES                  32
++#define NV2080_CTRL_MAX_GRCES                 4
++
++#define NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_INVALID_LCE      0xf
++
++#define NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 (0x20802a0d)
++
++typedef struct NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_V2_PARAMS {
++    NvU32  pceLceMap[NV2080_CTRL_MAX_PCES];
++    NvU32  grceConfig[NV2080_CTRL_MAX_GRCES];
++    NvU32  exposeCeMask;
++    NvBool bUpdateNvlinkPceLce;
++    NvU32  shimInstance;
++} NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_V2_PARAMS;
++
++typedef enum NV2080_CTRL_CE_LCE_TYPE {
++    NV2080_CTRL_CE_LCE_TYPE_SCRUB = 3,
++} NV2080_CTRL_CE_LCE_TYPE;
++
++#define NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE (0x20802a0f)
++
++typedef struct NV2080_CTRL_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE_PARAMS {
++    NV2080_CTRL_CE_LCE_TYPE lceType;
++    NvU32                   numPces;
++    NvU32                   numLces;
++    NvU32                   supportedPceMask;
++    NvU32                   supportedLceMask;
++    NvU32                   pcePerHshub;
++} NV2080_CTRL_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE_PARAMS;
++
++#define NV_CE_BASE_GRCE_CONFIG_SHARED             30:30
++#define NV_CE_BASE_GRCE_CONFIG_SHARED_LCE         3:0
++#endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index 17480d4..cb6272a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -37,6 +37,7 @@ struct nvkm_rm_api {
+ 		int (*set_system_info)(struct nvkm_gsp *);
+ 		int (*get_static_info)(struct nvkm_gsp *);
+ 		bool (*xlat_mc_engine_idx)(u32 mc_engine_idx, enum nvkm_subdev_type *, int *inst);
++		void (*load)(struct nvkm_gsp *gsp);
+ 		void (*drop_send_user_shared_data)(struct nvkm_gsp *);
+ 		void (*drop_post_nocat_record)(struct nvkm_gsp *);
+ 		u32 (*sr_data_size)(struct nvkm_gsp *);
+@@ -193,6 +194,7 @@ extern const struct nvkm_rm_api_fbsr r570_fbsr;
+ extern const struct nvkm_rm_api_disp r570_disp;
+ extern const struct nvkm_rm_api_fifo r570_fifo;
+ extern const struct nvkm_rm_api_gr r570_gr;
++void r570_ce_load(struct nvkm_gsp *gsp);
+ int r570_gr_gpc_mask(struct nvkm_gsp *, u32 *mask);
+ int r570_gr_tpc_mask(struct nvkm_gsp *, int gpc, u32 *mask);
+ extern const struct nvkm_rm_api_engine r570_ofa;

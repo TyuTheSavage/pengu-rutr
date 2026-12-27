@@ -19,13 +19,23 @@
 //! the title drops the structure otherwise, and our structures are larger than the console's.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pengvin_core::switch!(CARVE_ON_DEMAND = "dev.gpu.carve_on_demand", NvidiaAndNvk, Launch,
+    "The ray tracing sub-heap takes card memory only where its structures live, not all it reserves.");
+pengvin_core::switch!(HEAP_BY_PARTS = "dev.gpu.heap_by_parts", NvidiaAndNvk, Launch,
+    "The title's graphics heap takes card memory 8 MiB at a time inside a chunk, and no more than a large allocation covers.");
 
 /// The span the card backs at once.
 pub const CHUNK: u64 = 64 << 20;
+const PART: u64 = CHUNK / 8;
+const PIECE: u64 = 2 << 20;
+const PIECE_REST: Duration = Duration::from_secs(5);
+const PIECES_AT_ONCE: usize = 128;
 
 /// Fields of the title's `sysMemPool2Allocator` (constructor `0x145b1a7d0`, 0xa0 bytes).
 const BASE: usize = 0x20;
@@ -68,6 +78,7 @@ struct Chunk {
     /// The longest of `free`, offsets from the chunk's start.
     max_free: u64,
     free: Vec<Extent>,
+    parts: Option<u8>,
 }
 
 impl Chunk {
@@ -77,7 +88,80 @@ impl Chunk {
         commit: 0,
         max_free: 0,
         free: Vec::new(),
+        parts: None,
     };
+}
+
+#[derive(Debug)]
+struct Pieces {
+    start: u64,
+    end: u64,
+    first: u64,
+    users: Vec<u32>,
+    backed: Vec<bool>,
+    rest: Vec<Option<Instant>>,
+    idle: VecDeque<(Instant, usize)>,
+}
+
+impl Pieces {
+    fn over(span: (u64, u64), heap: (u64, u64)) -> Option<Self> {
+        let first = align_up(heap.0, PIECE)?;
+        let count = ((heap.1 & !(PIECE - 1)).checked_sub(first)? / PIECE) as usize;
+        (count > 1 && span.0 <= first && first + count as u64 * PIECE <= span.1).then(|| Self {
+            start: span.0,
+            end: span.1,
+            first,
+            users: vec![0; count],
+            backed: vec![false; count],
+            rest: vec![None; count],
+            idle: VecDeque::new(),
+        })
+    }
+
+    fn at(&self, piece: usize) -> u64 {
+        self.first + piece as u64 * PIECE
+    }
+
+    fn edges(&self) -> impl Iterator<Item = (u64, u64)> + use<> {
+        [(self.start, self.first), (self.at(self.users.len()), self.end)].into_iter().filter(|(from, to)| from < to)
+    }
+
+    fn under(&self, va: u64, bytes: u64) -> std::ops::Range<usize> {
+        let count = self.users.len() as u64;
+        let from = va.saturating_sub(self.first) / PIECE;
+        let to = (va + bytes).saturating_sub(self.first).div_ceil(PIECE);
+        from.min(count) as usize..to.min(count) as usize
+    }
+
+    fn rests(&mut self, piece: usize) {
+        if self.users[piece] == 0 && self.backed[piece] {
+            let now = Instant::now();
+            self.rest[piece] = Some(now);
+            self.idle.push_back((now, piece));
+        }
+    }
+
+    fn let_go(&mut self, va: u64, bytes: u64) {
+        for piece in self.under(va, bytes) {
+            self.users[piece] -= 1;
+            self.rests(piece);
+        }
+    }
+
+    fn rested(&mut self, now: Instant) -> Option<u64> {
+        while let Some(&(since, piece)) = self.idle.front() {
+            if now.duration_since(since) < PIECE_REST {
+                return None;
+            }
+            self.idle.pop_front();
+            if self.rest[piece] == Some(since) {
+                self.rest[piece] = None;
+                self.backed[piece] = false;
+                return Some(self.at(piece));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +196,7 @@ struct Arena {
     /// A sub-heap's.
     flat: Vec<Extent>,
     live: BTreeMap<u64, Live>,
+    pieces: Option<Pieces>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +224,7 @@ pub struct Stats {
     /// What live sub-heaps hand out now, and the most any sub-heap held at once (dropped ones too).
     pub subheap_used: u64,
     pub subheap_peak: u64,
+    pub root_used: u64,
 }
 
 fn align_up(v: u64, a: u64) -> Option<u64> {
@@ -204,6 +290,13 @@ fn best_fit(base: u64, free: &[Extent], need: u64, align: u64) -> Option<(usize,
         })
         .min_by_key(|&(_, _, waste)| waste)
         .map(|(i, at, _)| (i, at))
+}
+
+fn first_fit(base: u64, free: &[Extent], need: u64, align: u64) -> Option<(usize, u64)> {
+    free.iter().enumerate().find_map(|(i, e)| {
+        let at = align_up(base.checked_add(e.off)?, align)? - base;
+        (at.checked_add(need)? <= e.off + e.len).then_some((i, at))
+    })
 }
 
 /// The highest place `size` bytes fit at `align` (aligned to absolute VA `base + off`),
@@ -330,6 +423,7 @@ impl<B: Backing> Heap<B> {
             s.subheap_used += a.low + a.high;
             s.subheap_peak = s.subheap_peak.max(a.peak);
         }
+        s.root_used = self.arenas.values().filter(|a| a.root).map(|a| a.low + a.high).sum();
         s
     }
 
@@ -421,10 +515,126 @@ impl<B: Backing> Heap<B> {
                     chunks,
                     flat,
                     live: BTreeMap::new(),
+                    pieces: None,
                 },
             );
+            if carve != 0 {
+                self.split(guest);
+            }
         }
         self.arenas.get_mut(&guest).expect("just made")
+    }
+
+    fn split(&mut self, guest: usize) {
+        let Heap { backing, stats, arenas, root, .. } = self;
+        let Some(root) = root.filter(|_| CARVE_ON_DEMAND.on()) else {
+            return;
+        };
+        let (base, end) = {
+            let a = &arenas[&guest];
+            (a.base, a.base + a.capacity)
+        };
+        if let Some(a) = arenas.values_mut().find(|a| a.pieces.as_ref().is_some_and(|p| (p.start..p.end).contains(&base))) {
+            let (from, to) = a.pieces.as_ref().map_or((0, 0), |p| (p.start, p.end));
+            Self::back(backing, stats, a, from, to - from);
+            return;
+        }
+        let r = arenas.get_mut(&root).expect("the heap's own arena lives as long as it does");
+        let Some((_, on)) = r.live.range(..=base).next_back().filter(|(_, on)| on.large && !on.cpu_only) else {
+            return;
+        };
+        let start = r.base + u64::from(on.chunk) * CHUNK;
+        let chunk = &mut r.chunks[on.chunk as usize];
+        let Some(pieces) = Pieces::over((start, start + chunk.commit), (base, end)) else {
+            return;
+        };
+        Self::release(backing, stats, start, std::mem::take(&mut chunk.commit), false);
+        for (from, to) in pieces.edges() {
+            Self::commit(backing, stats, from, to - from, false);
+        }
+        arenas.get_mut(&guest).expect("the caller's").pieces = Some(pieces);
+    }
+
+    fn join(&mut self, pieces: &Pieces) {
+        let Heap { backing, stats, arenas, root, .. } = self;
+        for piece in (0..pieces.users.len()).filter(|&piece| pieces.backed[piece]) {
+            Self::release(backing, stats, pieces.at(piece), PIECE, false);
+        }
+        for (from, to) in pieces.edges() {
+            Self::release(backing, stats, from, to - from, false);
+        }
+        let Some(r) = root.and_then(|root| arenas.get_mut(&root)) else {
+            return;
+        };
+        let chunk = ((pieces.start - r.base) / CHUNK) as u32;
+        let lives = r.live.values().any(|on| on.large && on.chunk == chunk);
+        let chunk = &mut r.chunks[chunk as usize];
+        if lives && chunk.kind == Kind::LargeGpu && chunk.commit == 0 {
+            let len = pieces.end - pieces.start;
+            if Self::commit(backing, stats, pieces.start, len, false) {
+                chunk.commit = len;
+            }
+        }
+    }
+
+    fn back(backing: &mut B, stats: &mut Stats, a: &mut Arena, va: u64, bytes: u64) -> bool {
+        let Some(pieces) = &mut a.pieces else {
+            return true;
+        };
+        let under = pieces.under(va, bytes);
+        for piece in under.clone() {
+            if !pieces.backed[piece] {
+                if !Self::commit(backing, stats, pieces.at(piece), PIECE, false) {
+                    under.for_each(|piece| pieces.rests(piece));
+                    return false;
+                }
+                pieces.backed[piece] = true;
+            }
+        }
+        for piece in under {
+            pieces.users[piece] += 1;
+            pieces.rest[piece] = None;
+        }
+        true
+    }
+
+    fn let_piece_go(&mut self) -> bool {
+        let Heap { backing, stats, arenas, .. } = self;
+        let now = Instant::now();
+        let rested = arenas.values_mut().find_map(|a| a.pieces.as_mut()?.rested(now));
+        if let Some(at) = rested {
+            Self::release(backing, stats, at, PIECE, false);
+        }
+        rested.is_some()
+    }
+
+    fn back_parts(backing: &mut B, stats: &mut Stats, start: u64, chunk: &mut Chunk, at: u64, bytes: u64) -> bool {
+        let len = chunk.commit;
+        let Some(parts) = &mut chunk.parts else {
+            return true;
+        };
+        for part in at / PART..(at + bytes).div_ceil(PART) {
+            let from = part * PART;
+            if *parts & 1 << part == 0 {
+                if !Self::commit(backing, stats, start + from, PART.min(len - from), false) {
+                    return false;
+                }
+                *parts |= 1 << part;
+            }
+        }
+        true
+    }
+
+    fn release_chunk(backing: &mut B, stats: &mut Stats, start: u64, chunk: &mut Chunk) {
+        let Chunk { kind, commit, parts, .. } = std::mem::replace(chunk, Chunk::FREE);
+        let Some(parts) = parts else {
+            Self::release(backing, stats, start, commit, kind == Kind::CpuSmall);
+            return;
+        };
+        for part in (0..CHUNK / PART).filter(|part| parts & 1 << part != 0) {
+            let from = part * PART;
+            Self::release(backing, stats, start + from, PART.min(commit - from), false);
+        }
     }
 
     fn commit(backing: &mut B, stats: &mut Stats, at: u64, len: u64, cpu_only: bool) -> bool {
@@ -538,7 +748,8 @@ impl<B: Backing> Heap<B> {
                     return 0;
                 };
                 let len = a.chunk_len(c);
-                if !Self::commit(backing, stats, a.base + u64::from(c) * CHUNK, len, cpu_only) {
+                let by_parts = !cpu_only && HEAP_BY_PARTS.on();
+                if !by_parts && !Self::commit(backing, stats, a.base + u64::from(c) * CHUNK, len, cpu_only) {
                     return 0;
                 }
                 a.chunks[c as usize] = Chunk {
@@ -547,10 +758,12 @@ impl<B: Backing> Heap<B> {
                     commit: len,
                     max_free: len,
                     free: vec![Extent { off: 0, len }],
+                    parts: by_parts.then_some(0),
                 };
                 (c, 0, at)
             }
         };
+        let start = a.base + u64::from(c) * CHUNK;
         let chunk = &mut a.chunks[c as usize];
         // From the high end the room above the allocation goes with it, as the title's own does.
         let bytes = if high {
@@ -558,10 +771,16 @@ impl<B: Backing> Heap<B> {
         } else {
             size
         };
+        if !Self::back_parts(backing, stats, start, chunk, at, bytes) {
+            if chunk.live == 0 {
+                Self::release_chunk(backing, stats, start, chunk);
+            }
+            return 0;
+        }
         take(&mut chunk.free, i, at, bytes);
         chunk.max_free = max_len(&chunk.free);
         chunk.live += 1;
-        let va = a.base + u64::from(c) * CHUNK + at;
+        let va = start + at;
         a.insert(
             va,
             Live {
@@ -673,7 +892,10 @@ impl<B: Backing> Heap<B> {
             return 0;
         };
         let commit_start = a.base + u64::from(c) * CHUNK;
-        let commit_len = Self::commit_len(a, c, need);
+        let mut commit_len = Self::commit_len(a, c, need);
+        if !cpu_only && !high && HEAP_BY_PARTS.on() {
+            commit_len = commit_len.min((va + size - commit_start).next_multiple_of(PIECE));
+        }
         if !Self::commit(backing, stats, commit_start, commit_len, cpu_only) {
             return 0;
         }
@@ -709,9 +931,12 @@ impl<B: Backing> Heap<B> {
     }
 
     fn flat(&mut self, guest: usize, size: u64, align: u64, high: bool) -> u64 {
-        let a = self.arenas.get_mut(&guest).expect("made by the caller");
+        let Heap { backing, stats, arenas, .. } = self;
+        let a = arenas.get_mut(&guest).expect("made by the caller");
         let fit = if high {
             top_fit(a.base, &a.flat, size, align)
+        } else if a.pieces.is_some() {
+            first_fit(a.base, &a.flat, size, align)
         } else {
             best_fit(a.base, &a.flat, size, align)
         };
@@ -723,8 +948,11 @@ impl<B: Backing> Heap<B> {
         } else {
             size
         };
-        take(&mut a.flat, i, at, bytes);
         let va = a.base + at;
+        if !Self::back(backing, stats, a, va, bytes) {
+            return 0;
+        }
+        take(&mut a.flat, i, at, bytes);
         a.insert(
             va,
             Live {
@@ -896,21 +1124,24 @@ impl<B: Backing> Heap<B> {
         a.low -= live.occupied;
         if !a.root {
             give(&mut a.flat, va - a.base, live.bytes);
+            if let Some(pieces) = &mut a.pieces {
+                pieces.let_go(va, live.bytes);
+            }
         } else if live.large {
             let start = a.base + u64::from(live.chunk) * CHUNK;
             let commit = a.chunks[live.chunk as usize].commit;
             for k in live.chunk..live.chunk + live.chunks {
                 a.chunks[k as usize] = Chunk::FREE;
             }
-            Self::release(backing, stats, start, commit, live.cpu_only);
+            if commit != 0 {
+                Self::release(backing, stats, start, commit, live.cpu_only);
+            }
         } else {
             let start = a.base + u64::from(live.chunk) * CHUNK;
             let chunk = &mut a.chunks[live.chunk as usize];
             chunk.live -= 1;
             if chunk.live == 0 {
-                let (len, cpu) = (chunk.commit, chunk.kind == Kind::CpuSmall);
-                *chunk = Chunk::FREE;
-                Self::release(backing, stats, start, len, cpu);
+                Self::release_chunk(backing, stats, start, chunk);
             } else {
                 give(&mut chunk.free, va - start, live.bytes);
                 chunk.max_free = max_len(&chunk.free);
@@ -944,6 +1175,9 @@ impl<B: Backing> Heap<B> {
         };
         self.stats.subheaps_dropped += 1;
         self.stats.subheap_peak = self.stats.subheap_peak.max(gone.peak);
+        if let Some(pieces) = &gone.pieces {
+            self.join(pieces);
+        }
         let spills: Vec<_> = self
             .spill_owners
             .iter()
@@ -1133,13 +1367,28 @@ pub extern "win64" fn reserve_heap(
 pub extern "win64" fn alloc_low(guest: usize, size: u64, align: u64) -> u64 {
     let cpu_only = take_cpu_only();
     // SAFETY: the title calls it on its allocator object.
-    unsafe { heap().alloc_low(guest, size, align, cpu_only) }
+    let va = unsafe { heap().alloc_low(guest, size, align, cpu_only) };
+    clear(guest, va, size, cpu_only);
+    va
 }
 
 pub extern "win64" fn alloc_high(guest: usize, size: u64, align: u64) -> u64 {
     let cpu_only = take_cpu_only();
     // SAFETY: as in `alloc_low`.
-    unsafe { heap().alloc_high(guest, size, align, cpu_only) }
+    let va = unsafe { heap().alloc_high(guest, size, align, cpu_only) };
+    clear(guest, va, size, cpu_only);
+    va
+}
+
+/// After a device reset the title's indirect light takes in what its atlases held when it got them. The card hands out
+/// memory as it was last used, and rooms turned red, green or blue from it. The title takes blocks this large only as it
+/// starts or resets its device. The smaller ones stay as they are: with them cleared too, the ground outside lost its
+/// light.
+fn clear(guest: usize, va: u64, size: u64, cpu_only: bool) {
+    if va != 0 && !cpu_only && (PART..=CHUNK).contains(&size) && heap().root == Some(guest) {
+        // SAFETY: the heap has just handed out these bytes, and backs them.
+        unsafe { std::ptr::write_bytes(va as *mut u8, 0, size as usize) };
+    }
 }
 
 pub extern "win64" fn free(guest: usize, va: u64) {
@@ -1173,6 +1422,7 @@ pub fn tell_every_5s() {
             let mut last = Stats::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
+                (0..PIECES_AT_ONCE).take_while(|_| heap().let_piece_go()).for_each(drop);
                 let s = stats();
                 if s == last {
                     continue;
@@ -1186,6 +1436,7 @@ pub fn tell_every_5s() {
                     ram_mb = mb(s.cpu_bytes),
                     ram_peak_mb = mb(s.cpu_peak),
                     unbacked_mb = mb(s.heap_bytes.saturating_sub(s.gpu_bytes + s.cpu_bytes)),
+                    used_mb = mb(s.root_used),
                     live = s.live,
                     commits = s.commits,
                     releases = s.releases,

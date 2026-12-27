@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use super::pad::SteamClient;
 use crate::thread::{self, Class};
 
+pub mod grips;
+
 const HIDIOCGRAWINFO: u64 = 0x8008_4803;
 const HIDIOCSFEATURE_64: u64 = 0xc040_4806;
 const MODE_INTERVAL: Duration = Duration::from_secs(3);
@@ -51,21 +53,28 @@ pub struct Controller {
     worker: Option<(SyncSender<()>, JoinHandle<()>)>,
 }
 
-impl Controller {
-    pub fn open(client: &SteamClient, present: bool) -> io::Result<Self> {
+impl SteamClient {
+    fn open_verified(&self) -> io::Result<File> {
         let input = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&client.node)?;
+            .open(&self.node)?;
         let mut id = [0u16; 4];
         // SAFETY: HIDIOCGRAWINFO writes the 8 bytes `id` holds.
         if unsafe { libc::ioctl(input.as_raw_fd(), HIDIOCGRAWINFO, id.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        if id != [client.bus, 0, client.vendor, client.product] {
+        if id != [self.bus, 0, self.vendor, self.product] {
             return Err(io::ErrorKind::NotFound.into());
         }
+        Ok(input)
+    }
+}
+
+impl Controller {
+    pub fn open(client: &SteamClient, present: bool) -> io::Result<Self> {
+        let input = client.open_verified()?;
         let mut controller = Self {
             node: client.node.clone(),
             input,

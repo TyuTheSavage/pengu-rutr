@@ -14,6 +14,7 @@ use super::{
 };
 use super::{VK_R16G16B16A16_SFLOAT, VK_R32_SFLOAT};
 use crate::d3d12x::{backend, sync};
+use crate::vk::cuda::Architecture;
 use crate::vk::ffi::{
     VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_GENERAL,
 };
@@ -57,6 +58,7 @@ pub struct Files {
     pub native: bool,
     /// The native libraries need PengVIn's NVML stand-in, as NVK has no NVML.
     pub nvml: bool,
+    pub kernels: Option<Architecture>,
     pub reconstruction: Reconstruction,
     pub arithmetic: Vec<Arithmetic>,
 }
@@ -67,6 +69,7 @@ impl Files {
             folder: folder.to_owned(),
             native: false,
             nvml: false,
+            kernels: None,
             preset,
             reconstruction,
             arithmetic: Arithmetic::ALL.to_vec(),

@@ -62,6 +62,7 @@ pub(super) fn target(view: u64, image: u64, width: u32, height: u32, layers: u32
         twin: None,
         stencil_twin: None,
         shared_shadow: false,
+        tested_in_twin: false,
         packed4: None,
     }
 }
@@ -155,6 +156,7 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
             twin: None,
             stencil_twin: None,
             shared_shadow: false,
+            tested_in_twin: false,
             packed4: None,
         }
     });

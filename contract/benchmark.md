@@ -240,8 +240,9 @@ An unavailable measure is null.
 
 `provenance` has
 `pengvin_revision`, `pengvin_dirty`, `title_build_id`, `cpu`, `gpu`,
-`driver`, `kernel_release`, `cache`, `shader_object_cache`, `render_extent_px`,
-`output_extent_px`, `upscaler`, and `frame_generation`. Extents are arrays
+`driver`, `radv_pin`, `radv_current`, `kernel_release`, `cache`,
+`shader_object_cache`, `render_extent_px`, `output_extent_px`, `upscaler`,
+and `frame_generation`. Extents are arrays
 `[width, height]` in pixels. Build and host identity fields and upscaler
 are strings, and the dirty and frame-generation fields are booleans.
 The extents and upscaler are the values the title reports after applying its
@@ -251,6 +252,14 @@ reports none. `upscaler` is `fsr4:<quality>` or `fsr3:<quality>` when
 FidelityFX runs, `title` when the title's own upscaler runs, and `off` when
 none does. Exports from before `display.upscaler` carry the FSR 4 preset
 alone, or `off` for the title's own upscaler.
+
+`driver` names the library the title loaded. When that is the RADV setup
+built, `radv_pin` is the Mesa commit and patch it was built from
+(`mesa <commit> patch <sha256>`, each cut to 12 digits), and `radv_current` is
+false when the running build's setup would build another one. A result with
+`radv_current: false` measured an older driver than its `pengvin_revision`
+carries. Both fields are absent for any other driver, for a Mesa tree with
+local changes, and in older exports.
 
 `shader_object_cache` identifies the shader-object store by its versioned key
 and reports `listed`, the distinct object keys on its capped preload list.
@@ -295,12 +304,12 @@ keys and their value types are listed below.
 | Path presence (`set` or `unset`) | `game`, `paths.saves`, `paths.cache`, `paths.logs`, `paths.deps`, `title.dialog`, `display.hud_config`, `input.mouse_tune`, `dev.threads_log`, `title.mods`, `dev.script.route` |
 | Boolean | `title.splash`, `title.menu`, `display.fullscreen`, `display.vsync`, `display.hud`, `display.hdr`, `audio.mute`, `profiling.ops`, `dev.hold_watchdog`, `dev.dump_shared` |
 | Number or optional number | `profiling.sample_hz`, `profiling.deep_every`, `profiling.deep_slow_ms`, `profiling.bare_every`, `display.hdr_peak`, `display.render_scale`, `display.hdr_ui_white`, `display.perf_hud_scale`, `display.perf_hud_alpha`, `display.perf_hud_background`, `dev.present_limit`, `display.frame_latency` |
-| Enum or a checked variant | `display.frame_interval`, `display.frame_start`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.perf_hud`, `display.perf_hud_corner`, `driver.vulkan`, `run.precompile`, `title.console`, `audio.speakers` |
+| Enum or a checked variant | `display.frame_interval`, `display.frame_start`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.regeneration_quality`, `display.perf_hud`, `display.perf_hud_corner`, `driver.vulkan`, `run.precompile`, `title.console`, `audio.speakers` |
 
 `display.upscaler` admits `title`, `fsr4`, `fsr3` and `off`;
 `display.frame_start` admits `off`, `present_timed` and `anti_lag`;
 `audio.speakers` admits `auto`, `stereo`, `5.1` and `7.1`;
-`display.upscaler_quality` admits `native`, `ultra_quality`, `quality`,
+`display.upscaler_quality` and `display.regeneration_quality` admit `native`, `ultra_quality`, `quality`,
 `balanced`, `performance` and `ultra_performance`. Snapshots from before
 `display.upscaler` carry `display.fsr4` with `off` or one of those qualities
 and stay valid, and snapshots from before `display.frame_start` carry

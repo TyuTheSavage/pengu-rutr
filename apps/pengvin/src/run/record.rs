@@ -1,3 +1,5 @@
+mod nouveau;
+
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
@@ -5,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pengvin_core::diagnostics::FileFault;
+#[cfg(feature = "launcher")]
+use pengvin_gui::locale::en;
 use pengvin_win32::settings::WindowSystem;
 
 use super::child::Exit;
@@ -90,6 +94,12 @@ pub struct KernelReport {
     pub xids: Vec<Xid>,
     /// amdgpu refused a command submission for want of memory on the title's card.
     pub out_of_memory: bool,
+    pub compute_dead: bool,
+}
+
+#[cfg(not(feature = "launcher"))]
+const fn en(text: &'static str) -> &'static str {
+    text
 }
 
 /// Why a device loss happened, when the run's evidence says.
@@ -104,6 +114,7 @@ pub enum Cause {
     Display(WindowSystem),
     TitleFile { file: String, fault: FileFault },
     MapLimit { most: u64 },
+    NeedsRestart,
 }
 
 impl Cause {
@@ -127,16 +138,17 @@ impl Cause {
                  and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
             }
             Self::SystemMemory => "the computer was about to run out of memory",
-            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
-            Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
+            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window System to Auto.",
+            Self::Display(WindowSystem::X11) => "X11 failed: set Window System to Auto.",
             Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
+            Self::NeedsRestart => en("The graphics card did not recover. Restart the computer."),
         };
         text.into()
     }
 
     pub fn said(&self) -> String {
         match self {
-            Self::Display(_) | Self::TitleFile { .. } | Self::MapLimit { .. } => self.message().into_owned(),
+            Self::Display(_) | Self::TitleFile { .. } | Self::MapLimit { .. } | Self::NeedsRestart => self.message().into_owned(),
             Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
             Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }
@@ -144,13 +156,13 @@ impl Cause {
 }
 
 /// The cause of a device loss: the kernel log's refused submissions, or the title's own word on the loss.
-pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool) -> Option<Cause> {
+pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool, lost_before: bool) -> Option<Cause> {
     if outcome != Outcome::DeviceLost {
         return None;
     }
     let full = kernel.out_of_memory || lost_why.iter().any(|why| why.contains(pengvin_gpu::d3d12x::RAM_SIDE_FULL));
     match (full, unreached) {
-        (false, _) => None,
+        (false, _) => (kernel.compute_dead || lost_before).then_some(Cause::NeedsRestart),
         (true, false) => Some(Cause::GpuMemory),
         (true, true) => Some(Cause::GpuMemoryRebarOff),
     }
@@ -186,6 +198,9 @@ pub fn scan_kernel(kernel: Option<&Path>, title_pid: Option<u32>, gpus: &[Gpu]) 
 
 fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
     let mut report = KernelReport::default();
+    let mut pending = None;
+    let mut stuck = false;
+    let mut silent = false;
     for line in text.lines() {
         if line.contains("GPU reset")
             || line.split_once("ring ").is_some_and(|(_, rest)| rest.contains(" timeout"))
@@ -196,13 +211,33 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
         if line.contains("Not enough memory for command submission") && amdgpu_line_applies(line, gpu_pcis) {
             report.out_of_memory = true;
         }
+        if line.contains("amdgpu") && amdgpu_line_applies(line, gpu_pcis) {
+            if line.contains("GPU reset(") && line.contains("succeeded") {
+                pending = None;
+                stuck = false;
+                silent = false;
+            } else if line.contains("MES") && line.contains("failed to respond") {
+                silent = true;
+            } else if let Some(left) = compute_timeout(line) {
+                stuck |= pending == Some(left);
+                pending = Some(left);
+            }
+        }
         if let Some(xid) = parse_xid(line)
             && xid.applies_to(title_pid, gpu_pcis)
         {
             report.xids.push(xid);
         }
     }
+    report.compute_dead = silent && stuck;
+    nouveau::read(text, title_pid, gpu_pcis, &mut report);
     report
+}
+
+fn compute_timeout(line: &str) -> Option<u64> {
+    let (_, timeout) = line.split_once("ring comp")?.1.split_once(" timeout")?;
+    let seq = |key: &str| timeout.split_once(key)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok();
+    seq("emitted seq=")?.checked_sub(seq("signaled seq=")?).filter(|&left| left > 0)
 }
 
 /// Whether an `amdgpu 0000:09:00.0: ...` line is about one of the run's cards; a line naming no card is.
@@ -448,17 +483,28 @@ impl GpuDumps {
     }
 }
 
-pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
-    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
-    let plain = Command::new(journal[0])
-        .args(&journal[1..])
+fn printed(command: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new(command[0])
+        .args(&command[1..])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()
-        .filter(|output| output.status.success() && !output.stdout.is_empty())
-        .map(|output| output.stdout);
-    let bytes = plain.or_else(|| sudo(&journal))?;
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn has_entries(log: &[u8]) -> bool {
+    log.split(|&byte| byte == b'\n')
+        .any(|line| !line.is_empty() && !line.starts_with(b"-- "))
+}
+
+pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
+    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
+    let told = |command: &[&str]| printed(command).filter(|log| has_entries(log));
+    let bytes = told(&journal)
+        .or_else(|| told(&["journalctl", "-k", "-n", "1", "--no-pager"]).map(|_| Vec::new()))
+        .or_else(|| printed(&["dmesg", "--time-format", "iso", "--since", since]))
+        .or_else(|| sudo(&journal))?;
     std::fs::write(to, bytes).ok()?;
     Some(to.to_path_buf())
 }

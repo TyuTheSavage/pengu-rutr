@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "fog_pixels.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D lightBefore;
+layout(binding = 1) uniform texture2D paneBefore;
+layout(binding = 2) uniform texture2D motionBefore;
+layout(binding = 3) uniform texture2D lightAfter;
+layout(binding = 4) uniform texture2D paneAfter;
+layout(binding = 5) uniform texture2D motionAfter;
+layout(binding = 6) uniform texture2D chosen;
+layout(binding = 7) uniform texture2D rays;
+layout(binding = 8, rgba16f) uniform image2D light;
+layout(binding = 9, rgba16f) uniform image2D pane;
+layout(binding = 10, rgba16f) uniform image2D motion;
+
+const float FURTHER = 0.1, LEAST = 0.05, SKY = 1e4;
+
+// The title draws the cones of far lamps over the pixels it traced. The others take them from there, at a like depth.
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy), last = textureSize(chosen, 0) - 1;
+    if (any(greaterThan(q, last))) return;
+    vec2 own = texelFetch(rays, q, 0).xy;
+    ivec2 at = q * 2 + PLACES[int(own.x) & 3];
+    float reach = max(own.y * FURTHER, LEAST), total = 0.0, closest = 1.0 / 0.0;
+    vec4 sum[3] = vec4[](vec4(0.0), vec4(0.0), vec4(0.0)), nearest[3] = sum;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec2 p = q + ivec2(x, y);
+        if (any(lessThan(p, ivec2(0))) || any(greaterThan(p, last))) continue;
+        vec2 other = texelFetch(chosen, p, 0).xy;
+        float off = abs(other.y - own.y);
+        if (min(other.y, own.y) > SKY) off = 0.0;
+        vec4 lit[3] = vec4[](
+            texelFetch(lightAfter, p, 0) - texelFetch(lightBefore, p, 0),
+            texelFetch(paneAfter, p, 0) - texelFetch(paneBefore, p, 0),
+            texelFetch(motionAfter, p, 0) - texelFetch(motionBefore, p, 0));
+        if (off < closest) {
+            closest = off;
+            nearest = lit;
+        }
+        if (off >= reach) continue;
+        vec2 away = vec2(p * 2 + PLACES[int(other.x) & 3] - at);
+        float share = max(0.0, 2.5 - abs(away.x)) * max(0.0, 2.5 - abs(away.y));
+        for (int i = 0; i < 3; ++i) sum[i] += share * lit[i];
+        total += share;
+    }
+    if (total > 0.0) for (int i = 0; i < 3; ++i) nearest[i] = sum[i] / total;
+    if (all(equal(nearest[0], vec4(0.0))) && all(equal(nearest[1], vec4(0.0))) && all(equal(nearest[2], vec4(0.0)))) return;
+    imageStore(light, q, imageLoad(light, q) + nearest[0]);
+    imageStore(pane, q, imageLoad(pane, q) + nearest[1]);
+    imageStore(motion, q, imageLoad(motion, q) + nearest[2]);
+}

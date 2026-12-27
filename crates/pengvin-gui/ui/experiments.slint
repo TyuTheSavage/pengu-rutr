@@ -397,7 +397,7 @@ export component ExperimentsPage inherits Rectangle {
                 if root.gpus.length > 1: HorizontalLayout { spacing: Ink.space-2;
                     VerticalLayout { alignment: center; Glyph { name: "cpu"; colour: Ink.muted; } }
                     Select { width: 300px; model: root.gpus; current-index: root.gpu-index; enabled: root.free && !Lab.starting && !Lab.session.automatic;
-                        accessible-label: Locale.t("Graphics card"); picked(i) => { root.pick-gpu(i); } }
+                        accessible-label: Locale.t("Graphics Card"); picked(i) => { root.pick-gpu(i); } }
                 }
                 if Lab.checking && Lab.ready && Lab.experiments.length > 0: Caption { text: Locale.t("Checking availability…"); vertical-alignment: center; }
                 if Lab.ready && Lab.experiments.length > 0: IconButton { icon: "refresh"; quiet: true; accessible-label: Locale.t("Check availability"); enabled: root.can-browse; activate => { Lab.command("refresh", ""); } }

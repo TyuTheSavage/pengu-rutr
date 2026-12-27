@@ -8,6 +8,7 @@ impl Sgprs {
     pub(crate) const NONE: Self = Self(0);
     pub(crate) const EXEC: Self = Self(3u128 << 126);
     pub(crate) const ALLOCATABLE: Self = Self((1u128 << 106) - 1);
+    pub(crate) const VCC: Self = Self(3u128 << 106);
 
     pub(crate) fn pair(code: u8, wave64: bool) -> Self {
         let mut set = Self::NONE;
@@ -357,7 +358,11 @@ pub(crate) fn operands(fields: &Fields, name: &str) -> Scalars {
                 read.operand(s);
             }
             for d in v.dst.iter().chain(&v.carry) {
-                write.operand(d);
+                match *d {
+                    // Its VOP3 and SDWA forms can name another SGPR, which keeps its value: a `v_cmpx` writes exec alone.
+                    Operand::Scalar { dwords, .. } if name.starts_with("v_cmpx_") => write.span(EXEC, dwords),
+                    _ => write.operand(d),
+                }
             }
         }
         Fields::Buffer { rsrc, soffset, .. } => {

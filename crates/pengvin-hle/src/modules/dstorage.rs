@@ -525,6 +525,7 @@ const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
 const WHILE_DRAWING: usize = 2;
+const SIX_CORES: usize = 4;
 const ON_FOOT: Patience = Patience { first: Duration::from_millis(300), step: Duration::from_millis(500) };
 const DRIVING: Patience = Patience { first: Duration::from_millis(80), step: Duration::from_millis(40) };
 const HELD_RECHECK: Duration = Duration::from_millis(4);
@@ -598,6 +599,11 @@ struct Lane {
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
     waiting: bool,
+    /// Active gate blocking the front read, when it started, and completed blocked
+    /// nanoseconds per gate (span, drawing, budget, staging) (instrumentation).
+    gate: u8,
+    gate_since: Instant,
+    gate_total: [u64; 4],
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -694,9 +700,9 @@ impl DecodeLimit {
             }
             Self::Ramping => {
                 if blocks::decoded_active() {
-                    return inflating >= WHILE_DRAWING + late;
+                    return inflating >= WHILE_DRAWING + late + ((SIX_CORES - WHILE_DRAWING) as f32 * moving).round() as usize;
                 }
-                let Some(extra) = inflating.checked_sub(4) else {
+                let Some(extra) = inflating.checked_sub(SIX_CORES) else {
                     return false;
                 };
                 frame.wrapping_sub(*lane.limited_frame.get_or_insert(frame)) <= extra as u64
@@ -852,6 +858,9 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         });
         reading.end();
         if job.pending.is_none() {
+            if let Some(taken) = read.taken {
+                streamed::stage_fold(streamed::STAGE_RUN, taken.elapsed().as_nanos() as u64);
+            }
             if let Some((sample, ran)) = timed {
                 rereads::done(&read.request, sample, ran.elapsed(), delivery.is_ok());
             }
@@ -880,6 +889,9 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         landings::keep(read, result);
         drop(read.file.take());
         pengvin_gpu::splash::loaded(u64::from(read.request.destination_size));
+        if let Destination::Buffer(hold) = &mut read.into {
+            hold.stamp_run_end();
+        }
         // Before the status entry is written: a title that sees the status finds the buffer's consumer told.
         if matches!(read.into, Destination::Buffer(_)) {
             streamed::landed(std::mem::replace(&mut read.into, Destination::Title), result.is_ok());
@@ -985,47 +997,65 @@ impl Lanes {
             .lanes
             .iter_mut()
             .filter_map(|(&id, l)| {
-                let (seq, read) = l.reads.front()?;
+                let (seq, read) = l.reads.front_mut()?;
                 let seq = *seq;
                 let span = read.write_span();
-                if let Some(span) = &span
-                    && self.writes.iter().any(|(_, r)| r.start < span.end && span.start < r.end)
-                {
-                    self.starved = true;
-                    return None;
-                }
                 let packed = read.request.options & (ZLIB | BCPACK) != 0;
                 let late = patience.late(now.saturating_duration_since(read.asked));
-                if drawing
+                let blocked = if span.as_ref().is_some_and(|span| {
+                    self.writes.iter().any(|(_, r)| r.start < span.end && span.start < r.end)
+                }) {
+                    self.starved = true;
+                    Some(streamed::STAGE_GATE_SPAN)
+                } else if drawing
                     && packed
                     && !l.waiting
                     && inflating >= WHILE_DRAWING + late
                 {
                     pengvin_probe::tally!("streaming: a request waits while the title draws", 1);
                     self.held = true;
-                    return None;
-                }
-                if let Some(frame) = frame
+                    Some(streamed::STAGE_GATE_DRAWING)
+                } else if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
                     && packed
                     && limit.full(l, inflating, frame, late, moving)
                 {
                     self.deferred = Some(frame);
+                    Some(streamed::STAGE_GATE_BUDGET)
+                } else {
+                    None
+                };
+                if let Some(gate) = blocked {
+                    l.note_gate(gate, now);
                     return None;
                 }
+                l.note_gate(0, now);
                 // Across lanes, a queue the title waits on goes first.
                 Some(((across && !l.waiting, self.clock[l.class], l.class, l.clock, seq, id), span))
             })
             .min_by_key(|(order, _)| *order)?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1.request);
+        let staging = staging_bytes(&self.lanes.get(&id)?.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
+            for lane in self.lanes.values_mut().filter(|l| !l.reads.is_empty()) {
+                lane.note_gate(streamed::STAGE_GATE_STAGING, now);
+            }
             self.starved = true;
             pengvin_probe::tally!("streaming: a request waits for staging room", staging);
             return None;
         }
-        let (seq, read) = lane.reads.pop_front()?;
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, mut read) = lane.reads.pop_front()?;
+        let taken_at = Instant::now();
+        read.taken = Some(taken_at);
+        streamed::stage_fold(streamed::STAGE_QUEUE, taken_at.duration_since(read.submitted).as_nanos() as u64);
+        let gate_totals = lane.gate_totals_at(taken_at);
+        for (i, gate) in GATE_STAGES.iter().enumerate() {
+            let ns = gate_totals[i].saturating_sub(read.gate_at_submit[i]);
+            if ns > 0 {
+                streamed::stage_fold(*gate, ns);
+            }
+        }
         let request = &read.request;
         if let Some(span) = span {
             self.writes.push((seq, span));
@@ -1103,11 +1133,17 @@ impl Lanes {
         if before == 0 {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let now = Instant::now();
+        let gate_at_submit = lane.gate_totals_at(now);
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(read) => lane.reads.push_back((seq, read)),
+                Command::Read(mut read) => {
+                    read.submitted = now;
+                    read.gate_at_submit = gate_at_submit;
+                    lane.reads.push_back((seq, read))
+                }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
@@ -1131,7 +1167,31 @@ impl Lane {
             failures: BTreeMap::new(),
             closed: false,
             waiting: false,
+            gate: 0,
+            gate_since: Instant::now(),
+            gate_total: [0; 4],
         }
+    }
+
+    fn gate_totals_at(&self, now: Instant) -> [u64; 4] {
+        let mut totals = self.gate_total;
+        if self.gate != 0 {
+            let elapsed = now.saturating_duration_since(self.gate_since).as_nanos() as u64;
+            totals[usize::from(self.gate - 1)] += elapsed;
+        }
+        totals
+    }
+
+    fn note_gate(&mut self, gate: u8, now: Instant) {
+        if self.gate == gate {
+            return;
+        }
+        if self.gate != 0 {
+            let elapsed = now.saturating_duration_since(self.gate_since).as_nanos() as u64;
+            self.gate_total[usize::from(self.gate - 1)] += elapsed;
+        }
+        self.gate = gate;
+        self.gate_since = now;
     }
 
     fn entries(&self) -> usize {
@@ -1161,6 +1221,13 @@ impl Lane {
         }
     }
 }
+
+const GATE_STAGES: [u8; 4] = [
+    streamed::STAGE_GATE_SPAN,
+    streamed::STAGE_GATE_DRAWING,
+    streamed::STAGE_GATE_BUDGET,
+    streamed::STAGE_GATE_STAGING,
+];
 
 /// Staging bytes a request holds while it runs: raw reads go straight to their destination and memory sources need none.
 fn staging_bytes(request: &Request) -> u64 {
@@ -1249,6 +1316,11 @@ struct Read {
     /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
     destination: Option<destinations::Lease>,
     asked: Instant,
+    /// When the read entered its lane's queue, its lane's gate totals then, and
+    /// when a worker took it (instrumentation stamps).
+    submitted: Instant,
+    gate_at_submit: [u64; 4],
+    taken: Option<Instant>,
 }
 
 impl Read {
@@ -1355,6 +1427,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
             None
         }
     };
+    let asked = Instant::now();
     queue(
         this,
         Command::Read(Read {
@@ -1362,7 +1435,10 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
             file,
             into,
             destination,
-            asked: Instant::now(),
+            asked,
+            submitted: asked,
+            gate_at_submit: [0; 4],
+            taken: None,
         }),
     );
 }
@@ -2575,13 +2651,17 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
+        let asked = Instant::now();
         lane.unsubmitted
             .push(Command::Read(Read {
                 request: r,
                 file: None,
                 into: Destination::Title,
                 destination: None,
-                asked: Instant::now(),
+                asked,
+                submitted: asked,
+                gate_at_submit: [0; 4],
+                taken: None,
             }));
     }
 

@@ -49,11 +49,14 @@ pub(super) struct Peer {
     pub(super) same_layout: bool,
 }
 
-pub(in crate::d3d12x) fn set_zero_only(words: &[u32]) -> bool {
+pub(super) fn set_zero_only(words: &[u32]) -> bool {
     const FUNCTION: u32 = 54;
     const DECORATE: u32 = 71;
     const DECORATE_ID: u32 = 332;
     const DESCRIPTOR_SET: u32 = 34;
+    if pengvin_shader::spirv::is_nir(words) {
+        return true;
+    }
     let [0x07230203, _, _, _, _, body @ ..] = words else { return false };
     let mut instructions = body;
     while let Some(&head) = instructions.first() {

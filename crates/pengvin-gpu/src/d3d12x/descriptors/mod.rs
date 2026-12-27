@@ -1,5 +1,6 @@
 pub(crate) mod handle_views;
 pub(crate) mod indexed;
+pub(crate) mod mirror;
 pub(crate) mod native;
 pub(crate) mod slot;
 #[allow(clippy::missing_safety_doc)]
@@ -17,6 +18,7 @@ use crate::vk::ffi::{VkDescriptorSetLayout, VkFlags, VkImageViewCreateInfo};
 use crate::vk::host::Descriptors;
 use crate::vk::{VkContext, VkError};
 
+pub(crate) use indexed::numbers::null_words;
 pub(crate) use native::encode_cbv_vsharp;
 #[cfg(test)]
 pub(crate) use native::encode_structured_buffer_vsharp;
@@ -31,6 +33,7 @@ pub(crate) enum Held {
     Buffer,
     Tsharp,
     ImageHandle,
+    Header,
 }
 
 impl Held {
@@ -48,7 +51,11 @@ pub(crate) fn held(words: &[u32; 8]) -> Held {
 pub(crate) fn held_by(words: &[u32; 8], indexed: impl FnOnce() -> bool) -> Held {
     if words[3] >> 28 >= 8 {
         Held::Tsharp
-    } else if indexed() && indexed::is_image_handle(words) {
+    } else if !indexed() {
+        Held::Buffer
+    } else if mirror::is_texture(words) {
+        Held::Header
+    } else if indexed::is_image_handle(words) {
         Held::ImageHandle
     } else {
         Held::Buffer
@@ -86,12 +93,17 @@ fn border_code(color: [f32; 4]) -> u32 {
     BORDERS.iter().position(|&b| b == color).map_or(0, |i| i as u32)
 }
 
+/// The title writes its bias for the upscaler into `bias_secondary` of its shared samplers, always FidelityFX's amount:
+/// with an upscaler of ours running it only marks them, and `offset` is that upscaler's amount, 0 at native included.
 fn world_bias(desc: &SamplerDesc, offset: impl FnOnce() -> f32) -> f32 {
-    if desc.min >= 2 && desc.mip >= 2 && !desc.unnormalized {
-        desc.bias + offset()
-    } else {
-        desc.bias
+    let title = if desc.bias_secondary.is_finite() { desc.bias_secondary.clamp(-2.0, 1.9375) } else { 0.0 };
+    let world = desc.min >= 2 && desc.mip >= 2;
+    if desc.unnormalized || !world && title == 0.0 {
+        return desc.bias;
     }
+    let offset = offset();
+    let ours = offset != 0.0 || crate::frame::external_upscaler();
+    desc.bias + if ours { offset } else { title }
 }
 
 pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {
@@ -230,6 +242,7 @@ fn create_view(
     } else {
         std::ptr::null()
     };
+    let shown = usage;
     let usage = usage.map(|usage| VkImageViewUsageCreateInfo {
         sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
         pNext: clamped,
@@ -242,7 +255,11 @@ fn create_view(
     // SAFETY: a view of a live image, of levels and layers inside it.
     let res =
         unsafe { (ctx.dev.create_image_view)(ctx.device, &info, std::ptr::null(), &mut view) };
-    VkError::check("vkCreateImageView", res).map(|()| view)
+    VkError::check("vkCreateImageView", res)?;
+    if let Some(usage) = shown {
+        indexed::heap::viewed(view, &info, usage);
+    }
+    Ok(view)
 }
 
 pub(crate) enum DescriptorBackend {
@@ -268,10 +285,44 @@ impl DescriptorBackend {
         }
     }
 
+    pub(crate) fn placed<'a>(&self, words: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        match self {
+            Self::Native(_) => std::borrow::Cow::Borrowed(words),
+            Self::Indexed(indexed) => indexed.placed(words),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn roots(&self) -> Option<&indexed::roots::Roots> {
+        match self {
+            Self::Native(_) => None,
+            Self::Indexed(indexed) => indexed.roots(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cells(&self) -> Option<&indexed::cells::Cells> {
+        match self {
+            Self::Native(_) => None,
+            Self::Indexed(indexed) => indexed.cells(),
+        }
+    }
+
+    pub(crate) fn indexed(&self) -> bool {
+        matches!(self, Self::Indexed(_))
+    }
+
     pub(crate) fn layout_description(&self) -> Vec<u8> {
         match self {
             Self::Native(_) => b"native: no set layouts".to_vec(),
             Self::Indexed(indexed) => indexed.layout_description(),
+        }
+    }
+
+    pub(crate) fn native(&self) -> Option<&native::NativeDescriptors> {
+        match self {
+            Self::Native(native) => Some(native),
+            Self::Indexed(indexed) => indexed.native(),
         }
     }
 
@@ -285,6 +336,21 @@ impl DescriptorBackend {
         match self {
             Self::Native(_) => {}
             Self::Indexed(indexed) => indexed.bind(cmd, bind_point, pipeline_layout),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn regain(&self, cmd: VkCommandBuffer, seen: &mut Option<u32>) -> bool {
+        match self {
+            Self::Native(_) => false,
+            Self::Indexed(indexed) => indexed.regain(cmd, seen),
+        }
+    }
+
+    pub(crate) fn heap(&self) -> Option<&'static indexed::heap::Heap> {
+        match self {
+            Self::Native(_) => None,
+            Self::Indexed(indexed) => indexed.heap(),
         }
     }
 
@@ -354,7 +420,7 @@ impl DescriptorBackend {
     pub(crate) fn literal_sampler_slot(&self, ssharp: [u32; 4], compare: bool) -> Option<u32> {
         match self {
             Self::Native(_) => None,
-            Self::Indexed(indexed) => Some(indexed.intern_literal_sampler(ssharp, compare)),
+            Self::Indexed(indexed) => indexed.literal_sampler_slot(ssharp, compare),
         }
     }
 

@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "reflection.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D depths;
+layout(binding = 1) uniform texture2D fogReach;
+layout(binding = 2) uniform utexture2D fogLight;
+layout(binding = 3) uniform texture2D fogClear;
+layout(binding = 4, rgba16f) uniform writeonly image2D light;
+layout(binding = 5, rgb10_a2) uniform writeonly image2D clear;
+layout(binding = 6, r32f) uniform writeonly image2D reach;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer View { float words[]; };
+layout(push_constant) uniform Push { uvec2 view; };
+
+// Where the view has what turns a depth of the picture into how far that is.
+const uint AWAY = 0x1a8 / 4;
+const float LEAST = 0.05, SKY = 1e4;
+// How far apart, in points of the fog and in doublings of how far they reach, two are half as much alike.
+const float WIDE = 0.82, DEEP = 0.085;
+// Within what of the pixel all the points around it have to be for the closest four to do.
+const float LEVEL = 0.09;
+// What the fog in front of the pixel and behind it counts for beside the points that reach as far.
+const float FEW = 0.02;
+
+struct Fog { vec3 light, clear; };
+
+Fog at(ivec2 q) {
+    return Fog(light9(texelFetch(fogLight, q, 0).x), texelFetch(fogClear, q, 0).rgb);
+}
+
+// The fog for a pixel of the picture, from the points around it that reach as far as the pixel does. Where few of them do,
+// it lies between that of the ones in front and that of the ones behind.
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = textureSize(depths, 0);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 away = vec2(View(view).words[AWAY], View(view).words[AWAY + 1]);
+    float depth = texelFetch(depths, p, 0).x;
+    float own = depth > 0.0 ? away.x / (away.y + 1.0 - depth) : 2.0 * SKY;
+    float seen = log2(clamp(own, LEAST, 2.0 * SKY));
+    ivec2 last = textureSize(fogReach, 0) - 1;
+    vec2 place = (vec2(p) + 0.5) * vec2(last + 1) / vec2(size) - 0.5;
+    ivec2 corner = ivec2(floor(place));
+    vec2 part = place - vec2(corner);
+    float further[16], reaches[16], most = 0.0, closest = 1.0 / 0.0, closestReach = 0.0;
+    [[unroll]] for (int i = 0; i < 16; ++i) {
+        reaches[i] = texelFetch(fogReach, clamp(corner + ivec2(i & 3, i >> 2) - 1, ivec2(0), last), 0).x;
+        further[i] = log2(clamp(reaches[i], LEAST, 2.0 * SKY)) - seen;
+        most = max(most, abs(further[i]));
+        if (abs(further[i]) < closest) {
+            closest = abs(further[i]);
+            closestReach = reaches[i];
+        }
+    }
+    vec3 lit = vec3(0.0), through = vec3(0.0);
+    if (most < LEVEL) {
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            ivec2 off = ivec2(i & 1, i >> 1);
+            Fog fog = at(clamp(corner + off, ivec2(0), last));
+            vec2 share = mix(1.0 - part, part, vec2(off));
+            lit += share.x * share.y * fog.light;
+            through += share.x * share.y * fog.clear;
+        }
+    } else {
+        float same = 0.0;
+        vec2 others[2] = vec2[](vec2(0.0), vec2(0.0));
+        Fog sums[2] = Fog[](Fog(vec3(0.0), vec3(0.0)), Fog(vec3(0.0), vec3(0.0)));
+        [[unroll]] for (int i = 0; i < 16; ++i) {
+            ivec2 off = ivec2(i & 3, i >> 2) - 1;
+            Fog fog = at(clamp(corner + off, ivec2(0), last));
+            vec2 aside = (vec2(off) - part) / WIDE;
+            float near = exp2(-dot(aside, aside)), like = near * exp2(-further[i] * further[i] / (DEEP * DEEP));
+            same += like;
+            lit += like * fog.light;
+            through += like * fog.clear;
+            float share = near * exp2(-abs(further[i]) * 3.33) + 1e-9;
+            int side = further[i] < 0.0 ? 0 : 1;
+            others[side] += share * vec2(1.0, reaches[i]);
+            sums[side].light += share * fog.light;
+            sums[side].clear += share * fog.clear;
+        }
+        float between = others[0].x == 0.0 ? 1.0 : 0.0;
+        if (others[0].x > 0.0 && others[1].x > 0.0) {
+            // The sky lies behind all else, and by day it is so bright that it shows through the least of any other fog.
+            between = 1.0;
+            if (depth > 0.0) {
+                vec2 ends = vec2(others[0].y / others[0].x, others[1].y / others[1].x);
+                between = clamp((own - ends.x) / max(ends.y - ends.x, 1e-3), 0.0, 1.0);
+                closestReach = own;
+            }
+        }
+        vec2 shares = FEW * vec2(1.0 - between, between) / max(vec2(others[0].x, others[1].x), 1e-20);
+        lit = (lit + shares.x * sums[0].light + shares.y * sums[1].light) / (same + FEW);
+        through = (through + shares.x * sums[0].clear + shares.y * sums[1].clear) / (same + FEW);
+    }
+    imageStore(light, p, vec4(lit, 1.0));
+    // The title lays only fog that reaches about as far as the pixel. If there is none like it, the title has fog of its own.
+    imageStore(clear, p, vec4(through, 1.0));
+    imageStore(reach, p, vec4(depth > 0.0 && most < LEVEL ? own : closestReach));
+}

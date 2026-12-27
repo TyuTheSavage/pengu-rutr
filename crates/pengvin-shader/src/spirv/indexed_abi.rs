@@ -28,6 +28,97 @@ pub const fn sampled_binding_capacity(num_class: u32, sdim: u32) -> u32 {
     }
 }
 
+pub const fn joined_class_slots(sdim: u32) -> u32 {
+    if sdim == SDIM_2D { 32_768 } else { 4_096 }
+}
+
+pub const fn joined_sampled_slot(num_class: u32, sdim: u32) -> u32 {
+    match num_class {
+        NUM_U32 => sampled_binding_capacity(NUM_F32, sdim),
+        NUM_I32 => sampled_binding_capacity(NUM_F32, sdim) + joined_class_slots(sdim),
+        _ => 0,
+    }
+}
+
+pub const fn joined_sampled_capacity(num_class: u32, sdim: u32) -> u32 {
+    match num_class {
+        NUM_F32 => sampled_binding_capacity(NUM_F32, sdim) + 2 * joined_class_slots(sdim),
+        _ => joined_class_slots(sdim),
+    }
+}
+
+pub const fn joined_storage_slot(ufam: u32) -> u32 {
+    ufam * MAX_STORAGE_IMAGES
+}
+
+pub const fn joined_storage_capacity(ufam: u32) -> u32 {
+    if ufam == UFAM_F32_UNKNOWN { 4 * MAX_STORAGE_IMAGES } else { MAX_STORAGE_IMAGES }
+}
+
+pub const BINDING_CELLS: u32 = TOTAL_BINDINGS;
+pub const BINDING_STORED_CELLS: u32 = TOTAL_BINDINGS + 1;
+pub const MAX_CELLS: u32 = 4_096;
+pub const CELL_SLOT: usize = 4;
+pub const CELL_FIRST: usize = 5;
+pub const CELL_LIMIT: usize = 6;
+pub const CELL_STATE: usize = 7;
+pub const CELL_READY: u32 = 1;
+pub const CELL_MISSED: u32 = 2;
+
+/// The card's own number of the image a handle shows, bits 0-19: sampled in an SRV's handle, storage in a UAV's.
+/// Word 6 is that of the view a UAV's atomics go through: its R32 view, or on NVK its R32G32_UINT view for 64-bit ones.
+/// Where there is none it is the driver's null: 0 on NVK, all ones on NVIDIA's.
+/// The bit, by its word and place, of an image that keeps four floats of 32 bits a texel.
+pub const IMG_WIDE: (usize, u32) = (3, 20);
+pub const IMG_NUMBER_WORD: usize = 5;
+pub const IMG_ATOMIC_NUMBER_WORD: usize = 6;
+/// The bits of a word that hold an image's number.
+pub const IMAGE_NUMBER_MASK: u32 = 0xF_FFFF;
+pub const IMAGE_NUMBER_STAMP: u32 = 0xE5A << 20;
+/// Where word 3 of a sampler handle holds the card's own number of the sampler, 12 bits wide.
+pub const SAMP_NUMBER_SHIFT: u32 = 16;
+
+/// `VK_EXT_descriptor_heap`: every sampled view, then every storage view, then the title's own bindless pool, slot by slot.
+/// Slot 0 reads as zeroes. A handle's number is its place here.
+pub const HEAP_SAMPLED_AT: u32 = 0;
+pub const HEAP_STORAGE_AT: u32 = HEAP_SAMPLED_AT + MAX_SAMPLED_IMAGES;
+pub const HEAP_POOL_AT: u32 = HEAP_STORAGE_AT + MAX_STORAGE_IMAGES;
+pub const HEAP_POOL_SLOTS: u32 = (10 << 20) / 32;
+/// Descriptors of the buffers the lists name for one call, given out and taken back as the card finishes the lists.
+pub const HEAP_BUFFERS_AT: u32 = HEAP_POOL_AT + HEAP_POOL_SLOTS;
+pub const HEAP_BUFFERS: u32 = 1 << 17;
+pub const HEAP_SLOTS: u32 = HEAP_BUFFERS_AT + HEAP_BUFFERS;
+
+pub const JOINED_WORD: usize = 7;
+pub const JOINED_PACKED: u32 = 1 << 31;
+pub const JOINED_UAV: u32 = 1 << 30;
+pub const JOINED_CUBE_ARRAY: u32 = 1 << 29;
+pub const JOINED_PLAIN: u32 = 1 << 28;
+pub const JOINED_STORAGE_MASK: u32 = 4 * MAX_STORAGE_IMAGES - 1;
+
+pub const fn joined_word(sdim: u32, num_class: u32, is_uav: bool, slot: u32) -> u32 {
+    if is_uav {
+        let (ufam, packed) = if num_class == UAV_B5G5R5A1 { (UFAM_U32_UNKNOWN, JOINED_PACKED) } else { (num_class, 0) };
+        let plain = if sdim == SDIM_2D { JOINED_PLAIN } else { 0 };
+        JOINED_UAV | packed | plain | (joined_storage_slot(ufam) + slot)
+    } else {
+        let array = if sdim == SDIM_CUBE_ARRAY { JOINED_CUBE_ARRAY } else { 0 };
+        array | (joined_sampled_slot(num_class, sdim) + slot)
+    }
+}
+
+/// [`joined_word`] where the arrays of every type and shape begin at the same place.
+pub const fn flat_word(sdim: u32, num_class: u32, is_uav: bool, slot: u32) -> u32 {
+    let first = if !is_uav {
+        joined_sampled_slot(num_class, sdim)
+    } else if num_class == UAV_B5G5R5A1 {
+        joined_storage_slot(UFAM_U32_UNKNOWN)
+    } else {
+        joined_storage_slot(num_class)
+    };
+    joined_word(sdim, num_class, is_uav, slot) - first
+}
+
 #[inline]
 pub const fn total_sampled_image_descriptors() -> u32 {
     let mut total = 0;
@@ -106,6 +197,15 @@ pub const IMG_SLOT_MASK: u32 = (1 << 30) - 1;
 
 pub const SAMP_MAGIC: u32 = 0x4E53_5052;
 
+pub const HEADER_STAMP: [(usize, u32, u32, u32); 4] = [(1, 25, 6, 0), (3, 24, 3, 6), (4, 29, 3, 9), (7, 24, 8, 12)];
+pub const HEADER_MARK: usize = 1;
+pub const HEADER_PACKED: (usize, u32) = (3, 27);
+pub const HEADER_UNSIGNED: u32 = 6;
+pub const HEADER_SIGNED: u32 = 7;
+
+pub const HEAP_SAMPLERS: u32 = 2048;
+pub const HEAP_SAMPLER_BASE: u32 = 4096 - HEAP_SAMPLERS;
+
 pub const CODE_DIR_CAPACITY: u32 = 4096;
 
 /// Single 16-byte entry in the BDA code-table directory pointed to by `RuntimeGlobals.code_dir_va`.
@@ -126,7 +226,10 @@ pub struct RuntimeGlobals {
     pub _pad: u32,
     pub code_dir_va: u64,
     pub code_dir_mask: u32,
-    pub _pad2: u32,
+    /// How many slots of the title's bindless pool the heap follows, 0 where it follows none.
+    pub mirror_slots: u32,
+    /// `(address - mirror_va) / 32` is the number of the image a slot of that pool shows.
+    pub mirror_va: u64,
 }
 
 #[inline]
@@ -265,7 +368,7 @@ const _: () = {
     assert!(sampled_binding(NUM_COUNT - 1, SDIM_COUNT - 1) == BINDING_STORAGE_BASE - 1);
     assert!(storage_binding(UFAM_COUNT - 1, UDIM_COUNT - 1) == TOTAL_BINDINGS - 1);
     assert!(MAX_STORAGE_IMAGES == 1 << 14);
-    assert!(size_of::<RuntimeGlobals>() == 40);
+    assert!(size_of::<RuntimeGlobals>() == 48);
     assert!(size_of::<CodeDirEntry>() == 16);
     assert!(CODE_DIR_CAPACITY.is_power_of_two());
 };

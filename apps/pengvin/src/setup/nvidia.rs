@@ -8,9 +8,10 @@ use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
 use pengvin_gpu::vk::ngx;
 
+use super::kernels;
 use super::sdk::{Download, fetch, verified};
 use super::tool::{self, tool};
-use crate::run::driver::{Gpu, gpus};
+use crate::run::driver::{FrameGenerationKernels, Gpu, gpus};
 use crate::run::failure::{At, Failure};
 use crate::run::{Reporter, child};
 
@@ -193,6 +194,11 @@ pub(super) fn native_ready(
     if files.nvml && !nvml_ready(files.folder()) {
         return None;
     }
+    let compiled = |library: &SdkLibrary| files.kernels.is_none_or(|card| kernels::ready(files.folder(), card, library.sha256));
+    if !compiled(&SR) || files.native_reconstruction().is_some() && !compiled(&RR) {
+        return None;
+    }
+    let reconstruction = reconstruction && compiled(&RR);
     Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction, nvml: files.nvml })
 }
 
@@ -267,7 +273,7 @@ pub fn cache(dir: &Path) -> PathBuf {
     }
 }
 
-fn kernels(cache: &Path) -> bool {
+fn translated(cache: &Path) -> bool {
     let Ok(stamp) = fs::read_to_string(cache.join("setup-done.txt")) else {
         return false;
     };
@@ -316,18 +322,24 @@ impl Mma {
 
     fn installed(&self, cache: &Path) -> bool {
         let scalar = cache.join("scalar");
-        (!self.matrix || kernels(cache))
+        (!self.matrix || translated(cache))
             && (self.scalar.is_empty()
-                || (self.scalar.iter().all(|id| scalar.join(id.to_string()).is_file()) && kernels(&scalar)))
+                || (self.scalar.iter().all(|id| scalar.join(id.to_string()).is_file()) && translated(&scalar)))
     }
 }
 
-pub fn dlssg_ready(dir: &Path) -> bool {
+pub fn dlssg_ready(dir: &Path, kernels: FrameGenerationKernels) -> bool {
     dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG.sha256))
-        && Mma::of(&gpus()).installed(&cache(dir))
         && binary(&dir.join(NVML))
-        && system_cxx(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
-        && dir.join("nvxrt/nvxrt_layer.json").is_file()
+        && match kernels {
+            FrameGenerationKernels::Driver => true,
+            FrameGenerationKernels::Compiled(card) => kernels::ready(dir, card, FG.sha256),
+            FrameGenerationKernels::Nvxrt => {
+                Mma::of(&gpus()).installed(&cache(dir))
+                    && system_cxx(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
+                    && dir.join("nvxrt/nvxrt_layer.json").is_file()
+            }
+        }
         && receipt_matches(dir)
 }
 
@@ -864,6 +876,13 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
             fs::rename(&built, dir.join(NVML)).at(built.display())?;
             fs::write(dir.join(NVML_STAMP), tool::sha256(SHIM.as_bytes())).at(dir.display())?;
         }
+        if let Some(card) = files.kernels {
+            let work = temp.path().canonicalize().at(dir.display())?;
+            let wanted = files.native_reconstruction().map(|_| &RR);
+            let libraries: Vec<_> = std::iter::once(&SR).chain(wanted).map(|library| (dir.join(library.name), library.sha256)).collect();
+            let libraries: Vec<_> = libraries.iter().map(|(path, sha256)| kernels::Library { path, sha256: *sha256 }).collect();
+            kernels::build(dir, &work, card, &libraries, reporter)?;
+        }
         if dlss_current(files) {
             return Ok(());
         }
@@ -942,48 +961,76 @@ pub fn native_downloads(files: &Files) -> Vec<Download> {
     if files.native_reconstruction().is_some() {
         downloads.push(RR.download());
     }
+    if files.kernels.is_some() {
+        downloads.push(kernels::download());
+    }
     downloads
 }
 
-pub fn dlssg_downloads() -> [Download; 3] {
-    [
-        sdk_license(),
-        FG.download(),
-        Download {
-            name: "dlssg-amd.tar.gz".to_owned(),
-            url: NVXRT.to_owned(),
-            sha256: "1cc1e92513c3a6bd0c64def7f62fdf1db530f322a6b8306fc1305df216c480ee",
-        },
-    ]
+fn nvxrt() -> Download {
+    Download {
+        name: "dlssg-amd.tar.gz".to_owned(),
+        url: NVXRT.to_owned(),
+        sha256: "1cc1e92513c3a6bd0c64def7f62fdf1db530f322a6b8306fc1305df216c480ee",
+    }
 }
 
-pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
-    if dlssg_ready(dir) {
+pub fn dlssg_downloads(kernels: FrameGenerationKernels) -> Vec<Download> {
+    let mut downloads = vec![sdk_license(), FG.download()];
+    match kernels {
+        FrameGenerationKernels::Driver => {}
+        FrameGenerationKernels::Compiled(_) => downloads.push(kernels::download()),
+        FrameGenerationKernels::Nvxrt => downloads.push(nvxrt()),
+    }
+    downloads
+}
+
+pub fn dlssg(dir: &Path, kernels: FrameGenerationKernels, reporter: &Reporter) -> Result<(), Failure> {
+    if dlssg_ready(dir, kernels) {
         reporter.note("DLSS Frame Generation is up to date.");
         return Ok(());
     }
-    let mma = Mma::of(&gpus());
-    let mut needs = BUILD.to_vec();
-    needs.extend([tool("make", "make", "make", "make"), RUSTC]);
-    if !mma.scalar.is_empty() {
-        needs.push(tool("patch", "patch", "patch", "patch"));
+    let mut needs = vec![RUSTC];
+    if kernels == FrameGenerationKernels::Nvxrt {
+        needs.extend_from_slice(BUILD);
+        needs.extend([tool("make", "make", "make", "make"), tool("spirv-val", "spirv-tools", "spirv-tools", "spirv-tools")]);
+        if !Mma::of(&gpus()).scalar.is_empty() {
+            needs.push(tool("patch", "patch", "patch", "patch"));
+        }
+    } else {
+        needs.push(tool("curl", "curl", "curl", "curl"));
     }
     tool::require("DLSS Frame Generation", &needs)?;
+    fs::create_dir_all(dir.parent().unwrap()).at(dir.display())?;
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
     let stage = work.join("install");
-    let layer = stage.join("nvxrt");
-    fs::create_dir_all(&layer).at(layer.display())?;
+    fs::create_dir(&stage).at(stage.display())?;
     reporter.installing(en("Downloading DLSS-G…"));
-    let [license, library, source] = dlssg_downloads();
-    fetch(
-        &license.url,
-        license.sha256,
-        &stage.join("LICENSE.txt"),
-        reporter,
-    )?;
-    fetch(&library.url, library.sha256, &stage.join(FG.name), reporter)?;
-    let src = unpack(&work, &source.url, source.sha256, "source", reporter)?;
+    for (file, name) in [(sdk_license(), "LICENSE.txt"), (FG.download(), FG.name)] {
+        fetch(&file.url, file.sha256, &stage.join(name), reporter)?;
+    }
+    build_nvml(&work, &stage.join(NVML), reporter)?;
+    match kernels {
+        FrameGenerationKernels::Driver => {}
+        FrameGenerationKernels::Compiled(card) => {
+            let library = kernels::Library { path: &stage.join(FG.name), sha256: FG.sha256 };
+            kernels::build(&stage, &work, card, &[library], reporter)?;
+        }
+        FrameGenerationKernels::Nvxrt => build_nvxrt(dir, &work, &stage, reporter)?,
+    }
+    if !dlssg_ready(&stage, kernels) {
+        return Err(Failure::Build("DLSS Frame Generation verification failed".into()));
+    }
+    publish(&stage, dir)
+}
+
+fn build_nvxrt(dir: &Path, work: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    let mma = Mma::of(&gpus());
+    let layer = stage.join("nvxrt");
+    fs::create_dir(&layer).at(layer.display())?;
+    let source = nvxrt();
+    let src = unpack(work, &source.url, source.sha256, "source", reporter)?;
     if !mma.scalar.is_empty() {
         let patch = work.join("scalar-mma.patch");
         fs::write(&patch, SCALAR_MMA).at(patch.display())?;
@@ -997,7 +1044,6 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         )?;
     }
     reporter.installing(en("Building the DLSS-G Vulkan layer…"));
-    build_nvml(&work, &stage.join(NVML), reporter)?;
     run(
         Command::new("make")
             .args(["-j2", "LDFLAGS=-shared -Wl,-z,defs -pthread"])
@@ -1038,8 +1084,5 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
             fs::write(&marker, []).at(marker.display())?;
         }
     }
-    if !dlssg_ready(&stage) {
-        return Err(Failure::Build("DLSS Frame Generation verification failed".into()));
-    }
-    publish(&stage, dir)
+    Ok(())
 }

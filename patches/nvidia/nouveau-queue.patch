@@ -1,0 +1,360 @@
+diff --git a/drivers/gpu/drm/nouveau/gv100_fence.c b/drivers/gpu/drm/nouveau/gv100_fence.c
+index 317e516..cc7fd92 100644
+--- a/drivers/gpu/drm/nouveau/gv100_fence.c
++++ b/drivers/gpu/drm/nouveau/gv100_fence.c
+@@ -18,10 +18,17 @@ gv100_fence_emit32(struct nouveau_channel *chan, u64 virtual, u32 sequence)
+ 	struct nvif_push *push = &chan->chan.push;
+ 	int ret;
+ 
+-	ret = PUSH_WAIT(push, 13);
++	ret = PUSH_WAIT(push, 20);
+ 	if (ret)
+ 		return ret;
+ 
++	PUSH_MTHD(push, NVC36F, WFI, NVDEF(NVC36F, WFI, SCOPE, ALL));
++
++	PUSH_MTHD(push, NVC36F, MEM_OP_A, 0,
++				MEM_OP_B, 0,
++				MEM_OP_C, NVDEF(NVC36F, MEM_OP_C, MEMBAR_TYPE, SYS_MEMBAR),
++				MEM_OP_D, NVDEF(NVC36F, MEM_OP_D, OPERATION, MEMBAR));
++
+ 	PUSH_MTHD(push, NVC36F, SEM_ADDR_LO, lower_32_bits(virtual),
+ 				SEM_ADDR_HI, upper_32_bits(virtual),
+ 				SEM_PAYLOAD_LO, sequence);
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h
+index 338f74b..1c0f94a 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h
+@@ -133,5 +133,10 @@
+ #define NVC36F_SEM_EXECUTE_REDUCTION_FORMAT                              31:31
+ #define NVC36F_SEM_EXECUTE_REDUCTION_FORMAT_SIGNED                  0x00000000
+ #define NVC36F_SEM_EXECUTE_REDUCTION_FORMAT_UNSIGNED                0x00000001
++#define NVC36F_WFI                                                 (0x00000078)
++#define NVC36F_WFI_SCOPE                                                   0:0
++#define NVC36F_WFI_SCOPE_CURRENT_SCG_TYPE                           0x00000000
++#define NVC36F_WFI_SCOPE_CURRENT_VEID                               0x00000000
++#define NVC36F_WFI_SCOPE_ALL                                        0x00000001
+ 
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index c610852..a825596 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -640,7 +640,7 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 	struct drm_device *dev = drm->dev;
+ 	int ret;
+ 
+-	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", WQ_PERCPU,
++	drm->sched_wq = alloc_workqueue("nouveau_sched_wq_shared", WQ_UNBOUND | WQ_HIGHPRI,
+ 					WQ_MAX_ACTIVE);
+ 	if (!drm->sched_wq)
+ 		return -ENOMEM;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
+index 67633fd..58ba32c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -109,9 +109,8 @@ nouveau_exec_job_submit(struct nouveau_job *job,
+ 
+ 	ret = drm_gpuvm_exec_validate(vme);
+ 	if (!ret && uvmm->placements)
+-		ret = drm_sched_job_add_resv_dependencies(&job->base,
+-						drm_gpuvm_resv(&uvmm->base),
+-						DMA_RESV_USAGE_KERNEL);
++		ret = nouveau_job_add_resv(job, drm_gpuvm_resv(&uvmm->base),
++					   DMA_RESV_USAGE_KERNEL);
+ 	if (ret) {
+ 		drm_gpuvm_exec_unlock(vme);
+ 		return ret;
+@@ -135,9 +134,23 @@ nouveau_exec_job_run(struct nouveau_job *job)
+ 	struct nouveau_exec_job *exec_job = to_nouveau_exec_job(job);
+ 	struct nouveau_channel *chan = exec_job->chan;
+ 	struct nouveau_fence *fence = exec_job->fence;
++	bool waits = false;
+ 	int i, ret;
+ 
+-	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 16);
++	for (i = 0; i < job->card_waits.count; i++) {
++		struct dma_fence *before = job->card_waits.fences[i];
++		struct drm_sched_fence *s_fence = to_drm_sched_fence(before);
++
++		if (s_fence)
++			before = s_fence->parent;
++		if (IS_ERR_OR_NULL(before))
++			continue;
++		if (nouveau_fence_wait_on(before, chan))
++			dma_fence_wait(before, false);
++		waits = true;
++	}
++
++	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 32);
+ 	if (ret) {
+ 		NV_PRINTK(err, job->cli, "nv50cal_space: %d\n", ret);
+ 		return ERR_PTR(ret);
+@@ -145,9 +158,10 @@ nouveau_exec_job_run(struct nouveau_job *job)
+ 
+ 	for (i = 0; i < exec_job->push.count; i++) {
+ 		struct drm_nouveau_exec_push *p = &exec_job->push.s[i];
+-		bool no_prefetch = p->flags & DRM_NOUVEAU_EXEC_PUSH_NO_PREFETCH;
++		bool no_prefetch = p->flags & DRM_NOUVEAU_EXEC_PUSH_NO_PREFETCH || waits;
+ 
+ 		nvif_chan_gpfifo_push(&chan->chan, p->va, p->va_len, no_prefetch);
++		waits = false;
+ 	}
+ 
+ 	nvif_chan_gpfifo_post(&chan->chan);
+@@ -243,8 +257,11 @@ nouveau_exec_job_init(struct nouveau_exec_job **pjob,
+ 	job->chan = __args->chan;
+ 
+ 	args.sched = __args->sched;
++	if (nouveau_cli(args.file_priv)->device.info.family >= NV_DEVICE_INFO_V0_VOLTA)
++		args.card_waits = NOUVEAU_JOB_CARD_WAITS;
+ 	/* Plus one to account for the HW fence. */
+ 	args.credits = job->push.count + 1;
++	args.credits += args.card_waits;
+ 
+ 	args.in_sync.count = __args->in_sync.count;
+ 	args.in_sync.s = __args->in_sync.s;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.c b/drivers/gpu/drm/nouveau/nouveau_fence.c
+index d0ecb4e..bb83cbc 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -161,7 +161,7 @@ static int
+ nouveau_fence_wait_uevent_handler(struct nvif_event *event, void *repv, u32 repc)
+ {
+ 	struct nouveau_fence_chan *fctx = container_of(event, typeof(*fctx), event);
+-	schedule_work(&fctx->uevent_work);
++	queue_work(system_highpri_wq, &fctx->uevent_work);
+ 	return NVIF_EVENT_KEEP;
+ }
+ 
+@@ -392,6 +392,33 @@ nouveau_fence_sync(struct nouveau_bo *nvbo, struct nouveau_channel *chan,
+ 	return 0;
+ }
+ 
++bool
++nouveau_fence_emitted(struct dma_fence *fence, struct nouveau_drm *drm)
++{
++	return nouveau_local_fence(fence, drm) != NULL;
++}
++
++int
++nouveau_fence_wait_on(struct dma_fence *fence, struct nouveau_channel *chan)
++{
++	struct nouveau_fence_chan *fctx = chan->fence;
++	struct nouveau_fence *f = nouveau_local_fence(fence, chan->cli->drm);
++	struct nouveau_channel *prev;
++	int ret = 0;
++
++	if (!f)
++		return -EINVAL;
++	if (nouveau_fence_done(f))
++		return 0;
++
++	rcu_read_lock();
++	prev = rcu_dereference(f->channel);
++	if (prev && prev != chan)
++		ret = fctx->sync(f, prev, chan);
++	rcu_read_unlock();
++	return ret;
++}
++
+ void
+ nouveau_fence_unref(struct nouveau_fence **pfence)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.h b/drivers/gpu/drm/nouveau/nouveau_fence.h
+index 183dd43..032c6f2 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -30,6 +30,8 @@ void nouveau_fence_unref(struct nouveau_fence **);
+ int  nouveau_fence_emit(struct nouveau_fence *);
+ bool nouveau_fence_done(struct nouveau_fence *);
+ int  nouveau_fence_wait(struct nouveau_fence *, bool lazy, bool intr);
++bool nouveau_fence_emitted(struct dma_fence *fence, struct nouveau_drm *drm);
++int  nouveau_fence_wait_on(struct dma_fence *fence, struct nouveau_channel *chan);
+ int  nouveau_fence_sync(struct nouveau_bo *, struct nouveau_channel *, bool exclusive, bool intr);
+ 
+ struct nouveau_fence_chan {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.c b/drivers/gpu/drm/nouveau/nouveau_sched.c
+index 680ddff..961707d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ 
++#include <linux/dma-fence-unwrap.h>
+ #include <linux/slab.h>
+ #include <drm/gpu_scheduler.h>
+ #include <drm/drm_syncobj.h>
+@@ -9,6 +10,7 @@
+ #include "nouveau_mem.h"
+ #include "nouveau_dma.h"
+ #include "nouveau_exec.h"
++#include "nouveau_fence.h"
+ #include "nouveau_abi16.h"
+ #include "nouveau_sched.h"
+ 
+@@ -39,6 +41,7 @@ nouveau_job_init(struct nouveau_job *job,
+ 	job->resv_usage = args->resv_usage;
+ 
+ 	job->ops = args->ops;
++	job->card_waits.max = args->card_waits;
+ 
+ 	job->in_sync.count = args->in_sync.count;
+ 	if (job->in_sync.count) {
+@@ -129,6 +132,8 @@ nouveau_job_done(struct nouveau_job *job)
+ void
+ nouveau_job_free(struct nouveau_job *job)
+ {
++	while (job->card_waits.count)
++		dma_fence_put(job->card_waits.fences[--job->card_waits.count]);
+ 	kfree(job->in_sync.data);
+ 	kfree(job->out_sync.data);
+ 	kfree(job->out_sync.objs);
+@@ -160,6 +165,86 @@ sync_find_fence(struct nouveau_job *job,
+ 	return 0;
+ }
+ 
++MODULE_PARM_DESC(queue_ahead, "Queue a job on the card while the one it waits for still runs (default: enabled)");
++static bool nouveau_queue_ahead = true;
++module_param_named(queue_ahead, nouveau_queue_ahead, bool, 0600);
++
++static bool
++nouveau_job_wait_on_card(struct nouveau_job *job, struct dma_fence *fence)
++{
++	struct drm_sched_fence *before = to_drm_sched_fence(fence);
++	u32 i;
++
++	if (!job->card_waits.max || fence->error)
++		return false;
++	if (before ? before->drm_client_id != job->file_priv->client_id ||
++		     before->sched == &job->sched->base :
++		     !nouveau_fence_emitted(fence, job->cli->drm))
++		return false;
++
++	for (i = 0; i < job->card_waits.count; i++) {
++		struct dma_fence **held = &job->card_waits.fences[i];
++
++		if ((*held)->context != fence->context)
++			continue;
++		if (dma_fence_is_later(fence, *held)) {
++			dma_fence_put(*held);
++			*held = dma_fence_get(fence);
++		}
++		return true;
++	}
++
++	if (job->card_waits.count == job->card_waits.max)
++		return false;
++
++	job->card_waits.fences[job->card_waits.count++] = dma_fence_get(fence);
++	return true;
++}
++
++static int
++nouveau_job_add_fence(struct nouveau_job *job, struct dma_fence *in_fence)
++{
++	struct dma_fence_unwrap iter;
++	struct dma_fence *fence;
++	int ret = 0;
++
++	if (!READ_ONCE(nouveau_queue_ahead))
++		return drm_sched_job_add_dependency(&job->base, in_fence);
++
++	dma_fence_unwrap_for_each(fence, &iter, in_fence) {
++		if (ret || dma_fence_is_signaled(fence))
++			continue;
++		if (nouveau_job_wait_on_card(job, fence)) {
++			struct drm_sched_fence *before = to_drm_sched_fence(fence);
++
++			if (!before)
++				continue;
++			fence = &before->scheduled;
++		}
++		ret = drm_sched_job_add_dependency(&job->base, dma_fence_get(fence));
++	}
++
++	dma_fence_put(in_fence);
++	return ret;
++}
++
++int
++nouveau_job_add_resv(struct nouveau_job *job, struct dma_resv *resv,
++		     enum dma_resv_usage usage)
++{
++	struct dma_resv_iter cursor;
++	struct dma_fence *fence;
++	int ret;
++
++	dma_resv_for_each_fence(&cursor, resv, usage, fence) {
++		ret = nouveau_job_add_fence(job, dma_fence_get(fence));
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int
+ nouveau_job_add_deps(struct nouveau_job *job)
+ {
+@@ -177,7 +262,7 @@ nouveau_job_add_deps(struct nouveau_job *job)
+ 			return ret;
+ 		}
+ 
+-		ret = drm_sched_job_add_dependency(&job->base, in_fence);
++		ret = nouveau_job_add_fence(job, in_fence);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -418,7 +503,7 @@ nouveau_sched_init(struct nouveau_sched *sched, struct nouveau_drm *drm,
+ 	int ret;
+ 
+ 	if (!wq) {
+-		wq = alloc_workqueue("nouveau_sched_wq_%d", WQ_PERCPU,
++		wq = alloc_workqueue("nouveau_sched_wq_%d", WQ_UNBOUND | WQ_HIGHPRI,
+ 				     WQ_MAX_ACTIVE,
+ 				     current->pid);
+ 		if (!wq)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.h b/drivers/gpu/drm/nouveau/nouveau_sched.h
+index 51ce8dc..6312c0e 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.h
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.h
+@@ -15,6 +15,8 @@
+ 
+ struct nouveau_job_ops;
+ 
++#define NOUVEAU_JOB_CARD_WAITS 8
++
+ enum nouveau_job_state {
+ 	NOUVEAU_JOB_UNINITIALIZED = 0,
+ 	NOUVEAU_JOB_INITIALIZED,
+@@ -28,6 +30,7 @@ struct nouveau_job_args {
+ 	struct drm_file *file_priv;
+ 	struct nouveau_sched *sched;
+ 	u32 credits;
++	u32 card_waits;
+ 
+ 	enum dma_resv_usage resv_usage;
+ 	bool sync;
+@@ -66,6 +69,12 @@ struct nouveau_job {
+ 		u32 count;
+ 	} in_sync;
+ 
++	struct {
++		struct dma_fence *fences[NOUVEAU_JOB_CARD_WAITS];
++		u32 count;
++		u32 max;
++	} card_waits;
++
+ 	struct {
+ 		struct drm_nouveau_sync *data;
+ 		struct drm_syncobj **objs;
+@@ -93,6 +102,8 @@ int nouveau_job_init(struct nouveau_job *job,
+ 		     struct nouveau_job_args *args);
+ void nouveau_job_fini(struct nouveau_job *job);
+ int nouveau_job_submit(struct nouveau_job *job);
++int nouveau_job_add_resv(struct nouveau_job *job, struct dma_resv *resv,
++			 enum dma_resv_usage usage);
+ void nouveau_job_done(struct nouveau_job *job);
+ void nouveau_job_free(struct nouveau_job *job);
+ 

@@ -28,10 +28,19 @@ use crate::d3d12x::backend::{
 };
 use crate::object::This;
 use crate::settings::DiscardZero;
+use super::frame::pass::{Ask, CARD, EVERYTHING, SHADING};
+use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::ffi::{
     VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
     VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
 };
+
+pub(super) type Asks = smallvec::SmallVec<[Ask; 4]>;
+pub(crate) type Masks = (VkPipelineStageFlags2, VkAccessFlags2, VkPipelineStageFlags2, VkAccessFlags2);
+
+fn exact() -> bool {
+    pengvin_core::gpu::nvidia::plan().is_some()
+}
 
 pub(crate) const STATE_COMMON: u32 = 0;
 pub(crate) const STATE_VERTEX_AND_CBV: u32 = 0x1;
@@ -213,26 +222,29 @@ fn emit_dependency(
 
 /// Stage groups with work recorded since the last flushing barrier; starts `ALL` per command buffer since earlier work on the queue may be in flight.
 /// `SHADER_WRITE` clears only via a global `VkMemoryBarrier2` carrying a shader write access (RADV `l2_wb_pending`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct DirtyStages(u8);
+pub(crate) struct DirtyStages(u16);
 
 impl DirtyStages {
-    const GFX_EXEC: u8 = 1 << 0;
-    const CS_EXEC: u8 = 1 << 1;
-    const SHADER_WRITE: u8 = 1 << 2;
+    const GFX_EXEC: u16 = 1 << 0;
+    const CS_EXEC: u16 = 1 << 1;
+    const SHADER_WRITE: u16 = 1 << 2;
 
-    pub(crate) const GFX_SHADERS: u8 = Self::GFX_EXEC | Self::SHADER_WRITE;
-    pub(crate) const COMPUTE: u8 = Self::CS_EXEC | Self::SHADER_WRITE;
-    pub(crate) const COLOR_ATT: u8 = 1 << 3;
-    pub(crate) const DEPTH_ATT: u8 = 1 << 4;
-    pub(crate) const TRANSFER: u8 = 1 << 5;
-    pub(crate) const DRAWN_STORAGE: u8 = 1 << 6;
+    pub(crate) const GFX_SHADERS: u16 = Self::GFX_EXEC | Self::SHADER_WRITE;
+    pub(crate) const COMPUTE: u16 = Self::CS_EXEC | Self::SHADER_WRITE;
+    pub(crate) const COLOR_ATT: u16 = 1 << 3;
+    pub(crate) const DEPTH_ATT: u16 = 1 << 4;
+    pub(crate) const TRANSFER: u16 = 1 << 5;
+    pub(crate) const DRAWN_STORAGE: u16 = 1 << 6;
     /// A transfer that reads or writes buffer memory (buffer copies, buffer-image copies,
     /// fills, readbacks, `WriteBufferImmediate`, markers, and GPU timestamps), as opposed to
     /// image-only clears/copies/blits/resolves.
-    pub(crate) const BUF_TRANSFER: u8 = 1 << 7;
+    pub(crate) const BUF_TRANSFER: u16 = 1 << 7;
+    /// Work since the last barrier towards the host; only [`Self::show_host`] clears it.
+    const UNSEEN: u16 = 1 << 8;
 
+    #[cfg(test)]
     pub(crate) const NONE: Self = Self(0);
     pub(crate) const ALL: Self = Self(
         Self::GFX_SHADERS
@@ -240,7 +252,8 @@ impl DirtyStages {
             | Self::COLOR_ATT
             | Self::DEPTH_ATT
             | Self::TRANSFER
-            | Self::BUF_TRANSFER,
+            | Self::BUF_TRANSFER
+            | Self::UNSEEN,
     );
 
     const SHADER_WRITE_ACCESS: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
@@ -248,8 +261,15 @@ impl DirtyStages {
         | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
     #[inline]
-    pub(crate) fn mark(&mut self, bits: u8) {
-        self.0 |= bits;
+    pub(crate) fn mark(&mut self, bits: u16) {
+        self.0 |= bits | Self::UNSEEN;
+    }
+
+    /// Whether the host may not see all the card's writes yet; from now on it does.
+    pub(crate) fn show_host(&mut self) -> bool {
+        let unseen = self.0 & Self::UNSEEN != 0;
+        self.0 &= !Self::UNSEEN;
+        unseen
     }
 
     #[inline]
@@ -259,7 +279,7 @@ impl DirtyStages {
 
     #[inline]
     pub(crate) fn clear_all(&mut self) {
-        *self = Self::NONE;
+        self.0 &= Self::UNSEEN;
     }
 
     pub(crate) fn prune(
@@ -306,7 +326,7 @@ impl DirtyStages {
         VkPipelineStageFlags2,
         VkAccessFlags2,
     )> {
-        if src_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 {
+        if exact() || src_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 {
             return Some((src_stage, src_access, dst_stage, dst_access));
         }
 
@@ -491,6 +511,9 @@ const RECORD_SRC_WRITES: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
     | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
     | VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
+const RECORD_DST_STAGE: VkPipelineStageFlags2 = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+const RECORD_DST_READS: VkAccessFlags2 = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+
 /// Computes the narrowed barrier before internal indirect-record packing compute dispatches.
 /// Indirect argument buffers are written by shader UAVs or buffer transfers, never by color/depth
 /// attachments or image-only transfers/clears, so CB/DB/metadata flushes are skipped and
@@ -525,6 +548,15 @@ fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
 }
 
 pub(crate) fn before_records(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
+    if exact() {
+        return emit(
+            cmd,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_MEMORY_WRITE_BIT,
+            RECORD_DST_STAGE,
+            RECORD_DST_READS,
+        );
+    }
     let Some((ss, sa, ds, da)) = before_records_pruned(*dirty) else {
         return;
     };
@@ -659,6 +691,9 @@ pub(crate) fn uav_clear_image_barrier(
     range: VkImageSubresourceRange,
     dirty: &mut DirtyStages,
 ) {
+    if exact() {
+        return uav_clear_barrier(cmd, queue, dirty);
+    }
     let (src_stage, src_access, dst_stage, dst_access) = uav_clear_masks(queue);
     if let Some((ss, sa, ds, da)) = dirty.prune_image(src_stage, src_access, dst_stage, dst_access) {
         dirty.update_after_image_emit(ss);
@@ -839,7 +874,7 @@ pub(super) fn resource_scope(queue: QueueKind, rt: bool, kind: u32, before: u32,
     };
     let (ss, mut sa) = widen(queue, ss, sa, VK_ACCESS_2_MEMORY_WRITE_BIT, rt);
     let (ds, mut da) = widen(queue, ds, da, VK_ACCESS_2_MEMORY_READ_BIT, rt);
-    if kind == 0 && before != STATE_COMMON && sa != VK_ACCESS_2_NONE && (sa & write_access_bits_for(rt)) == 0 {
+    if !exact() && kind == 0 && before != STATE_COMMON && sa != VK_ACCESS_2_NONE && (sa & write_access_bits_for(rt)) == 0 {
         sa = VK_ACCESS_2_NONE;
         da &= !THROUGH_L2_ACCESS;
     }
@@ -890,7 +925,10 @@ pub(crate) const TEXTURE_BARRIER_BYTES: usize = 64;
 pub(crate) const BUFFER_BARRIER_BYTES: usize = 40;
 
 const BUFFER_BARRIER_RESOURCE: usize = 16;
+const BUFFER_BARRIER_OFFSET: usize = 24;
+const BUFFER_BARRIER_SIZE: usize = 32;
 const TEXTURE_BARRIER_LAYOUT_BEFORE: usize = 16;
+const LAYOUT_UNDEFINED: u32 = u32::MAX;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 const LAYOUT_COPY_DEST: u32 = 8;
 
@@ -1028,8 +1066,6 @@ fn texture(res: This) -> Option<Texture> {
     });
     result
 }
-
-type Masks = (VkPipelineStageFlags2, VkAccessFlags2, VkPipelineStageFlags2, VkAccessFlags2);
 
 const NO_MASKS: Masks = (VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
 
@@ -1221,7 +1257,7 @@ impl Gather<'_> {
 
     fn texture(&mut self, res: This, masks: Masks) {
         self.buffer_scope = None;
-        if self.cmd == 0 || res.is_null() || (self.unlooked && image_blind(masks)) {
+        if self.cmd == 0 || res.is_null() || exact() || (self.unlooked && image_blind(masks)) {
             self.global(masks);
             return;
         }
@@ -1253,6 +1289,10 @@ impl Gather<'_> {
 
     fn image(&mut self, (bs, ba, bd, bda): Masks, image: u64, range: VkImageSubresourceRange, into: Option<usize>) -> Option<usize> {
         self.buffer_scope = None;
+        if exact() {
+            self.global((bs, ba, bd, bda));
+            return None;
+        }
         let pruned = self.snap.prune_image(bs, ba, bd, bda);
         #[cfg(feature = "frame-work")]
         if let Some(log) = &mut self.work {
@@ -1302,7 +1342,7 @@ impl Gather<'_> {
         }
         let mem = pruned_mem.map(|(ss, sa, ds, da)| VkMemoryBarrier2::between((ss, sa), (ds, da)));
         let pruned_buf = self.buf_mem.and_then(|(ss, sa, ds, da)| {
-            let (ss, sa) = if self.snap.0 & DirtyStages::BUF_TRANSFER != 0 {
+            let (ss, sa) = if exact() || self.snap.0 & DirtyStages::BUF_TRANSFER != 0 {
                 (ss, sa)
             } else {
                 (
@@ -1455,6 +1495,57 @@ fn barrier_subresources(words: [u32; 6], mips: u32, layers: u32) -> Option<(u32,
     Some((index_or_first_mip, level_count, first_layer, layer_count))
 }
 
+fn taken_up(groups: &[D3d12BarrierGroup]) -> Vec<VkImageMemoryBarrier2> {
+    let mut out = Vec::new();
+    each_taken_up(groups, |barrier, _| out.push(barrier));
+    out
+}
+
+fn each_taken_up(groups: &[D3d12BarrierGroup], mut each: impl FnMut(VkImageMemoryBarrier2, This)) {
+    for g in groups.iter().filter(|g| g.ty == 1 && !g.ptr.is_null() && g.count <= MOST_READ) {
+        for k in 0..g.count as usize {
+            let (before, after, flags, words, res) = unsafe {
+                let entry = g.ptr.add(k * TEXTURE_BARRIER_BYTES);
+                (
+                    entry.add(TEXTURE_BARRIER_LAYOUT_BEFORE).cast::<u32>().read_unaligned(),
+                    entry.add(TEXTURE_BARRIER_LAYOUT_AFTER).cast::<u32>().read_unaligned(),
+                    entry.add(TEXTURE_BARRIER_FLAGS).cast::<u32>().read_unaligned(),
+                    entry.add(TEXTURE_BARRIER_SUBRESOURCES).cast::<[u32; 6]>().read_unaligned(),
+                    entry.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned(),
+                )
+            };
+            if after == LAYOUT_UNDEFINED || before != LAYOUT_UNDEFINED && flags & TEXTURE_BARRIER_FLAG_DISCARD == 0 {
+                continue;
+            }
+            let Some(handle) = crate::resource::made(res).and_then(|made| super::textures::taken_up(&made)) else {
+                continue;
+            };
+            let (mips, layers) = (handle.mip_levels, handle.array_layers);
+            let Some((base_mip_level, level_count, base_array_layer, layer_count)) = barrier_subresources(words, mips, layers) else {
+                continue;
+            };
+            let barrier = VkImageMemoryBarrier2 {
+                oldLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+                ..image_barrier(
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    handle.image,
+                    VkImageSubresourceRange {
+                        aspectMask: backend::vk_format_aspect(handle.format),
+                        baseMipLevel: base_mip_level,
+                        levelCount: level_count,
+                        baseArrayLayer: base_array_layer,
+                        layerCount: layer_count,
+                    },
+                )
+            };
+            each(barrier, res);
+        }
+    }
+}
+
 struct Discard {
     /// The title's `D3D12_TEXTURE_BARRIER` it came from.
     entry: usize,
@@ -1496,7 +1587,7 @@ impl Discard {
 fn effective_discard_mode() -> (DiscardZero, bool) {
     let discard = &crate::settings::settings().discard;
     let amd = backend::get().and_then(|vk| vk.ctx.host().generation());
-    (super::discard_zero::effective_mode(discard.zero, amd, &discard.poison), super::discard_zero::resets_skipped(amd))
+    (discard.zero, super::discard_zero::resets_skipped(amd))
 }
 
 fn discard_target(entry: *const u8, discard_mode: DiscardZero, reset: bool) -> Option<Discard> {
@@ -1634,7 +1725,7 @@ pub(super) fn enhanced_scope(queue: QueueKind, rt: bool, masks: [u32; 4]) -> Opt
     if bs == VK_PIPELINE_STAGE_2_NONE || ds == VK_PIPELINE_STAGE_2_NONE {
         return None;
     }
-    if sa != ACCESS_NO_ACCESS && ba != VK_ACCESS_2_NONE && (ba & write_access_bits_for(rt)) == 0 {
+    if !exact() && sa != ACCESS_NO_ACCESS && ba != VK_ACCESS_2_NONE && (ba & write_access_bits_for(rt)) == 0 {
         ba = VK_ACCESS_2_NONE;
         da &= !THROUGH_L2_ACCESS;
     }
@@ -1652,6 +1743,17 @@ pub(super) fn record_barrier_groups(
 ) {
     if !groups.iter().any(|g| g.count != 0 && !g.ptr.is_null()) {
         return;
+    }
+    if cmd != 0 && crate::vk::shared_targets::any() {
+        let taken = taken_up(groups);
+        if !taken.is_empty() {
+            let all = VkMemoryBarrier2::between(
+                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+            );
+            emit_dependency(cmd, Some(all), &taken);
+            dirty.clear_all();
+        }
     }
     let (discard_mode, reset) = effective_discard_mode();
     let (discards, skipped) = if cmd != 0 { discards(groups, queue, discard_mode, reset) } else { (Vec::new(), Vec::new()) };
@@ -1859,6 +1961,288 @@ fn zero_discards_filled(cmd: VkCommandBuffer, discards: &[Discard], spans: &[Opt
     (fills.len() as u64, buffers.iter().map(|b| b.2).sum())
 }
 
+fn all_stale() -> Stale {
+    Stale::TEXTURE.with(Stale::DATA).with(Stale::CONSTANT).with(Stale::INDIRECT)
+}
+
+fn units_in(bits: u32, of: &[(u32, Units)]) -> Units {
+    of.iter().filter(|(bit, _)| bits & bit != 0).fold(Units::NONE, |all, (_, units)| all.with(*units))
+}
+
+fn state_units(state: u32) -> Units {
+    const OF: [(u32, Units); 10] = [
+        (STATE_VERTEX_AND_CBV, Units(Units::FRONT.0 | SHADING.0)),
+        (STATE_INDEX_BUFFER | STATE_INDIRECT_ARGUMENT, Units::FRONT),
+        (STATE_RENDER_TARGET, Units::COLOR),
+        (STATE_UNORDERED_ACCESS, Units(SHADING.0 | Units::BUILD.0)),
+        (STATE_DEPTH_WRITE | STATE_DEPTH_READ, Units::DEPTH),
+        (STATE_NON_PIXEL_SHADER_RESOURCE, Units(Units::GEOMETRY.0 | Units::COMPUTE.0 | Units::BUILD.0)),
+        (STATE_PIXEL_SHADER_RESOURCE, Units::PIXEL),
+        (STATE_STREAM_OUT, Units::GEOMETRY),
+        (STATE_COPY_DEST | STATE_COPY_SOURCE | STATE_RESOLVE_DEST | STATE_RESOLVE_SOURCE, Units::COPY),
+        (STATE_RT_ACCELERATION_STRUCTURE, Units(SHADING.0 | Units::BUILD.0)),
+    ];
+    let named = units_in(state, &OF);
+    if named.is_empty() { CARD } else { named }
+}
+
+fn state_stale(state: u32, buffer: bool) -> Stale {
+    if state == STATE_COMMON {
+        return all_stale();
+    }
+    let mut stale = Stale::NONE;
+    if state & STATE_VERTEX_AND_CBV != 0 {
+        stale = stale.with(Stale::CONSTANT).with(Stale::DATA);
+    }
+    if state & (STATE_UNORDERED_ACCESS | STATE_RT_ACCELERATION_STRUCTURE) != 0 {
+        stale = stale.with(Stale::DATA);
+    }
+    if state & (STATE_PIXEL_SHADER_RESOURCE | STATE_NON_PIXEL_SHADER_RESOURCE) != 0 {
+        stale = stale.with(shown(buffer));
+    }
+    if state & STATE_INDIRECT_ARGUMENT != 0 {
+        stale = stale.with(Stale::INDIRECT);
+    }
+    stale
+}
+
+fn shown(buffer: bool) -> Stale {
+    let read = Stale::TEXTURE.with(Stale::DATA);
+    if buffer { read.with(Stale::CONSTANT) } else { read }
+}
+
+fn sync_units(sync: u32, access: u32) -> Units {
+    const EVERY: u32 = 0x1;
+    const SYNCS: [(u32, Units); 12] = [
+        (0x2, Units::DRAWS),
+        (0x4 | 0x800, Units::FRONT),
+        (0x8, Units(Units::FRONT.0 | Units::GEOMETRY.0)),
+        (0x10, Units::PIXEL),
+        (0x20, Units::DEPTH),
+        (0x40, Units::COLOR),
+        (0x80, Units::COMPUTE),
+        (0x200 | 0x400, Units::COPY),
+        (0x1000, SHADING),
+        (0x2000, Units(Units::GEOMETRY.0 | Units::COMPUTE.0)),
+        (0x8000, Units(Units::COPY.0 | Units::COMPUTE.0)),
+        (0x100 | 0x4000 | 0x80_0000 | 0x100_0000, Units(SHADING.0 | Units::BUILD.0)),
+    ];
+    const ACCESSES: [(u32, Units); 9] = [
+        (ACCESS_VERTEX_BUFFER, Units(Units::FRONT.0 | Units::GEOMETRY.0)),
+        (ACCESS_CONSTANT_BUFFER, SHADING),
+        (ACCESS_INDEX_BUFFER | ACCESS_INDIRECT_ARGUMENT, Units::FRONT),
+        (ACCESS_RENDER_TARGET, Units::COLOR),
+        (ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, Units(SHADING.0 | Units::BUILD.0)),
+        (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, Units::DEPTH),
+        (ACCESS_STREAM_OUTPUT, Units::GEOMETRY),
+        (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE, Units::COPY),
+        (ACCESS_STRUCTURE_READ | ACCESS_STRUCTURE_WRITE, Units(SHADING.0 | Units::BUILD.0)),
+    ];
+    let known = |bits: u32, of: &[(u32, Units)]| bits & !of.iter().fold(0, |all, (bit, _)| all | bit) == 0;
+    let by_sync = if sync == 0 || sync & EVERY != 0 || !known(sync, &SYNCS) { CARD } else { units_in(sync, &SYNCS) };
+    let by_access = if access == 0 || access == ACCESS_NO_ACCESS || !known(access, &ACCESSES) { CARD } else { units_in(access, &ACCESSES) };
+    let both = Units(by_sync.0 & by_access.0);
+    if both.is_empty() { by_sync } else { both }
+}
+
+fn access_stale(access: u32, buffer: bool) -> Stale {
+    const PLAIN: u32 = ACCESS_INDEX_BUFFER
+        | ACCESS_RENDER_TARGET
+        | ACCESS_DEPTH_STENCIL_WRITE
+        | ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_STREAM_OUTPUT
+        | ACCESS_COPY_DEST
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RESOLVE_DEST
+        | ACCESS_RESOLVE_SOURCE;
+    if access == ACCESS_NO_ACCESS {
+        return Stale::NONE;
+    }
+    let of = [
+        (ACCESS_VERTEX_BUFFER | ACCESS_UNORDERED_ACCESS | ACCESS_STRUCTURE_READ | ACCESS_STRUCTURE_WRITE, Stale::DATA),
+        (ACCESS_CONSTANT_BUFFER, Stale::CONSTANT.with(Stale::DATA)),
+        (ACCESS_SHADER_RESOURCE, shown(buffer)),
+        (ACCESS_INDIRECT_ARGUMENT, Stale::INDIRECT),
+    ];
+    let known = of.iter().fold(PLAIN, |all, (bit, _)| all | bit);
+    if access == 0 || access & !known != 0 {
+        return all_stale();
+    }
+    of.iter().filter(|(bit, _)| access & bit != 0).fold(Stale::NONE, |all, (_, stale)| all.with(*stale))
+}
+
+fn push_ask(asks: &mut Asks, ask: Ask) {
+    if !asks.contains(&ask) {
+        asks.push(ask);
+    }
+}
+
+fn held_by(res: This) -> (Option<(u64, u64)>, bool) {
+    crate::resource::made(res).map_or((None, true), |made| (super::textures::memory_of_resource(&made), made.desc.dimension < 2))
+}
+
+pub(super) fn asks_of_resources(barriers: &[D3d12ResourceBarrier], asks: &mut Asks) {
+    for b in barriers.iter().filter(|b| b.flags != 1) {
+        match b.ty {
+            0 => {
+                let (memory, buffer) = held_by(b.transition.resource);
+                push_ask(asks, Ask {
+                    from: state_units(b.transition.state_before),
+                    to: state_units(b.transition.state_after),
+                    stale: state_stale(b.transition.state_after, buffer),
+                    memory: memory.or(Some(EVERYTHING)),
+                });
+            }
+            2 => {
+                let units = state_units(STATE_UNORDERED_ACCESS);
+                let memory = if b.transition.resource.is_null() { None } else { held_by(b.transition.resource).0 };
+                push_ask(asks, Ask { from: units, to: units, stale: Stale::DATA, memory });
+            }
+            _ => {
+                let named: [This; 2] = unsafe { std::ptr::from_ref(&b.transition).cast::<[This; 2]>().read_unaligned() };
+                let [before, after] = named.map(|res| if res.is_null() { None } else { held_by(res).0 });
+                let any = |memory| Ask { from: CARD, to: CARD, stale: all_stale(), memory: Some(memory) };
+                if before.is_none() && after.is_none() {
+                    push_ask(asks, any(EVERYTHING));
+                }
+                before.into_iter().chain(after).for_each(|memory| push_ask(asks, any(memory)));
+            }
+        }
+    }
+}
+
+pub(super) fn asks_of_groups(groups: &[D3d12BarrierGroup], asks: &mut Asks) -> bool {
+    let mut read = true;
+    for g in groups.iter().filter(|g| g.count != 0 && !g.ptr.is_null()) {
+        let stride = match g.ty {
+            0 => GLOBAL_BARRIER_BYTES,
+            1 => TEXTURE_BARRIER_BYTES,
+            2 => BUFFER_BARRIER_BYTES,
+            _ => 0,
+        };
+        if stride == 0 || g.count > MOST_READ {
+            read = false;
+            continue;
+        }
+        for k in 0..g.count as usize {
+            let entry = unsafe { g.ptr.add(k * stride) };
+            let [sync_before, sync_after, before, after] = unsafe { entry.cast::<[u32; 4]>().read_unaligned() };
+            let (memory, buffer) = match g.ty {
+                0 if before == ACCESS_UNORDERED_ACCESS && after == ACCESS_UNORDERED_ACCESS => (None, true),
+                0 => (Some(EVERYTHING), true),
+                1 => {
+                    let (memory, buffer) = held_by(unsafe { entry.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() });
+                    (memory.or(Some(EVERYTHING)), buffer)
+                }
+                _ => {
+                    let (res, offset, size) = unsafe {
+                        (
+                            entry.add(BUFFER_BARRIER_RESOURCE).cast::<This>().read_unaligned(),
+                            entry.add(BUFFER_BARRIER_OFFSET).cast::<u64>().read_unaligned(),
+                            entry.add(BUFFER_BARRIER_SIZE).cast::<u64>().read_unaligned(),
+                        )
+                    };
+                    let part = held_by(res).0.map(|(start, end)| {
+                        let from = start.saturating_add(offset).min(end);
+                        let to = if size == 0 { end } else { from.saturating_add(size).min(end) };
+                        if from < to { (from, to) } else { (start, end) }
+                    });
+                    (part.or(Some(EVERYTHING)), true)
+                }
+            };
+            push_ask(asks, Ask {
+                from: sync_units(sync_before, before),
+                to: sync_units(sync_after, after),
+                stale: if sync_after == 0 && after != ACCESS_NO_ACCESS { all_stale() } else { access_stale(after, buffer) },
+                memory,
+            });
+        }
+    }
+    read
+}
+
+pub(super) struct Wipe {
+    pub(super) image: u64,
+    pub(super) range: VkImageSubresourceRange,
+    pub(super) value: Option<VkClearColorValue>,
+    pub(super) memory: Option<(u64, u64)>,
+    pub(super) whole: bool,
+}
+
+impl Wipe {
+    fn started_over(barrier: &VkImageMemoryBarrier2, res: This) -> Option<Self> {
+        let range = barrier.subresourceRange;
+        let memory = crate::resource::made(res).as_ref().and_then(super::textures::memory_of_resource);
+        let depth = range.aspectMask & crate::vk::ffi::VK_IMAGE_ASPECT_DEPTH_BIT != 0;
+        depth.then_some(Self { image: barrier.image, range, value: None, memory, whole: false })
+    }
+
+    pub(super) fn begin(&self, cmd: VkCommandBuffer) {
+        const NOTHING: (VkPipelineStageFlags2, VkAccessFlags2) = (VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+        let ((ss, sa), (ds, da)) = (NOTHING, NOTHING);
+        emit_images(cmd, &[VkImageMemoryBarrier2 { oldLayout: VK_IMAGE_LAYOUT_UNDEFINED, ..image_barrier(ss, sa, ds, da, self.image, self.range) }]);
+    }
+
+    fn of(discard: &Discard) -> Self {
+        let made = crate::resource::made(unsafe { (discard.entry as *const u8).add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() });
+        let memory = made.as_ref().and_then(super::textures::memory_of_resource);
+        let shared = made.as_ref().is_none_or(|made| super::textures::lookup_with_shadow_gen(made).0.is_none_or(|(_, _, shared)| shared));
+        let whole = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, discard.native.desc.mip_levels, discard.native.desc.array_layers);
+        let covers = (whole.levelCount, whole.layerCount) == (discard.range.levelCount, discard.range.layerCount);
+        Self {
+            image: discard.image,
+            range: discard.range,
+            value: Some(match discard.act {
+                super::discard_zero::Act::Poison => VkClearColorValue { float32: [super::discard_zero::POISON; 4] },
+                _ => VkClearColorValue { uint32: [0; 4] },
+            }),
+            memory,
+            whole: covers && !shared,
+        }
+    }
+}
+
+pub(super) enum Contents {
+    Kept,
+    Wiped(Vec<Wipe>),
+    Recorded,
+}
+
+pub(super) fn contents(groups: &[D3d12BarrierGroup], queue: QueueKind) -> Contents {
+    let mut wipes = Vec::new();
+    if crate::vk::shared_targets::any() {
+        let nvk = backend::get().is_some_and(|vk| vk.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK);
+        let mut any = false;
+        each_taken_up(groups, |barrier, res| {
+            any = true;
+            wipes.extend(Wipe::started_over(&barrier, res));
+        });
+        if any && !nvk {
+            return Contents::Recorded;
+        }
+    }
+    let discarded = groups.iter().filter(|g| g.ty == 1 && !g.ptr.is_null() && g.count <= MOST_READ).any(|g| {
+        (0..g.count as usize).any(|k| {
+            let flags = unsafe { g.ptr.add(k * TEXTURE_BARRIER_BYTES + TEXTURE_BARRIER_FLAGS).cast::<u32>().read_unaligned() };
+            flags & TEXTURE_BARRIER_FLAG_DISCARD != 0
+        })
+    });
+    let started_over = |wipes: Vec<Wipe>| if wipes.is_empty() { Contents::Kept } else { Contents::Wiped(wipes) };
+    if !discarded {
+        return started_over(wipes);
+    }
+    let (mode, reset) = effective_discard_mode();
+    let (zeroed, skipped) = discards(groups, queue, mode, reset);
+    if zeroed.is_empty() && skipped.is_empty() {
+        return started_over(wipes);
+    }
+    if super::discard_zero::tally_on() || zeroed.iter().any(|discard| discard.act == super::discard_zero::Act::Reset) {
+        return Contents::Recorded;
+    }
+    wipes.extend(zeroed.iter().map(Wipe::of));
+    started_over(wipes)
+}
+
 fn with_paused_pass(
     mut src_stage: VkPipelineStageFlags2,
     mut src_access: VkAccessFlags2,
@@ -1896,11 +2280,14 @@ const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const ACCESS_STREAM_OUTPUT: u32 = 0x100;
 const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 const ACCESS_COPY_DEST: u32 = 0x400;
 const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_RESOLVE_DEST: u32 = 0x1000;
 const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_STRUCTURE_READ: u32 = 0x4000;
+const ACCESS_STRUCTURE_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
 fn enhanced_stages(sync: u32, access: u32) -> Option<VkPipelineStageFlags2> {

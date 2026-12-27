@@ -9,7 +9,7 @@ use pengvin_probe::{Mutex, MutexGuard};
 use pengvin_linux::mem::Store;
 use crate::um::binds;
 
-use super::arena::{Arena, Batch, Card, Grant, PoolPage, Renewal, Stopped};
+use super::arena::{Arena, Batch, Card, CardHome, Grant, PoolFile, PoolPage, Renewal, Stopped};
 use super::feed::{self, Feed, View};
 use super::ffi::*;
 use super::host::TitleMemory;
@@ -94,18 +94,8 @@ impl Provider {
         matches!(self, Self::Driver(d) if d.control.flags & VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN != 0)
     }
 
-    pub(crate) fn shift(
-        &self,
-        force: bool,
-        mut place: impl FnMut() -> bool,
-        timeout: std::time::Duration,
-    ) -> crate::console_side::Shift {
-        use crate::console_side::{self, Shift};
-        if self.ordered_moves() {
-            if place() { Shift::Moved } else { Shift::Unmoved }
-        } else {
-            console_side::shift(force, place, timeout)
-        }
+    pub(crate) fn queues_moves(&self) -> bool {
+        matches!(self, Self::Driver(d) if d.control.flags & VK_UNIFIED_MEMORY_QUEUED_MOVES_PENGVIN != 0)
     }
 
     pub(crate) fn move_pages(&self, anchor: VkDeviceMemory, updates: &mut [VkUnifiedMemoryUpdatePENGVIN]) {
@@ -155,7 +145,15 @@ impl Provider {
             Self::Driver(driver) => unsafe {
                 (driver.pages.make)(driver.device, grain, bytes, VkBool32::from(card), pool)
             },
-            Self::Arena(memory) => memory.ram().make(grain, bytes, pool),
+            Self::Arena(memory) => memory.make_pages(grain, bytes, card, pool),
+        }
+    }
+
+    /// The card memory that is `pool`, where it has a home there.
+    pub(crate) fn card_home(&self, pool: u64) -> Option<CardHome> {
+        match self {
+            Self::Driver(_) => None,
+            Self::Arena(memory) => memory.ram().pools.get(&pool)?.home,
         }
     }
 
@@ -259,8 +257,10 @@ impl Provider {
     }
 
     pub fn claim(&self, at: u64, end: u64) {
-        if let Self::Arena(memory) = self {
-            memory.feed.claim(at, end);
+        if let Self::Arena(memory) = self
+            && let Some(feed) = &memory.feed
+        {
+            feed.claim(at, end);
             memory.arena.invalidate_feed();
         }
     }
@@ -290,8 +290,10 @@ impl Provider {
             return;
         };
         let pool = memory.ram().stores.get(&store).copied();
-        if let Some(pool) = pool {
-            memory.feed.wrote_pool(pool, offset, len);
+        if let Some(pool) = pool
+            && let Some(feed) = &memory.feed
+        {
+            feed.wrote_pool(pool, offset, len);
             memory.arena.invalidate_feed();
         }
     }
@@ -299,7 +301,15 @@ impl Provider {
     pub fn feed_snapshot(&self) -> Option<super::feed::FeedSnapshot> {
         match self {
             Self::Driver(_) => None,
-            Self::Arena(memory) => Some(memory.feed.snapshot()),
+            Self::Arena(memory) => memory.feed.as_ref().map(Feed::snapshot),
+        }
+    }
+
+    /// Bytes the feed has copied to the card.
+    pub(crate) fn feed_bytes(&self) -> u64 {
+        match self {
+            Self::Driver(_) => 0,
+            Self::Arena(memory) => memory.feed.as_ref().map_or(0, |feed| feed.counts().2.bytes),
         }
     }
 }
@@ -474,6 +484,7 @@ struct Pool {
     start: u64,
     bytes: u64,
     grain: u64,
+    home: Option<CardHome>,
 }
 
 pub(super) struct Ranges<T>(pub(super) BTreeMap<u64, (u64, T)>);
@@ -553,6 +564,8 @@ struct Source {
 struct Shown {
     /// The pools the card reads from RAM, where the title shows them.
     hosts: Vec<View>,
+    /// [`Arena::shared`].
+    shared: bool,
     made: u64,
     /// The file stays open while any of this arena's pools can be mapped.
     backing: Option<Arc<OwnedFd>>,
@@ -989,6 +1002,8 @@ impl Shown {
         if !grain.is_power_of_two() || grain < PAGE || bytes == 0 || !aligned(bytes) {
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
+        // Each pool is imported as it lies in the file, in whole card pages.
+        let bytes = if self.shared { bytes.next_multiple_of(super::arena::PAGE) } else { bytes };
         let Some(end) = self
             .end
             .checked_add(bytes)
@@ -1012,6 +1027,7 @@ impl Shown {
             start: self.end,
             bytes,
             grain,
+            home: None,
         };
         self.end = end as u64;
         self.made += 1;
@@ -1132,15 +1148,18 @@ pub struct ArenaMemory<
 > {
     arena: Arena<C>,
     ram: Mutex<Shown>,
-    feed: Feed<U, W>,
+    /// What copies the title's RAM to the card; none where the card reads that RAM itself.
+    feed: Option<Feed<U, W>>,
 }
 
 impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
-    pub fn new(mut arena: Arena<C>, feed: Feed<U, W>) -> Self {
-        arena.copies = Some(feed.point());
+    pub fn new(mut arena: Arena<C>, feed: impl Into<Option<Feed<U, W>>>) -> Self {
+        let feed = feed.into();
+        arena.copies = feed.as_ref().map(Feed::point);
+        let ram = Shown { shared: arena.shared(), ..Shown::default() };
         Self {
             arena,
-            ram: Mutex::default(),
+            ram: Mutex::new(ram),
             feed,
         }
     }
@@ -1149,16 +1168,43 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
         self.ram.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// With `card`, the pool also gets card memory of its own where the card can home it.
+    fn make_pages(&self, grain: u64, bytes: u64, card: bool, pool: &mut u64) -> VkResult {
+        let result = self.ram().make(grain, bytes, pool);
+        if result == VK_SUCCESS
+            && card
+            && let Some(home) = self.arena.make_home(*pool, bytes)
+            && let Some(made) = self.ram().pools.get_mut(pool)
+        {
+            made.home = Some(home);
+        }
+        result
+    }
+
+    /// [`Shown::free`], and what the card has of the pool in shared mode once it is done with it.
+    fn drop_pool(&self, pool: u64, bound: &mut u32, punch: bool) -> VkResult {
+        let (freed, shared) = {
+            let mut ram = self.ram();
+            (ram.free(pool, bound, punch), ram.shared)
+        };
+        if freed == VK_SUCCESS && shared {
+            self.arena.free_pool(pool);
+        }
+        freed
+    }
+
     fn card_wrote(&self, at: u64, bytes: &[u8]) -> Result<u64, VkResult> {
         let held = |then: &mut dyn FnMut(&dyn feed::Title)| then(&*self.ram());
-        let result = self.feed.card_wrote(at, bytes, &held);
+        let Some(feed) = &self.feed else { return Ok(0) };
+        let result = feed.card_wrote(at, bytes, &held);
         self.arena.invalidate_feed();
         result
     }
 
     fn card_wrote_batch(&self, spans: &[(u64, &[u8])]) -> Vec<Result<u64, VkResult>> {
         let held = |then: &mut dyn FnMut(&dyn feed::Title)| then(&*self.ram());
-        let results = self.feed.card_wrote_batch(spans, &held);
+        let Some(feed) = &self.feed else { return vec![Ok(0); spans.len()] };
+        let results = feed.card_wrote_batch(spans, &held);
         if results.iter().any(|r| !matches!(r, Ok(0))) {
             self.arena.invalidate_feed();
         }
@@ -1171,6 +1217,11 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
 
     fn card_waits(&self, lanes: feed::Lanes<'_>) -> Result<CardWaits, VkResult> {
         self.arena.retire_done();
+        let Some(feed) = &self.feed else {
+            // Nothing reads them: they are taken so that they do not pile up.
+            self.arena.changes();
+            return Ok(CardWaits::Ready(self.arena.wait().into_iter().collect()));
+        };
         // The changes are read before the bind, so the copies wait for the binds that made them.
         let bind = std::cell::Cell::new(None);
         let changes = || {
@@ -1180,7 +1231,7 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
             (changes, wait)
         };
         let held = |then: &mut dyn FnMut(&dyn feed::Title)| then(&*self.ram());
-        match self.feed.flush(&changes, lanes, &held)? {
+        match feed.flush(&changes, lanes, &held)? {
             feed::Flushed::Ready(fed) => Ok(CardWaits::Ready(
                 bind.get().into_iter().chain(fed).collect(),
             )),
@@ -1189,7 +1240,7 @@ impl<C: Card, U: feed::Copies, W: feed::Watch> ArenaMemory<C, U, W> {
     }
 
     fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
-        self.arena.wait().into_iter().chain(self.feed.wait()).collect()
+        self.arena.wait().into_iter().chain(self.feed.as_ref().and_then(Feed::wait)).collect()
     }
 }
 
@@ -1208,7 +1259,9 @@ impl ArenaMemory {
         };
         tracing::warn!(result, at = format_args!("{at:#x}"), "a heap could not be read from RAM; the card holds it");
         let pieces = self.arena.fill_hole(at, len)?;
-        self.feed.arena_grew(pieces);
+        if let Some(feed) = &self.feed {
+            feed.arena_grew(pieces);
+        }
         Ok(false)
     }
 
@@ -1238,7 +1291,7 @@ impl ArenaMemory {
             ram.hosts.retain(|host| host.pool != pool);
             ram.cpu_generation += 1;
         }
-        self.ram().free(pool, bound, punch)
+        self.drop_pool(pool, bound, punch)
     }
 
     /// `Shown` is not held while the arena imports: a submission takes it while a bind holds the
@@ -1274,7 +1327,9 @@ impl ArenaMemory {
     ///
     /// As [`Arena::destroy`].
     pub unsafe fn destroy(&self) {
-        unsafe { self.feed.destroy() };
+        if let Some(feed) = &self.feed {
+            unsafe { feed.destroy() };
+        }
         unsafe { self.arena.destroy() };
     }
 }
@@ -1387,7 +1442,19 @@ impl Ranges<Source> {
         })
     }
 
-    fn prepare(&self, entries: &[(u64, u64, Option<Source>)], page: u64) -> Batch {
+    /// A shared grant binds its whole card page to one pool page: `Err` unless all mapped in it is one source on a page.
+    fn shared_grant(&self, at: u64, end: u64, size: u64) -> Option<Result<Grant, u64>> {
+        let start = at / size * size;
+        let mut parts = self.touching(start, start + size);
+        let (_, _, source) = parts.next()?;
+        let offset = start.wrapping_add(source.delta);
+        let one = parts.all(|(_, _, other)| other == source) && offset.is_multiple_of(size);
+        let pool = Some(PoolPage { pool: source.pool, offset });
+        Some(if one { Ok(Grant { from: at, end, pool }) } else { Err(at) })
+    }
+
+    /// `Err` with the first address [`Self::shared_grant`] refuses.
+    fn prepare(&self, entries: &[(u64, u64, Option<Source>)], page: u64, shared: bool) -> Result<Batch, u64> {
         let mut batch = Batch::default();
         let mut staged = Self::default();
         for &(at, end, _) in entries {
@@ -1427,16 +1494,16 @@ impl Ranges<Source> {
         }
         for &(at, len) in &batch.give {
             for index in at / page..(at + len).div_ceil(page) {
-                if let Some(grant) = staged.grant(
-                    at.max(index * page),
-                    (at + len).min((index + 1) * page),
-                    page,
-                ) {
-                    batch.grants.push(grant);
-                }
+                let (from, to) = (at.max(index * page), (at + len).min((index + 1) * page));
+                let grant = if shared {
+                    staged.shared_grant(from, to, page).transpose()?
+                } else {
+                    staged.grant(from, to, page)
+                };
+                batch.grants.extend(grant);
             }
         }
-        batch
+        Ok(batch)
     }
 }
 
@@ -1459,8 +1526,24 @@ fn bind<C: Card>(
             updates.push((entry.at, entry.end(), source));
             asked.push(index);
         }
-        let batch = shown.card.prepare(&updates, arena.page());
+        let batch = shown.card.prepare(&updates, arena.page(), shown.shared).map(|mut batch| {
+            if shown.shared {
+                for at in batch.grants.iter().filter_map(|grant| grant.pool) {
+                    if let Some(made) = shown.pools.get(&at.pool) {
+                        batch.files.insert(at.pool, PoolFile { fd: Arc::clone(&made.fd), start: made.start, bytes: made.bytes });
+                    }
+                }
+            }
+            batch
+        });
         (updates, asked, batch)
+    };
+    let batch = match batch {
+        Ok(batch) => batch,
+        Err(at) => {
+            arena.refused(&format!("two mappings, or one off a card page, share the card page at {at:#x}"));
+            return Err((asked.first().copied().unwrap_or(0), VK_ERROR_MEMORY_MAP_FAILED));
+        }
     };
     let Some(first) = updates.iter().position(|entry| entry.2.is_some()).map(|first| asked[first]) else {
         arena.hide(&batch);
@@ -1470,11 +1553,11 @@ fn bind<C: Card>(
         }
         return Ok(());
     };
-    arena
-        .flush_with_commit(&batch, stopped, |binds, pieces| {
+    let flush = |batch: &Batch, updates: &[(u64, u64, Option<Source>)]| {
+        arena.flush_with_commit(batch, stopped, |binds, pieces| {
             let mut told = published();
             told.piece_bytes = pieces;
-            told.update_card(&updates);
+            told.update_card(updates);
             for bind in binds {
                 told.card_generation += 1;
                 match bind.piece {
@@ -1487,8 +1570,14 @@ fn bind<C: Card>(
                 }
             }
         })
-        .map(|_| ())
-        .map_err(|refused| (first, refused))
+    };
+    let mut bound = flush(&batch, &updates);
+    if bound == Err(VK_ERROR_OUT_OF_HOST_MEMORY) && arena.shared() {
+        // What no address shows any more may hold the RAM: unbound, it is waited for.
+        let clear = Batch { clear: true, ..Batch::default() };
+        bound = flush(&clear, &[]).and_then(|_| flush(&batch, &updates));
+    }
+    bound.map(|_| ()).map_err(|refused| (first, refused))
 }
 
 #[cfg(test)]
@@ -1919,17 +2008,20 @@ mod tests {
         );
         assert_eq!(&read(&back, 2 * PAGE)[PAGE as usize..], bytes.as_slice());
         unsafe {
-            memory.feed.destroy();
+            memory.feed.as_ref().unwrap().destroy();
             memory.arena.destroy();
         }
     }
 
     #[test]
     fn on_the_card_bytes_written_through_one_alias_are_read_through_another() {
+        one_alias_is_read_through_another(on_the_card_memory());
+    }
+
+    fn one_alias_is_read_through_another((ctx, memory, page): (&'static crate::vk::VkContext, CardMemory, u64)) {
         use super::super::arena::tests::{
             DESTINATION, copy, finish, for_a_copy, for_the_cpu, host_buffer, no_lanes, read, send,
         };
-        let (ctx, memory, page) = on_the_card_memory();
         let p = pool(&mut memory.ram(), PAGE, page);
         let initial = vec![0x11u8; page as usize];
         assert_eq!(
@@ -1972,18 +2064,15 @@ mod tests {
         // starts with a transfer-write to transfer-read barrier over what was submitted before.
         finish(wrote_a);
 
-        let bytes_before = memory.feed.counts().2.bytes;
+        let fed = || memory.feed.as_ref().map(|feed| feed.counts().2.bytes);
+        let bytes_before = fed();
         bind(&memory.arena, &memory.ram, &[pages(b, page, p, 0)], &no_lanes).unwrap();
         assert_eq!(memory.arena.pieces(), 1, "both aliases share one card piece");
         assert_eq!(memory.arena.counts().0, 2, "two addresses bound");
         let CardWaits::Ready(waits) = memory.card_waits(&|| Ok(Vec::new())).unwrap() else {
             panic!("ring unexpectedly full");
         };
-        assert_eq!(
-            memory.feed.counts().2.bytes,
-            bytes_before,
-            "joining a live alias sends nothing whole"
-        );
+        assert_eq!(fed(), bytes_before, "joining a live alias sends nothing whole");
 
         let back = host_buffer(ctx, 2 * PAGE, DESTINATION);
         let read_b = send(ctx, ctx.graphics_queue(), &waits, &[], |cmd| {
@@ -2034,7 +2123,7 @@ mod tests {
         // SAFETY: every submission naming the arena's buffer has finished, `memory` is not used
         // again, and the feed's copies, which name that buffer, go first.
         unsafe {
-            memory.feed.destroy();
+            memory.feed.iter().for_each(|feed| feed.destroy());
             memory.arena.destroy();
         }
     }

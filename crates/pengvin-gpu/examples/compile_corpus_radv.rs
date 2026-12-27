@@ -81,7 +81,19 @@ fn write_rows<'a>(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    if let Err(why) = pengvin_linux::mem::hold(pengvin_linux::mem::SPACE) {
+        eprintln!("title memory: {why}");
+    }
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut asked = BTreeMap::new();
+    args.retain(|arg| match arg.strip_prefix("--chave=").and_then(|x| x.split_once('=')) {
+        Some((name, on)) => { asked.insert(name.to_owned(), on == "1"); false }
+        None => true,
+    });
+    pengvin_core::switch::install(pengvin_core::switch::Host::Nvidia, &asked);
+    if std::env::var_os("VOZ").is_some() {
+        let _ = tracing::subscriber::set_global_default(Voz);
+    }
     let mut dump_dir = PathBuf::from("pso-dump");
     let mut limit: Option<usize> = None;
     let mut only: Option<String> = None;
@@ -450,4 +462,32 @@ fn run_pool(dirs: &[PathBuf], title_threads: usize, workers: Option<usize>, draw
     let ready = waits.iter().filter(|w| w.as_micros() < 100).count();
     println!("first uses served without a compile wait (<0.1 ms): {ready}");
     line("first-use wait", waits);
+}
+
+struct Voz;
+
+struct Linha(String);
+
+impl tracing::field::Visit for Linha {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0 += &format!(" {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for Voz {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() <= tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = Linha(String::new());
+        event.record(&mut line);
+        eprintln!("{} {}{}", event.metadata().level(), event.metadata().target(), line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }

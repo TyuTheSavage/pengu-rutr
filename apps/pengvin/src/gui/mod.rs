@@ -15,6 +15,7 @@ mod neural;
 mod notices;
 mod optimizer;
 mod photos;
+mod preview;
 mod priority;
 mod privacy;
 mod reports;
@@ -39,23 +40,25 @@ use pengvin_gpu::console::Console;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
-    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, RunFact,
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, PreviewStage, RunFact,
     RunScene, RunStat, SettingItem, StepState, Theme, locale::{self, en}, Locale,
 };
 
 use crate::benchmark::cli::Mode as BenchmarkMode;
 use crate::graphics_ui;
+use crate::graphics_ui::suggested::Suggested;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
-use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child};
+use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver};
 use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
-use notices::{Check, Notices};
+use notices::{Check, CheckMode, Notices};
 use pengvin_game::graphics_settings::Preset;
 use preferences::Preferences;
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
+use pengvin_gpu::vk::cuda::Architecture;
 use view::{Snapshot, s, short, strings};
 
 const FLUXER_URL: &str = "https://fluxer.gg/eP3RLDyP";
@@ -97,7 +100,13 @@ enum Done {
     Played,
     SetUp(Step, Result<(), Failure>),
     Removed(Step, Result<(), Failure>),
-    Updated(Result<Updated, Failure>),
+    Updated {
+        result: Result<Updated, Failure>,
+        restoring: bool,
+        channel: Channel,
+        source: install::UpdateSource,
+        offered: Option<String>,
+    },
     Benchmarked(Result<ExitCode, String>),
     Tuned(Box<optimizer::Outcome>),
     Panicked,
@@ -118,6 +127,8 @@ enum Confirmation {
 struct State {
     /// The graphics card warning closed for this session only.
     card_hidden: Option<String>,
+    /// The player asked for the NVIDIA preview, and what it needs is being built.
+    previewing: bool,
     /// The config file the window reads and writes; None is the usual one.
     config: Option<PathBuf>,
     profile: Option<String>,
@@ -206,7 +217,7 @@ struct App {
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
     replay: RefCell<replay::Session>,
     mods: RefCell<mods::Shelf>,
-    transfer: RefCell<Option<transfer::Dialog>>,
+    transfer: RefCell<transfer::TransferState>,
     optimizer: RefCell<Option<optimizer::Dialog>>,
     desk: RefCell<reports::Desk>,
 }
@@ -251,6 +262,29 @@ fn gpu_label(card: &Adapter, pci_ids: Option<&str>) -> String {
         .find_map(|maker| name.strip_prefix(maker))
         .unwrap_or(name)
         .to_owned()
+}
+
+/// The cards to pick from: those Vulkan shows, best first, and before integrated graphics the NVIDIA cards it misses
+/// because NVK isn't set up yet.
+fn cards(mut shown: Vec<Adapter>, gpus: &[driver::Gpu]) -> Vec<Adapter> {
+    let pci_ids = pengvin_core::gpu::pci_table();
+    for gpu in gpus.iter().filter(|gpu| gpu.vendor == driver::NVIDIA && driver::runnable(gpu)) {
+        let Some(device) = gpu.device_id().filter(|&device| Architecture::of_device(device).is_some()) else { continue };
+        if shown.iter().any(|card| (card.vendor, card.device) == (gpu.vendor, device)) {
+            continue;
+        }
+        let name = pci_ids.as_deref().and_then(|ids| pci_name(ids, gpu.vendor, device));
+        let place = shown.iter().position(|card| card.integrated).unwrap_or(shown.len());
+        shown.insert(place, Adapter {
+            vendor: gpu.vendor,
+            device,
+            name: name.unwrap_or_else(|| format!("NVIDIA {device:04x}")),
+            integrated: false,
+            local_vram_mib: gpu.memory >> 20,
+            preference: 0,
+        });
+    }
+    shown
 }
 
 /// A device's name in pci.ids: its marketing name in brackets when there is one ("Granite Ridge [Radeon 610M]").
@@ -349,6 +383,30 @@ impl State {
             Some(None) => loaded.inherited_monitor.as_deref(),
             None => loaded.resolved.settings.display.monitor.as_ref().map(|m| m.as_str()),
         }
+    }
+
+    fn console(&self) -> Console {
+        self.pending_quick.get("title.console")
+            .and_then(|v| v.as_ref()?.clone().try_into::<Console>().ok())
+            .or_else(|| Some(self.snapshot.as_ref()?.loaded.as_ref().ok()?.resolved.settings.title.console))
+            .unwrap_or_default()
+    }
+
+    fn output_size(&self) -> (u32, u32) {
+        use pengvin_game::resolution::Output;
+        let set = self.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()?.resolved.settings.display.output);
+        if let Some(Output::Size(width, height)) = set {
+            return (width, height);
+        }
+        let screen = self.monitor().and_then(|name| self.monitors.iter().position(|(m, _)| m.eq_ignore_ascii_case(name)));
+        self.monitor_sizes.get(screen.unwrap_or(0)).copied().flatten().unwrap_or_default()
+    }
+
+    fn suggested(&self) -> Option<(Suggested, String)> {
+        let card = self.gpus.get(self.gpu)?;
+        let loaded = self.snapshot.as_ref()?.loaded.as_ref().ok()?;
+        let chosen = if matches!(loaded.resolved.settings.graphics.preset, Preset::Handheld | Preset::SeriesS) { Console::SeriesS } else { Console::SeriesX };
+        Some((Suggested::of(card, self.output_size(), loaded.native_dlss, Some(chosen))?, gpu_label(card, None)))
     }
 
     fn quick_edits(&self) -> Vec<(&'static str, Option<&toml::Value>)> {
@@ -486,6 +544,16 @@ impl App {
         app.set_monitor(i32::try_from(index).unwrap_or(0));
     }
 
+    fn fill_console_suggestion(&self) {
+        let state = self.state.borrow();
+        let note = state.suggested().and_then(|(suggested, card)| {
+            let mut entry = state.snapshot.as_ref()?.entry("title.console")?.clone();
+            entry.value = pengvin_core::config::shown(&state.console());
+            suggested.note(&card, &entry, &said)
+        });
+        self.app().set_console_suggestion(s(note.unwrap_or_default()));
+    }
+
     fn loaded(&self, id: u64, snapshot: Snapshot) {
         {
             let mut state = self.state.borrow_mut();
@@ -499,6 +567,7 @@ impl App {
         self.fill_photos(false);
         self.show_draft();
         self.welcome_if_new();
+        self.go_on_with_preview();
     }
 
     fn fill(&self) {
@@ -532,15 +601,14 @@ impl App {
             app.set_checks_mark(view::checks_mark(&check_items, is_ready));
             app.set_checks(view::model(check_items));
             app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
+            app.set_benchmark_frame_generation(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.dev.benchmark_allow_fg));
+            app.set_frame_generation(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.frame_generation != crate::settings::FrameGeneration::Off));
             pengvin_linux::input::icons::set(snapshot.loaded.as_ref().map_or(Default::default(), |l| {
                 l.resolved.settings.input.controller_icons.icons()
             }));
+            pengvin_linux::input::set_switch_labels(snapshot.loaded.as_ref().map_or(true, |l| l.resolved.settings.input.nintendo_by_label));
             app.set_ready(is_ready);
-            let console = state.pending_quick.get("title.console")
-                .and_then(|v| v.as_ref()?.clone().try_into::<Console>().ok())
-                .or_else(|| snapshot.loaded.as_ref().ok().map(|l| l.resolved.settings.title.console))
-                .unwrap_or_default();
-            app.set_console_mode(i32::from(console == Console::SeriesX));
+            app.set_console_mode(i32::from(state.console() == Console::SeriesX));
             app.set_headline(s(view::headline(snapshot)));
             let notice = view::card_warning(snapshot);
             let lanes = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()).map(view::card_lanes).unwrap_or_default();
@@ -554,6 +622,7 @@ impl App {
             app.set_card_lanes(s(notice.lanes));
             app.set_card_lanes_max(s(notice.max));
             app.set_card_fix(s(notice.fix));
+            self.show_preview(snapshot);
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
             app.set_has_last(last.is_some());
@@ -581,7 +650,9 @@ impl App {
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
         self.fill_quick_monitors();
+        self.fill_console_suggestion();
         self.fill_steps();
+        self.fill_welcome();
         self.fill_settings();
         self.fill_logs();
         self.fill_benchmarks();
@@ -736,6 +807,7 @@ impl App {
         let app = self.app();
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
+        let suggested = state.suggested();
         let Some(snapshot) = &state.snapshot else { return };
         let groups = snapshot.groups(state.diagnostics);
         let group = if groups.contains(&state.group.as_str()) {
@@ -790,7 +862,7 @@ impl App {
                     "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
                     "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
                         != pengvin_game::pad_effects::LightBarLevel::Custom,
-                    "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
+                    "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" | "input.mouse_invert_y" => !loaded.resolved.settings.input.keyboard_mouse,
                     shared::NEURAL_RENDERING => {
                         if let Some(reason) = neural_issue {
                             item.help = s(reason);
@@ -809,19 +881,25 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
-                    "display.full_reflections" => !display.traces_reflections(),
-                    "display.full_regeneration" => {
+                    "display.full_reflections" | "display.smooth_reflection_shadows" => !display.traces_reflections(),
+                    "display.sharp_reflection_shadows" => !loaded.resolved.settings.can_sharpen_reflection_shadows(),
+                    "display.car_paint" => !(display.ray_regeneration && display.traces_reflections()),
+                    "display.car_paint_strength" => !(display.ray_regeneration && display.traces_reflections() && display.car_paint),
+                    "display.regeneration_quality" => {
                         !(display.ray_regeneration
                             && (display.traces_full_reflections() || loaded.resolved.settings.traces_ultra_lighting()))
+                    }
+                    "display.window_glass" => !(display.ray_regeneration && display.traces_reflections()),
+                    "display.window_glass_strength" | "display.window_glass_distance" => {
+                        !(display.ray_regeneration && display.traces_reflections() && display.window_glass)
                     }
                     "display.sharp_sun_shadows" => !display.traces_shadows()
                         || loaded.resolved.settings.graphics.rt_directional_shadows
                             == Some(pengvin_game::graphics_settings::Quality::Low),
-                    "display.radiance_cache" => !display.load_ray_tracing
-                        || display.ray_tracing == crate::settings::RayTracing::Minimal
+                    "display.radiance_cache" => display.ray_tracing == crate::settings::RayTracing::Minimal
                         || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),
-                    key @ ("display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
-                        view::ray_tracing_unavailable(key, display.load_ray_tracing, display.ray_tracing)
+                    key @ ("display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
+                        view::ray_tracing_unavailable(key, display.ray_tracing)
                     }
                     "display.upscaler_quality" => match display.upscaler {
                         pengvin_game::resolution::Upscaler::Off => true,
@@ -847,6 +925,12 @@ impl App {
             {
                 item.help = s(advice.description());
                 item.warn = item.on;
+            }
+            let reconstructs = || snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.resolved.settings.display.ray_reconstruction.active().is_some());
+            if let Some(note) = suggested.as_ref().and_then(|(suggested, card)| suggested.note(card, entry, &said))
+                && !(entry.key == "display.dlss_preset" && reconstructs())
+            {
+                item.help = s(if item.help.is_empty() { note } else { format!("{}\n{note}", said(&item.help, &[])) });
             }
             if let Some((from, to)) = settings::button_pair(&entry.key, entry.value.as_ref())
                 && from != to
@@ -1029,17 +1113,16 @@ impl App {
 
     fn show_output(&self) {
         let app = self.app();
-        if app.get_setup_open() {
+        let page = app.get_page();
+        if app.get_setup_open()
+            || matches!(page, Page::Setup | Page::Updates | Page::Benchmark)
+            || matches!(self.state.borrow().activity, Activity::Benchmarking(BenchmarkMode::Tuning { .. }))
+        {
             let state = self.state.borrow();
             app.set_output(s(logs::shown(state.output.lines(), "", None)));
         }
-        match app.get_page() {
-            Page::Setup | Page::Updates | Page::Benchmark => {
-                let state = self.state.borrow();
-                app.set_output(s(logs::shown(state.output.lines(), "", None)));
-            }
-            Page::Logs if self.state.borrow().opened == Opened::Live => self.show_log(),
-            _ => {}
+        if page == Page::Logs && self.state.borrow().opened == Opened::Live {
+            self.show_log();
         }
     }
 
@@ -1080,13 +1163,14 @@ impl App {
             best_when: s(best_when),
         }));
         let runs = rows.into_iter().map(|row| BenchmarkRunItem {
+            preset: s(row.setup()),
             id: s(row.id),
             name: s(row.name),
             when: s(row.when),
             output: s(row.output),
-            preset: s(details::upscaler(&row.preset)),
             fps: s(row.fps.map_or_else(String::new, |fps| format!("{fps:.1}"))),
             low: s(row.low.map_or_else(String::new, |low| format!("{low:.1}"))),
+            shown: s(row.shown.map_or_else(String::new, |shown| format!("{shown:.1}"))),
             delta: s(row.delta.map_or_else(String::new, |delta| format!("{delta:+.1}%"))),
             baseline: s(row.baseline),
             problem: s(row.problem),
@@ -1140,6 +1224,7 @@ impl App {
         app.set_benchmark_detail_fps(view::model(vec![
             fps(en("Median FPS"), median, true),
             fps(en("Average FPS"), measurements.mean_fps, median.is_none()),
+            fps(en("With frame gen"), report.shown_fps, false),
             fps(en("1% low FPS"), measurements.low_1_percent_fps, false),
             fps(en("Fastest 1% FPS"), measurements.fastest_1_percent_fps.filter(|_| rush.is_none()), false),
             fps(en("0.1% low FPS"), measurements.low_0_1_percent_fps, false),
@@ -1315,6 +1400,7 @@ impl App {
         let app = self.app();
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
+        app.set_auto_update(state.preferences.auto_update());
         app.set_unstable_updates(state.notices.channel == Channel::Unstable);
         let (commit, notes) = match &state.notices.check {
             Check::Available(offer) if !app.get_restart_offered() && state.activity != Activity::Updating => {
@@ -1353,10 +1439,10 @@ impl App {
         app.set_output_name(s(name));
     }
 
-    fn check_updates(&self, manual: bool) {
+    fn check_updates(&self, mode: CheckMode) {
         let (channel, source, check_id) = {
             let mut state = self.state.borrow_mut();
-            if (!manual && !state.notices.enabled)
+            if (mode == CheckMode::Notify && !state.notices.enabled)
                 || state.activity == Activity::Updating
                 || state.notices.check == Check::Checking
                 || !install::runs_installed()
@@ -1373,7 +1459,11 @@ impl App {
         };
         self.fill_notices();
         std::thread::spawn(move || {
-            let found = install::available(channel, &source, manual);
+            let (found, refreshed, fallback_error) =
+                check_available(mode, |refresh| install::available(channel, &source, refresh));
+            if let Some(failure) = fallback_error {
+                eprintln!("pengvin: {failure}");
+            }
             post(move |app| {
                 let mut state = app.state.borrow_mut();
                 if state.notices.check != Check::Checking || state.notices.check_id != check_id {
@@ -1404,8 +1494,47 @@ impl App {
                 };
                 drop(state);
                 app.fill_notices();
+                if refreshed
+                    && app.auto_update_ready(mode)
+                    && install::runs_installed()
+                {
+                    app.start(Activity::Updating);
+                }
             });
         });
+    }
+
+    fn auto_update_ready(&self, mode: CheckMode) -> bool {
+        let state = self.state.borrow();
+        let app = self.app();
+        let Check::Available(offer) = &state.notices.check else {
+            return false;
+        };
+        mode == CheckMode::AutoUpdate
+            && offer.installed_in_history
+            && !state.closing
+            && state.pending_quick.is_empty()
+            && state.confirming.is_none()
+            && app.get_free()
+            && !app.get_restart_offered()
+            && !app.get_bindings_dirty()
+            && app.get_confirm().is_empty()
+            && !app.get_achievements_reset_confirm()
+            && !app.get_adding_to_steam()
+            && !app.get_priority_asking()
+            && !app.get_driver_asking()
+            && !self.ui.get_modal_open()
+            && state.preferences.still_auto_updating(state.notices.channel, &state.notices.source, &offer.commit)
+            && !run::session::run_locked(&pengvin_core::paths::state_home())
+    }
+
+    fn record_restart_failure(&self, channel: Channel, source: &install::UpdateSource, commit: String) {
+        let mut state = self.state.borrow_mut();
+        if state.preferences.auto_update()
+            && let Err(failure) = state.preferences.record_auto_update_failure(channel, source, commit)
+        {
+            tracing::warn!(why = %failure.message(), "auto-update failure state not saved");
+        }
     }
 
     fn start(&self, activity: Activity) {
@@ -1414,15 +1543,22 @@ impl App {
 
     fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>, model: Option<PathBuf>) {
         if !self.flush_quick(false) { return; }
-        let (profile, gpu, config) = {
+        let (profile, gpu, config, offered) = {
             let mut state = self.state.borrow_mut();
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
                 return;
             }
             state.activity = activity;
-            if activity == Activity::Updating {
+            let offered = if activity == Activity::Updating {
+                let offered = match &state.notices.check {
+                    Check::Available(offer) if restore.is_none() => Some(offer.commit.clone()),
+                    _ => None,
+                };
                 state.notices.check = Check::Idle;
-            }
+                offered
+            } else {
+                None
+            };
             state.job_id += 1;
             // Watch from the UI thread before the Cancel affordance appears, so a click that lands
             // before the work starts is still one this activity honours. Nested watches (the
@@ -1436,7 +1572,7 @@ impl App {
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
-            (state.profile.clone(), Self::picked_gpu(&state), state.config.clone())
+            (state.profile.clone(), Self::picked_gpu(&state), state.config.clone(), offered)
         };
         let experiments = self.experiments.borrow().clone();
         if activity == Activity::Playing
@@ -1499,11 +1635,18 @@ impl App {
                 };
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter, channel, &source, restore.as_deref(), clean_builds))
+                    Done::Updated {
+                        result: install::update(&reporter, channel, &source, restore.as_deref(), clean_builds),
+                        restoring: restore.is_some(),
+                        channel,
+                        source,
+                        offered,
+                    }
                 });
             }
             Activity::Benchmarking(mode) => {
                 app.set_benchmark_status(s(en("Starting benchmark…")));
+                let allow_fg = app.get_benchmark_frame_generation();
                 let tuning = match mode {
                     BenchmarkMode::Tuning { full, automatic } => {
                         Some(self.tuning_job(full, automatic))
@@ -1521,6 +1664,7 @@ impl App {
                             config.as_deref(),
                             profile.as_deref(),
                             mode,
+                            allow_fg,
                             &reporter,
                         )),
                     };
@@ -1638,7 +1782,8 @@ impl App {
                             state.output.line(&cause.said());
                             if let crate::run::record::Cause::Display(_)
                                 | crate::run::record::Cause::TitleFile { .. }
-                                | crate::run::record::Cause::MapLimit { .. } = cause
+                                | crate::run::record::Cause::MapLimit { .. }
+                                | crate::run::record::Cause::NeedsRestart = cause
                             {
                                 app.set_message(s(cause.message()));
                             }
@@ -1646,15 +1791,14 @@ impl App {
                     }
                     Said::Event(Event::Refused { kind, message, .. }) => {
                         state.output.line(&format!("pengvin: {message}"));
+                        let loaded = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok());
+                        let rebuild = loaded.and_then(|loaded| view::rebuild_refusal(loaded, kind, &message));
                         app.set_message(s(match kind {
                             "game" => en("Title files missing"),
-                            "driver" => state.snapshot.as_ref()
-                                .and_then(|snapshot| snapshot.loaded.as_ref().ok())
-                                .and_then(view::driver_refusal)
-                                .unwrap_or(en("Vulkan driver unavailable")),
+                            "driver" => loaded.and_then(view::driver_refusal).unwrap_or(en("Vulkan driver unavailable")),
                             "requirement" => message.lines().next().unwrap_or(&message),
-                            "build" => en("Build failed"),
-                            "fetch" => en("Download failed"),
+                            "build" => rebuild.as_deref().unwrap_or(en("Build failed")),
+                            "fetch" => rebuild.as_deref().unwrap_or(en("Download failed")),
                             _ => &message,
                         }));
                     }
@@ -1678,7 +1822,7 @@ impl App {
                 && !stopped && !state.closing && app.get_page() == Page::Benchmark)
                 .then(|| state.benchmark_report.clone()).flatten()
         };
-        let restart = matches!(&done, Done::Updated(Ok(Updated::To(_)))) && !stopped;
+        let mut restart = matches!(&done, Done::Updated { result: Ok(Updated::To(_)), .. }) && !stopped;
         let recorded = matches!(&done, Done::Played | Done::Benchmarked(_))
             || matches!(&done, Done::Panicked) && self.state.borrow().activity == Activity::Playing;
         let closing = {
@@ -1723,7 +1867,7 @@ impl App {
                     state.output.line(&format!("pengvin: {failure}"));
                     state.failed = Some((step, FailedAction::Setup, failure));
                 }
-                Done::Updated(Ok(updated)) => {
+                Done::Updated { result: Ok(updated), restoring, .. } => {
                     self.desk.borrow_mut().mended(None);
                     state.notices.check = Check::Current;
                     app.set_has_install(true);
@@ -1735,9 +1879,28 @@ impl App {
                         app.set_installed(s(commit));
                         app.set_update_message(s(en("Update installed")));
                     }
+                    // Keep the next launch from immediately undoing the rollback.
+                    if restoring && state.preferences.auto_update() {
+                        if let Err(failure) = state.preferences.set_auto_update(false) {
+                            restart = false;
+                            app.set_update_error(s(failure.message()));
+                        }
+                    } else if !restoring
+                        && let Err(failure) = state.preferences.clear_auto_update_failure()
+                    {
+                        tracing::warn!(why = %failure.message(), "auto-update failure state not cleared");
+                    }
                 }
-                Done::Updated(Err(_)) if stopped => app.set_update_message(s(en("Update cancelled"))),
-                Done::Updated(Err(failure)) => {
+                Done::Updated { result: Err(_), .. } if stopped => app.set_update_message(s(en("Update cancelled"))),
+                Done::Updated { result: Err(failure), restoring, channel, source, offered } => {
+                    if !restoring
+                        && !matches!(failure, Failure::Locked(_))
+                        && state.preferences.auto_update()
+                        && let Some(commit) = offered
+                        && let Err(save_error) = state.preferences.record_auto_update_failure(channel, &source, commit)
+                    {
+                        tracing::warn!(why = %save_error.message(), "auto-update failure state not saved");
+                    }
                     let target = app.get_update_progress().target;
                     let trouble = reports::Trouble::new(
                         None,
@@ -1883,6 +2046,19 @@ impl App {
             return;
         };
         self.wrote(self.save(&file, &[(key, value)]));
+    }
+
+    /// Whether `key` is the only ray-traced part still on.
+    fn last_ray_traced_part(&self, key: &str) -> bool {
+        let state = self.state.borrow();
+        let Some(loaded) = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()) else { return false };
+        let display = &loaded.resolved.settings.display;
+        let parts = [
+            ("display.ray_traced_reflections", display.ray_traced_reflections),
+            ("display.ray_traced_lighting", display.ray_traced_lighting),
+            ("display.ray_traced_shadows", display.ray_traced_shadows),
+        ];
+        parts.iter().any(|(part, _)| *part == key) && !parts.iter().any(|(part, on)| *part != key && *on)
     }
 
     /// A preset pick sets every graphics setting: it waits for Apply under a question naming that.
@@ -2256,6 +2432,41 @@ impl App {
         }
     }
 
+    /// Deletes the profile picked on Profiles, by the name its confirmation showed.
+    fn delete_profile(&self, name: &str) {
+        if !self.flush_quick(false) { return; }
+        let file = {
+            let state = self.state.borrow();
+            let Some(snapshot) = state.snapshot.as_ref().filter(|_| state.activity == Activity::Idle) else {
+                return;
+            };
+            if state.profile.as_deref() != Some(name) {
+                return;
+            }
+            snapshot.file()
+        };
+        // A title started outside this window would write its profile back.
+        let _lock = match crate::run::session::take_run_lock(&pengvin_core::paths::state_home(), "pengvin gui", None) {
+            Ok(lock) => lock,
+            Err(why) => return self.app().set_message(s(why.message())),
+        };
+        self.app().set_deleting_profile(s(""));
+        match settings::remove_profile(&file, name) {
+            Ok(backup) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.profile = None;
+                    state.revealed_achievements.clear();
+                    state.opened = Opened::None;
+                }
+                self.remember_profile();
+                self.success(worded(&self.ui, en("Deleted {name}. Backup: {path}"), &[("name", name), ("path", &short(&backup))]));
+            }
+            Err(failure) => self.app().set_message(s(failure.message())),
+        }
+        self.refresh();
+    }
+
     fn restart(&self) {
         if !self.flush_quick(false) { return; }
         let state = self.state.borrow();
@@ -2266,6 +2477,8 @@ impl App {
             self.app().set_update_error(s(en("The installed build is missing.")));
             return;
         };
+        let channel = state.notices.channel;
+        let source = state.preferences.update_source().clone();
         let mut next = std::process::Command::new(&target.exe);
         next.arg("gui");
         if let Some(profile) = &state.profile {
@@ -2287,6 +2500,7 @@ impl App {
                     let _ = slint::quit_event_loop();
                 }
                 Err(why) => {
+                    app.record_restart_failure(channel, &source, target.commit);
                     let _ = app.ui.show();
                     app.refresh();
                     app.app().set_update_message(s(en("Couldn’t open the new build")));
@@ -2390,7 +2604,7 @@ impl App {
             self.app().set_update_error(s(""));
         }
         if changed {
-            self.check_updates(switched);
+            self.check_updates(if switched { CheckMode::Manual } else { CheckMode::Notify });
         }
         self.fill_notices();
     }
@@ -2475,7 +2689,8 @@ impl App {
         let me = self.clone();
         app.on_create_profile(move |name| me.create_profile(&name));
         let me = self.clone();
-        app.on_play(move || me.start(Activity::Playing));
+        app.on_delete_profile(move |name| me.delete_profile(&name));
+        self.wire_preview();
         let me = self.clone();
         app.on_select_gpu(move |index| {
             let mut state = me.state.borrow_mut();
@@ -2497,6 +2712,7 @@ impl App {
                     .and_then(|i| me.state.borrow().monitors.get(i).map(|(name, _)| name.clone()));
                 me.queue_quick_write("display.monitor", selected.map(toml::Value::String));
                 me.fill_quick_monitors();
+                me.fill_console_suggestion();
             }
         });
         let me = self.clone();
@@ -2505,6 +2721,7 @@ impl App {
             let console = if index == 0 { Console::SeriesS } else { Console::SeriesX };
             me.queue_quick_write("title.console", pengvin_core::config::shown(&console));
             me.app().set_console_mode(index);
+            me.fill_console_suggestion();
         });
         let me = self.clone();
         app.on_open_checks(move || {
@@ -2572,6 +2789,7 @@ impl App {
         });
         let step_of = |component| match component {
             Component::Mesa => Step::Mesa,
+            Component::Nouveau => Step::Nouveau,
             Component::Fsr4 => Step::Fsr4,
             Component::FsrMfg => Step::FsrMfg,
             Component::RayRegeneration => Step::RayRegeneration,
@@ -2612,7 +2830,7 @@ impl App {
             }
         });
         let me = self.clone();
-        app.on_check_updates(move || me.check_updates(true));
+        app.on_check_updates(move || me.check_updates(CheckMode::Manual));
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
@@ -2634,6 +2852,11 @@ impl App {
         let me = self.clone();
         app.on_set_update_notice(move |enabled| {
             let saved = me.state.borrow_mut().preferences.set_notify_updates(enabled);
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
+        app.on_set_auto_update(move |enabled| {
+            let saved = me.state.borrow_mut().preferences.set_auto_update(enabled);
             me.preference_saved(saved);
         });
         let me = self.clone();
@@ -2712,7 +2935,15 @@ impl App {
         let me = self.clone();
         app.on_choose_path(move |key| me.pick(&key, &key));
         let me = self.clone();
-        app.on_set_switch(move |key, on| me.write(&key.to_string(), Some(&toml::Value::Boolean(on))));
+        app.on_set_switch(move |key, on| {
+            // Turning Custom's last part off picks Minimal, the least there is; the part stays on for the next Custom.
+            if !on && me.last_ray_traced_part(&key) {
+                me.write("display.ray_tracing", Some(&toml::Value::String("off".to_owned())));
+                me.bump_settings_reset();
+                return;
+            }
+            me.write(&key.to_string(), Some(&toml::Value::Boolean(on)));
+        });
         let me = self.clone();
         app.on_set_text(move |key, raw| me.set_text(&key.to_string(), &raw));
         let me = self.clone();
@@ -3086,6 +3317,19 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     let path = folder.join("settings-transfer.png");
     surface.save(&path)?;
     println!("{}", path.display());
+    app.state.borrow_mut().monitor_sizes = vec![Some((2560, 1440))];
+    app.open_share_export();
+    let path = folder.join("share-export.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().invoke_share_export_close();
+    app.open_share_import();
+    app.app().set_share_import_new_profile(true);
+    app.app().set_share_import_profile_name(s("fluxer-4k"));
+    let path = folder.join("share-import.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().invoke_share_import_close();
     // The disk space card as an installed build shows it, and the dialog each Remove… opens.
     let restart_offered = app.app().get_restart_offered();
     app.app().set_has_install(true);
@@ -3125,13 +3369,9 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.state.borrow_mut().welcome = None;
     app.app().set_page(Page::Settings);
     app.app().set_settings_section(1);
-    for (name, open) in [("appearance", false), ("ray-tracing-warning", true)] {
-        app.app().set_rt_warning_open(open);
-        let path = folder.join(format!("{name}.png"));
-        surface.save(&path)?;
-        println!("{}", path.display());
-    }
-    app.app().set_rt_warning_open(false);
+    let path = folder.join("appearance.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
     // Another update source, on GitHub with a custom fetch.
     let restart = app.app().get_restart_offered();
     app.app().set_restart_offered(false);
@@ -3156,7 +3396,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(16.0), card_speed: Some(16.0), slot_speed: Some(32.0),
         cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
     };
-    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
+    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
     // The notice follows the card picked on Home, read from this PC; without one it reads the snapshot's.
     let picked = std::mem::take(&mut app.state.borrow_mut().gpus);
     let swap = |bus| {
@@ -3218,6 +3458,48 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&path)?;
     println!("{}", path.display());
     app.app().set_on_unstable(was);
+    // Home and the notices on an NVIDIA card.
+    let ready = app.app().get_ready();
+    app.app().set_ready(true);
+    for (name, stage) in [
+        ("stable", PreviewStage::Nightly),
+        ("card", PreviewStage::Card),
+        ("setup", PreviewStage::Setup),
+        ("update", PreviewStage::Update),
+        ("ready", PreviewStage::Ready),
+    ] {
+        app.app().set_preview(stage);
+        let path = folder.join(format!("nvidia-home-{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.app().set_preview(PreviewStage::Driver);
+    app.app().set_preview_undone(s(en("Nobody kept the driver within 3 minutes, so NVIDIA’s came back.")));
+    let path = folder.join("nvidia-home-undone.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_preview_undone(s(""));
+    app.app().set_preview(PreviewStage::Ready);
+    for (name, trouble) in [("notice", ""), ("notice-after-crash", en("Your PC stopped during your last session."))] {
+        app.app().set_preview_trouble(s(trouble));
+        app.app().set_preview_driver(!trouble.is_empty());
+        app.app().set_preview_open(true);
+        let path = folder.join(format!("nvidia-{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+        app.app().set_preview_open(false);
+    }
+    app.app().set_driver_switch_open(true);
+    for (name, slower) in [("switch", ""), ("switch-slower", "/lib/firmware/nvidia/ga104")] {
+        app.app().set_driver_switch_slower(s(slower));
+        let path = folder.join(format!("nvidia-{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.app().set_driver_switch_slower(s(""));
+    app.app().set_driver_switch_open(false);
+    app.app().set_preview(PreviewStage::None);
+    app.app().set_ready(ready);
     // The new-profile form, open with a name typed in.
     app.app().set_page(Page::Profiles);
     app.app().set_new_profile_name(s("home"));
@@ -3225,6 +3507,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&path)?;
     println!("{}", path.display());
     app.app().set_new_profile_name(s(""));
+    // The question before a profile is deleted.
+    if !app.app().get_default_profile() {
+        app.app().set_deleting_profile(app.app().get_profile());
+        let path = folder.join("profile-delete.png");
+        surface.save(&path)?;
+        println!("{}", path.display());
+        app.app().set_deleting_profile(s(""));
+    }
     app.app().set_page(Page::Experiments);
     app.lab().set_gpu(s("AMD Radeon RX 9070 XT"));
     app.lab().set_ready(true);
@@ -3394,6 +3684,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     ui.global::<Ink>().set_snow(preferences.snow());
     ui.global::<Ink>().set_christmas_splash(preferences.christmas_splash());
     show_update_source(&ui, preferences.update_source());
+    ui.global::<Ui>().set_version(s(env!("CARGO_PKG_VERSION")));
     let notices = Notices {
         enabled: preferences.notify_updates(),
         channel: preferences.update_channel(),
@@ -3412,6 +3703,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         ui,
         state: RefCell::new(State {
             card_hidden: None,
+            previewing: false,
             monitor_sizes: Vec::new(),
             welcome: None,
             config,
@@ -3498,6 +3790,22 @@ pub fn local_date() -> (i32, u32, u32) {
     (tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32)
 }
 
+/// Checks for available updates, falling back to local history when an automatic startup refresh fails offline.
+fn check_available(
+    mode: CheckMode,
+    mut fetch: impl FnMut(bool) -> Result<install::Releases, Failure>,
+) -> (Result<install::Releases, Failure>, bool, Option<Failure>) {
+    let refresh = mode != CheckMode::Notify;
+    match fetch(refresh) {
+        Ok(releases) => (Ok(releases), refresh, None),
+        Err(failure) if mode == CheckMode::AutoUpdate => match fetch(false) {
+            Ok(releases) => (Ok(releases), false, Some(failure)),
+            Err(_) => (Err(failure), false, None),
+        },
+        Err(failure) => (Err(failure), false, None),
+    }
+}
+
 fn open_next(mut next: std::process::Command, exe: &Path) -> std::io::Result<()> {
     use std::io::Read;
     use std::os::fd::OwnedFd;
@@ -3551,7 +3859,7 @@ fn opened(args: Args) -> Result<(), String> {
     app.show_activity();
     if args.screenshot.is_none() {
         std::thread::spawn(|| {
-            let gpus = pengvin_gpu::vk::context::adapters();
+            let gpus = cards(pengvin_gpu::vk::context::adapters(), &driver::gpus());
             post(move |app| {
                 app.show_gpus(gpus);
                 app.refresh();
@@ -3570,7 +3878,8 @@ fn opened(args: Args) -> Result<(), String> {
         return screenshots(&app, surface, folder).map_err(|error| format!("{}: {error}", folder.display()));
     }
     app.refresh();
-    app.check_updates(false);
+    let auto_update = !args.report_opened && app.state.borrow().preferences.auto_update();
+    app.check_updates(if auto_update { CheckMode::AutoUpdate } else { CheckMode::Notify });
     let show_fluxer = !app.state.borrow().preferences.fluxer_dismissed();
     if show_fluxer {
         app.ui.invoke_skip_intro();
@@ -3584,11 +3893,11 @@ fn opened(args: Args) -> Result<(), String> {
         if waiting && matches!(state, slint::RenderingState::AfterRendering) {
             waiting = false;
             if report { report_opened(); }
-            if show_fluxer { return; }
             let window = window.clone();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
                 if let Some(ui) = window.upgrade() {
-                    ui.invoke_play_intro();
+                    pengvin_gui::window::fit_monitor(&ui);
+                    if !show_fluxer { ui.invoke_play_intro(); }
                 }
             });
         }
@@ -3601,6 +3910,10 @@ fn opened(args: Args) -> Result<(), String> {
     // A renderer without frame notifications plays it straight away.
     if notified.is_err() {
         if report { slint::Timer::single_shot(std::time::Duration::ZERO, report_opened); }
+        let window = app.ui.as_weak();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            if let Some(ui) = window.upgrade() { pengvin_gui::window::fit_monitor(&ui); }
+        });
         if !show_fluxer { app.ui.invoke_play_intro(); }
     }
     app.desk.borrow_mut().live = true;
@@ -3758,5 +4071,100 @@ mod tests {
         assert_eq!(written(&file, Some("a"), "display.hdr"), None);
         assert_eq!(written(&file, Some("a"), "display.vsync"), Some(false.into()), "the default, over the base file's value");
         assert_eq!(written(&file, None, "display.vsync"), Some(true.into()));
+    }
+
+    #[test]
+    fn share_export_preselects_visual_groups_updates_live_and_edits_picks() {
+        let config = "[audio]\nmute = true\n[display]\nupscaler = 'fsr4'\nhdr = true\n\
+            [graphics]\npreset = 'ps5_pro'\n[discord]\nstatus = true\n";
+        let (_surface, _folder, _file, app) = settings_window(config, None, "Display");
+        app.state.borrow_mut().monitor_sizes = vec![Some((2560, 1440))];
+
+        app.app().invoke_export_share();
+        assert!(app.app().get_share_export_open());
+        assert!(app.app().get_share_export_summary());
+        assert!(app.app().get_share_export_hardware_on());
+        let initial_picked = app.app().get_share_export_picked();
+        let preview = app.app().get_share_export_preview().to_string();
+        assert!(preview.contains("**PengVIn Config** — 2560×1440 · PS5 Pro · FSR 4 Quality"), "{preview}");
+        assert!(preview.contains("**Hardware:** "), "{preview}");
+        assert!(preview.contains("`PV1:"), "{preview}");
+
+        // Audio (General) and Discord are unchecked by default, while Display & Graphics are checked.
+        app.app().invoke_share_export_edit_settings();
+        assert!(!app.app().get_share_export_open());
+        assert!(app.app().get_transfer_open());
+        let items: Vec<_> = app.app().get_transfer_items().iter().collect();
+        let group_on = |name: &str| items.iter().find(|i| i.heading && i.group == name).unwrap().on;
+        assert!(group_on("Display") && group_on("Graphics"));
+        assert!(!group_on("General") && !group_on("Discord"));
+
+        // Opting General in updates the count when Done returns to ShareExportModal.
+        let general = items.into_iter().find(|i| i.heading && i.group == "General").unwrap();
+        app.app().invoke_transfer_toggle(general, true);
+        app.app().invoke_transfer_apply();
+        assert!(!app.app().get_transfer_open());
+        assert!(app.app().get_share_export_open());
+        assert_eq!(app.app().get_share_export_picked(), initial_picked + 1);
+
+        // Editing hardware and toggling both summary and hardware off yields a bare PV1:... token.
+        app.app().invoke_share_export_set_hardware("Custom Rig".into());
+        assert!(app.app().get_share_export_preview().contains("**Hardware:** Custom Rig"));
+        app.app().invoke_share_export_toggle_summary(false);
+        app.app().invoke_share_export_toggle_hardware(false);
+        let bare = app.app().get_share_export_preview().to_string();
+        assert!(bare.starts_with("PV1:") && !bare.contains('\n') && !bare.contains('`'), "{bare}");
+    }
+
+    #[test]
+    fn share_import_applies_fluxer_post_to_current_and_new_profile() {
+        let token = settings::transfer::encode_share(&[
+            ("display.upscaler".into(), toml::Value::String("fsr4".into())),
+            ("display.hdr".into(), toml::Value::Boolean(true)),
+            ("graphics.preset".into(), toml::Value::String("ps5_pro".into())),
+        ])
+        .unwrap();
+        let fluxer_post = settings::transfer::format_share_post(
+            Some("2560×1440 · PS5 Pro · FSR 4 Quality · HDR"),
+            Some("RX 9070 XT · 32 GB RAM"),
+            &token,
+        );
+
+        let (_surface, _folder, file, app) = settings_window("[profile.existing]\n", None, "Display");
+
+        // Rejects invalid and duplicate profile names before opening PickModal.
+        app.app().invoke_import_share();
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "Bad Name!".into(), false);
+        assert!(app.app().get_share_import_open() && !app.app().get_share_import_error().is_empty());
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "existing".into(), false);
+        assert!(app.app().get_share_import_open() && app.app().get_share_import_error().contains("already exists"));
+
+        // Import into a new profile with shared saves (default).
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "fluxer-4k".into(), false);
+        assert!(!app.app().get_share_import_open());
+        assert!(app.app().get_transfer_open());
+        app.app().invoke_transfer_apply();
+        assert!(!app.app().get_transfer_open());
+        assert_eq!(app.state.borrow().profile.as_deref(), Some("fluxer-4k"));
+        assert_eq!(written(&file, Some("fluxer-4k"), "display.upscaler"), Some("fsr4".into()));
+        assert_eq!(written(&file, Some("fluxer-4k"), "display.hdr"), Some(true.into()));
+        assert_eq!(written(&file, Some("fluxer-4k"), "paths.saves"), None, "shared saves by default");
+
+        // Import into a second new profile with separate saves enabled.
+        app.app().invoke_import_share();
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "isolated".into(), true);
+        app.app().invoke_transfer_apply();
+        assert_eq!(app.state.borrow().profile.as_deref(), Some("isolated"));
+        assert!(written(&file, Some("isolated"), "paths.saves").is_some(), "separate saves written");
+
+        // Import into the current profile (base) leaves base updated.
+        app.state.borrow_mut().profile = None;
+        app.state.borrow_mut().snapshot = Some(view::Snapshot::read_from(Some(&file), None));
+        app.app().invoke_import_share();
+        app.app().invoke_share_import_review(fluxer_post.into(), false, "".into(), false);
+        assert!(app.app().get_transfer_open());
+        app.app().invoke_transfer_apply();
+        assert_eq!(written(&file, None, "display.upscaler"), Some("fsr4".into()));
+        assert_eq!(written(&file, None, "graphics.preset"), Some("ps5_pro".into()));
     }
 }

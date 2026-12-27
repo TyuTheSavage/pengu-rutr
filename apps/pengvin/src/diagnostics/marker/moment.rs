@@ -1,9 +1,14 @@
+use std::time::Duration;
+
+use base64::prelude::{BASE64_STANDARD, Engine};
 use pengvin_hle::modules::audio::{sink, speakers};
 use rico::keyboard_events::controls;
 use serde::Serialize;
 
 use super::Mark;
 use crate::pengvin_menu::{self, config, gpu_caps};
+
+const SKY_MOST: Duration = Duration::from_secs(1);
 
 #[derive(Serialize)]
 pub(super) struct Moment<'a> {
@@ -15,6 +20,21 @@ pub(super) struct Moment<'a> {
     controls: Controls,
     audio: Audio,
     mods: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct Sky {
+    air: Vec<u32>,
+    light: Vec<u32>,
+    view_tables: Vec<Table>,
+    main_tables: Vec<Table>,
+}
+
+#[derive(Serialize)]
+struct Table {
+    size: [u32; 2],
+    format: u32,
+    texels: String,
 }
 
 #[derive(Serialize)]
@@ -110,6 +130,26 @@ pub(super) fn mods() -> Vec<Mod> {
             version: loaded.version,
         })
         .collect()
+}
+
+pub(super) fn sky() -> Option<Sky> {
+    let read = pengvin_gpu::d3d12x::sky::read(SKY_MOST)?;
+    let tables = |tables: Vec<_>| tables.into_iter().filter_map(table).collect();
+    Some(Sky {
+        air: read.air,
+        light: read.light,
+        view_tables: tables(read.view_tables),
+        main_tables: tables(read.main_tables),
+    })
+}
+
+fn table(read: pengvin_gpu::d3d12x::sky::Table) -> Option<Table> {
+    let packed = zstd::bulk::compress(&read.texels, 3).ok()?;
+    Some(Table {
+        size: read.size,
+        format: read.format,
+        texels: BASE64_STANDARD.encode(packed),
+    })
 }
 
 fn graphics() -> Option<Graphics> {

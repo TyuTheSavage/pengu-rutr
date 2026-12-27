@@ -1,3 +1,5 @@
+pengvin_core::switch!(SHARP_TREES = "dev.gpu.sharp_trees", Always, Live, "Draws distant trees at the output's sharpness with an upscaler.");
+
 const PROGRAMS: [u32; 12] = [
     0x205c_ee1f, 0x3191_4883, 0x3435_441a, 0x6ba1_045b, 0x7f0d_8537, 0x8e73_7177,
     0xbd41_a157, 0xbf51_2dbc, 0xe7fc_9b57, 0xf6cc_60e4, 0xf84e_2856, 0xfe52_3973,
@@ -15,8 +17,12 @@ pub(super) fn drawn_by(program: u32) -> bool {
     PROGRAMS.contains(&program)
 }
 
+pub fn world_mip_bias() -> f32 {
+    if SHARP_TREES.on() { crate::frame::world_mip_bias() } else { 0.0 }
+}
+
 pub(super) fn mip_bias() -> i16 {
-    (crate::frame::world_mip_bias().clamp(-8.0, 0.0) * STEPS).round() as i16 * (256 / STEPS as i16)
+    (world_mip_bias().clamp(-8.0, 0.0) * STEPS).round() as i16 * (256 / STEPS as i16)
 }
 
 pub(super) fn sharpen(program: u32, code: &[u8], mip_bias: i16) -> Option<Vec<u8>> {

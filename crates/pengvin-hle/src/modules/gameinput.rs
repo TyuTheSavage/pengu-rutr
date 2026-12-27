@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, PoisonError};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
@@ -17,6 +17,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub(super) mod mouse;
+pub use mouse::{set_aim_sensitivity, set_mouse_sensitivity};
 
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub(crate) const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -429,6 +430,7 @@ fn pc_keyboard(keys: &[KeyState], driving: bool) -> PadState {
 }
 
 use pengvin_runtime::mods::{Pad as PadState, PadVendor};
+use rico::keyboard_events::PadKind;
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
@@ -443,6 +445,7 @@ struct KeyState {
 /// Keep the host representation separate from the public mod/GameInput ABI.
 fn title_pad(state: pengvin_linux::input::ControllerState) -> PadState {
     use pengvin_linux::input as host;
+    let state = rico::pad::layout::drive_with_stick(state);
     let buttons = [(host::MENU, MENU), (host::VIEW, VIEW), (host::A, A), (host::B, B),
         (host::X, X), (host::Y, Y), (host::UP, UP), (host::DOWN, DOWN),
         (host::LEFT, LEFT), (host::RIGHT, RIGHT), (host::LEFT_SHOULDER, LEFT_SHOULDER),
@@ -459,7 +462,9 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 struct Sample {
     pads: [Option<PadState>; PADS],
     own: [u32; PADS],
-    vendors: [PadVendor; PADS],
+    /// The button pictures each seat's pad shows in the prompts.
+    prompts: [PadKind; PADS],
+    switch_labels: [bool; PADS],
     keys: Vec<KeyState>,
     marked: Vec<u8>,
     landing_key: bool,
@@ -980,7 +985,8 @@ impl Hub {
         let Sample {
             mut pads,
             own,
-            vendors,
+            prompts,
+            switch_labels,
             mut keys,
             mut marked,
             landing_key,
@@ -1047,8 +1053,10 @@ impl Hub {
         let in_menu = rico::keyboard_events::capture().menu;
         pengvin_gpu::splash::first_screen(in_menu);
         report_frontend_menu(in_menu);
-        let landing = poll_landing(landing_key, in_menu, &keys, &pads);
+        let landing_pad = own.iter().any(|buttons| buttons & LANDING_SHORTCUT_BUTTON != 0);
+        let landing = poll_landing(landing_key || landing_pad, in_menu, &keys, &pads);
         let landing_accept = landing.apply_keys(&mut keys, &mut marked);
+        landing.apply_pads(&mut pads);
         {
             static CONFIRM_WAS: pengvin_probe::Mutex<[bool; PADS + 1]> =
                 pengvin_probe::Mutex::new([false; PADS + 1]);
@@ -1078,7 +1086,8 @@ impl Hub {
         };
         let polled = Polled {
             pads,
-            vendors,
+            prompts,
+            switch_labels,
             keys,
             marked: &marked,
             benchmark_escape,
@@ -1135,7 +1144,8 @@ enum MouseSample {
 
 struct Polled<'a> {
     pads: [Option<PadState>; PADS],
-    vendors: [PadVendor; PADS],
+    prompts: [PadKind; PADS],
+    switch_labels: [bool; PADS],
     keys: Vec<KeyState>,
     marked: &'a [u8],
     benchmark_escape: bool,
@@ -1145,7 +1155,7 @@ struct Polled<'a> {
 
 impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], polled: Polled<'_>) -> Vec<Event> {
-        let Polled { pads, vendors, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
+        let Polled { pads, prompts, switch_labels, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
@@ -1385,21 +1395,16 @@ impl State {
                 pengvin_probe::Mutex::new([PadSeen::NONE; PADS]);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
             let mut claimed = None;
-            for ((slot, pad), vendor) in seen.iter_mut().zip(pads.iter()).zip(vendors) {
+            for (i, ((slot, pad), kind)) in seen.iter_mut().zip(pads.iter()).zip(prompts).enumerate() {
                 if pad_claims(slot, pad.as_ref()) {
-                    use rico::keyboard_events::PadKind;
-                    claimed = Some(match vendor {
-                        PadVendor::PlayStation => PadKind::PlayStation,
-                        PadVendor::Switch => PadKind::Nintendo,
-                        _ => PadKind::Xbox,
-                    });
+                    claimed = Some((kind, switch_labels[i]));
                 }
             }
-            if let Some(kind) = claimed {
+            if let Some((kind, labels)) = claimed {
                 if route.preview {
                     mouse::release_preview(&mut stand_in);
                 }
-                rico::keyboard_events::pad_used(kind);
+                rico::keyboard_events::pad_used(kind, labels);
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -2466,6 +2471,7 @@ fn report_frontend_menu(in_menu: bool) {
 }
 
 const LANDING_SHORTCUT_KEY: u8 = 0x75;
+const LANDING_SHORTCUT_BUTTON: u32 = VIEW;
 const LANDING_ACCEPT_KEY: u8 = 0x0d;
 const LANDING_ACCEPT_HOLD: Duration = Duration::from_millis(200);
 const LANDING_START_LIMIT: Duration = Duration::from_secs(120);
@@ -2527,6 +2533,14 @@ impl LandingPoll {
             keys.retain(|key| key.virtual_key != LANDING_SHORTCUT_KEY);
         }
         self.event.apply_key(keys, marked)
+    }
+
+    fn apply_pads(&self, pads: &mut [Option<PadState>; PADS]) {
+        if self.capture_shortcut {
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !LANDING_SHORTCUT_BUTTON;
+            }
+        }
     }
 }
 
@@ -2956,6 +2970,20 @@ fn scripts(benchmark_accept: bool) -> bool {
     mirrors([boot, menu, world]) || benchmark_accept
 }
 
+/// Whether a controller works while another window is in front (1) or not (0); 2 while it is as the settings had it.
+static BACKGROUND_GAMEPAD: AtomicU8 = AtomicU8::new(2);
+
+pub fn set_background_gamepad(on: bool) {
+    BACKGROUND_GAMEPAD.store(on.into(), Ordering::Relaxed);
+}
+
+fn background_gamepad() -> bool {
+    match BACKGROUND_GAMEPAD.load(Ordering::Relaxed) {
+        2 => crate::settings::try_settings().is_some_and(|settings| settings.background_gamepad),
+        on => on == 1,
+    }
+}
+
 static MENU_SCRIPT: Mutex<(Option<Instant>, bool, bool)> = Mutex::new((None, false, false));
 
 fn menu_clock(first_key: Duration) -> Option<Duration> {
@@ -3053,6 +3081,8 @@ fn merge_rumble(title: (u16, u16), mods: (u16, u16), strength: f32) -> (u16, u16
 #[derive(Default)]
 struct Shaking {
     owner: Option<u64>,
+    /// Only this pad gets the title's motor effects through the grip stream.
+    grips: Option<u64>,
     title: (u16, u16),
     mods: [(u16, u16); PADS],
     sent: [Option<(u64, (u16, u16))>; PADS],
@@ -3060,8 +3090,9 @@ struct Shaking {
 
 impl Shaking {
     /// Levels for `slot`'s motors now.
-    fn levels(&self, slot: usize, strength: f32) -> (u16, u16) {
-        merge_rumble(self.title, self.mods[slot], strength)
+    fn levels(&self, slot: usize, id: u64, strength: f32) -> (u16, u16) {
+        let title = if self.grips == Some(id) || strength == 0.0 { (0, 0) } else { self.title };
+        merge_rumble(title, self.mods[slot], strength)
     }
 
     /// The title asked for `title`: every seat gets it (raised by mods' requests), as before mods.
@@ -3073,9 +3104,12 @@ impl Shaking {
         mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
     ) {
         self.title = title;
+        if self.grips.is_some() {
+            pengvin_linux::input::steam::grips::set_motors(title);
+        }
         for (slot, seat) in seats.iter().enumerate() {
             if let Some(id) = *seat {
-                let levels = self.levels(slot, strength);
+                let levels = self.levels(slot, id, strength);
                 if send(slot, id, levels) {
                     self.sent[slot] = Some((id, levels));
                 }
@@ -3090,14 +3124,23 @@ impl Shaking {
         mods: [(u16, u16); pengvin_runtime::mods::MAX_PAD_SLOTS],
         seats: &[Option<u64>; PADS],
         strength: f32,
-        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+        send: impl FnMut(usize, u64, (u16, u16)) -> bool,
     ) {
         for (slot, levels) in self.mods.iter_mut().enumerate() {
             *levels = mods.get(slot).copied().unwrap_or_default();
         }
+        self.refresh(seats, strength, send);
+    }
+
+    fn refresh(
+        &mut self,
+        seats: &[Option<u64>; PADS],
+        strength: f32,
+        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+    ) {
         for (slot, seat) in seats.iter().enumerate() {
             let Some(id) = *seat else { continue };
-            let levels = self.levels(slot, strength);
+            let levels = self.levels(slot, id, strength);
             let was = self.sent[slot].filter(|(sent_id, _)| *sent_id == id).map_or((0, 0), |(_, l)| l);
             if levels != was && send(slot, id, levels) {
                 self.sent[slot] = Some((id, levels));
@@ -3109,6 +3152,9 @@ impl Shaking {
     // A later mod pulse must not bring back the previous session's title levels.
     fn set_owner(&mut self, owner: Option<u64>) {
         if self.owner != owner {
+            if self.grips.is_some() {
+                pengvin_linux::input::steam::grips::set_motors((0, 0));
+            }
             *self = Self { owner, ..Self::default() };
         }
     }
@@ -3168,7 +3214,7 @@ mod x11_host {
         fn sample(&mut self) -> Sample {
             let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
-            let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
+            let pad_active = focused || background_gamepad();
             let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
             let owner = rumble_owner();
@@ -3186,8 +3232,10 @@ mod x11_host {
             } else {
                 Vec::new()
             };
+            let labels = pengvin_linux::input::switch_labels();
+            let by_label = |id| labels && self.pads.has_switch_labels(id);
             let connected: Vec<_> = host.into_iter()
-                .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
+                .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state, by_label(id))))).collect();
             let touring = pengvin_runtime::tour_pad();
             let driver = pengvin_runtime::route::driver_pad();
             let camera_nudge = pengvin_runtime::route::camera_nudge();
@@ -3217,11 +3265,18 @@ mod x11_host {
             // Seats whose whole input is blocked this poll (results, a mod's full block or swallow):
             // Create asks no camera change there.
             let mut blocked = [results; PADS];
+            let switch_labels = self.pad_slots.map(|seat| seat.is_some_and(by_label));
             let vendors = self.pad_slots.map(|seat| match seat {
                 Some(id) if self.pads.is_sony(id) => PadVendor::PlayStation,
                 Some(id) if self.pads.is_nintendo(id) => PadVendor::Switch,
                 Some(_) => PadVendor::Xbox,
                 None => PadVendor::Generic,
+            });
+            let prompts = self.pad_slots.map(|seat| match seat {
+                Some(id) if self.pads.is_sony(id) => PadKind::PlayStation,
+                Some(id) if self.pads.is_nintendo(id) => PadKind::Nintendo,
+                Some(id) if self.pads.is_steam(id) => PadKind::Steam,
+                _ => PadKind::Xbox,
             });
             let seated: [bool; PADS] =
                 std::array::from_fn(|slot| pad_active && self.pad_slots[slot].is_some());
@@ -3294,10 +3349,13 @@ mod x11_host {
             };
             let (filtered, own) = if pengvin_runtime::phone::holds() {
                 let stick = [results_pad.left_x, results_pad.left_y];
-                let (mask, stick) = pengvin_runtime::phone::pad(results_pad.buttons, stick);
-                let (mut pads, own) = filter_pads(filtered, own, mask);
-                for pad in pads.iter_mut().flatten().filter(|_| stick) {
-                    (pad.left_x, pad.left_y) = (0.0, 0.0);
+                let phone = pengvin_runtime::phone::pad(results_pad.buttons, stick);
+                let (mut pads, own) = filter_pads(filtered, own, phone.hidden);
+                for pad in pads.iter_mut().flatten() {
+                    pad.buttons |= phone.pressed;
+                    if phone.stick {
+                        (pad.left_x, pad.left_y) = (0.0, 0.0);
+                    }
                 }
                 (pads, own)
             } else {
@@ -3378,22 +3436,41 @@ mod x11_host {
                     ..Default::default()
                 })
                 .collect();
-            // Mods' rumble: one atomic load while no mod asks.
-            if let Some(asked) = pengvin_runtime::mods::mod_rumble(Instant::now()) {
+            // The title might not repeat a sustained request when the grips
+            // take over or fail. Refresh the affected motors on that poll.
+            let mods = pengvin_runtime::mods::mod_rumble(Instant::now());
+            let grips = if pengvin_linux::input::steam::grips::enabled() {
+                let strength = owner.map_or(0.0, |_| rumble_strength().get());
+                self.pads.steam_grips(&self.pad_slots, strength)
+            } else {
+                None
+            };
+            let changed = self.shaking.grips != grips;
+            if changed {
+                self.shaking.grips = grips;
+                pengvin_linux::input::steam::grips::set_motors(grips.map_or((0, 0), |_| self.shaking.title));
+            }
+            if mods.is_some() || changed {
                 let strength = rumble_strength().get();
                 let (rumble, pads) = (&mut self.rumble, &mut self.pads);
-                self.shaking.mods(asked, &self.pad_slots, strength, |slot, id, levels| {
+                let send = |slot, id, levels: (u16, u16)| {
                     let sent = rumble.request(slot, id, levels, owner);
                     if sent {
                         pads.rumble(id, levels.0, levels.1);
                     }
                     sent
-                });
+                };
+                if let Some(asked) = mods {
+                    self.shaking.mods(asked, &self.pad_slots, strength, send);
+                } else {
+                    self.shaking.refresh(&self.pad_slots, strength, send);
+                }
             }
             Sample {
                 pads: filtered,
                 own,
-                vendors,
+                prompts,
+                switch_labels,
                 keys,
                 marked,
                 landing_key,
@@ -3464,7 +3541,8 @@ mod tests {
             Sample {
                 pads: host.pads,
                 own: host.own,
-                vendors: [PadVendor::Generic; PADS],
+                prompts: [PadKind::Xbox; PADS],
+                switch_labels: [false; PADS],
                 keys: host.keys.clone(),
                 marked: host.marked.clone(),
                 landing_key: false,

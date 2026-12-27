@@ -64,7 +64,7 @@ impl LoweringCtx<'_> {
         let one = self.b.const_u32(1);
         let three = self.b.const_u32(3);
         if count == 1 {
-            let channels = self.emit_formatted_load_x(addr, w3);
+            let channels = self.emit_formatted_load_x(addr, w3, None);
             return self.b.composite_construct(vector, &channels);
         }
         let index = self.b.local_var(word);
@@ -87,7 +87,7 @@ impl LoweringCtx<'_> {
         let bit = self.b.emit_res(OP_I_MUL, word, &[i, three]);
         let select = self.b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[w3, bit, three]);
         let descriptor = self.b.emit_res(OP_BITFIELD_INSERT, word, &[w3, select, zero, three]);
-        let channel = self.emit_formatted_load_x(addr, descriptor)[0];
+        let channel = self.emit_formatted_load_x(addr, descriptor, None)[0];
         let old = self.b.load(vector, values);
         let next = self.b.emit_res(OP_VECTOR_INSERT_DYNAMIC, vector, &[old, channel, i]);
         self.b.store(values, next);

@@ -2,6 +2,7 @@ use super::*;
 use super::accept::ACT_RUN_BENCHMARK;
 use super::tabs::{self, Kind, Setting, Then};
 use crate::pengvin_menu::shared;
+use pengvin_game::resolution::Upscaler;
 use pengvin_runtime::mods::ConfigKind;
 
 const FN_GET_OR_CREATE_SEC_RVA: usize = 0x239e120;
@@ -367,7 +368,8 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
                 Some(ConfigKind::Bool { value, .. }) => Some(value),
                 _ => None,
             },
-            Source::Graphics(_) | Source::Playthrough => None,
+            Source::Graphics(sid) => graphics::row(sid).and_then(|row| row.on),
+            Source::Playthrough => None,
         };
         item.show(value.map_or(item.value, u8::from), path, push_bool, |x, y| u8::from(x != y), u8::max);
     }
@@ -425,6 +427,9 @@ unsafe extern "win64" fn push_binding_action(this: *mut PengActionItem, path: us
 }
 
 fn follow(setting: &Setting) {
+    if setting.note.is_some() {
+        PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+    }
     match setting.after {
         Then::Nothing => {}
         Then::Dependents => sync_dependent_rows_in_place(),
@@ -444,6 +449,8 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         if let Some(runtime) = pengvin_runtime::mods::live() {
             runtime.set_config_bool(mods::mod_config_id(sid), v);
         }
+    } else if let Source::Graphics(sid) = item.source {
+        edit_row(sid, || graphics::switch(sid, v));
     } else if let Some(setting) = setting {
         setting.set_on(v);
     }
@@ -597,13 +604,27 @@ pub(super) fn action_item(
     Box::into_raw(Box::new(PengActionItem { hdr })) as *mut u8
 }
 
-/// A graphics row is a stepper over its list; one a `--set` pins is greyed out, the footer naming why.
+/// Why a graphics row is greyed out: a `--set` pins it, or it is the render scale and the upscaler in use is not
+/// the one that reads it.
+fn graphics_lock(sid: u32, pinned: bool) -> Option<u32> {
+    if pinned {
+        return Some(H_DIS_PINNED);
+    }
+    (graphics::listed_sid("display.render_scale") == Some(sid))
+        .then(|| (draft::upscaler_backend() != Upscaler::Title as i32).then_some(H_DIS_NEED_TAAU))
+        .flatten()
+}
+
+/// A graphics row is a switch or a stepper over its list; a locked one is greyed out, the footer naming why.
 pub(super) fn graphics_item(sid: u32, row: &MenuRow) -> *mut u8 {
     let index = sid - FIRST_SID;
     let last = row.labels.len() as i32 - 1;
     let desc = graphics_desc(sid, row.selected);
+    if let Some(on) = row.on {
+        return bool_item(H_GFX_TITLE + index, desc, Source::Graphics(sid), on, graphics_lock(sid, row.pinned));
+    }
     let header = make_header(
-        (&raw const VT_INT_MAIN).cast(), H_GFX_TITLE + index, desc, 0, row.pinned.then_some(H_DIS_PINNED), TPL_INT, 0,
+        (&raw const VT_INT_MAIN).cast(), H_GFX_TITLE + index, desc, 0, graphics_lock(sid, row.pinned), TPL_INT, 0,
     );
     PengIntItem::create(header, &raw const VT_INT_OBS, Source::Graphics(sid), [row.selected as i32, 0, last, 1], i32::saturating_sub)
 }
@@ -677,8 +698,21 @@ pub(super) unsafe fn push_item_in_place(ptr: usize, kind: ItemKind) {
 
 pub(super) fn sync_dependent_rows_in_place() {
     let items = ACTIVE_TAB_ITEMS.lock().map(|v| v.clone()).unwrap_or_default();
+    let render_scale = graphics::listed_sid("display.render_scale");
     for (sid, ptr, kind) in items {
         if ptr < 0x10000 || kind == ItemKind::Action {
+            continue;
+        }
+        if render_scale == Some(sid) {
+            if let Some(row) = graphics::row(sid) {
+                let blocked = graphics_lock(sid, row.pinned);
+                unsafe {
+                    let header = &mut *(ptr as *mut PengItemHeader);
+                    header.state = u8::from(blocked.is_some());
+                    header.disabled_hash = blocked.unwrap_or_default();
+                    push_item_in_place(ptr, kind);
+                }
+            }
             continue;
         }
         let Some(setting) = tabs::find(sid).filter(|setting| setting.follows()) else { continue };

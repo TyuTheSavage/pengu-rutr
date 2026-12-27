@@ -16,6 +16,11 @@ use crate::run::failure::{Failure, MissingPackages};
 use crate::run::plan::on_path;
 
 const TAIL: usize = 30;
+const LLVM_VERSION: char = '*';
+/// Where Debian keeps kmod's tools, which a user's `PATH` leaves out.
+const SBIN: &str = "/usr/sbin";
+pub(crate) const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+const OUTSIDE_NOTE: &str = en("Install them outside the Distrobox. If your system is immutable, restart the computer afterwards.");
 
 #[derive(Clone, Copy)]
 pub struct Need {
@@ -31,6 +36,7 @@ enum Kind {
     Tool,
     Python,
     Module,
+    LlvmModule,
     Library,
     Header,
 }
@@ -47,6 +53,11 @@ pub const fn module(what: &'static str, arch: &'static str, fedora: &'static str
     Need { what, kind: Kind::Module, arch, fedora, debian }
 }
 
+/// A library built on LLVM, which Mesa takes only from the release of the LLVM it builds with.
+pub const fn llvm_module(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
+    Need { what, kind: Kind::LlvmModule, arch, fedora, debian }
+}
+
 /// A shared library the linker must find (`lib<what>.so`), checked via `pkg-config` or `cc -print-file-name`:
 /// Fedora splits `vulkan-loader-devel` from `vulkan-headers` and `vulkan-loader`, and a host without `pkg-config`
 /// still has `cc` to probe the unversioned `.so` symlink.
@@ -61,14 +72,32 @@ pub const fn header(what: &'static str, arch: &'static str, fedora: &'static str
 }
 
 impl Need {
+    fn name(&self) -> String {
+        match (self.kind, llvm_release()) {
+            (Kind::LlvmModule, Some([major, minor])) => format!("{} {major}.{minor}", self.what),
+            _ => self.what.to_owned(),
+        }
+    }
+
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
-            Kind::Tool => on_path(self.what),
+            Kind::Tool => on_path(self.what) || Path::new(SBIN).join(self.what).is_file(),
             Kind::Python => quiet(Command::new("python3").args(["-c", &format!("import {}", self.what)])),
             Kind::Module => {
                 let mut probe = Command::new("pkg-config");
                 config.apply(&mut probe);
                 !on_path("pkg-config") || quiet(probe.args(["--exists", self.what]))
+            }
+            Kind::LlvmModule => {
+                let mut probe = Command::new("pkg-config");
+                config.apply(&mut probe);
+                match llvm_release() {
+                    Some([major, minor]) => {
+                        probe.args(["--exists", &format!("{} >= {major}.{minor}", self.what), &format!("{} < {major}.{}", self.what, minor + 1)])
+                    }
+                    None => probe.args(["--exists", self.what]),
+                };
+                !on_path("pkg-config") || quiet(&mut probe)
             }
             Kind::Library => has_library(self.what),
             Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
@@ -154,6 +183,22 @@ pub(crate) fn in_container() -> bool {
     Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
 }
 
+pub(crate) fn host() -> PathBuf {
+    if in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
+}
+
+/// Runs `program` on the host, also from a Distrobox.
+pub(crate) fn on_host(program: &str) -> Command {
+    if host() == Path::new("/") {
+        let mut command = Command::new(program);
+        command.env("PATH", format!("{}:{SBIN}", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())));
+        return command;
+    }
+    let mut command = Command::new("distrobox-host-exec");
+    command.args(["sh", "-c", &format!("PATH=$PATH:{SBIN} exec \"$0\" \"$@\""), program]);
+    command
+}
+
 pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained: bool) -> bool {
     !contained
         && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))
@@ -179,6 +224,48 @@ fn distro() -> Option<Distro> {
     detect_distro(&text, ostree_booted, in_container())
 }
 
+fn apt_shows(package: &str) -> Option<String> {
+    let mut show = Command::new("apt-cache");
+    show.args(["show", "--no-all-versions", package]);
+    output(show).ok()
+}
+
+fn llvm_version() -> Option<String> {
+    let mut config = Command::new("llvm-config");
+    config.arg("--version");
+    output(config).ok()
+}
+
+fn llvm_release() -> Option<[u32; 2]> {
+    let version = llvm_version()?;
+    let mut numbers = version.trim().split('.').map(|part| part.parse().ok());
+    Some([numbers.next()??, numbers.next()??])
+}
+
+fn apt_llvm() -> Option<String> {
+    let version = llvm_version().or_else(|| {
+        let shown = apt_shows("llvm-dev")?;
+        let version = shown.lines().find_map(|line| line.strip_prefix("Version: "))?;
+        Some(version.rsplit(':').next()?.to_owned())
+    })?;
+    let major = version.split('.').next()?;
+    major.parse::<u32>().is_ok().then(|| major.to_owned())
+}
+
+fn apt_name(name: &str) -> String {
+    if let Some((new, old)) = name.split_once('|') {
+        return if apt_shows(new).is_some() { new } else { old }.to_owned();
+    }
+    match name.contains(LLVM_VERSION).then(apt_llvm).flatten() {
+        Some(major) => name.replace(LLVM_VERSION, &major),
+        None => name.to_owned(),
+    }
+}
+
+fn apt_packages(lacking: &[&Need]) -> String {
+    packages(lacking, |need| need.debian).split(' ').map(apt_name).collect::<Vec<_>>().join(" ")
+}
+
 fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
     let mut names: Vec<&str> = Vec::new();
     for name in lacking.iter().flat_map(|need| of(need).split_whitespace()) {
@@ -193,20 +280,19 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
     if lacking.is_empty() {
         return None;
     }
-    let what: Vec<&str> = lacking.iter().map(|need| need.what).collect();
+    let what: Vec<String> = lacking.iter().map(|need| need.name()).collect();
     let arch = packages(lacking, |need| need.arch);
     let fedora = packages(lacking, |need| need.fedora);
-    let debian = packages(lacking, |need| need.debian);
     let command = match distro {
         Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
         Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
-        Some(Distro::Debian) => Some(format!("sudo apt install {debian}")),
+        Some(Distro::Debian) => Some(format!("sudo apt install {}", apt_packages(lacking))),
         Some(Distro::Immutable) | None => None,
     };
     let note = matches!(distro, Some(Distro::Immutable)).then(|| IMMUTABLE_DISTROBOX_NOTE.to_owned());
     let names = what.join(", ");
     let install = note.as_deref().or(command.as_deref()).map_or_else(
-        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
+        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {}", apt_packages(lacking)),
         str::to_owned,
     );
     Some(MissingPackages {
@@ -214,6 +300,7 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         names,
         command,
         note,
+        outside: false,
     })
 }
 
@@ -246,7 +333,7 @@ fn check(needs: &[Need]) -> Result<PkgConfig, MissingPackages> {
     let mut config = PkgConfig::Inherited;
     let mut lacking = missing(&config);
     for (name, candidate) in [("PKG_CONFIG_LIBDIR", PkgConfig::SystemWithExtras), ("PKG_CONFIG_PATH", PkgConfig::System)] {
-        if !lacking.iter().any(|need| matches!(need.kind, Kind::Module)) {
+        if !lacking.iter().any(|need| matches!(need.kind, Kind::Module | Kind::LlvmModule)) {
             break;
         }
         if std::env::var_os(name).is_some() {
@@ -272,6 +359,31 @@ pub(super) fn require(step: &str, needs: &[Need]) -> Result<PkgConfig, Failure> 
         missing.message = format!("{step}: {}", missing.message);
         Failure::Packages(Box::new(missing))
     })
+}
+
+pub(super) fn require_for_root(step: &str, needs: &[Need]) -> Result<(), Failure> {
+    let mut probe = on_host("sh");
+    probe.arg("-c");
+    probe.arg(format!("PATH={ROOT_PATH}; for tool; do command -v \"$tool\" >/dev/null || echo \"$tool\"; done"));
+    probe.arg("sh").args(needs.iter().map(|need| need.what));
+    let absent = output(probe).map_err(Failure::Tool)?;
+    let lacking: Vec<&Need> = needs.iter().filter(|need| absent.lines().any(|name| name == need.what)).collect();
+    let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
+    let Some(mut missing) = missing_for(&lacking, detect_distro(&text, false, true)) else {
+        return Ok(());
+    };
+    if host().join("run/ostree-booted").exists() {
+        let command = format!("rpm-ostree install {}", packages(&lacking, |need| need.fedora));
+        missing.message = format!("install first: {}\n  {command}", missing.names);
+        missing.command = Some(command);
+    }
+    if in_container() {
+        missing.outside = true;
+        missing.message += &format!("\n  {OUTSIDE_NOTE}");
+        missing.note = Some(OUTSIDE_NOTE.to_owned());
+    }
+    missing.message = format!("{step}: {}", missing.message);
+    Err(Failure::Packages(Box::new(missing)))
 }
 
 fn spawn(command: &mut Command, reporter: &Reporter) -> std::io::Result<(std::process::Child, Option<Tracked>)> {

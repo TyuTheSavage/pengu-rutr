@@ -5,12 +5,14 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pengvin_mod::ext::FiberFn;
 
 const STACK_BYTES: usize = 1024 * 1024;
 const MS_PER_SEC: f64 = 1_000.0;
 const READY_EPSILON: f64 = 1e-9;
+const TURN_WHILE_ENDING: Duration = Duration::from_millis(500);
 
 pub(super) unsafe extern "C" fn spawn_ffi(ctx: usize, entry: FiberFn, user: usize) -> u64 {
     // SAFETY: `ctx` is the pinned `ModContext` this table was built for.
@@ -116,6 +118,7 @@ struct ActiveCall {
     fiber_rsp: usize,
     wait_secs: f64,
     finished: bool,
+    ending_since: Option<Instant>,
 }
 
 thread_local! {
@@ -201,6 +204,26 @@ pub(super) extern "C" fn wait(ctx: usize, ms: f64) -> bool {
         switch_context(&raw mut (*active).fiber_rsp, sched_rsp);
     }
     true
+}
+
+pub(super) fn leave_if_ending() {
+    let active = ACTIVE.get();
+    if active.is_null() || !pengvin_win32::psm::ending() {
+        return;
+    }
+    unsafe {
+        let Some(since) = (*active).ending_since else {
+            (*active).ending_since = Some(Instant::now());
+            return;
+        };
+        if since.elapsed() < TURN_WHILE_ENDING {
+            return;
+        }
+        tracing::warn!("mods: a fiber still ran while the title closed, and was stopped");
+        (*active).wait_secs = f64::INFINITY;
+        let sched_rsp = (*active).sched_rsp;
+        switch_context(&raw mut (*active).fiber_rsp, sched_rsp);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +431,7 @@ impl Scheduler {
                 fiber_rsp: 0,
                 wait_secs: 0.0,
                 finished: false,
+                ending_since: None,
             };
             struct ActiveGuard {
                 prev_active: *mut ActiveCall,

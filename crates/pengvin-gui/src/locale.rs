@@ -341,13 +341,6 @@ mod tests {
             .collect()
     }
 
-    /// A setting's title when it gives none, as `pengvin_core::config::title` makes it from the field's name.
-    fn title(name: &str) -> String {
-        let spaced = name.replace('_', " ");
-        let mut letters = spaced.chars();
-        letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-    }
-
     /// The text the Settings page shows from the settings' declarations in `text`, each with where it starts: the
     /// titles and help lines of `section!`, its groups and the titles its fields take from their names, the labels
     /// of `choices!` and of the macros made on it, the title and help line closing each `graphics!` row, and the
@@ -390,7 +383,7 @@ mod tests {
                     }
                     let name: String = field.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                     if !titled && !name.is_empty() && field[name.len()..].trim_start().starts_with(':') {
-                        found.push((at, title(&name)));
+                        found.push((at, pengvin_core::config::title(&name)));
                     }
                 }
             }

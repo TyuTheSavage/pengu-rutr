@@ -4,7 +4,7 @@ use super::super::objects::warm;
 use super::*;
 
 type Past = HashMap<[u8; 32], History>;
-pub(super) const ESSENTIAL: &str = "essential-v1";
+pub(in crate::d3d12x) const ESSENTIAL: &str = "essential-v1";
 const STARTUP: usize = 768;
 
 fn early(index: usize, past: Option<&History>) -> bool {
@@ -14,9 +14,8 @@ fn early(index: usize, past: Option<&History>) -> bool {
 pub(super) fn essentials(uses: &mut Vec<Use>, history: &Past) {
     let mut index = 0;
     uses.retain(|u| {
-        let keep = early(index, history.get(&u.key));
         index += 1;
-        keep
+        early(index - 1, history.get(&u.key))
     });
 }
 
@@ -70,10 +69,9 @@ impl Ready {
             return false;
         }
         let input = pipeline::compute_stage_input(vk, cs, *counted);
-        vk.planned_compute_family(&input.key())
-            || vk.stored_merged(&input.key()).is_some_and(|(translation, _)| {
-                vk.object_is_stored(&StageInput { translation, ..input }.key())
-            })
+        vk.stored_merged(&input.key()).is_some_and(|(translation, _)| {
+            vk.object_is_stored(&StageInput { translation, ..input }.key())
+        })
     }
 
     pub(super) fn retain(&self, catalog: &Catalog, key: &[u8; 32]) -> Option<Built> {

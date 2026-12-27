@@ -68,7 +68,6 @@ pub struct Body {
     overwritten: Vec<u32>,
     pending: Vec<u32>,
     committed: u32,
-    measured: (usize, usize),
     code: Code,
 }
 
@@ -86,12 +85,6 @@ impl std::ops::DerefMut for Body {
 }
 
 impl Body {
-    fn words(&mut self) -> usize {
-        let (insts, words) = self.measured;
-        self.measured = (self.code.len(), words + super::spirv::size(&self.code, insts));
-        self.measured.1
-    }
-
     fn flush_into(&self, out: &mut Code) {
         if self.overwritten.is_empty() {
             out.append(&self.code);
@@ -125,8 +118,33 @@ pub struct HelperFuncState {
     _tally: op_tally::OpGuard,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootLanes {
+    Constant,
+    One,
+    Two,
+    Four,
+}
+
+impl RootLanes {
+    pub(crate) const fn count(self) -> u32 {
+        match self {
+            Self::Constant | Self::Four => 4,
+            Self::Two => 2,
+            Self::One => 1,
+        }
+    }
+
+    const fn class(self) -> u32 {
+        match self {
+            Self::Constant => SC_UNIFORM,
+            _ => SC_STORAGE_BUFFER,
+        }
+    }
+}
+
 pub struct Builder {
-    pub(crate) tracing_registers: bool,
+    pub(crate) facts: crate::spirv::facts::Facts,
     value_types: Vec<u32>,
     pub(crate) address_bits: Option<Vec<super::alignment::LowBits>>,
     capabilities: BTreeSet<u32>,
@@ -163,15 +181,20 @@ pub struct Builder {
     vulkan_memory_model: bool,
     push_constants_var: Option<u32>,
     indexed_globals_var: Option<u32>,
+    root_blocks: [Option<u32>; 4],
+    root_vars: std::collections::BTreeMap<u32, u32>,
     indexed_sampler_array: Option<u32>,
     texel_arrays: [Option<(u32, u32)>; 5],
+    cell_arrays: [Option<(u32, u32)>; 2],
     indexed_sampled_arrays: HashMap<(u32, u32), (u32, u32)>,
     indexed_storage_arrays: HashMap<(u32, u32), (u32, u32)>,
     pub(crate) preserve_loop_vars: bool,
     cur_label: u32,
     dominator_cse: bool,
     pub(crate) project_masks: bool,
+    pub(crate) own_ir: bool,
     pub(crate) reuse_inputs: bool,
+    pub(crate) constant_phis: bool,
     pub(crate) paired_waves: bool,
     pub(crate) upper_half: HashSet<u32>,
     registers: Option<Box<super::mem2reg::Registers>>,
@@ -180,7 +203,7 @@ pub struct Builder {
 impl Builder {
     pub fn new(exec_model: u32, entry_point_name: &str) -> Self {
         let mut b = Self {
-            tracing_registers: false,
+            facts: crate::spirv::facts::Facts::default(),
             value_types: vec![0],
             address_bits: None,
             capabilities: BTreeSet::new(),
@@ -212,13 +235,18 @@ impl Builder {
             vulkan_memory_model: false,
             push_constants_var: None,
             indexed_globals_var: None,
+            root_blocks: [None; 4],
+            root_vars: Default::default(),
             indexed_sampler_array: None,
             texel_arrays: [None; 5],
+            cell_arrays: [None; 2],
             indexed_sampled_arrays: HashMap::new(),
             indexed_storage_arrays: HashMap::new(),
             dominator_cse: false,
             project_masks: false,
+            own_ir: false,
             reuse_inputs: false,
+            constant_phis: false,
             paired_waves: false,
             upper_half: HashSet::new(),
             registers: None,
@@ -253,6 +281,14 @@ impl Builder {
         self.vulkan_memory_model = true;
         self.add_capability(CAP_VULKAN_MEMORY_MODEL);
         self.add_capability(CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE);
+    }
+
+    pub fn texel_operands(&self, coherent: bool, sample: Option<u32>) -> Vec<u32> {
+        let mut mask = if sample.is_some() { IMG_OP_SAMPLE } else { IMG_OP_NONE };
+        if coherent && self.vulkan_memory_model {
+            mask |= IMG_OP_NON_PRIVATE_TEXEL | IMG_OP_VOLATILE_TEXEL;
+        }
+        if mask == IMG_OP_NONE { Vec::new() } else { std::iter::once(mask).chain(sample).collect() }
     }
 
     pub fn enable_dominator_cse(&mut self) {
@@ -580,6 +616,109 @@ impl Builder {
     }
 
 
+    fn root_lane_type(&mut self, lanes: RootLanes) -> u32 {
+        match lanes {
+            RootLanes::Constant | RootLanes::Four => self.ty_uvec4(),
+            RootLanes::Two => self.ty_uvec2(),
+            RootLanes::One => self.ty_u32(),
+        }
+    }
+
+    fn root_var(&mut self, binding: u32, lanes: RootLanes) -> u32 {
+        if let Some(&var) = self.root_vars.get(&binding) {
+            return var;
+        }
+        let constants = lanes == RootLanes::Constant;
+        let class = lanes.class();
+        let block = self.root_blocks[lanes as usize].unwrap_or_else(|| {
+            let element = self.root_lane_type(lanes);
+            let rows = constants.then(|| self.const_u32(crate::spirv::MOST_CONSTANT_BYTES / 16));
+            let array = self.alloc_id();
+            match rows {
+                Some(rows) => self.types_consts_globals.push(OP_TYPE_ARRAY, 0, array, &[element, rows]),
+                None => self.types_consts_globals.push(OP_TYPE_RUNTIME_ARRAY, 0, array, &[element]),
+            }
+            self.decorate(array, DEC_ARRAY_STRIDE, &[4 * lanes.count()]);
+            let block = self.alloc_id();
+            self.types_consts_globals.push(OP_TYPE_STRUCT, 0, block, &[array]);
+            self.decorate(block, DEC_BLOCK, &[]);
+            self.member_decorate(block, 0, DEC_OFFSET, &[0]);
+            if !constants {
+                self.member_decorate(block, 0, DEC_NON_WRITABLE, &[]);
+            }
+            block
+        });
+        self.root_blocks[lanes as usize] = Some(block);
+        let ptr = self.ty_ptr(class, block);
+        let var = self.alloc_id();
+        self.types_consts_globals.push(OP_VARIABLE, ptr, var, &[class]);
+        self.decorate(var, DEC_DESCRIPTOR_SET, &[crate::spirv::ROOT_SET]);
+        self.decorate(var, DEC_BINDING, &[binding]);
+        self.add_interface_var(var);
+        self.root_vars.insert(binding, var);
+        var
+    }
+
+    pub(crate) fn root_row(&mut self, binding: u32, lanes: RootLanes, row: u32) -> u32 {
+        let var = self.root_var(binding, lanes);
+        let ty = self.root_lane_type(lanes);
+        let member = self.ty_ptr(lanes.class(), ty);
+        let zero = self.const_u32(0);
+        let ptr = self.access_chain(member, var, &[zero, row]);
+        self.load(ty, ptr)
+    }
+
+    pub(crate) fn root_word(&mut self, binding: u32, lanes: RootLanes, row: u32, lane: u32) -> u32 {
+        let var = self.root_var(binding, lanes);
+        let ty = self.ty_u32();
+        let member = self.ty_ptr(lanes.class(), ty);
+        let zero = self.const_u32(0);
+        let ptr = self.access_chain(member, var, &[zero, row, lane]);
+        self.load(ty, ptr)
+    }
+
+    pub(crate) fn words_block(&mut self, class: u32, set: u32, binding: u32, count: Option<u32>) -> u32 {
+        let element = self.ty_u32();
+        let count = count.map(|n| self.const_u32(n));
+        let array = self.alloc_id();
+        match count {
+            Some(n) => self.types_consts_globals.push(OP_TYPE_ARRAY, 0, array, &[element, n]),
+            None => self.types_consts_globals.push(OP_TYPE_RUNTIME_ARRAY, 0, array, &[element]),
+        }
+        self.decorate(array, DEC_ARRAY_STRIDE, &[4]);
+        let block = self.alloc_id();
+        self.types_consts_globals.push(OP_TYPE_STRUCT, 0, block, &[array]);
+        self.decorate(block, DEC_BLOCK, &[]);
+        self.member_decorate(block, 0, DEC_OFFSET, &[0]);
+        if class == SC_STORAGE_BUFFER {
+            self.member_decorate(block, 0, DEC_NON_WRITABLE, &[]);
+        }
+        let ptr = self.ty_ptr(class, block);
+        let var = self.global_var(ptr, class);
+        self.decorate(var, DEC_DESCRIPTOR_SET, &[set]);
+        self.decorate(var, DEC_BINDING, &[binding]);
+        self.add_interface_var(var);
+        var
+    }
+
+    pub(crate) fn cell_array(&mut self, binding: u32, written: bool) -> (u32, u32) {
+        self.add_capability(if written { CAP_IMAGE_BUFFER } else { CAP_SAMPLED_BUFFER });
+        if written {
+            self.add_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+            self.add_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
+        }
+        self.add_capability(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+        let float = self.ty_f32();
+        let image = self.ty_image(float, IMG_DIM_BUFFER, 0, 0, 0, if written { 2 } else { 1 }, 0);
+        let array = self.ty_runtime_array(image);
+        let ptr = self.ty_ptr(SC_UNIFORM_CONSTANT, array);
+        let var = self.global_var(ptr, SC_UNIFORM_CONSTANT);
+        self.decorate(var, DEC_DESCRIPTOR_SET, &[0]);
+        self.decorate(var, DEC_BINDING, &[binding]);
+        self.add_interface_var(var);
+        (var, image)
+    }
+
     pub(crate) fn texel_array(&mut self, binding: u32, scalar: u32) -> (u32, u32) {
         if let Some(pair) = self.texel_arrays[binding as usize] {
             return pair;
@@ -609,6 +748,37 @@ impl Builder {
         (var, image)
     }
 
+    pub(crate) fn cell_handle(&mut self, slot: u32, stored: bool) -> u32 {
+        let (array, image) = match self.cell_arrays[usize::from(stored)] {
+            Some(pair) => pair,
+            None => {
+                if stored {
+                    self.add_capability(CAP_IMAGE_BUFFER);
+                    self.add_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
+                    self.add_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+                    self.add_capability(CAP_STORAGE_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING);
+                } else {
+                    self.add_capability(CAP_SAMPLED_BUFFER);
+                    self.add_capability(CAP_UNIFORM_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING);
+                }
+                self.add_capability(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                let float = self.ty_f32();
+                let image = self.ty_image(float, IMG_DIM_BUFFER, 0, 0, 0, if stored { 2 } else { 1 }, 0);
+                let array = self.ty_runtime_array(image);
+                let ptr = self.ty_ptr(SC_UNIFORM_CONSTANT, array);
+                let var = self.global_var(ptr, SC_UNIFORM_CONSTANT);
+                self.decorate(var, DEC_DESCRIPTOR_SET, &[0]);
+                self.decorate(var, DEC_BINDING, &[if stored { BINDING_STORED_CELLS } else { BINDING_CELLS }]);
+                self.add_interface_var(var);
+                self.cell_arrays[usize::from(stored)] = Some((var, image));
+                (var, image)
+            }
+        };
+        let ptr_ty = self.ty_ptr(SC_UNIFORM_CONSTANT, image);
+        let ptr = self.access_chain(ptr_ty, array, &[slot]);
+        self.load(image, ptr)
+    }
+
     pub fn indexed_sampler_array_var(&mut self) -> u32 {
         if let Some(id) = self.indexed_sampler_array {
             return id;
@@ -622,6 +792,33 @@ impl Builder {
         self.add_interface_var(var_id);
         self.indexed_sampler_array = Some(var_id);
         var_id
+    }
+
+    pub fn heap_image_type(&mut self, element: u32, dim: u32, storage: bool) -> u32 {
+        let (dim, arrayed, ms) = if storage {
+            match dim {
+                UDIM_1D => (IMG_DIM_1D, 0, 0),
+                UDIM_3D => (IMG_DIM_3D, 0, 0),
+                UDIM_1D_ARRAY => (IMG_DIM_1D, 1, 0),
+                UDIM_2D_ARRAY => (IMG_DIM_2D, 1, 0),
+                UDIM_2DMS => (IMG_DIM_2D, 0, 1),
+                UDIM_2DMS_ARRAY => (IMG_DIM_2D, 1, 1),
+                _ => (IMG_DIM_2D, 0, 0),
+            }
+        } else {
+            match dim {
+                SDIM_1D => (IMG_DIM_1D, 0, 0),
+                SDIM_3D => (IMG_DIM_3D, 0, 0),
+                SDIM_CUBE => (IMG_DIM_CUBE, 0, 0),
+                SDIM_1D_ARRAY => (IMG_DIM_1D, 1, 0),
+                SDIM_2D_ARRAY => (IMG_DIM_2D, 1, 0),
+                SDIM_CUBE_ARRAY => (IMG_DIM_CUBE, 1, 0),
+                SDIM_2DMS => (IMG_DIM_2D, 0, 1),
+                SDIM_2DMS_ARRAY => (IMG_DIM_2D, 1, 1),
+                _ => (IMG_DIM_2D, 0, 0),
+            }
+        };
+        self.ty_image(element, dim, 0, arrayed, ms, if storage { 2 } else { 1 }, IMG_FMT_UNKNOWN)
     }
 
     pub fn indexed_sampled_image_array_var(&mut self, num_class: u32, sdim: u32) -> (u32, u32) {
@@ -1048,9 +1245,6 @@ impl Builder {
 
     pub(crate) fn assign(&mut self, var: u32, value: u32) {
         self.store(var, value);
-        if self.tracing_registers {
-            return;
-        }
         let body = &mut self.body;
         let id = var as usize;
         if id >= body.pending.len() {
@@ -1352,11 +1546,6 @@ impl Builder {
         state.fn_id
     }
 
-    pub(crate) fn boundary(&mut self) -> usize {
-        self.in_block.clear();
-        self.body.words()
-    }
-
     fn module(mut self, entry_label: u32, wrapper: Option<(Body, Body)>) -> (Module, Passes) {
         let void_ty = self.ty_void();
         let fn_ty = self.ty_func(void_ty, vec![]);
@@ -1389,6 +1578,7 @@ impl Builder {
             registers: self.registers.map(|file| (entry_label, file)),
             masks,
             reuse_inputs: self.reuse_inputs,
+            constant_phis: self.constant_phis,
         };
         let module = Module {
             bound: self.value_types.len() as u32,
@@ -1410,6 +1600,10 @@ impl Builder {
         (module, passes)
     }
 
+    pub(crate) fn plain(self, entry_label: u32) -> Module {
+        self.module(entry_label, None).0
+    }
+
     pub(crate) fn unoptimized(self, entry_label: u32) -> Vec<u32> {
         super::spirv::write(self.module(entry_label, None).0)
     }
@@ -1418,8 +1612,15 @@ impl Builder {
         super::spirv::write(self.build(entry_label, None))
     }
 
-    pub fn build(self, entry_label: u32, wrapper: Option<(Body, Body)>) -> Module {
+    pub fn build(mut self, entry_label: u32, wrapper: Option<(Body, Body)>) -> Module {
+        let facts = self.own_ir.then(|| std::mem::take(&mut self.facts));
         let (mut module, passes) = self.module(entry_label, wrapper);
+        if let Some(facts) = facts {
+            match super::graph::module(&module, &facts) {
+                Ok(module) => return module,
+                Err(why) => super::graph::refused(why),
+            }
+        }
         module.optimize(passes);
         module
     }

@@ -1,5 +1,6 @@
 use std::fmt;
 
+use super::PAGE;
 use super::table::bits;
 use crate::fault;
 
@@ -34,6 +35,18 @@ pub fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> Result<(), Un
     } else {
         Err(Unmapped { at })
     }
+}
+
+pub fn read_rows32(at: &[u64], out: &mut [[u8; 32]]) -> bool {
+    let mut page = usize::MAX;
+    let mut readable = |at: u64| {
+        let at = at as usize;
+        let of = at / PAGE;
+        let held = at & 15 == 0 && (of == page && at % PAGE <= PAGE - 32 || bits::readable(at, 32));
+        page = of;
+        held
+    };
+    at.iter().all(|&at| readable(at)) && fault::read_rows32(at, out)
 }
 
 pub fn read_words(at: usize, out: &mut [u64]) -> Result<(), Unmapped> {

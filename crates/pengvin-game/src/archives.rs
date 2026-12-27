@@ -31,35 +31,68 @@ const PACK_OPENS: Site = Site {
     what: "a pack's call of the archive opener",
     bytes: &[0xe8, 0xee, 0x54, 0x27, 0xff],
 };
+const MOUNT_PACK: Site = Site {
+    at: 0x1d4_c980,
+    what: "the pack mounter",
+    bytes: &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00,
+        0x00, 0x48, 0x85, 0xd2, 0x0f, 0x84, 0x2e, 0x09, 0x00, 0x00, 0x48, 0x8b, 0x02, 0x48,
+    ],
+};
+const MOUNT_PACK_DISPLACED: usize = 6;
 
 const ARCHIVE_HANDLE: usize = 0x18;
 const ARCHIVE_PATH: usize = 0x38;
+const ENTRY_MOUNT: usize = 0x70;
+const ENTRY_PATH: usize = 0x80;
 const TEXT_KIND: usize = 0xf;
 
 type LoadIndex = unsafe extern "win64" fn(usize, *mut usize, u32, usize, usize, u8, u8) -> *mut usize;
 type OpenArchive = unsafe extern "win64" fn(*mut usize, *const c_char, usize) -> *mut usize;
+type MountPack = unsafe extern "win64" fn(usize, usize, usize) -> u8;
 
 pub struct Host {
     pub refused: fn(HANDLE, &str, &mut dyn FnMut() -> bool),
     pub unopened: fn(&str, FileFault),
+    pub pack_refused: fn(Option<&str>, Option<&str>, u32),
+    pub note: fn(String),
 }
 
 static LOAD: AtomicUsize = AtomicUsize::new(0);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+static MOUNT: AtomicUsize = AtomicUsize::new(0);
 static HOST: OnceLock<Host> = OnceLock::new();
 
 fn leaf(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-unsafe fn archive_path(archive: usize) -> String {
-    let text = archive + ARCHIVE_PATH;
+unsafe fn sso_string(text: usize) -> String {
     let inline = unsafe { *((text + TEXT_KIND) as *const i8) } < 0;
     let start = if inline { text as *const c_char } else { unsafe { *(text as *const *const c_char) } };
     if start.is_null() {
         return String::new();
     }
     unsafe { CStr::from_ptr(start) }.to_string_lossy().into_owned()
+}
+
+unsafe fn archive_path(archive: usize) -> String {
+    unsafe { sso_string(archive + ARCHIVE_PATH) }
+}
+
+unsafe fn entry_kind(entry: usize) -> u32 {
+    let vtable = unsafe { *(entry as *const *const usize) };
+    if vtable.is_null() {
+        return 0;
+    }
+    let query: unsafe extern "win64" fn(usize, *mut u32) = unsafe { std::mem::transmute(*vtable.add(1)) };
+    let mut kind = 0u32;
+    unsafe { query(entry, &mut kind) };
+    kind
+}
+
+fn has_pack_strings(kind: u32) -> bool {
+    matches!(kind, 0x9c58_a181 | 0x04a8_a809 | 0xc87b_3ffd | 0xf091_1813)
 }
 
 unsafe extern "win64" fn load_index(
@@ -100,10 +133,36 @@ unsafe extern "win64" fn open_pack(out: *mut usize, path: *const c_char, header:
     opened
 }
 
+unsafe extern "win64" fn mount_pack(this: usize, entry: usize, context: usize) -> u8 {
+    let original = unsafe { std::mem::transmute::<usize, MountPack>(MOUNT.load(Ordering::Acquire)) };
+    let ok = unsafe { original(this, entry, context) };
+    if ok == 0
+        && let Some(host) = HOST.get()
+    {
+        if entry == 0 {
+            (host.pack_refused)(None, None, 0);
+        } else {
+            let kind = unsafe { entry_kind(entry) };
+            if has_pack_strings(kind) {
+                let path = unsafe { sso_string(entry + ENTRY_PATH) };
+                let mount = unsafe { sso_string(entry + ENTRY_MOUNT) };
+                let path = (!path.is_empty()).then_some(path.as_str());
+                let mount = (!mount.is_empty()).then_some(mount.as_str());
+                (host.pack_refused)(path, mount, kind);
+            } else {
+                (host.pack_refused)(None, None, kind);
+            }
+        }
+    }
+    ok
+}
+
 pub unsafe fn install(base: usize, size: usize, host: Host) {
-    for site in [&LOAD_INDEX, &OPEN_ARCHIVE, &PACK_OPENS] {
+    for site in [&LOAD_INDEX, &OPEN_ARCHIVE, &PACK_OPENS, &MOUNT_PACK] {
         if unsafe { matches(base, size, site) } != Patched::Done {
-            tracing::warn!(what = site.what, "archives: the title's bytes are not the ones expected (another build?)");
+            let message = format!("archives: {} bytes are not the ones expected (another build?)", site.what);
+            tracing::warn!(what = site.what, "{message}");
+            (host.note)(message);
             return;
         }
     }
@@ -111,11 +170,19 @@ pub unsafe fn install(base: usize, size: usize, host: Host) {
     OPEN.store(base + OPEN_ARCHIVE.at, Ordering::Release);
     let load = load_index as *const () as usize;
     let open = open_pack as *const () as usize;
+    let mount = mount_pack as *const () as usize;
     let placed = unsafe {
         detour::detour(base + LOAD_INDEX.at, &LOAD_INDEX.bytes[..LOAD_INDEX_DISPLACED], &[], load, &LOAD)
             .and_then(|()| detour::call_site(base + PACK_OPENS.at, PACK_OPENS.bytes.first_chunk().unwrap(), open))
+            .and_then(|()| {
+                detour::detour(base + MOUNT_PACK.at, &MOUNT_PACK.bytes[..MOUNT_PACK_DISPLACED], &[], mount, &MOUNT)
+            })
     };
     if let Err(error) = placed {
-        tracing::warn!(%error, "archives: a damaged archive will not be read again or named");
+        let message = format!("archives: failed to install archive hooks ({error})");
+        tracing::warn!(%error, "{message}");
+        if let Some(host) = HOST.get() {
+            (host.note)(message);
+        }
     }
 }

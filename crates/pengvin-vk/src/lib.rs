@@ -41,3 +41,8 @@ fn frame_generation_serves(state: vk::framegen::FrameGen, effect: bool) -> bool 
 pub fn frame_generation_running() -> bool {
     vk::dlssg::serving() || frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
 }
+
+/// The frames any provider generated since the title started.
+pub fn generated_frames() -> u64 {
+    vk::framegen::generated() + vk::dlssg::generated_frames()
+}

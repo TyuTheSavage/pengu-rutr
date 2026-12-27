@@ -25,7 +25,7 @@ pub(super) fn run(module: &mut Module, trace_live: bool) {
     }
     let class = |ptr: u32| type_of.get(&ptr).and_then(|t| class_of_type.get(t)).copied();
     let removable = |op: u32, args: &[u32]| match op {
-        OP_LOAD => args.len() == 1 && matches!(class(args[0]), Some(SC_FUNCTION | SC_INPUT | SC_UNIFORM | SC_PUSH_CONSTANT)),
+        OP_LOAD => args.len() == 1 && matches!(class(args[0]), Some(SC_FUNCTION | SC_INPUT | SC_UNIFORM | SC_PUSH_CONSTANT | SC_STORAGE_BUFFER)),
         OP_NVK..=OP_NVK_LAST if trace_live => nvk::pure(op),
         OP_VECTOR_INSERT_DYNAMIC | OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE | OP_I_ADD_CARRY | OP_I_SUB_BORROW
         | OP_U_MUL_EXTENDED | OP_S_MUL_EXTENDED | OP_BIT_REVERSE

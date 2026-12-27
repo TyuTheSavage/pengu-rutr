@@ -58,7 +58,13 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     let game = handoff.game.path();
     handoff.settings.rt_shadow_passes().configure();
     if handoff.settings.sharpens_sun_shadows() {
-        pengvin_gpu::d3d12x::sun_rays::configure(game);
+        pengvin_gpu::d3d12x::sun_rays::configure(game, handoff.settings.reconstructs_rays());
+    }
+    if handoff.settings.smooths_reflection_shadows() {
+        pengvin_shader::hit_sun::smoothen();
+    }
+    if handoff.settings.sharpens_reflection_shadows() && crate::shadows::retail(&handoff.game.exe()) {
+        pengvin_shader::hit_sun::sharpen();
     }
     crate::shadows::Preset::for_precompile(&handoff.settings.graphics, &handoff.game.exe()).configure_translation();
     if handoff.decided.shadow_batch.is_on() {
@@ -86,6 +92,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
         Work::Pass {
             first_uses,
             smart,
+            beside,
             died,
         } => {
             let mut shown: Option<Instant> = None;
@@ -95,8 +102,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
                 handoff.stamp.inputs(game),
                 died.as_ref(),
                 Some(handoff.memory_mib << 20),
-                first_uses,
-                smart,
+                precompile::Pass { first_uses, smart, beside },
                 |n| println!("shaders: {n}"),
                 |p| {
                     if p.done == p.total || shown.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {

@@ -4,6 +4,7 @@ members = [
     "crates/*",
     "apps/*",
     "mods/cheat-menu",
+    "mods/lobo-claus",
     "mods/radio-volume",
     "mods/spotify-radio",
     "mods/sdk",
@@ -17,7 +18,7 @@ members = [
 exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -90,6 +91,7 @@ rustc-demangle = "0.1.28"
 tempfile = "3.27.0"
 sha1 = "0.10.7"
 sha2 = "0.10.9"
+ed25519-dalek = { version = "3.0.0", default-features = false }
 kodecs-opus = "0.2.0"
 
 [workspace.lints.rust]
@@ -145,6 +147,14 @@ incremental = true
 
 [profile.quick.package.pengvin-gui]
 opt-level = 1
+
+[profile.priority]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 # The profiling build: release code generation plus the probes
 # (`cargo profiling run --profiling`), in its own folder.

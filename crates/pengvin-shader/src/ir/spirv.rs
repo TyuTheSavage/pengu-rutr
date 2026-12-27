@@ -1,6 +1,6 @@
 use super::builder::encode_string;
 use super::ops::*;
-use super::{Code, Inst, Module};
+use super::{Code, Inst, Module, numbered};
 
 pub const RAW_DESC: &str = "RADV.raw_desc";
 const BVH64: &str = "RADV.bvh64";
@@ -10,6 +10,7 @@ const NVK_WAVE: &str = "NVK.pengvin.wave.1";
 
 enum Form {
     Core,
+    Module,
     Glsl(u32),
     Console(&'static str, u32),
 }
@@ -25,6 +26,7 @@ fn form(op: u32) -> Form {
         OP_TEX_SAMPLE..=OP_BUFFER_ATOMIC => Console(RAW_DESC, op - OP_TEX_SAMPLE + 1),
         OP_NVK..=OP_NVK_LAST => Console(NVK, op - OP_NVK),
         OP_NVK_PAIR_FENCE => Console(NVK_WAVE, 1),
+        numbered::FIRST..=numbered::LAST => Module,
         _ => Core,
     }
 }
@@ -36,15 +38,15 @@ pub fn raw_desc(op: u32) -> u32 {
 fn len(inst: &Inst, args: usize) -> usize {
     let head = 1 + usize::from(inst.ty != 0) + usize::from(inst.id != 0) + args;
     match form(inst.op) {
-        Form::Core => head,
+        Form::Core | Form::Module => head,
         Form::Glsl(_) => head + 2,
         Form::Console(..) if inst.op == OP_MIX_F16 => head + 1,
         Form::Console(..) => head + 2,
     }
 }
 
-pub fn size(code: &Code, first: usize) -> usize {
-    code.insts[first..].iter().map(|inst| len(inst, code.args(inst).len())).sum()
+fn size(code: &Code) -> usize {
+    code.insts.iter().map(|inst| len(inst, code.args(inst).len())).sum()
 }
 
 struct Writer {
@@ -82,7 +84,7 @@ impl Writer {
         for (inst, args) in code.iter() {
             self.owned(Some(inst));
             let form = form(inst.op);
-            let op = if matches!(form, Form::Core) { inst.op } else { OP_EXT_INST };
+            let op = if matches!(form, Form::Core | Form::Module) { inst.op } else { OP_EXT_INST };
             self.words.push(pack_op(op, len(inst, args.len())));
             if inst.ty != 0 {
                 self.words.push(inst.ty);
@@ -92,6 +94,7 @@ impl Writer {
             }
             match form {
                 Form::Core => self.words.extend_from_slice(args),
+                Form::Module => panic!("{} is read from a module only: SPIR-V has no such instruction", numbered::name(inst.op).unwrap_or("an instruction of our own")),
                 Form::Glsl(op) => {
                     self.words.extend([self.glsl, op]);
                     self.words.extend_from_slice(args);
@@ -130,13 +133,16 @@ fn literals(op: u32) -> usize {
 
 pub fn write(mut module: Module) -> Vec<u32> {
     let mut out = Writer {
-        words: Vec::with_capacity(256 + size(&module.decls, 0) + size(&module.functions, 0)),
+        words: Vec::with_capacity(256 + size(&module.decls) + size(&module.functions)),
         glsl: module.glsl,
         imports: module.paired_waves.then_some((NVK_WAVE, 0)).into_iter().collect(),
         literals: Default::default(),
         #[cfg(feature = "op-tally")]
         owners: Vec::new(),
     };
+    if module.paired_waves {
+        out.imports.push((NVK_WAVE, 0));
+    }
     let mut constants = std::collections::BTreeSet::new();
     for (inst, args) in module.functions.iter() {
         if let Form::Console(set, _) = form(inst.op) {

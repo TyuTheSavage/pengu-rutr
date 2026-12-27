@@ -46,7 +46,7 @@ pub(super) fn shop_preview() -> bool {
 
 /// The rule on trial (#2675): the mouse drives the right stick when the camera's look is off it
 /// and another of its actions is on. `active` is the right stick's active actions, sorted.
-fn mouse_on_right_stick(active: &[u32]) -> bool {
+pub(super) fn mouse_on_right_stick(active: &[u32]) -> bool {
     !active.iter().any(|id| LOOK.contains(id)) && !active.is_empty()
 }
 
@@ -66,7 +66,7 @@ macro_rules! capture_flags {
 
 capture_flags!(menu: 0, map: 1, free_move: 2, wheel: 3, tabs: 4, phone: 5, hotwire: 6,
     rotate: 7, gym: 8, vehicle: 9, walking: 10, cue: 11, valid: 12, preview: 13, lure: 14,
-    trigger_minigame: 15, script_stick: 16, cue_placement: 17);
+    trigger_minigame: 15, script_stick: 16, cue_placement: 17, drill: 18);
 
 /// Whether no menu action other than [`CURSOR_ACCEPT_ACTION`] is active (Pause, Map, etc.).
 pub(super) fn no_real_menu(on: impl Fn(u32) -> bool) -> bool {

@@ -332,6 +332,7 @@ pub fn register_exit_flush(f: fn()) {
 pub fn flush_before_exit() {
     crate::input::pad::stop_active_hid_rumble();
     crate::input::pad::free_held_triggers();
+    crate::input::steam::grips::stop();
     let ptr = EXIT_FLUSH.load(Ordering::Acquire);
     if ptr != 0 {
         // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].

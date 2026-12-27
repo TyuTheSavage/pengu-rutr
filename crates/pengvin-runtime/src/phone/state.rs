@@ -3,16 +3,16 @@
 
 /// The first tile id of PengVIn's apps; the title's own ids are text hashes far from these.
 pub(super) const FIRST_ID: u32 = 0x5056_4101;
-/// The most folders.
-pub(super) const MAX_FOLDERS: u32 = 8;
+/// The folders' numbers are below this.
+pub(super) const FOLDERS: u32 = 0xFF00;
 /// The tile id of folder 0; the others' follow it.
-const FIRST_FOLDER: u32 = FIRST_ID - 0x10;
+const FIRST_FOLDER: u32 = FIRST_ID - 0x1_0000;
 /// The app id of the window that changes the home screen, which has no tile.
 pub(super) const EDIT_ID: u32 = FIRST_ID - 1;
 /// The tile id of one made ahead and not in use.
 pub(super) const SPARE_ID: u32 = FIRST_ID - 2;
-/// The most apps PengVIn adds to the phone.
-pub(super) const MAX_APPS: usize = 64;
+/// The app id of the home screen of the phone on its side, which has no tile.
+pub(super) const SIDE_ID: u32 = FIRST_ID - 3;
 
 /// The tile id of folder `number`.
 pub(super) fn folder_id(number: u32) -> u32 {
@@ -21,12 +21,12 @@ pub(super) fn folder_id(number: u32) -> u32 {
 
 /// The number of the folder whose tile id is `id`.
 pub(super) fn folder_number(id: u32) -> Option<u32> {
-    id.checked_sub(FIRST_FOLDER).filter(|&n| n < MAX_FOLDERS)
+    id.checked_sub(FIRST_FOLDER).filter(|&n| n < FOLDERS)
 }
 
 /// Whether app `id` is one of PengVIn's own windows, which show the home round them.
 pub(super) fn is_window(id: u32) -> bool {
-    id == EDIT_ID || folder_number(id).is_some()
+    id == EDIT_ID || id == SIDE_ID || folder_number(id).is_some()
 }
 
 /// The home's event kinds and parameters.
@@ -35,8 +35,11 @@ pub(super) const FOCUS_LOST: u32 = 0xDA4D_50F6;
 pub(super) const SELECT: u32 = 0xB841_988C;
 pub(super) const LAUNCH: u32 = 0xE15D_E0A1;
 pub(super) const EXIT: u32 = 0xDE4D_21CB;
-/// The id of what has none: a row of an app, or a tile of a view that is still being built.
-const NO_ID: u32 = 0;
+/// What the title makes of the key for its reminders.
+pub(super) const REMIND: u32 = 0x42AB_4B87;
+/// The id of what is no tile: the reminders on the home, some rows of its apps, or a tile of a view
+/// that is still being built.
+const NO_TILE: u32 = 0;
 
 /// The grid list's field in the home.
 pub(super) const GRID_FIELD: u64 = 0x28;
@@ -129,6 +132,20 @@ struct First {
     reads: u32,
 }
 
+impl First {
+    /// The tile `id` at `slot` has the focus, which the script is to be told.
+    fn told(slot: u32, id: u32) -> Self {
+        Self {
+            slot,
+            id,
+            land: (slot, id),
+            landed: true,
+            shown: false,
+            reads: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Focus,
@@ -142,10 +159,21 @@ enum Step {
 #[derive(Clone, Copy, Debug)]
 struct Lent {
     loan: Loan,
+    /// Where the title has the focus meanwhile, by its place and id: the tile, or the reminders.
+    at: (u32, u32),
     step: Step,
     /// The script's last read of the queue gave it an event of ours, which it has yet to pop.
     shown: bool,
     /// Reads of the queue in this step.
+    reads: u32,
+}
+
+/// The title is to open its reminders over its home.
+#[derive(Clone, Copy, Debug, Default)]
+struct Asked {
+    /// The script read the event for it, and took it.
+    shown: bool,
+    taken: bool,
     reads: u32,
 }
 
@@ -154,7 +182,8 @@ struct Lent {
 pub(super) enum Made {
     /// The tile of the loan takes the focus as the title's app; first the pill goes back.
     Focus(Loan, Option<Focus>),
-    Launch,
+    /// A tap on the tile at `slot`.
+    Launch { slot: u32 },
     /// The tile `id` at `slot`, one of the title's, has the focus; first the pill goes back.
     First {
         slot: u32,
@@ -163,6 +192,8 @@ pub(super) enum Made {
     },
     /// Nobody told where the focus is: the pill goes back.
     Lost(Focus),
+    /// The key for the reminders.
+    Reminders,
     /// It is over, and its tile has the focus again; `opened` when the app was there.
     Over {
         loan: Loan,
@@ -173,12 +204,16 @@ pub(super) enum Made {
 
 /// Reads of the queue the script may make before it pops an event of ours.
 const MOST_READS: u32 = 64;
-/// Reads after a launch the script made nothing of: a second or so.
-const MOST_WAITS: u32 = 60;
+/// Reads after a launch the script made nothing of: many seconds, as the first time one of its apps
+/// loads behind its splash screen. Any move of the player's ends the wait.
+pub(super) const MOST_WAITS: u32 = 1200;
 /// Reads after the grid was built anew in which the title tells of the focus itself.
 const FOCUS_WAITS: u32 = 30;
 /// The same once the focus is known to have landed.
 const LANDED_WAITS: u32 = 8;
+/// Reads after which nothing is over the home but the home itself: one of the title's apps may take
+/// the place of another in between.
+const ALONE_WAITS: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Accept {
@@ -219,18 +254,26 @@ pub(super) struct Home {
 #[derive(Debug)]
 pub(super) struct Phone {
     home: Home,
+    /// It came up with the phone, and neither took the player's input yet nor has an app over it.
+    comes: bool,
+    /// The tile its focus was on when that was last asked.
+    asked_on: Option<(u32, u32)>,
     fill_open: bool,
     apps: Vec<App>,
     /// The id of the next app: one that is gone never comes back as another.
     next: u32,
-    folders: [App; MAX_FOLDERS as usize],
+    /// The folders there were so far.
+    folders: Vec<App>,
     /// The ids of the tiles on the grid.
     grid: Vec<u32>,
     /// The title was told to open an app, and the reads of the queue left in which it can come up.
     launching: u32,
     /// One of the title's apps is over its home, which goes on reading events, the app's too: only
-    /// a focus on one of its tiles says that it is back.
+    /// a focus on one of its tiles, or no page over it, says that it is back.
     covered: bool,
+    /// What is over it is a page on the phone, and for how many reads there was none.
+    paged: Option<u32>,
+    asked: Option<Asked>,
     /// The tile that has the focus changed and the pill does not show it yet.
     changed: bool,
     /// The tile that has the focus, by its slot and id.
@@ -247,18 +290,17 @@ impl Phone {
     pub(super) fn new() -> Self {
         Self {
             home: Home::default(),
+            comes: false,
+            asked_on: None,
             fill_open: false,
             apps: Vec::new(),
             next: FIRST_ID,
-            folders: std::array::from_fn(|number| App {
-                id: folder_id(number as u32),
-                label: 0,
-                locked: false,
-                added: false,
-            }),
+            folders: Vec::new(),
             grid: Vec::new(),
             launching: 0,
             covered: false,
+            paged: None,
+            asked: None,
             changed: false,
             at: None,
             lent: None,
@@ -274,11 +316,8 @@ impl Phone {
         self.apps.iter().chain(&self.folders)
     }
 
-    /// A new app with text `label`; none past [`MAX_APPS`].
-    pub(super) fn add(&mut self, label: u32) -> Option<u32> {
-        if self.apps.len() >= MAX_APPS {
-            return None;
-        }
+    /// A new app with text `label`.
+    pub(super) fn add(&mut self, label: u32) -> u32 {
         let id = self.next;
         self.next += 1;
         self.apps.push(App {
@@ -287,7 +326,7 @@ impl Phone {
             locked: false,
             added: false,
         });
-        Some(id)
+        id
     }
 
     /// App `id` is no more. Its tile stays on the grid until that is changed, and does nothing.
@@ -300,6 +339,14 @@ impl Phone {
 
     /// Tile `id` has the text `label` from now on, and is `locked` or not.
     pub(super) fn change(&mut self, id: u32, label: u32, locked: bool) {
+        if folder_number(id).is_some() && self.app(id).is_none() {
+            self.folders.push(App {
+                id,
+                label,
+                locked,
+                added: false,
+            });
+        }
         let mut tiles = self.apps.iter_mut().chain(&mut self.folders);
         let Some(app) = tiles.find(|a| a.id == id) else {
             return;
@@ -332,7 +379,25 @@ impl Phone {
             return false;
         }
         self.change_home(home);
+        self.comes = true;
+        self.asked_on = None;
         true
+    }
+
+    /// A frame of the home, which takes the player's input or not.
+    pub(super) fn frame(&mut self, inputs: bool) {
+        self.comes &= !inputs && !self.covered;
+    }
+
+    /// Whether the home comes up with the phone and does not take the player's input yet.
+    pub(super) fn comes(&self) -> bool {
+        self.comes
+    }
+
+    /// Whether the title's focus is on another tile than when this was last asked.
+    pub(super) fn refocused(&mut self) -> bool {
+        let on = self.on_tile();
+        on.is_some() && std::mem::replace(&mut self.asked_on, on) != on
     }
 
     /// The script let go of `object`; true when it was the home.
@@ -404,6 +469,11 @@ impl Phone {
         self.at.or(self.first.map(|f| f.land))
     }
 
+    /// The same when it is on a tile, not on nothing or the reminders.
+    fn on_tile(&self) -> Option<(u32, u32)> {
+        self.on().filter(|&(_, id)| id != NO_TILE)
+    }
+
     /// The id of the tile that has the focus.
     pub(super) fn selected(&self) -> Option<u32> {
         self.on().map(|(_, id)| id)
@@ -432,10 +502,44 @@ impl Phone {
             Some(tile) => self.at.filter(|&(_, id)| id == tile),
             None => self.focus.map(|f| (f.slot, f.app)),
         };
-        let from = from.filter(|&(_, id)| tile.is_some() || folder_number(id).is_some());
+        self.lend_at(
+            from.filter(|&(_, id)| tile.is_some() || folder_number(id).is_some()),
+            app,
+        )
+    }
+
+    /// The same from the home on its side: whichever tile of the title's grid has the focus stands
+    /// for the app.
+    pub(super) fn lend_from_side(&mut self, app: u32) -> bool {
+        // With the focus on no tile any does: the script goes by what it is told.
+        let first = self.grid.first().map(|&id| (0, id));
+        let reminders = self.at.filter(|_| self.on_reminders());
+        let lent = self.lend_at(self.on_tile().or(first), app);
+        if let (Some(lent), Some(at)) = (&mut self.lent, reminders.filter(|_| lent)) {
+            lent.at = at;
+        }
+        lent
+    }
+
+    /// Whether the title's focus is on the reminders of its home.
+    pub(super) fn on_reminders(&self) -> bool {
+        self.at.is_some_and(|(_, id)| id == NO_TILE)
+    }
+
+    /// Has the title open its reminders; false when something else is about to open.
+    pub(super) fn ask_reminders(&mut self) -> bool {
+        let free = self.home.at != 0 && !self.lending();
+        if free {
+            self.asked = Some(Asked::default());
+        }
+        free
+    }
+
+    fn lend_at(&mut self, from: Option<(u32, u32)>, app: u32) -> bool {
         if let Some((slot, tile)) = from.filter(|_| self.lent.is_none()) {
             self.lent = Some(Lent {
                 loan: Loan { tile, app, slot },
+                at: (slot, tile),
                 step: Step::Focus,
                 shown: false,
                 reads: 0,
@@ -462,12 +566,32 @@ impl Phone {
             return Some(true);
         }
         // Another mod may have tiles past those that are known.
-        (id != NO_ID && (slot as usize) < self.grid.len()).then_some(false)
+        (id != NO_TILE && (slot as usize) < self.grid.len()).then_some(false)
     }
 
-    /// Whether one of the title's apps is open from a tile of PengVIn's, or about to be.
+    /// Whether one of the title's apps is open from a tile of PengVIn's, or about to be, or its
+    /// reminders are about to.
     pub(super) fn lending(&self) -> bool {
-        self.lent.is_some()
+        self.lent.is_some() || self.asked.is_some()
+    }
+
+    /// One of the title's apps came up over its home, `on` the phone or over the whole screen.
+    pub(super) fn cover(&mut self, on: bool) {
+        self.covered = self.home.at != 0;
+        self.launching = 0;
+        self.paged = (self.covered && on).then_some(0);
+    }
+
+    /// Whether the page over the home may be gone: the title does not always say so.
+    pub(super) fn paged(&self) -> bool {
+        self.covered && self.paged.is_some()
+    }
+
+    /// The home has no page over it now.
+    pub(super) fn alone(&mut self) {
+        let reads = self.paged.get_or_insert_default();
+        *reads += 1;
+        self.covered &= *reads < ALONE_WAITS;
     }
 
     /// Gives up the loan; the answer is the one there was.
@@ -477,6 +601,13 @@ impl Phone {
 
     /// The script read the queue and found it empty; `inputs` is whether the home takes input.
     pub(super) fn make(&mut self, inputs: bool) -> Option<Made> {
+        if let Some(mut asked) = self.asked {
+            asked.reads += u32::from(inputs);
+            asked.shown = inputs && !asked.taken;
+            let over = self.covered || asked.reads > MOST_READS;
+            self.asked = (!over).then_some(asked);
+            return self.asked.filter(|a| a.shown).map(|_| Made::Reminders);
+        }
         let Some(mut lent) = self.lent else {
             return self.make_first(inputs);
         };
@@ -500,17 +631,24 @@ impl Phone {
                     Made::Focus(lent.loan, self.focus.take())
                 } else {
                     self.launching = MOST_WAITS;
-                    Made::Launch
+                    Made::Launch {
+                        slot: lent.loan.slot,
+                    }
                 });
             }
             Step::Open { away } => {
-                *away |= !inputs;
+                *away |= !inputs || self.covered;
                 lent.reads += u32::from(!*away);
                 let opened = *away;
-                if inputs && (opened || lent.reads > MOST_WAITS) {
+                let back = inputs && !self.covered;
+                if back && (opened || lent.reads > MOST_WAITS) {
                     self.lent = None;
-                    let loan = lent.loan;
-                    let take = self.at.and_then(|(slot, _)| self.take(slot, loan.tile));
+                    let (loan, (slot, id)) = (lent.loan, lent.at);
+                    let take = self.at.and_then(|(slot, _)| self.take(slot, id));
+                    if take.is_none() {
+                        // The title's own: the script is told that it has the focus again.
+                        self.first = Some(First::told(slot, id));
+                    }
                     return Some(Made::Over { loan, take, opened });
                 }
             }
@@ -557,6 +695,10 @@ impl Phone {
 
     /// The script pops an event; true when it is one of ours, which the queue does not have.
     pub(super) fn popped(&mut self) -> bool {
+        if let Some(asked) = self.asked.as_mut().filter(|a| a.shown) {
+            (asked.shown, asked.taken) = (false, true);
+            return true;
+        }
         if let Some(first) = self.first.filter(|f| f.shown) {
             self.first = None;
             self.at = Some((first.slot, first.id));
@@ -596,8 +738,14 @@ impl Phone {
         } else if event.kind != FOCUS && event.kind != FOCUS_LOST && event.param != EXIT && !tap {
             return;
         }
-        if event.param == lent.loan.app {
-            event.param = lent.loan.tile;
+        let Loan { tile, app, slot } = lent.loan;
+        if event.param == app && tile != app {
+            event.param = tile;
+            if event.kind == FOCUS && self.take(slot, tile).is_none() {
+                // One of the title's: the script is told of it by its own id instead.
+                self.first = Some(First::told(slot, tile));
+                r.consume = true;
+            }
         }
         r.settle = self.settle();
     }
@@ -618,6 +766,9 @@ impl Phone {
         }
         if let Some(first) = &mut self.first {
             first.shown = false;
+        }
+        if let Some(asked) = &mut self.asked {
+            asked.shown = false;
         }
         if event.kind == FOCUS
             && let Some(tile) = self.on_grid(event.index, event.param)
@@ -769,6 +920,7 @@ impl Phone {
         self.lent = None;
         self.first = None;
         self.grid.clear();
+        self.asked = None;
         for app in self.apps.iter_mut().chain(&mut self.folders) {
             app.added = false;
         }

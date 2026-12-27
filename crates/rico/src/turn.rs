@@ -19,6 +19,152 @@ static PLAYER_AGG: AtomicUsize = AtomicUsize::new(0);
 
 static LAST_OTHER: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
 
+/// In a look state, in radians, yaw before pitch: the least and the most the title lets the player
+/// look this frame, from the body's heading, which it sets before the aggregator runs; where they look
+/// in the world; and how far the title turns that by itself.
+const RANGES: [usize; 2] = [0x1c10, 0x1c20];
+const LOOKS: usize = 0x10;
+const TILTS: usize = 0x1ca0;
+/// Where the title puts together where the player looks: (the look state, the look without this
+/// frame's delta). All that goes into it is known by then.
+const PUT_TOGETHER_CALL: usize = 0x420_a32c;
+const PUT_TOGETHER: usize = 0x08f_36c0;
+type PutTogether = unsafe extern "win64" fn(usize, *const [f32; 4]);
+
+/// How far down and up the player looks in first person with the phone up: as far as the title's
+/// camera goes then.
+const PITCHES: [f32; 2] = [-1.2, 1.2];
+/// How long looking freely lasts without being asked for again, and how long a look waits for the
+/// view that it is kept for.
+const ASKED_LASTS: std::time::Duration = std::time::Duration::from_millis(250);
+const KEPT_LASTS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The look of a player whose view changes to another one, or who holds something for which the title
+/// lets them look down and up a little only.
+struct Freed {
+    asked: Option<std::time::Instant>,
+    /// The look state the player turned last, where they looked with it, and when.
+    last: Option<(usize, [f32; 2], std::time::Instant)>,
+    /// The look state they had, where they looked with it, and when.
+    kept: Option<(usize, [f32; 2], std::time::Instant)>,
+}
+
+/// What a look state has this frame.
+#[derive(Clone, Copy)]
+struct Seen {
+    state: usize,
+    pitches: [f32; 2],
+    /// Where they look without the delta, then the delta.
+    looks: [f32; 2],
+    delta: [f32; 2],
+    /// How far the title turns that by itself.
+    tilts: [f32; 2],
+}
+
+static FREED: Mutex<Freed> = Mutex::new(Freed::NONE);
+/// The look state the player turns.
+static TURNED: AtomicUsize = AtomicUsize::new(0);
+
+fn freed() -> pengvin_probe::MutexGuard<'static, Freed> {
+    FREED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lets the player look down and up as ever, for a moment, where the title lets them a little only.
+pub fn free_pitch() {
+    freed().asked = Some(std::time::Instant::now());
+}
+
+/// The view is about to change to another one: that is to look where this one does.
+pub fn keep_look() {
+    let now = std::time::Instant::now();
+    let mut freed = freed();
+    let last = freed.last.filter(|&(_, _, at)| now.duration_since(at) <= KEPT_LASTS);
+    freed.kept = last.map(|(s, looks, _)| (s, looks, now));
+}
+
+/// `angle` as one within half a turn.
+fn wrapped(angle: f32) -> f32 {
+    let turn = std::f32::consts::TAU;
+    (angle + turn / 2.0).rem_euclid(turn) - turn / 2.0
+}
+
+impl Freed {
+    const NONE: Self = Self { asked: None, last: None, kept: None };
+
+    /// The pitches and the delta that a frame with `seen` is to have.
+    fn step(&mut self, seen: Seen, now: std::time::Instant) -> ([f32; 2], [f32; 2]) {
+        let Seen { mut pitches, mut delta, .. } = seen;
+        self.asked = self.asked.filter(|&at| now.duration_since(at) <= ASKED_LASTS);
+        // A view that is held still is not one to look around with.
+        if self.asked.is_some() && pitches[1] - pitches[0] > 0.01 {
+            pitches = [pitches[0].min(PITCHES[0]), pitches[1].max(PITCHES[1])];
+        }
+        match self.kept {
+            Some((_, _, at)) if now.duration_since(at) > KEPT_LASTS => self.kept = None,
+            Some((from, to, _)) if from != seen.state => {
+                for i in 0..2 {
+                    delta[i] += wrapped(to[i] - seen.looks[i] - seen.tilts[i]);
+                }
+                self.kept = None;
+            }
+            _ => {}
+        }
+        (pitches, delta)
+    }
+}
+
+unsafe extern "win64" fn put_together(s: usize, own: *const [f32; 4]) {
+    let mut was = None;
+    let turned = s == TURNED.load(Ordering::Relaxed);
+    if turned {
+        let mut freed = freed();
+        if freed.asked.is_some() || freed.kept.is_some() {
+            // SAFETY: the look state the title updates now, on its thread, and what it gave with it.
+            was = unsafe { free_look(&mut freed, s, own) };
+        }
+    }
+    // SAFETY: the title's own function, called as the title called it.
+    unsafe { std::mem::transmute::<usize, PutTogether>(BASE.load(Ordering::Relaxed) + PUT_TOGETHER)(s, own) };
+    if let Some(was) = was {
+        // SAFETY: as above. The title makes the next delta from this one, which is only the player's.
+        unsafe { ((s + AGG_IN_S) as *mut [f32; 2]).write_volatile(was) };
+    }
+    if turned {
+        // SAFETY: as above. It is where they look from now on, noted while the state is there.
+        let looks = unsafe { ((s + LOOKS) as *const [f32; 2]).read_volatile() };
+        freed().last = Some((s, looks, std::time::Instant::now()));
+    }
+}
+
+/// Has the look go where `freed` has it; the delta there was.
+///
+/// # Safety
+/// `s` is the look state the title updates now, on its thread, and `own` what it gave with it.
+unsafe fn free_look(freed: &mut Freed, s: usize, own: *const [f32; 4]) -> Option<[f32; 2]> {
+    // SAFETY: the caller's.
+    let pair = |at: usize| unsafe { ((s + at) as *const [f32; 2]).read_volatile() };
+    // SAFETY: the caller's.
+    let [yaw, pitch, ..] = unsafe { own.read_unaligned() };
+    let seen = Seen {
+        state: s,
+        pitches: pair(RANGES[1]),
+        looks: [yaw, pitch],
+        delta: pair(AGG_IN_S),
+        tilts: pair(TILTS),
+    };
+    let all = [seen.pitches, seen.looks, seen.delta, seen.tilts];
+    if !all.as_flattened().iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (pitches, delta) = freed.step(seen, std::time::Instant::now());
+    // SAFETY: the caller's.
+    unsafe {
+        ((s + RANGES[1]) as *mut [f32; 2]).write_volatile(pitches);
+        ((s + AGG_IN_S) as *mut [f32; 2]).write_volatile(delta);
+    }
+    Some(seen.delta)
+}
+
 pub(crate) fn watch_targets() -> Option<(&'static str, [usize; 2])> {
     if let Some(view) = recent_view()
         && view.at.elapsed() < std::time::Duration::from_millis(200)
@@ -132,14 +278,9 @@ pub fn feed(dx: f32, dy: f32, sens: f32, aim_sens: f32) {
     }
 }
 
-pub fn tap_tune() -> (f32, f32) {
-    let t = crate::mouse_tune::current();
-    (t.minigame_tap_step, t.minigame_tap_fall)
-}
-
 pub fn aiming_now() -> bool {
     let base = BASE.load(Ordering::Relaxed);
-    base != 0 && aiming(base)
+    active() && base != 0 && aiming(base)
 }
 
 /// Whether INPUT_AIM is held (its value > 0.5), read as the title reads it: context [0x14a02cf08],
@@ -177,14 +318,21 @@ unsafe fn action_held(action: usize) -> bool {
 
 /// `agg` = S + 0xa70 (the delta: yaw at +0, pitch at +4).
 extern "win64" fn after_aggregate(agg: usize) {
-    crate::keyboard_events::flush_pending_reorder_if_owner();
-    let base = BASE.load(Ordering::Relaxed);
     let owner = PLAYER_OWNER.load(Ordering::Relaxed);
     let player_agg = if owner != 0 { owner + S_IN_OWNER + AGG_IN_S } else { 0 };
+    // First person has a look state of its own, the view's.
+    let target = view_look_state().map_or(player_agg, |s| s + AGG_IN_S);
+    if !active() {
+        if agg == target {
+            TURNED.store(agg - AGG_IN_S, Ordering::Relaxed);
+        }
+        return;
+    }
+    crate::keyboard_events::flush_pending_reorder_if_owner();
+    let base = BASE.load(Ordering::Relaxed);
     if agg == player_agg {
         PLAYER_AGG.store(agg, Ordering::Relaxed);
     }
-    let target = view_look_state().map_or(player_agg, |s| s + AGG_IN_S);
     if agg != target {
         if agg != player_agg && crate::settings::settings().rico.listen {
             *LAST_OTHER.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -194,6 +342,7 @@ extern "win64" fn after_aggregate(agg: usize) {
     }
     {
         static TARGET: AtomicUsize = AtomicUsize::new(0);
+        TURNED.store(agg - AGG_IN_S, Ordering::Relaxed);
         if TARGET.load(Ordering::Relaxed) != agg && TARGET.swap(agg, Ordering::Relaxed) != agg {
             tracing::info!(target: "turn", agg = format_args!("{agg:#x}"), player = agg == player_agg, "mouse turn: turns this look state now");
         }
@@ -469,13 +618,12 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
     unsafe { original(block, flag) };
 }
 
+/// Without keyboard and mouse only what [`free_pitch`] and [`keep_look`] need goes in.
+///
 /// # Safety
 /// `base` is the title's image; nothing of the title runs yet.
 pub unsafe fn install(base: usize) {
     use crate::hooks::{patch, rel32, seal_stubs, stub_pages};
-    if !active() {
-        return;
-    }
     let page = stub_pages(base) as usize;
     if page == 0 {
         tracing::warn!(target: "turn", "mouse turn: no page near the image; not installed");
@@ -514,9 +662,14 @@ pub unsafe fn install(base: usize) {
     let mut e = vec![0x48, 0xb8];
     e.extend_from_slice(&(base_eval as BaseEval as usize as u64).to_le_bytes());
     e.extend_from_slice(&[0xff, 0xe0]);
+    let together = page + 0x100;
+    let mut p = vec![0x48, 0xb8];
+    p.extend_from_slice(&(put_together as PutTogether as usize as u64).to_le_bytes());
+    p.extend_from_slice(&[0xff, 0xe0]);
     // SAFETY: our own page, still writable: the stubs go in before it is sealed.
     unsafe {
         std::ptr::copy_nonoverlapping(e.as_ptr(), eval as *mut u8, e.len());
+        std::ptr::copy_nonoverlapping(p.as_ptr(), together as *mut u8, p.len());
         std::ptr::copy_nonoverlapping(capture_owner.as_ptr(), cap as *mut u8, capture_owner.len());
         std::ptr::copy_nonoverlapping(s.as_ptr(), agg as *mut u8, s.len());
         for (i, j) in thunks.iter().enumerate() {
@@ -554,6 +707,37 @@ pub unsafe fn install(base: usize) {
         }
     }
     BASE.store(base, Ordering::Relaxed);
+    let at = base + PUT_TOGETHER_CALL;
+    // SAFETY: the title's 5-byte call, checked before it changes.
+    let carries = unsafe {
+        match (rel32(at + 5, base + PUT_TOGETHER), rel32(at + 5, together)) {
+            (Some(old), Some(new)) => patch(
+                at,
+                &[&[0xe8][..], &old[..]].concat(),
+                &[&[0xe8][..], &new[..]].concat(),
+            ),
+            _ => false,
+        }
+    };
+    if !carries {
+        tracing::warn!(target: "turn", "mouse turn: where the look is put together is not known; the title's limits to looking around stay");
+    }
+    {
+        // SAFETY: before the title runs.
+        if let Some(original) = unsafe {
+            crate::hooks::trampoline(
+                base + LOOK_AT_UPDATE,
+                &LOOK_AT_UPDATE_HEAD,
+                look_at_update as LookAtUpdate as usize,
+            )
+        } {
+            LOOK_AT_ORIGINAL.store(original, Ordering::Relaxed);
+        }
+    }
+    if !active() {
+        tracing::info!(target: "turn", stubs = %ok.join(" "), carries, "the look is kept and freed for the phone; no mouse turn");
+        return;
+    }
     let sets: Vec<String> = SET_CALLS
         .iter()
         .enumerate()
@@ -587,18 +771,6 @@ pub unsafe fn install(base: usize) {
         }
     };
     BENCHMARK_CAMERA_BOUND.store(base_eval_installed, Ordering::Release);
-    {
-        // SAFETY: before the title runs.
-        if let Some(original) = unsafe {
-            crate::hooks::trampoline(
-                base + LOOK_AT_UPDATE,
-                &LOOK_AT_UPDATE_HEAD,
-                look_at_update as LookAtUpdate as usize,
-            )
-        } {
-            LOOK_AT_ORIGINAL.store(original, Ordering::Relaxed);
-        }
-    }
     tracing::info!(target: "turn", stubs = %ok.join(" "), set_calls = %look_at, base_eval_installed, tune = ?crate::mouse_tune::current(), "mouse turn installed: mouse motion is added to the title's turn delta");
 }
 
@@ -708,7 +880,7 @@ fn mouse_route() -> MouseRoute {
 }
 
 pub fn lock_on_now() -> bool {
-    mouse_route() == MouseRoute::LockOn
+    active() && mouse_route() == MouseRoute::LockOn
 }
 
 const OTHER_CAMERA_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
@@ -917,7 +1089,7 @@ unsafe extern "win64" fn look_at_update(this: usize) {
         let state = std::ptr::read_volatile((this + 0x20) as *const usize);
         let camera = std::ptr::read_volatile((this + 0x28) as *const usize);
         let active = std::ptr::read_volatile((this + LOOK_AT_TARGET_COUNT) as *const u32) != 0;
-        let weapon = active && weapon_aim();
+        let weapon = active && self::active() && weapon_aim();
         CAMERA.lock().unwrap_or_else(|e| e.into_inner()).looked(state, camera, active, weapon);
         std::mem::transmute::<usize, LookAtUpdate>(LOOK_AT_ORIGINAL.load(Ordering::Relaxed))(this)
     };

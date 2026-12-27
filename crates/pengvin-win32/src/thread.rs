@@ -30,6 +30,7 @@ use pengvin_linux::clock::Deadline;
 use pengvin_linux::futex;
 use pengvin_linux::thread::Class;
 
+mod midway;
 mod pause;
 pub use pause::{Patch, Refused, patch_paused};
 
@@ -345,6 +346,13 @@ struct SuspendSlot {
     parked: AtomicU32,
     /// Where the thread was stopped, while `parked`.
     rip: AtomicU64,
+    /// 1 once the handler let the thread go on because it was [`midway`]: the signal is to be sent again.
+    passed: AtomicU32,
+    /// Bumped by each `SuspendThread` transition out of 0 so a timed-out [`await_stop`] never
+    /// forces a later suspend to stop [`midway`].
+    seq: AtomicU32,
+    /// Equal to `seq` (and non-zero) when the thread is to stop wherever it is.
+    anywhere: AtomicU32,
 }
 
 impl SuspendSlot {
@@ -354,6 +362,9 @@ impl SuspendSlot {
             count: AtomicU32::new(0),
             parked: AtomicU32::new(0),
             rip: AtomicU64::new(0),
+            passed: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
+            anywhere: AtomicU32::new(0),
         }
     }
 }
@@ -423,6 +434,9 @@ fn alloc_suspend_slot(initial_count: u32) -> Option<usize> {
             .is_ok()
         {
             slot.count.store(initial_count, Ordering::Release);
+            slot.passed.store(0, Ordering::Release);
+            slot.seq.store(0, Ordering::Release);
+            slot.anywhere.store(0, Ordering::Release);
             SUSPEND_HIGH_WATER.fetch_max(idx + 1, Ordering::Release);
             return Some(idx);
         }
@@ -443,6 +457,7 @@ fn free_suspend_slot(idx: usize) {
 /// while a pause that stops it is in force, and chains only foreign `SIGUSR2`
 /// signals to any previously installed handler. Either of our signals does both:
 /// `SIGUSR2` is not queued twice, so one sent while the other is pending is lost.
+/// A thread caught [`midway`] through the allocator is not parked there: [`await_stop`] sends the signal again.
 extern "C" fn suspend_signal_handler(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -461,12 +476,15 @@ extern "C" fn suspend_signal_handler(
 
     if is_ours {
         let tid = pengvin_linux::sys::tid();
-        let rip = if ucontext.is_null() {
-            0
+        let (rip, mut midway) = if ucontext.is_null() {
+            (0, false)
         } else {
             // SAFETY: the kernel's `ucontext_t` for an `SA_SIGINFO` handler.
             let uc = unsafe { &*(ucontext as *const libc::ucontext_t) };
-            uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64
+            (
+                uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64,
+                midway::caught(&uc.uc_mcontext),
+            )
         };
         let limit = SUSPEND_HIGH_WATER
             .load(Ordering::Acquire)
@@ -475,10 +493,20 @@ extern "C" fn suspend_signal_handler(
             .iter()
             .find(|slot| slot.tid.load(Ordering::Acquire) == tid);
         let mut waited = false;
+        let mut passed_midway = false;
         loop {
             if let Some(slot) = own {
                 let mut c = slot.count.load(Ordering::Acquire);
+                let anywhere = slot.anywhere.load(Ordering::SeqCst);
+                let stop_here = anywhere != 0 && anywhere == slot.seq.load(Ordering::SeqCst);
+                if c > 0 && midway && !stop_here {
+                    passed_midway = true;
+                    c = 0;
+                }
                 if c > 0 {
+                    // Stopped here now, so here it stays if it is suspended again before it leaves.
+                    midway = false;
+                    passed_midway = false;
                     slot.rip.store(rip, Ordering::Relaxed);
                     slot.parked.store(1, Ordering::SeqCst);
                     pause::parked();
@@ -502,7 +530,12 @@ extern "C" fn suspend_signal_handler(
                     c = slot.count.load(Ordering::Acquire);
                 }
                 // Before the pause looks: a pause that counted this thread parked holds it.
-                slot.parked.store(0, Ordering::SeqCst);
+                if slot.parked.swap(0, Ordering::SeqCst) == 1
+                    && slot.count.load(Ordering::SeqCst) > 0
+                {
+                    // Suspended again meanwhile, by a thread that may have taken it for parked.
+                    continue;
+                }
             }
             if !pause::hold(tid, rip) {
                 break;
@@ -515,6 +548,9 @@ extern "C" fn suspend_signal_handler(
         }
         // SAFETY: restore `errno` before returning.
         unsafe { *libc::__errno_location() = saved_errno };
+        if passed_midway && let Some(slot) = own {
+            slot.passed.store(1, Ordering::SeqCst);
+        }
         return;
     }
 
@@ -538,6 +574,7 @@ extern "C" fn suspend_signal_handler(
 
 fn ensure_suspend_signal_handler() {
     SUSPEND_SIG_ONCE.call_once(|| {
+        midway::find_allocator();
         // SAFETY: inspect any existing `SIGUSR2` disposition first and store it
         // for chaining before installing our `SA_SIGINFO | SA_RESTART` handler.
         unsafe {
@@ -1027,31 +1064,62 @@ pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
     }
     if prev == 0 && obj.running.load(Ordering::SeqCst) {
         ensure_suspend_signal_handler();
-        // SAFETY: sending a tagged `SIGUSR2` via `SYS_rt_tgsigqueueinfo` to a
-        // live thread in our own process; `suspend_signal_handler` checks
-        // `SUSPEND_SIG_TAG` so only foreign signals chain to previous handlers.
-        unsafe {
-            let pid = std::process::id() as libc::pid_t;
-            let info = RtSigInfo {
-                si_signo: libc::SIGUSR2,
-                si_errno: 0,
-                si_code: libc::SI_QUEUE,
-                _pad0: 0,
-                si_pid: pid,
-                si_uid: pengvin_linux::sys::uid(),
-                si_value: SUSPEND_SIG_TAG,
-                _pad: [0; 128 - 32],
-            };
-            libc::syscall(
-                libc::SYS_rt_tgsigqueueinfo,
-                pid,
-                target_tid as libc::c_int,
-                libc::SIGUSR2,
-                &info as *const RtSigInfo,
-            );
-        }
+        await_stop(&obj, target_tid);
     }
     prev
+}
+
+/// Sends the suspend signal to `obj`'s thread `tid`, and again each time it caught the thread
+/// [`midway`], until the thread is stopped, resumed or gone. After [`STOP_WAIT`] it stops wherever
+/// it is.
+fn await_stop(obj: &ThreadObj, tid: u32) {
+    /// Far longer than any stay in the allocator. A read that waits for its data is taken for one,
+    /// and gets here.
+    const STOP_WAIT: Duration = Duration::from_millis(100);
+    /// Looks that only yield, before the first that sleeps.
+    const YIELDS: u32 = 64;
+
+    let slot = &SUSPEND_SLOTS[obj.suspend_slot];
+    let seq = loop {
+        let next = slot.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        if next != 0 {
+            break next;
+        }
+    };
+    slot.passed.store(0, Ordering::SeqCst);
+    let deadline = Instant::now() + STOP_WAIT;
+    let mut sent = queue_sigusr2(tid, SUSPEND_SIG_TAG);
+    for look in 0u32.. {
+        let stopped =
+            slot.parked.load(Ordering::SeqCst) == 1 || slot.count.load(Ordering::SeqCst) == 0;
+        if stopped || sent == Err(libc::ESRCH) || obj.waitable.thread_exit_code().is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            if slot.seq.load(Ordering::SeqCst) == seq {
+                slot.anywhere.store(seq, Ordering::SeqCst);
+                let _ = queue_sigusr2(tid, SUSPEND_SIG_TAG);
+            }
+            return;
+        }
+        if slot.passed.swap(0, Ordering::SeqCst) == 1 || sent.is_err() {
+            // Let the thread leave the signal handler and finish the libc call before signalling again.
+            std::thread::sleep(Duration::from_micros(20));
+            if slot.parked.load(Ordering::SeqCst) == 1
+                || slot.count.load(Ordering::SeqCst) == 0
+                || obj.waitable.thread_exit_code().is_some()
+            {
+                return;
+            }
+            sent = queue_sigusr2(tid, SUSPEND_SIG_TAG);
+            continue;
+        }
+        if look < YIELDS {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
 }
 
 pub extern "win64" fn ResumeThread(hThread: HANDLE) -> u32 {
@@ -1070,6 +1138,7 @@ pub extern "win64" fn ResumeThread(hThread: HANDLE) -> u32 {
         {
             Ok(_) => {
                 if cur == 1 {
+                    slot.anywhere.store(0, Ordering::SeqCst);
                     futex::wake(&slot.count, u32::MAX);
                 }
                 return cur;

@@ -10,6 +10,18 @@ pub fn on_device_fault(tell: fn(&Title)) {
     let _ = ON_DEVICE_FAULT.set(tell);
 }
 
+static ON_FAULT_NOTE: OnceLock<fn(String)> = OnceLock::new();
+
+pub fn on_fault_note(tell: fn(String)) {
+    let _ = ON_FAULT_NOTE.set(tell);
+}
+
+pub(super) fn note(note: String) {
+    if let Some(tell) = ON_FAULT_NOTE.get() {
+        tell(note);
+    }
+}
+
 pub(super) fn enabled() -> bool {
     ON_DEVICE_FAULT.get().is_some()
 }
@@ -20,7 +32,7 @@ pub(super) fn tell(title: &Title) {
     }
 }
 
-fn operation(why: &str) -> Operation {
+pub(super) fn operation(why: &str) -> Operation {
     match why.strip_prefix("VK_ERROR_DEVICE_LOST ") {
         Some("in vkQueueSubmit2") => Operation::QueueSubmit,
         Some("in ExecuteCommandLists") => Operation::ExecuteCommandLists,
@@ -44,7 +56,7 @@ pub(super) fn unfinished(why: &str, card: Option<(BudgetSample, bool)>) -> Title
         vram_total_mib: mib(card.vram_total),
         gtt_used_mib: mib(card.gtt_used),
         gtt_total_mib: mib(card.gtt_total),
-        evicted_vram_mib: mib(card.evicted_vram),
+        evicted_vram_mib: mib(pengvin_vk::residency::kept_in_ram(&card)),
         budget: None,
         ram_side_full,
         card_unreached: crate::um::card_unreached(),

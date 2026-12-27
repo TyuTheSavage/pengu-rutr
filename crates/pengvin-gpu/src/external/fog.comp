@@ -1,0 +1,37 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "reflection.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform utexture2D light;
+layout(binding = 1) uniform texture2D clear;
+layout(binding = 2) uniform texture2D depths;
+layout(binding = 3, r32ui) uniform writeonly uimage2D smoothLight;
+layout(binding = 4, rgb10_a2) uniform writeonly image2D smoothClear;
+layout(push_constant) uniform Push { ivec2 along; };
+
+// Every pixel of a pattern of four counts for as much.
+const float SHARES[5] = float[](0.125, 0.25, 0.25, 0.25, 0.125);
+// How much further a pixel of the same fog may see, as in the title's own pass, and from where on it is all sky.
+const float FURTHER = 0.1, LEAST = 0.05, SKY = 1e4;
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy), last = textureSize(depths, 0) - 1;
+    if (any(greaterThan(q, last))) return;
+    float depth = texelFetch(depths, q, 0).x, reach = max(depth * FURTHER, LEAST);
+    vec4 own = texelFetch(clear, q, 0);
+    vec3 lit = vec3(0.0), through = vec3(0.0);
+    float total = 0.0;
+    [[unroll]] for (int i = -2; i <= 2; ++i) {
+        ivec2 p = clamp(q + along * i, ivec2(0), last);
+        float there = texelFetch(depths, p, 0).x;
+        if (i != 0 && !(abs(there - depth) < reach || min(there, depth) > SKY)) continue;
+        lit += SHARES[i + 2] * light9(texelFetch(light, p, 0).x);
+        through += SHARES[i + 2] * texelFetch(clear, p, 0).rgb;
+        total += SHARES[i + 2];
+    }
+    imageStore(smoothLight, q, uvec4(rgb9e5(lit / total)));
+    // The last channel says how sure the title is of the pixel.
+    imageStore(smoothClear, q, vec4(through / total, own.a));
+}

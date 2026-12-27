@@ -2,6 +2,7 @@
 //! memory, with functions where the title's are.
 
 use std::collections::VecDeque;
+use std::sync::Once;
 
 use super::grid::{ITEM_DOT, ITEM_ICON, ITEM_ID, ITEM_LABEL};
 use super::state::{GRID_FIELD, LAUNCH};
@@ -34,7 +35,19 @@ const FADED: usize = 1;
 /// For the tests of what there is one of: they run one at a time, each on a phone nobody touched.
 pub(crate) fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
+    static WITH_SETTINGS: Once = Once::new();
     let one = super::lock(&ALONE);
+    WITH_SETTINGS.call_once(|| {
+        use rico::settings::{KeyBinds, Rico, Settings, Style, install};
+        install(Settings {
+            keyboard_mouse: false,
+            style: Style::Rdr2,
+            key_binds: KeyBinds::BuiltIn,
+            mouse_tune: None,
+            mouse_invert_y: false,
+            rico: Rico::default(),
+        });
+    });
     apps::forget();
     *phone() = None;
     *records() = [[0; 24]; 2];

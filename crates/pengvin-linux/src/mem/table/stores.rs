@@ -29,6 +29,8 @@ pub struct Pages {
     pub offsets: Vec<Option<u64>>,
     pub whole: bool,
     pub window: bool,
+    /// Pages of another memory are moved over this file's at title addresses.
+    pub homed: bool,
 }
 
 pub(super) struct Stored {
@@ -131,6 +133,19 @@ impl Stored {
             // SAFETY: MAP_FIXED over `piece`, guest pages this table holds (a reservation or the
             // store's window), from the store's own `fd` at an offset `pieces` took from it.
             let got = unsafe { libc::mmap(to, piece.len, prot, flags, fd, from) };
+            if got == to
+                && self.pages.kind == Kind::Ram
+                && self.pages.ours
+                && self.pages.bytes >= SHORT
+                && (piece.at & (SHORT - 1)) == ((from as usize) & (SHORT - 1))
+            {
+                // SAFETY: `to..to + piece.len` was just mapped from our own large-page memfd
+                // with matching 2 MiB phase; `MADV_HUGEPAGE` enables PMD mappings and VMA merging
+                // across consecutive pieces of the same slab under `shmem_enabled=advise`.
+                unsafe {
+                    libc::madvise(to, piece.len, libc::MADV_HUGEPAGE);
+                }
+            }
             return (got == to).then_some(()).ok_or_else(Refused::kernel);
         }
         let span = piece.within + piece.len;
@@ -595,6 +610,10 @@ impl Table {
         if run.access != Access::None && access != Access::None {
             return protected();
         }
+        // Either way below would put the file's pages over the moved ones.
+        if self.stored(store)?.pages.homed {
+            return Err(Refused::Stores);
+        }
         if access == Access::None {
             dirty::replace(start, run.end, run.method, || {
                 if run.mapped() && hold_at(start, len, libc::MAP_FIXED) != start {
@@ -636,6 +655,7 @@ pub fn ram(bytes: usize, window: bool) -> Result<Store, Refused> {
         offsets: vec![Some(0)],
         whole: false,
         window,
+        homed: false,
     })
 }
 

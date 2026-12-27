@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use pengvin_loader::detour::DetourError;
+
 /// The manager's update(manager). It first runs the manager's queued tasks (the saved profile's load is one: it hands
 /// the profile to the manager's set, which raises the pending flag), then, with the flag up, calls the pending apply
 /// and clears the flag. Called by the frame's job graph behind the manager's `needs_update`, and while the world
@@ -145,9 +147,12 @@ unsafe extern "win64" fn hk_render_init(stage: u32) -> u64 {
     result
 }
 
+/// An error: a hook whose write failed after its bytes went in or left the title's pages writable, after which nothing
+/// more is hooked; not to start the title from. Any other hook that cannot go in leaves the title as it was, and it runs.
+///
 /// # Safety
 /// The retail image at `base` is mapped for `size` bytes and has yet to run.
-pub unsafe fn install(base: usize, size: usize) {
+pub unsafe fn install(base: usize, size: usize) -> Result<(), DetourError> {
     // The update before the pending apply, so a block is never held with no one to keep its flag up; both before the
     // init, without which holding would only wait out HOLD_LIMIT. Each displaces whole instructions with no
     // PC-relative field.
@@ -171,21 +176,26 @@ pub unsafe fn install(base: usize, size: usize) {
     ];
     for (name, rva, displaced, hook, original) in hooks {
         let placed = if rva + displaced.len() > size {
-            Err(pengvin_loader::detour::DetourError::OtherCode(base + rva))
+            Err(DetourError::OtherCode(base + rva))
         } else {
             // SAFETY: a function's first instructions inside the mapped image, which has yet to run.
             unsafe { pengvin_loader::detour::detour(base + rva, displaced, &[], hook, original) }
         };
         if let Err(error) = placed {
+            if matches!(&error, DetourError::Write(_, e) if e.written || !e.left.is_empty()) {
+                tracing::error!(name, %error, "HDR calibration: the write failed, the title's code left patched or writable");
+                return Err(error);
+            }
             if rva == FN_CALIBRATION_RVA {
                 tracing::warn!(%error, "HDR calibration: the renderer will use the saved peak");
-                return;
+                return Ok(());
             }
             // Whatever is hooked by now passes everything through.
             LISTENERS_READY.store(true, Ordering::Release);
             tracing::warn!(name, %error, "HDR calibration: not hooked; a saved calibration may wait for a change in the menu");
-            return;
+            return Ok(());
         }
     }
     tracing::info!("HDR calibration: a saved profile waits for the renderer's settings listeners");
+    Ok(())
 }

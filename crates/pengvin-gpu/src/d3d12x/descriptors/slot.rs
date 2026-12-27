@@ -1,5 +1,5 @@
 use super::native::{BufferPublication, encode_cbv_vsharp, widen};
-use super::ImageSlotWords;
+use super::{ImageSlotWords, mirror};
 
 pub(crate) const CBV_SRV_UAV_INCREMENT: u32 = 32;
 pub(crate) const SAMPLER_INCREMENT: u32 = 16;
@@ -19,6 +19,9 @@ pub(crate) fn increment(kind: u32) -> Option<u32> {
 
 pub(crate) fn heap_created(desc: [u32; 4], start: u64, size: u64, placed: bool) {
     crate::d3d12x::slot_map::heap_made(desc, start, size, placed);
+    if desc[2] & 1 != 0 {
+        mirror::heap_made(desc[0], start, size);
+    }
     if desc[0] == 0 && desc[2] & 1 != 0 {
         crate::d3d12x::bindless_split::heap_made(start, size, placed);
     }
@@ -46,6 +49,7 @@ pub(crate) fn write_slot32(handle: u64, slot: &[u32; 8]) -> bool {
 pub(crate) fn write_slot16(handle: u64, words: [u32; 4]) {
     if handle != 0 {
         unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+        mirror::samplers_written(handle, u64::from(SAMPLER_INCREMENT));
     }
 }
 
@@ -60,20 +64,21 @@ fn write_non_image_slot32(handle: u64, slot: &[u32; 8]) {
 }
 
 pub(crate) fn publish_null_slot(handle: u64) -> [u32; 8] {
-    write_non_image_slot32(handle, &[0; 8]);
-    [0; 8]
+    let words = super::null_words();
+    write_non_image_slot32(handle, &words);
+    words
 }
 
 pub(crate) fn publish_cbv_slot(handle: u64, va: u64, size: u32) {
-    write_non_image_slot32(handle, &widen(encode_cbv_vsharp(va, size)));
+    write_non_image_slot32(handle, &mirror::buffer_slot(&widen(encode_cbv_vsharp(va, size))));
 }
 
-pub(crate) fn publish_words(handle: u64, words: [u32; 4]) {
-    write_non_image_slot32(handle, &widen(words));
+pub(crate) fn publish_words(handle: u64, words: &[u32; 8]) {
+    write_non_image_slot32(handle, words);
 }
 
 pub(crate) fn publish_buffer_slot(handle: u64, info: Option<&BufferPublication>) {
-    write_non_image_slot32(handle, &info.map_or([0; 8], |info| info.words));
+    write_non_image_slot32(handle, &info.map_or([0; 8], |info| mirror::buffer_slot(&info.words)));
 }
 
 pub(crate) fn publish_image_slot(
@@ -139,6 +144,9 @@ pub(crate) fn copy_slots_simple(count: u32, dst: u64, src: u64, kind: u32) {
     let bytes = count as usize * step as usize;
     if kind != 0 {
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes) };
+        if kind == 1 {
+            mirror::samplers_written(dst, bytes as u64);
+        }
         return;
     }
     crate::d3d12x::slot_map::copy(dst, src, bytes);

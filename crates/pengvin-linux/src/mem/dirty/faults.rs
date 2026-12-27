@@ -170,6 +170,11 @@ impl Drop for OpenRange {
     }
 }
 
+pub(super) fn is_open(at: usize, end: usize) -> bool {
+    let open = OpenRanges::snapshot(at, end);
+    open.overflow || open.len != 0
+}
+
 pub(super) fn activate_every() {
     ACTIVITY.0.fetch_or(EVERY, Ordering::SeqCst);
 }

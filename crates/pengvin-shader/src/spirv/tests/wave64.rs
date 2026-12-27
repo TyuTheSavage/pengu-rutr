@@ -129,7 +129,7 @@ fn paired_ngg_publishes_proven_counts_before_allocating_mesh_outputs() {
     let rq = rayquery::Plan::default();
     let wave = Wave64Vars::analyze(&cfg, &opts, &rq);
     let deferred = lower::lower_program(
-        &cfg, &opts, &plan, &rq, flat_local_size(&opts), wave, Some(proof), None,
+        &cfg, &opts, &plan, &rq, flat_local_size(&opts), wave, Some(proof),
     ).unwrap();
     let stats = translate_gfx10_to_spirv(&code, &ShaderOptions { mesh_statistics: true, ..opts }).unwrap();
     for module in [stats, deferred] {

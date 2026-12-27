@@ -38,13 +38,7 @@ pub(super) struct Apps<'a> {
 
 /// The key the places know the title's app `id` by.
 pub(super) fn title_key(id: u32) -> String {
-    format!("{TITLE}{id:08x}")
-}
-
-const TITLE: &str = "title:";
-
-pub(super) fn is_title_key(key: &str) -> bool {
-    key.starts_with(TITLE)
+    format!("title:{id:08x}")
 }
 
 impl Apps<'_> {

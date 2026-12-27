@@ -45,7 +45,8 @@ impl Asked {
 
 pub enum Setup<'a> {
     Skip,
-    Gameplay(&'a Reporter),
+    /// `play`: not a `--bench` or `--scene` run.
+    Gameplay { reporter: &'a Reporter, play: bool },
     Benchmark(&'a Reporter),
     Tuning,
 }
@@ -80,8 +81,8 @@ impl Session {
     }
 
     /// Keep both the run lock and any pending cancellation across the new launch.
-    pub(super) fn reopen(self, asked: &Asked, command: &str, reporter: &Reporter) -> Result<Self, Vec<Failure>> {
-        Self::prepare(asked, command, Setup::Gameplay(reporter), Some((self._lock, self._watch)), &mut StartupStep::Settings)
+    pub(super) fn reopen(self, asked: &Asked, command: &str, reporter: &Reporter, play: bool) -> Result<Self, Vec<Failure>> {
+        Self::prepare(asked, command, Setup::Gameplay { reporter, play }, Some((self._lock, self._watch)), &mut StartupStep::Settings)
     }
 
     fn prepare(
@@ -91,14 +92,17 @@ impl Session {
         held: Option<(Lock, child::Watch)>,
         step: &mut StartupStep,
     ) -> Result<Self, Vec<Failure>> {
+        let play = matches!(setup, Setup::Gameplay { play: true, .. });
         let resolve = |step: &mut StartupStep| {
             *step = StartupStep::Settings;
-            let resolved = asked.resolve().map_err(|failure| vec![failure])?;
+            let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
+            // Only for play: a benchmark or a test keeps the settings it was given.
+            let replaced = play.then(|| crate::setup::replace_refused_dlss(&mut resolved.settings)).flatten();
             *step = StartupStep::Requirements;
             let plan = Plan::new(&resolved)?;
-            Ok::<_, Vec<Failure>>((resolved, plan))
+            Ok::<_, Vec<Failure>>((resolved, plan, replaced))
         };
-        let (mut resolved, mut plan) = resolve(step)?;
+        let (mut resolved, mut plan, mut replaced) = resolve(step)?;
         let (lock, watch) = match held {
             Some(held) => held,
             None => {
@@ -132,19 +136,19 @@ impl Session {
                     failure.message()
                 ),
             };
-            (resolved, plan) = resolve(step)?;
+            (resolved, plan, replaced) = resolve(step)?;
             plan.notes.push(Note::Settings(note));
         }
         if matches!(setup, Setup::Tuning) {
             prepare_tuning(&mut plan.settings, &mut plan.notes).map_err(|why| vec![why])?;
-        } else if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
+        } else if let Setup::Gameplay { reporter, .. } | Setup::Benchmark(reporter) = setup {
             use crate::setup::installing;
 
             let mut pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
                 Note::Graphics(step, _) => Some(*step),
                 _ => None,
             }).collect();
-            let optional = matches!(setup, Setup::Gameplay(_)) && pending.contains(&Step::RayRegeneration);
+            let optional = matches!(setup, Setup::Gameplay { .. }) && pending.contains(&Step::RayRegeneration);
             if optional {
                 pending.retain(|step| *step != Step::RayRegeneration);
             }
@@ -160,7 +164,7 @@ impl Session {
                     reporter.note(&format!("{title} could not be updated, so the title runs with the one already installed."));
                 }
                 let moved = plan.notes.extract_if(.., |note| matches!(note, Note::Settings(_))).collect::<Vec<_>>();
-                (resolved, plan) = resolve(step)?;
+                (resolved, plan, replaced) = resolve(step)?;
                 plan.notes.extend(moved);
             }
             if !pending.is_empty() {
@@ -176,6 +180,7 @@ impl Session {
             }
             plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
         }
+        plan.notes.extend(replaced.map(Note::Settings));
         *step = StartupStep::Directories;
         let paths = &plan.settings.paths;
         for dir in [
@@ -241,6 +246,10 @@ pub(crate) fn take_run_lock(
         started: clock::iso(clock::now()),
     };
     lock::acquire(&state.join("run.lock"), &holder, "run")
+}
+
+pub(crate) fn run_locked(state: &Path) -> bool {
+    lock::held(&state.join("run.lock"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]

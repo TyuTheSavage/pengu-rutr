@@ -58,6 +58,12 @@ const MAP_TYPES: [(u64, &str); 3] = [
 const MAP_FILES_KEPT: u64 = 0x7c2_1ba4;
 const POOL_USED: u64 = 0x10;
 
+const ASYNC_JOB_POOL_EXHAUSTED: u64 = 0x5_4a19;
+const ASYNC_JOB_POOLS: [(u64, &str); 2] = [
+    (0x764_a8f0, "async jobs"),
+    (0x98f_14e8, "async job fences"),
+];
+
 const INTERPRET: u64 = 0x3de_2550;
 const INTERPRET_THREAD: u64 = 0x58;
 const THREAD_INSTANCE: u64 = 0x8;
@@ -113,6 +119,7 @@ impl<'a> Title<'a> {
         let mut notes = self.freed();
         notes.extend(self.updated());
         notes.extend(self.map_types());
+        notes.extend(self.async_jobs());
         if notes.is_empty() {
             notes.extend(self.held(reached));
         }
@@ -335,6 +342,20 @@ impl<'a> Title<'a> {
         }
         let kept = self.memory.u32(self.base + MAP_FILES_KEPT, 0)?;
         let _ = write!(text, " {kept} map files kept");
+        Some(text)
+    }
+
+    fn async_jobs(&self) -> Option<String> {
+        let rip = self.frames.first()?.rip;
+        (self.offset(rip) == Some(ASYNC_JOB_POOL_EXHAUSTED)).then_some(())?;
+        let mut text = "In use:".to_owned();
+        for (i, (at, name)) in ASYNC_JOB_POOLS.iter().enumerate() {
+            let pool = self.memory.u64(self.base + at, 0)?;
+            let used = self.memory.u32(pool, POOL_USED)?;
+            let size = self.memory.u32(pool, POOL_COUNT)?;
+            let sep = if i == 0 { "" } else { "," };
+            let _ = write!(text, "{sep} {used} of {size} {name}");
+        }
         Some(text)
     }
 

@@ -176,7 +176,7 @@ fn refresh_request() -> Option<(extern "win64" fn(usize), usize)> {
 }
 
 fn apply_selection() {
-    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active()
+    if !REFRESH_PENDING.load(Ordering::Acquire) || super::page::is_active() || menu_settling()
         || !REFRESH_PENDING.swap(false, Ordering::AcqRel)
     {
         return;
@@ -198,6 +198,7 @@ fn apply_selection() {
     };
     fidelityfx::switch(backend, quality, config::dlss_selection());
     remember(picked, level);
+    config::apply_regeneration();
     if let Some((request, renderer)) = refresh {
         pengvin_gpu::external::finish_submitted();
         pengvin_gpu::um::reclaim_vram_for_resize();
@@ -237,14 +238,42 @@ static UPSCALER_ASKED: AtomicBool = AtomicBool::new(false);
 /// When the last live switch was asked, in ms since start (`SWITCH_SETTLE_MS` before start: none yet).
 static LAST_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
 const SWITCH_SETTLE_MS: u64 = 5000;
+/// When the PengVIn page last closed, in ms since start.
+static PAGE_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
+/// How long a switch waits in the title's menus after the page closed.
+const PAGE_SETTLE_MS: u64 = 3000;
 
 pub fn ask_upscaler() {
     UPSCALER_ASKED.store(true, Ordering::Release);
 }
 
-/// Switches to the menu's upscaler once settings have closed: called on the title's settings poll.
+/// Has the title make the pictures of its reflections anew if they are not of the size the settings ask for.
+pub(super) fn ask_reflections() {
+    if regrids(config::upscaler_backend()) {
+        ask_upscaler();
+    }
+}
+
+pub(super) fn page_closed() {
+    PAGE_CLOSED_MS.store((super::elapsed_s() * 1000.0) as u64, Ordering::Release);
+}
+
+/// Whether the page has just closed onto a menu of the title. The title takes its pause picture again then, with
+/// no world drawn after it, and a reset in the middle of that leaves the menu without one.
+fn menu_settling() -> bool {
+    let now_ms = (super::elapsed_s() * 1000.0) as u64;
+    pengvin_gpu::pacing::policy().menu_open()
+        && now_ms < PAGE_CLOSED_MS.load(Ordering::Acquire) + PAGE_SETTLE_MS
+}
+
+/// Switches to the menu's upscaler once settings have closed and the menu behind them has settled: called on the
+/// title's settings poll.
 pub fn flush_upscaler() {
-    if UPSCALER_ASKED.load(Ordering::Acquire) && !super::page::is_active() && UPSCALER_ASKED.swap(false, Ordering::AcqRel) {
+    if UPSCALER_ASKED.load(Ordering::Acquire)
+        && !super::page::is_active()
+        && !menu_settling()
+        && UPSCALER_ASKED.swap(false, Ordering::AcqRel)
+    {
         sync_upscaler_scale();
     }
 }
@@ -267,6 +296,10 @@ fn choice(backend: i32, quality: i32) -> Scaling {
 
 pub(super) fn running_scale(boot: &super::Boot) -> Scaling {
     live_selection().map_or(boot.scaling, |(backend, quality)| choice(backend, quality))
+}
+
+pub(crate) fn external_upscaler(boot: Scaling) -> bool {
+    live_selection().map_or(boot, |(backend, quality)| choice(backend, quality)).external.is_some()
 }
 
 pub(crate) fn world_mip_bias(boot: Scaling, upscaler: Upscaler, output: (u32, u32)) -> f32 {
@@ -317,9 +350,8 @@ fn sync_upscaler_scale() {
         super::log(&format!("ultrawide: upscaler {} chosen; it applies on next launch", names()));
         return;
     }
-    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss && config::dlss_selection().1.active().is_some();
-    let full = reconstructs || crate::settings::get().display.traces_full_reflections();
-    let regrid = raw_reflections::full_grid().is_some_and(|grid| grid != full);
+    let full = full_reflections(picked);
+    let regrid = regrids(picked);
     if !regrid && fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
         UPSCALER_ASKED.store(false, Ordering::Release);
         REFRESH_PENDING.store(true, Ordering::Release);
@@ -353,6 +385,7 @@ fn sync_upscaler_scale() {
     }
     pengvin_gpu::d3d12x::discard_zero::upscaling([0, 0], [0, 0]);
     remember(picked, quality);
+    config::apply_regeneration();
     if config::taa_mode() == 0 {
         super::engine::mark_engine_dirty(config::TAA);
     }
@@ -360,6 +393,19 @@ fn sync_upscaler_scale() {
     // SAFETY: a byte of the image's data; the title's own setter (`+0x2473670`) stores the same.
     unsafe { std::ptr::write_volatile((base + DEVICE_RESET_RVA) as *mut u8, 1) };
     super::log(&format!("ultrawide: upscaler switched live to {} (scale {scale:.4}); title reset asked", names()));
+}
+
+/// Whether reflections are to be full size with the upscaler `picked`.
+fn full_reflections(picked: i32) -> bool {
+    use pengvin_gpu::host_rt::parts::{Part, parts_off};
+    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss
+        && config::dlss_selection().1.active().is_some()
+        && pengvin_gpu::external::raw::FULL_RAYS.on();
+    reconstructs || config::full_reflections() && parts_off() & Part::Reflections.bit() == 0
+}
+
+fn regrids(picked: i32) -> bool {
+    raw_reflections::full_grid().is_some_and(|grid| grid != full_reflections(picked))
 }
 
 fn scene_output(boot: super::BootAppliedState) -> (u32, u32) {

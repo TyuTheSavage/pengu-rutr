@@ -1,12 +1,5 @@
 #include "buffer_format.glsl"
 
-#ifdef REBASED
-layout(set = 0, binding = 0, std140) uniform Globals {
-    uint64_t base;
-    uint64_t size;
-} arena;
-#endif
-
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Byte { uint8_t data; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Packed { u8vec4 data; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Word { uint data; };
@@ -15,29 +8,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Qua
 
 const uint invalid = 0xffffffffu;
 
-uint64_t address(uint64_t at, uint bytes) {
-#ifdef REBASED
-    return arena.base + (arena.size >= bytes && at <= arena.size - bytes ? at : 0ul);
-#else
-    return at;
-#endif
-}
-
-vec4 flush(vec4 v) {
-#ifdef SOFTWARE_FTZ
-    uvec4 bits = floatBitsToUint(v);
-    return uintBitsToFloat(mix(bits, bits & 0x80000000u, lessThan(bits & 0x7fffffffu, uvec4(0x00800000u))));
-#else
-    return v;
-#endif
-}
-
-vec3 flush(vec3 v) {
-    return flush(vec4(v, 0.)).xyz;
-}
-
 uvec4 table(uint slot, uint offset) {
-    return Quad(address(uint64_t(root.p[slot] & ~3u) + offset, 16)).data;
+    return Quad(uint64_t(root.p[slot] & ~3u) + offset).data;
 }
 
 uint64_t base(uvec4 d) {
@@ -54,27 +26,18 @@ struct Span {
 };
 
 Span scalar(uvec4 d) {
-#ifndef MESH_ROWS
-    uint64_t bytes = uint64_t(d.z) * max(stride(d), 1u);
-    return Span(base(d) & ~3ul, uint(min(bytes, uint64_t(invalid))));
-#else
     uvec2 bytes = unpackUint2x32(uint64_t(d.z) * max(stride(d), 1u));
     return Span(base(d) & ~3ul, bytes.y == 0 ? bytes.x : invalid);
-#endif
 }
 
 Span scalarTable(uint slot, uint offset) {
     return scalar(table(slot, offset));
 }
 
-#ifndef MESH_ROWS
-#define fixedFields scalarTable
-#else
 Span fixedFields(uint slot, uint offset) {
     uvec4 d = table(slot, offset);
     return Span(base(d) & ~3ul, max(d.z, d.z * stride(d)));
 }
-#endif
 
 Span raw(uvec4 d) {
     return Span(base(d), d.z * max(stride(d), 1u));
@@ -90,50 +53,42 @@ uint packedWord(uint64_t at) {
 }
 
 uint word(Span b, uint off) {
-    return (off | 3u) < b.bytes ? Word(address(b.start + off, 4)).data : 0u;
+    return (off | 3u) < b.bytes ? Word(b.start + off).data : 0u;
 }
 
 uint rawWord(Span b, uint off) {
     if ((off | 3u) >= b.bytes) {
         return 0;
     }
-    uint64_t at = address(b.start + off, 4);
-#ifndef MESH_ROWS
-    return (uint(at) & 3u) == 0 ? Word(at).data : packedWord(at);
-#else
+    uint64_t at = b.start + off;
     return (uint(b.start) & 3u) == 0 ? Word(at).data : packedWord(at);
-#endif
 }
 
 uvec2 pair(Span b, uint off) {
     if (off + 8u <= b.bytes) {
-        return Pair(address(b.start + off, 8)).data;
+        return Pair(b.start + off).data;
     }
     return uvec2(word(b, off), 0);
 }
 
 uvec2 streamPair(Span b, uint off) {
-    uint64_t at = address(b.start + off, 8);
-#ifndef MESH_ROWS
-    if ((uint(at) & 3u) == 0) {
-#else
+    uint64_t at = b.start + off;
     if ((uint(b.start) & 3u) == 0) {
-#endif
         return Pair(at).data;
     }
     return uvec2(packedWord(at), packedWord(at + 4));
 }
 
 vec4 quad(uint64_t at) {
-    return flush(uintBitsToFloat(Quad(address(at, 16)).data));
+    return uintBitsToFloat(Quad(at).data);
 }
 
 vec4 tail(Span b, uint off) {
     uvec4 v = uvec4(0);
     [[dont_unroll]] for (uint i = 0; i < 4 && off < b.bytes && b.bytes - off >= 4; ++i, off += 4) {
-        v[i] = packedWord(address(b.start + off, 4));
+        v[i] = packedWord(b.start + off);
     }
-    return flush(uintBitsToFloat(v));
+    return uintBitsToFloat(v);
 }
 
 void transform(Span b, uint off, out vec4 x, out vec4 y, out vec4 z, out vec4 w) {
@@ -160,12 +115,10 @@ uint recordIndex(uvec4 d, uint i) {
 }
 
 bool hasRecord(uvec4 d, uint index, uint bytes) {
-#ifdef MESH_ROWS
     uint64_t at = uint64_t(index) * stride(d) + (d.x & 15u);
     if ((uint(at) & (min(bytes, 4u) - 1u)) != 0 || at + bytes > 0x7ffffff0u) {
         return false;
     }
-#endif
     uint mode = (d.w >> 28) & 3u;
     if (mode < 2) {
         return index < d.z && (mode == 1 || stride(d) >= bytes);
@@ -222,11 +175,9 @@ uvec4 formatted(uvec4 d, uint index) {
     if (f == 0 || f > 77) {
         return uvec4(0);
     }
-#ifdef MESH_ROWS
     if ((f >= 30 && f < 43 && f != 36) || f == 46 || f == 47) {
         return uvec4(0);
     }
-#endif
     uint kind;
     uvec4 widths = channelWidths(f, kind);
     uvec4 shifts = uvec4(0, widths.x, widths.x + widths.y, widths.x + widths.y + widths.z);
@@ -234,7 +185,7 @@ uvec4 formatted(uvec4 d, uint index) {
     uint one = kind == 4 || kind == 5 ? 1u : floatBitsToUint(1.);
     uvec4 v = uvec4(0);
     if (hasRecord(d, index, bytes)) {
-        uint64_t at = address(base(d) + uint64_t(index) * stride(d), bytes);
+        uint64_t at = base(d) + uint64_t(index) * stride(d);
         uvec4 packed = uvec4(0);
         if (bytes == 1) {
             packed.x = uint(Byte(at).data);
@@ -262,40 +213,31 @@ uvec4 formatted(uvec4 d, uint index) {
 bool direct(uvec4 d) {
     uint f = bufferFormat(d.w);
     uint stepBytes = stride(d);
-#ifdef MESH_ROWS
     if (uint64_t(d.z) * stepBytes + (d.x & 15u) > 0x7ffffff0u) {
         return false;
     }
-#endif
     return f - 75u <= 2u && (d.w & 0x20800fffu) == 0xfacu && stepBytes >= 16 && ((d.x | stepBytes) & 3u) == 0;
 }
 
 uvec4 record(uvec4 d, uint index) {
-    return index < d.z ? Quad(address(base(d) + uint64_t(index) * stride(d), 16)).data : uvec4(0);
+    return index < d.z ? Quad(base(d) + uint64_t(index) * stride(d)).data : uvec4(0);
 }
 
-#ifndef MESH_ROWS
-uint meshletIndex(uint mode, uint group) {
-    uvec4 d = table(indexTable, (mode & 1023u) << 5);
-#else
 uint meshletIndex(uvec4 d, uint mode, uint group) {
-#endif
     uint index = ((mode >> 6) & 0x1ffff0u) + group;
     uint f = bufferFormat(d.w);
-#ifdef MESH_ROWS
     if ((d.w & 0x30000007u) == 4u && f - 20u <= 2u && stride(d) == 4u && (d.x & 3u) == 0) {
         if (index >= d.z) {
             return 0;
         }
         return Word(base(d) + (uint64_t(index) << 2)).data & 65535u;
     }
-#endif
     if ((d.w & 7u) == 4 && (f == 5 || f == 11 || (f >= 20 && f <= 22))) {
         uint bytes = f == 5 ? 1u : f == 11 ? 2u : 4u;
         if (!hasRecord(d, index, bytes)) {
             return 0;
         }
-        uint64_t at = address(base(d) + uint64_t(index) * stride(d), bytes);
+        uint64_t at = base(d) + uint64_t(index) * stride(d);
         return bytes == 1 ? uint(Byte(at).data) : shortAt(at);
     }
     return formatted(d, index).x & 65535u;

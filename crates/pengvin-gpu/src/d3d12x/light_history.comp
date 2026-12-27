@@ -1,0 +1,306 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "nvk.glsl"
+
+layout(local_size_x = 8, local_size_y = 4) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+layout(constant_id = 0) const uint NEAREST = 0u;
+layout(constant_id = 1) const uint LINEAR = 0u;
+
+#define scene root.p[4]
+#define pass root.p[5]
+#define row(c, at) uintBitsToFloat(constantRow(c, at))
+#define held(table, at) recordOf(tableRow(table, at))
+#define block(table, at) cbvOf(tableRow(table, at))
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+
+#define both(a, b) all(bvec2(a, b))
+#define either(a, b) any(bvec2(a, b))
+#define pick(c, a, b) mix(b, a, c)
+
+#define gathered(part, image, at, state) sample2(DIM_2D | GATHER | (part) << 9, image, state, (at).x, (at).y).wzxy
+
+void write1(uint image, ivec2 pixel, uint bits) {
+    uint none;
+    moduleWrite2U(DIM_2D | PLACED, image, pixel.x, pixel.y, bits, none, none, none);
+}
+
+void write3(uint image, ivec2 pixel, vec3 color) {
+    float none;
+    moduleWrite2F(DIM_2D | PLACED, image, pixel.x, pixel.y, color.x, color.y, color.z, none);
+}
+
+uint packLight(vec3 rgb) {
+    vec3 c = clamp(rgb, 0.0, 65408.0);
+    float peak = max(max(c.x, c.y), max(c.z, 1.5258789e-5));
+    uint bias = (floatBitsToUint(peak) + 0x7804000u) & 0x7f800000u;
+    uvec3 bits = floatBitsToUint(c + uintBitsToFloat(bias));
+    return (bias << 4) + 0x10000000u | bits.z << 18 | bits.y << 9 | bits.x & 511u;
+}
+
+void writeLight(ivec2 pixel, vec3 color, bool compressed, uint image) {
+    if (compressed) write1(image, pixel, packLight(color));
+    else write3(image, pixel, color);
+}
+
+float luminance(vec3 c) { return fma(c.x, 0.2125, fma(c.z, 0.0721, c.y * 0.7154)); }
+
+struct Lights {
+    vec4 r, g, b;
+};
+
+Lights lightsAt(uint image, vec2 at) { return Lights(gathered(0u, image, at, LINEAR), gathered(1u, image, at, LINEAR), gathered(2u, image, at, LINEAR)); }
+
+float along(vec4 a, vec4 w) { return fma(a.x, w.x, fma(a.y, w.y, fma(a.z, w.z, a.w * w.w))); }
+
+vec3 blendLights(Lights l, vec4 w) {
+    vec3 c = vec3(along(l.r, w), along(l.g, w), along(l.b, w));
+    if (!(abs(c.x + c.y + c.z) < 1e30)) {
+        bvec4 counts = greaterThan(w, vec4(0.0));
+        c = vec3(along(mix(vec4(0.0), l.r, counts), w), along(mix(vec4(0.0), l.g, counts), w), along(mix(vec4(0.0), l.b, counts), w));
+    }
+    return c;
+}
+
+vec3 resolveLight(vec3 value, uint past, vec2 center, vec4 w, float blend, float weight, float exposure, float old, bool auxiliary) {
+    value *= recip(fma(exposure, luminance(value), 1.0));
+    if (blend > 0.0) {
+        Lights l = lightsAt(past, center);
+        float share = 1.0;
+        if (auxiliary) {
+            w *= mix(vec4(0.0), vec4(1.0), lessThan(-(l.g + l.r), l.b));
+            share = 1.0 / (w.x + w.y + w.z + w.w);
+        }
+        vec3 c = blendLights(l, w) * share;
+        if (!auxiliary || any(greaterThan(c, vec3(0.0)))) {
+            c *= old;
+            value = fma(fma(c, vec3(recip(fma(luminance(c), exposure, 1.0))), -value), vec3(weight), value);
+        }
+    }
+    return value * recip(fma(-luminance(value), exposure, 1.0));
+}
+
+vec3 halfLight(uint off, ivec2 at) {
+    uint bits = fetch2U(tableImage(pass, off), at).x;
+    return clamp(vec3(uvec3(bits, bits >> 6, bits >> 11) & uvec3(63u, 31u, 31u)) * vec3(1.0 / 63.0, 1.0 / 31.0, 1.0 / 31.0), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    Constants s = block(pass, 0x380u);
+    vec4 size = row(s, 0x10u);
+    vec2 last = size.xy - 1.0;
+    Constants view = held(pass, 0x0u);
+    vec4 s2 = row(s, 0x20u);
+    bool compressed = floatBitsToUint(s2.w) != 0u;
+    Constants frame = block(scene, 0xf00u);
+    bool squeezed = constant1(frame, 0x2a0u) != 0u;
+    uint stencils = tableImage(scene, 0x740u), motions = tableImage(scene, 0x820u);
+    uint surfaces = tableImage(pass, 0xc0u), incidents = tableImage(pass, 0x1e0u), normals = tableImage(pass, 0x40u), masks = tableImage(pass, 0x100u);
+    uint pastDepth = tableImage(pass, 0x20u), pastMarks = tableImage(pass, 0x80u), pastLight = tableImage(pass, 0x120u), pastNormals = tableImage(pass, 0x1c0u);
+    uint trust = tableImage(pass, 0xe0u), depths = tableImage(pass, 0x200u), codes = tableImage(pass, 0x240u), marks = tableImage(pass, 0x220u);
+    uint lights = compressed ? tableImage(pass, 0x2e0u) : tableImage(pass, 0x2c0u), others = squeezed ? tableImage(pass, 0x280u) : tableImage(pass, 0x2a0u);
+    uint extras = compressed ? tableImage(pass, 0x280u) : tableImage(pass, 0x2a0u);
+    uint device = tableImage(scene, 0xac0u), tile = tableImage(scene, 0x700u);
+    uvec2 tiles = constant2(block(scene, 0xf60u), 0x9d8u);
+    if (any(lessThan(last, vec2(pixel)))) return;
+
+    float own = fetch2F(device, pixel).x;
+    bool empty = own == 0.0;
+    if (min(tiles.x, tiles.y) != 0u) empty = either(empty, fetch2U(tile, pixel >> 4).x != 0u);
+    if (empty) {
+        writeLight(pixel, vec3(0.0), compressed, lights);
+        writeLight(pixel, vec3(0.0), compressed, extras);
+        write1(depths, pixel, constant1(view, 0x38u));
+        write2F(codes, pixel, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = clamp((vec2(pixel) + 0.5) * size.zw, 0.0, 1.0);
+    uint attributes = fetch2U(surfaces, pixel).x;
+    vec3 incident = fetch2F(incidents, pixel).xyz;
+    vec3 bytes = fetch2F(normals, pixel).xyz;
+    uint stencil = fetch2U(stencils, pixel).y;
+    uint mask = fetch2U(masks, pixel).y;
+    vec2 moved = sampleBase2(motions, NEAREST, uv).xy;
+    vec2 oldUv = fma(uintBitsToFloat(constant2(view, 0x4cu)), moved, uv);
+    vec2 oldPixel = fma(size.xy, oldUv, vec2(-0.5));
+    vec2 center = (floor(oldPixel) + 1.0) * size.zw;
+    vec2 scale = uintBitsToFloat(constant2(held(scene, 0x2e0u), 0u));
+    vec3 light = incident * scale.x;
+
+    uint low = uint(fma(bytes.x, 255.0, bytes.y * 65280.0) + 0.5), high = uint(bytes.z * 255.0 + 0.5);
+    vec2 code = vec2(low & 4095u, high << 4 | low >> 12) * 0.000488400517;
+    vec2 flat2 = code - 1.0;
+    vec3 normal = vec3(flat2, 1.0 - abs(flat2.x) - abs(flat2.y));
+    float fold = min(normal.z, 0.0);
+    normal.xy += uintBitsToFloat(floatBitsToUint(vec2(fold)) ^ floatBitsToUint(normal.xy) & 0x80000000u);
+    normal *= inversesqrt(dot(normal, normal));
+
+    uint kind = stencil & 7u;
+    uint surface = pick((stencil & 3u) == 1u, 1u, pick(kind == 2u, 2u, pick(either(kind == 3u, (stencil & 64u) != 0u), 3u, 0u)));
+    bool special = surface - 1u < 2u;
+    vec4 v0 = row(view, 0x0u), v1 = row(view, 0x10u), v2 = row(view, 0x20u);
+    float v3 = uintBitsToFloat(constant1(view, 0x30u));
+    float depth = v0.z * recip(v0.w + 1.0 - own);
+    vec2 ndc = fma(uv, vec2(2.0, -2.0), vec2(-1.0, 1.0));
+    vec3 position = depth * vec3(fma(ndc.x, v1.x, fma(ndc.y, v1.y, v1.z)), fma(ndc.x, v1.w, fma(ndc.y, v2.x, v2.y)), fma(ndc.x, v2.z, fma(ndc.y, v2.w, v3)));
+
+    float blend = 0.0, strength = 0.0, farthest = 0.0, oldExposure = 1.0;
+    int age = 1;
+    vec4 w = vec4(0.0);
+    if (all(bvec3(floatBitsToUint(s2.x) != 0u, lessThan(abs(oldUv - 0.5), vec2(0.5))))) {
+        vec4 s8 = row(s, 0x80u), s10 = row(s, 0x100u), sd = row(s, 0xd0u);
+        float still = uintBitsToFloat(constant1(s, 0x7cu));
+        vec4 z = abs(gathered(0u, pastDepth, center, NEAREST));
+        uvec4 previous = floatBitsToUint(gathered(0u, pastMarks, center, NEAREST));
+        Lights past = lightsAt(pastLight, center);
+        farthest = -max(max(z.x, z.y), max(z.z, z.w));
+
+        Constants camera = block(pass, 0x360u);
+        vec3 seen = fma(row(camera, 0x1a0u).xyw, position.xxx, fma(row(camera, 0x1b0u).xyw, position.yyy, fma(row(camera, 0x1c0u).xyw, position.zzz, row(camera, 0x1d0u).xyw)));
+        vec2 slip = oldUv - fma(seen.xy * vec2(0.5, -0.5), vec2(recip(seen.z)), vec2(0.5));
+        float slipped = sqrt(dot(slip, slip));
+        float motion = sat(1000.0 * slipped);
+        float reject = pick(motion > 0.5, s10.z, still);
+        float invDepth = 1.0 / max(0.00001, depth);
+        vec4 away = fma(z, vec4(invDepth), vec4(-depth * invDepth));
+        vec4 error = min(abs(away), abs(fma(vec4(s10.w), vec4(invDepth), away)));
+
+        ivec2 tap = ivec2(oldPixel), end = ivec2(last);
+        vec2 f = fract(oldPixel);
+        vec2 near = mix(vec2(0.0), 1.0 - f, lessThan(uvec2(tap), uvec2(end))), next = mix(vec2(0.0), f, lessThan(uvec2(tap + 1), uvec2(end)));
+        bvec4 counts = equal(previous >> 6, uvec4(surface));
+        z = mix(vec4(1e30), z, notEqual(z, vec4(0.0)));
+
+        float similar = pick(floatBitsToUint(s8.w) == 0u, 1.0, 0.0);
+        if (s8.w > 0.0) {
+            vec4 nx = gathered(0u, pastNormals, center, NEAREST), ny = gathered(1u, pastNormals, center, NEAREST);
+            similar = 1.0;
+            if (special) {
+                float slope = fma(-s8.w, sat(250.0 * slipped), 0.01);
+                vec4 valid = mix(vec4(near.x, next.x, near.x, next.x) * vec4(near.yy, next.yy), vec4(0.0), equal(z, vec4(1e30)));
+                similar = 0.0;
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    vec3 other = vec3(fma(vec2(nx[i], ny[i]), vec2(2.0), vec2(-1.0)), 0.0);
+                    other.z = 1.0 - abs(other.x) - abs(other.y);
+                    float turned = min(other.z, 0.0);
+                    other.xy += uintBitsToFloat(floatBitsToUint(vec2(turned)) ^ floatBitsToUint(other.xy) & 0x80000000u);
+                    float cosine = dot(other, normal) * inversesqrt(dot(other, other));
+                    similar = max(similar, pick(valid[i] > 0.0, sat((slope + cosine) * 100.0), 0.0));
+                    counts[i] = both(counts[i], !(cosine < 0.75));
+                }
+            } else {
+                f16vec3 n = f16vec3(normal);
+                [[unroll]] for (int i = 0; i < 4; i += 2) {
+                    f16vec2 x = fma(f16vec2(nx[i], nx[i + 1]), f16vec2(2.0), f16vec2(-1.0)), y = fma(f16vec2(ny[i], ny[i + 1]), f16vec2(2.0), f16vec2(-1.0));
+                    f16vec2 up = float16_t(1.0) - abs(x) - abs(y), turned = min(up, f16vec2(0.0));
+                    uint t = packFloat2x16(turned);
+                    x += unpackFloat2x16(t ^ packFloat2x16(x) & 0x80008000u);
+                    y += unpackFloat2x16(t ^ packFloat2x16(y) & 0x80008000u);
+                    f16vec2 cosine = fma(x, n.xx, fma(y, n.yy, up * n.z)), size2 = fma(x, x, fma(y, y, up * up));
+                    uint under = packFloat2x16(fma(cosine, abs(cosine), float16_t(-0.5625) * size2));
+                    counts[i] = both(counts[i], (under & 0x8000u) == 0u);
+                    counts[i + 1] = both(counts[i + 1], int(under) >= 0);
+                }
+            }
+        }
+        vec4 share = vec4(near.x, next.x, near.x, next.x) * vec4(near.yy, next.yy);
+        w = mix(vec4(0.0), fma(-share, clamp(error * reject, 0.0, 1.0), share), counts);
+        float mass = w.x + w.y + w.z + w.w;
+        float quality = 1.0;
+        int most = 1;
+        if (mass > 0.0) {
+            float inv = recip(mass);
+            w *= inv;
+            float steady = fma(-0.5 * motion, along(clamp(64.0 * error, 0.0, 1.0), w), 1.0);
+            quality = steady * similar;
+            most = 1 + int(along(vec4(previous & 15u), w) + 0.5);
+            if (all(bvec4(sd.w > 0.0, (attributes & 128u) == 0u, kind != 5u, (stencil & 23u) != 3u))) {
+                vec4 s20 = row(s, 0x200u);
+                vec2 range = uintBitsToFloat(constant2(s, 0xb8u));
+                float invRange = 1.0 / (range.x - range.y);
+                invRange = pick(isinf(invRange), abs(invRange), invRange);
+                float gloss = float(bitfieldExtract(attributes, 4, 3)) * (1.0 / 7.0);
+                float was = along(vec4(previous >> 4 & 3u), w) * (1.0 / 3.0);
+                vec4 value = gathered(0u, trust, uv, LINEAR), prior = gathered(1u, trust, uv, LINEAR);
+                float reach = 0.05 * max(0.001, depth);
+                vec2 part = fract(fma(s20.xy, uv, vec2(-0.5))), rest = 1.0 - part;
+                vec4 v = vec4(rest.x, part.x, rest.x, part.x) * vec4(rest.yy, part.yy);
+                v = mix(vec4(0.0), v, lessThan(abs(prior - depth), vec4(reach)));
+                float sum = v.x + v.y + v.z + v.w;
+                float confidence = pick(sum > 0.0, sat(along(value, v) * recip(sum)), 1.0);
+                confidence *= confidence;
+                quality *= confidence * confidence * sat(invRange * (abs(gloss - was) - range.y)) * fma(s20.z, gloss, 1.0 - s20.z);
+            }
+        }
+
+        float retention = float(attributes & 15u) * (1.0 / 15.0);
+        if (special) {
+            vec2 keep = uintBitsToFloat(constant2(s, 0x190u));
+            retention = pick(keep.x > 0.0, fma(keep.y, 1.0 - retention, retention), retention);
+        }
+        strength = uintBitsToFloat(constant1(s, 0x1e8u)) * retention;
+        int cap = int(max(1.0, 16.0 * quality * strength));
+        age = min(cap, most);
+        int samples = min(age, floatBitsToInt(pick(special, s8.z, s8.y)));
+        blend = 1.0 - recip(float(samples));
+        oldExposure = uintBitsToFloat(constant1(held(scene, 0x4c0u), 0u));
+
+        vec3 now = min(light, sqrt(light)), old = blendLights(past, w) * oldExposure;
+        now = fma(min(old, sqrt(old)) - now, vec3(blend), now);
+        light = max(now, now * now);
+    }
+
+    writeLight(pixel, light * scale.y, compressed, lights);
+    bool caustics = (mask & 4u) != 0u, auxiliary = (mask & 8u) != 0u;
+    write1(depths, pixel, floatBitsToUint(pick(caustics, -depth, depth)));
+    float unused;
+    moduleWrite2F(DIM_2D | PLACED, codes, pixel.x, pixel.y, 0.5 * code.x, 0.5 * code.y, unused, unused);
+    uint sheen = uint(float(bitfieldExtract(attributes, 4, 3)) * 0.428571463);
+    write1(marks, pixel, surface << 6 | sheen << 4 | uint(min(age, 15)));
+
+    if (caustics || auxiliary) {
+        float exposure = 0.0, weight = 0.0;
+        if (caustics || blend > 0.0) {
+            exposure = uintBitsToFloat(constant1(frame, 0x90u)) * fetch2F(tableImage(scene, 0xa00u), ivec2(0)).x;
+            if (blend > 0.0) {
+                vec2 clip = fma(oldUv, vec2(2.0, -2.0), vec2(-1.0, 1.0));
+                vec4 a = row(s, 0x150u), b = row(s, 0x160u), c = row(s, 0x170u);
+                vec3 other = farthest * fma(vec3(clip.x), vec3(a.x, b.x, c.x), fma(vec3(clip.y), vec3(a.y, b.y, c.y), vec3(a.z, b.z, c.z)));
+                float cosine = dot(position, other) * inversesqrt(dot(position, position)) * inversesqrt(dot(other, other));
+                weight = blend * strength * sat(200.000198 * (-cosine - 0.995));
+            }
+        }
+        if (caustics) {
+            vec3 radiance = fetch2F(tableImage(pass, 0x160u), pixel).xyz * scale.x;
+            radiance = resolveLight(radiance, tableImage(pass, 0xa0u), center, w, blend, weight, exposure, oldExposure, false) * scale.y;
+            writeLight(pixel, radiance, squeezed, squeezed ? tableImage(pass, 0x260u) : tableImage(pass, 0x320u));
+            write3(tableImage(pass, 0x300u), pixel, radiance);
+        }
+        if (auxiliary) {
+            vec3 radiance = fetch2F(tableImage(pass, 0x60u), pixel).xyz * scale.x;
+            if (blend > 0.0) radiance = resolveLight(radiance, tableImage(pass, 0x1a0u), center, w, blend, weight, exposure, oldExposure, true);
+            writeLight(pixel, radiance * scale.y, squeezed, others);
+        }
+    }
+    if (!auxiliary) writeLight(pixel, vec3(0.0), squeezed, others);
+
+    if (((pixel.x | pixel.y) & 1) == 0) {
+        ivec2 at = pixel >> 1;
+        vec3 value = halfLight(0x180u, at);
+        if (oldUv == clamp(oldUv, 0.0, 1.0)) {
+            vec3 old = halfLight(0x140u, ivec2(uvec2(max(roundEven(oldPixel * 0.5), 0.0))));
+            value = fma(old - value, vec3(blend), value);
+        }
+        uvec3 bits = uvec3(clamp(value, 0.0, 1.0) * vec3(63.0, 31.0, 31.0));
+        write1(tableImage(pass, 0x340u), at, bits.x | bits.y << 6 | bits.z << 11);
+    }
+}

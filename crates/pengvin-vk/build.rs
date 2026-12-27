@@ -58,7 +58,10 @@ fn main() {
     shader("cut_vertex", "compose/quad.vert", &["-DCUT"]);
     shader("cut_pixel", "compose/pixel.frag", &["-DCUT"]);
     shader("unchanged", "compose/pixel.frag", &[]);
+    shader("depth_plane", "planes.frag", &["-DDEPTH"]);
+    shader("stencil_plane", "planes.frag", &[]);
     shader("combine", "compose/pixel.frag", &["-DCOMBINE"]);
+    shader("stack_hdr", "compose/plane.frag", &["-DTAPS=1", "-DSTACK"]);
     shader("combine_hdr", "compose/pixel.frag", &["-DCOMBINE", "-DHDR"]);
     shader("combine_comp", "compose/combine.comp", &[]);
     shader("combine_comp_hdr", "compose/combine.comp", &["-DHDR"]);

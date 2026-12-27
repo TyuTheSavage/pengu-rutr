@@ -34,6 +34,8 @@ pub struct ResultsSettings {
     pub output_extent: Option<[u32; 2]>,
     pub upscaler: Option<String>,
     pub frame_generation: Option<bool>,
+    /// The average with the generated frames counted, when frame generation ran.
+    pub shown_fps: Option<f64>,
     pub cache: Option<String>,
     pub shader_object_cache: Option<String>,
 }
@@ -245,6 +247,7 @@ pub(super) fn paint(
     report: &Report,
     export: &ResultsExport,
     focus: usize,
+    labels: super::Labels,
     output: (u32, u32),
 ) -> Canvas {
     let atlas = atlas_for_rows(output.1);
@@ -573,9 +576,10 @@ pub(super) fn paint(
         ("Upscaler", data.settings.upscaler.clone()),
         (
             "Frame gen.",
-            data.settings
-                .frame_generation
-                .map(|enabled| if enabled { "On" } else { "Off" }.into()),
+            match data.settings.shown_fps {
+                Some(fps) => Some(format!("On, {fps:.1} FPS")),
+                None => data.settings.frame_generation.map(|enabled| if enabled { "On" } else { "Off" }.into()),
+            },
         ),
         if let Some(cache) = &data.settings.shader_object_cache {
             ("Shader objects", Some(cache.clone()))
@@ -629,7 +633,7 @@ pub(super) fn paint(
         right,
         footer + px(38),
         Font::Label,
-        "Arrow keys to choose   Enter to confirm",
+        labels.choose(),
         MUTED,
         Align::Right,
         0,

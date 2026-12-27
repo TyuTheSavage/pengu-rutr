@@ -13,7 +13,7 @@ struct Region {
     uint index;
     uint vertices;
     uint groupBytes;
-    uint indexRecords;
+    uint pad;
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Batch { Region row[]; };
 #ifdef QUEUED
@@ -21,13 +21,27 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Bat
 layout(push_constant, std430) uniform Input { Jobs jobs; Commands commands; uint rows; uint size; Batch batch; } pc;
 shared uint slot[REGION_ROWS];
 #else
-layout(push_constant, std430) uniform Input { Batch batch; uint rows; uint size; } pc;
+layout(push_constant, std430) uniform Input { Batch batch; uint rows; uint size; uint64_t steps; } pc;
 #endif
 shared uint count[REGION_ROWS];
 shared uint place[REGION_ROWS];
 #ifdef PARALLEL
 shared uint factor[REGION_ROWS];
 shared uint room[REGION_ROWS];
+#endif
+
+uint demand(uint bytes, uint requested) {
+    uint pieces = ((bytes + 255u) >> 8) * requested;
+    const uint unit = WANTED_UNIT >> 8;
+    return (pieces + unit - 1u) / unit;
+}
+
+#ifdef PARALLEL
+uint firstGroup(uint used, uint bytes, uint reciprocal) {
+    uint first, low;
+    umulExtended(used, reciprocal, first, low);
+    return first + uint(first * bytes < used);
+}
 #endif
 
 void placeDraws(Stats stats) {
@@ -38,9 +52,7 @@ void placeDraws(Stats stats) {
     for (uint row = 0; row < pc.rows; ++row) {
         uint bytes = place[row];
 #ifdef PARALLEL
-        uint first, low;
-        umulExtended(used, factor[row], first, low);
-        first += uint(first * bytes < used);
+        uint first = firstGroup(used, bytes, factor[row]);
         uint capacity = room[row];
 #else
         uint first = (used + bytes - 1u) / bytes;
@@ -58,9 +70,7 @@ void placeDraws(Stats stats) {
             slot[row] = live++;
 #endif
         }
-        uint pieces = ((bytes + 255u) >> 8) * requested;
-        const uint unit = WANTED_UNIT >> 8;
-        wanted += (pieces + unit - 1u) / unit;
+        wanted += demand(bytes, requested);
     }
 #ifdef QUEUED
     pc.commands.count = uvec4(live, 0, 0, 0);
@@ -85,14 +95,17 @@ void main() {
     if (i == 0u && pc.rows != 0u) placeDraws(Stats(row.stats));
     barrier();
     if (i >= pc.rows) return;
-    stream(row.destination, count[i], row.vertices, place[i]);
+    stream(row.destination, count[i], row.vertices, place[i], row.groupBytes);
+#ifndef QUEUED
+    if (pc.steps != 0ul) {
+        Result to = Result(pc.steps + STEP_RECORD * i);
+        to.word[0] = 0u;
+        to.word[1] = 1u;
+        to.word[2] = 1u;
+        to.word[3] = 0u;
+    }
+#endif
 #ifdef QUEUED
     if (count[i] != 0u) enqueue(pc.jobs, pc.commands, i, slot[i], uvec3(count[i], 1, 1));
 #endif
-    if (row.indexRecords != 0u) {
-        uint words = row.groupBytes >> 2;
-        uint indices = (row.vertices + 3u) & ~3u;
-        indexedStream(row.destination + row.indexRecords, count[i], row.vertices, place[i],
-                      place[i] * words, words - indices);
-    }
 }

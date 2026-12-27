@@ -45,6 +45,7 @@ pub struct Unit {
     pub cpu_weight: Option<u32>,
     pub swap: crate::settings::Memory,
     pub stop_within_s: Option<u32>,
+    pub yields: bool,
 }
 
 pub struct Spec<H> {
@@ -97,6 +98,9 @@ impl<H: Serialize> Spec<H> {
                 }
                 if let Some(seconds) = unit.stop_within_s {
                     command.args(["-p", &format!("TimeoutStopSec={seconds}")]);
+                }
+                if unit.yields {
+                    command.args(["-p", "CPUWeight=1", "-p", "IOWeight=1"]);
                 }
                 command.arg("--").arg(&self.exe);
                 command

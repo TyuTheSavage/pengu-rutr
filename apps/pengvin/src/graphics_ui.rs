@@ -9,6 +9,8 @@ use pengvin_game::graphics_settings::{Graphics, Preset};
 
 use crate::settings::{self, Resolved};
 
+pub mod suggested;
+
 pub const NEXT_LAUNCH: &str = en("Applies on next launch.");
 
 /// Puts English text and the values of its placeholders together, in a language of the caller's choosing: the
@@ -50,7 +52,7 @@ groups! {
         shadow_alpha_shadow_quality, shadow_alpha_tinted_shadows, shadow_grass_shadows, shadow_long_shadows,
         shadow_particle_shadows, shadow_soft_shadows, terrain_shadow_quality, world_height_shadow_quality,
     ],
-    "Ray tracing quality": [bvh_quality, rt_directional_shadows, rt_local_shadows, rt_lod_light_shadows, rt_dynamic_shadows],
+    "Ray Tracing Quality": [bvh_quality, rt_directional_shadows, rt_local_shadows, rt_lod_light_shadows, rt_dynamic_shadows],
     "Textures": [
         texture_quality, texture_streaming_quality, max_tex_upgrades_per_frame, manual_mip_bias,
         vehicle_max_texture_quality, weapon_max_texture_quality, pom_quality, decal_quality, tessellation,
@@ -59,7 +61,7 @@ groups! {
         lod_scale, grass_lod, tree_quality, tree_tessellation_enabled, imposter_quality, terrain_quality,
         deepsurface_quality, vehicle_lod_bias, vehicle_hd_count, decoration_resolution_shift,
     ],
-    "Characters and effects": [
+    "Characters and Effects": [
         hair_quality, hair_simulation_quality, hair_gpu_memory_budget, fur_display_quality, particle_quality,
         particle_lighting_quality, damage_models_enabled,
     ],
@@ -67,8 +69,8 @@ groups! {
         water_lighting_quality, water_reflection_res_x, water_reflection_res_y, water_reflection_ssr,
         water_simulation_quality, water_surface_wave_sim_quality, water_tessellation_quality,
     ],
-    "Image and performance": [
-        motion_blur, motion_blur_limit, motion_blur_scale, sharpen_enabled, ssro_sample_count, vrs_enabled,
+    "Image and Performance": [
+        motion_blur, motion_blur_limit, motion_blur_scale, sharpen_enabled, ssro_sample_count, coarse_shading,
         transfer_queues_enabled,
     ],
 }
@@ -130,8 +132,8 @@ pub struct Row {
     pub base: Option<toml::Value>,
     /// The preset the next launch loads.
     pub preset: Preset,
-    /// The preset with none set: the title's pick for `title.console`.
-    pub console_preset: Preset,
+    /// The preset with none set.
+    pub default_preset: Preset,
     /// On the preset's row: a setting's value differs from the preset's, so the list names it "Custom".
     pub custom: bool,
 }
@@ -154,7 +156,7 @@ pub fn rows(resolved: &Resolved, values: &settings::Values) -> Vec<Row> {
                     .find(|entry| entry.key == *key && entry.source == Source::File)
                     .and_then(|entry| entry.value.clone()),
                 preset: settings.graphics.preset,
-                console_preset: settings::console_preset(settings.title.console),
+                default_preset: settings::default_preset(settings.title.console, settings.driver.gpu),
                 custom: false,
                 entry,
             }
@@ -202,7 +204,7 @@ impl Row {
             return value.clone();
         }
         if !self.optional() {
-            return pengvin_core::config::shown(&self.console_preset).expect("a preset is a string");
+            return pengvin_core::config::shown(&self.default_preset).expect("a preset is a string");
         }
         find(under(self.preset), &self.entry.key)
             .value
@@ -333,7 +335,7 @@ pub fn preset_label(preset: Preset) -> String {
 }
 
 fn under(preset: Preset) -> &'static [Entry] {
-    static UNDER: [OnceLock<Vec<Entry>>; 4] = [const { OnceLock::new() }; 4];
+    static UNDER: [OnceLock<Vec<Entry>>; 5] = [const { OnceLock::new() }; 5];
     UNDER[preset as usize].get_or_init(|| entries_of(&Graphics::preset_values(preset)))
 }
 

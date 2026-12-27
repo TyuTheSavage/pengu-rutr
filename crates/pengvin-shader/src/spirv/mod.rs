@@ -1,7 +1,10 @@
 mod masked_exits;
-mod c2;
+pub(crate) mod c2;
+mod card_math;
+mod exact_math;
 pub use c2::{SUN_BIAS_WORD, SUN_INSET, sun_caster_program, sun_mask_program};
-mod cfg;
+mod cells;
+pub(crate) mod cfg;
 pub use cfg::BarrierPaths;
 mod addresses;
 mod check;
@@ -13,22 +16,29 @@ mod fuse_waterfalls;
 pub mod fsr4;
 pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
+pub(crate) mod facts;
+mod mask_views;
+mod mirror;
 mod nvk;
+mod offsets;
+mod origins;
 mod harness;
 mod image;
 mod image_indexed;
 pub mod indexed_abi;
 pub mod texel;
+mod loop_cap;
+pub use loop_cap::{LOOP_CAP_HEAD, LOOP_CAP_KEPT, LOOP_CAP_WORDS, LoopCap};
 mod lower;
-mod raw_reflections;
-mod sun_alpha;
-mod tree;
-mod tree_child;
+pub(crate) use lower::{first_user_sgpr, param_places};
+pub(crate) mod raw_reflections;
+pub(crate) mod sun_alpha;
+pub(crate) mod tree;
+pub(crate) mod tree_child;
 pub use sun_alpha::sun_trace;
 pub use raw_reflections::{FRAME_WORD as RAW_REFLECTION_FRAME, varies as raw_reflection_program};
 pub use tree_child::{CHILD_CULL, CHILD_HASH, CHILD_PROBES, CHILD_SLOTS, child_cull};
 pub use tree::{PACKED_PROBES, PACKED_SLOTS, TREE_CULL, TREE_FADE_WORD, tree_cull};
-pub mod family;
 mod mem;
 pub mod merged;
 use mem::CARD_CHECK_SCALAR_LOAD;
@@ -42,33 +52,43 @@ pub mod op_tally;
 pub(crate) use crate::ir::ops;
 use crate::ir::builder;
 mod pcrel;
-mod psin;
+mod ps_coverage;
+pub use ps_coverage::PixelPaths;
+pub(crate) mod psin;
 pub use psin::{PixelIo, pixel_io};
-mod rayquery;
+pub(crate) mod rayquery;
 pub use rayquery::{RayRegs, RayWalk, rayquery_walks};
 mod ray_nodes;
 mod reduce;
+mod resolve;
+pub use resolve::resolves_hits;
 pub mod rect_gs;
 mod rounding;
 mod rt_census;
 pub use rt_census::{Lift, ProgramCensus, Site, Totals, Verdict, rt_census};
 pub use rounding::{HalfRounding, follows as follows_half_rounding, rounds_by_mode};
+pub(crate) mod roots;
+pub use roots::{BINDINGS as ROOT_BINDINGS, Source as RootSource, MOST_CONSTANT_BYTES, PER_KIND as ROOTS_PER_KIND, Root, SET as ROOT_SET, SHIFTS as ROOT_SHIFTS, roots};
 mod salu;
 mod shape;
 pub use shape::{SpirvShape, spirv_shape};
 mod table_cbv;
-pub use table_cbv::{table_cbv_resources, table_views};
+pub(crate) use mem::gfx10_format_entry;
+pub use table_cbv::{root_views, table_cbv_resources, table_views};
+#[doc(hidden)]
+pub use mirror::census as mirror_census;
 mod target;
-pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, RayNodes, Target, Wave64};
+pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, NvkFeatures, RayNodes, Target, Wave64, WholeWaves};
 mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
-mod mesh_stream;
+pub(crate) mod mesh_stream;
 pub(crate) use mesh_stream::writes_memory;
-pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP};
+pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP, STREAM_INDEXED, STREAM_RECORD, STREAM_STEP};
 mod task;
 #[cfg(test)]
 mod tests;
 pub mod tsharp;
+mod thread_masks;
 mod turns;
 mod valu;
 pub(crate) mod wave64;
@@ -172,54 +192,13 @@ impl DispatchRow {
     pub const LINES: usize = 15;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct DispatchRows {
-    width: usize,
+pub struct DispatchCell;
+
+impl DispatchCell {
+    pub const WORDS: usize = 2;
+    pub const BYTES: u32 = 4 * Self::WORDS as u32;
+    pub const LINE: u32 = 64 / Self::BYTES;
 }
-
-impl DispatchRows {
-    pub const COMMON: usize = 4;
-
-    pub const fn new(user: u8) -> Self {
-        Self { width: if user > 10 { 7 } else { 6 } }
-    }
-
-    pub const fn count(self) -> usize {
-        if self.width == 6 { 7 } else { 6 }
-    }
-
-    pub const fn starts(self) -> std::ops::Range<usize> {
-        Self::COMMON + self.width..16
-    }
-
-    pub const fn words(self, index: usize) -> std::ops::Range<usize> {
-        let start = match index {
-            0 => Self::COMMON,
-            1 | 2 => 8 + index * 8,
-            _ => DISPATCH_THREADS as usize + 3 + (index - 3) * (self.width + 1),
-        };
-        start..start + self.width
-    }
-
-    pub const fn threads(self, index: usize) -> usize {
-        if index == 0 { DISPATCH_THREADS as usize } else { self.words(index).end }
-    }
-}
-
-const _: () = {
-    let mut user = 5;
-    while user <= 11 {
-        let layout = DispatchRows::new(user);
-        assert!(layout.words(0).end >= user as usize);
-        assert!(layout.starts().end - layout.starts().start == layout.count() - 1);
-        assert!(layout.starts().end <= layout.words(1).start);
-        assert!(layout.threads(1) < layout.words(2).start);
-        assert!(layout.threads(2) < layout.threads(0));
-        assert!(layout.threads(0) + 2 < layout.words(3).start);
-        assert!(layout.threads(layout.count() - 1) < 64);
-        user += 1;
-    }
-};
 
 pub const QUAD_HIDDEN: u32 = 63;
 pub const PIXEL_OFFSETS: u32 = 32;
@@ -259,7 +238,7 @@ impl MeshOffset {
         None
     }
 
-    fn delta(self, site: usize, offset: i32) -> Option<u32> {
+    pub(crate) fn delta(self, site: usize, offset: i32) -> Option<u32> {
         let delta = if site == self.first { 0 } else if site == self.next { 4 } else { return None };
         (offset as u32 == self.bytes + delta).then_some(delta)
     }
@@ -306,7 +285,7 @@ impl PixelOffsets {
         (0..8).find(|i| (self.word >> (4 * i)) & 15 == index)
     }
 
-    fn shift(self, inst: &crate::gfx10::Instruction, offset: i32) -> Option<u32> {
+    pub(crate) fn shift(self, inst: &crate::gfx10::Instruction, offset: i32) -> Option<u32> {
         let &[first, second] = inst.words.as_slice() else { return None };
         let (base, index) = Self::load(first, second)?;
         if base != self.base || offset as u32 != index << 5 {
@@ -319,6 +298,12 @@ impl PixelOffsets {
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
 mod mesh_abi;
 pub use mesh_abi::{MESH_GROUPS, MESH_ROW_COUNT};
+pub const MESH_SHAPE: u32 = 5;
+pub const MESH_SHAPE_WORD: u32 = 32 - MESH_SHAPE;
+pub const CULL_AHEAD: u32 = 1;
+pub const CULL_BEHIND: u32 = 2;
+pub const CULL_SMALL: u32 = 4;
+pub const CULL_OUTSIDE: u32 = 8;
 pub const MATERIAL_DRAW_COUNT: u32 = 6;
 pub const MATERIAL_WORDS: std::ops::Range<usize> = 8..17;
 
@@ -357,6 +342,16 @@ impl Variants {
         let at = u32::try_from(offset).ok()?;
         self.0.binary_search_by_key(&at, |&(o, _)| o).ok().map(|k| self.0[k].1)
     }
+}
+
+pub const ORDER: u32 = 40;
+pub const ORDER_WORDS: usize = 5;
+pub const ORDER_WINDOW: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Order {
+    Keys,
+    Body,
 }
 
 pub const PROBE_REGS: usize = 12;
@@ -434,6 +429,10 @@ pub fn rect_interpolates_all(code: &[u8], opts: &ShaderOptions) -> bool {
 
 pub fn written_outputs(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {
     lower::written_locations(code, opts)
+}
+
+pub fn graph_refusals() -> (u64, String) {
+    crate::ir::graph::refusals()
 }
 
 pub fn stores(code: &[u8]) -> bool {
@@ -527,6 +526,8 @@ pub struct StageInputs {
     pub user_sgpr_base: u8,
     pub vertex_buffer_extents: bool,
     pub ps_output_kinds: [u8; 8],
+    pub ps_normalized: u8,
+    pub ps_unused_channels: u32,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
     pub mesh_topology: MeshTopology,
@@ -541,6 +542,7 @@ pub struct StageInputs {
     pub dispatch_threads: bool,
     pub ps_per_sample: bool,
     pub ps_dual_source: bool,
+    pub no_hidden_pixels: bool,
     pub table_cbvs: Vec<crate::native::UsedResource>,
     pub table_views: Vec<crate::native::UsedResource>,
     pub pixel_offsets: Option<PixelOffsets>,
@@ -622,6 +624,7 @@ impl StageInputs {
             db_shader_control: self.db_shader_control,
             ps_per_sample: self.ps_per_sample,
             ps_dual_source: self.ps_dual_source,
+            no_hidden_pixels: self.no_hidden_pixels,
             vs_clip_cntl: self.vs_clip_cntl,
             vs_pos_format: self.vs_pos_format,
             mesh_max_vertices: self.mesh_limits[0].clamp(1, 256),
@@ -629,6 +632,9 @@ impl StageInputs {
             user_sgpr_base: u32::from(self.user_sgpr_base),
             vertex_buffer_extents: HashedVertexExtents(self.vertex_buffer_extents),
             ps_output_kinds: self.ps_output_kinds,
+            ps_normalized: self.ps_normalized,
+            ps_unused_channels: self.ps_unused_channels,
+            material_word: None,
             ngg_es_verts: self.ngg_es_verts,
             payload_bytes: self.payload_bytes,
             dispatch_threads: self.dispatch_threads,
@@ -651,6 +657,9 @@ impl StageInputs {
     }
 }
 
+/// Rows of [`ShaderOptions::rq_living_tops`], a power of two.
+pub const LIVING_TOPS: u32 = 256;
+
 #[derive(Debug, Clone)]
 pub struct ShaderOptions {
     /// Resolve the third sun cascade through its own depth descriptor.
@@ -662,7 +671,11 @@ pub struct ShaderOptions {
     pub child_fade: bool,
     /// Alpha-test the leaves the sun shadow rays meet, as the PS5 Pro does (`sun_alpha`).
     pub sun_alpha: bool,
+    /// That test reads the texture at its full size, not at the size of the sun's cone. For shadows nothing blurs, where
+    /// the cone's many rays make the softness.
+    pub sun_alpha_full: bool,
     pub raw_reflections: bool,
+    pub order: Option<Order>,
     pub stage: ShaderStage,
     pub target: Target,
     pub wave64: bool,
@@ -673,6 +686,9 @@ pub struct ShaderOptions {
     pub user_sgpr_count: u8,
     pub user_sgpr_base: u32,
     pub ps_output_kinds: [u8; 8],
+    pub ps_normalized: u8,
+    pub ps_unused_channels: u32,
+    pub material_word: Option<crate::lane::MaterialValue>,
     pub compute_rsrc2: u32,
     pub ps_input_addr: u32,
     pub ps_in_control: u32,
@@ -688,6 +704,9 @@ pub struct ShaderOptions {
     /// The pipeline blends with a second source (D3D12 `SRC1_*` factors): export 1 is that source,
     /// declared at Location 0 Index 1 as Vulkan dual-source blending reads it, not at Location 1.
     pub ps_dual_source: bool,
+    /// The draw's quad mask hides no pixel, so a pixel stage need not look for one.
+    pub no_hidden_pixels: bool,
+    pub fills_rect: bool,
     pub vs_clip_cntl: u32,
     pub vs_pos_format: u32,
     pub mesh_max_vertices: u32,
@@ -698,7 +717,6 @@ pub struct ShaderOptions {
     pub mesh_table: bool,
     pub row_param: Option<u8>,
     pub mesh_draws: bool,
-    pub dispatch_grid: bool,
     pub dispatch_rows: bool,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
@@ -714,7 +732,7 @@ pub struct ShaderOptions {
     /// Every buffer access translated in full on a GFX12 host too, none on the card's own buffer
     /// instructions (`native_buffers`): the reference the card tests hold those instructions to.
     pub full_buffers: bool,
-    pub gfx1151_buffers: bool,
+    pub gfx115_buffers: bool,
     pub card_missed: Option<u64>,
     pub card_range: Option<(u32, u32)>,
     pub card_check: Option<u64>,
@@ -723,10 +741,15 @@ pub struct ShaderOptions {
     pub vertex_buffer_extents: HashedVertexExtents,
     pub table_cbvs: HashedTableCbvs,
     pub table_views: Vec<crate::native::UsedResource>,
+    /// `Some(0)` forces translated ray queries down the miss path without reading a TLAS or counter.
     pub rq_null_tlas_counter: Option<u64>,
     /// A ray-tracing part's switch: the word's address and the part's bit. While the bit is set, this
     /// program's ray queries see no TLAS, so its rays miss; the host flips it live, with no new build.
     pub rq_part_off: Option<(u64, u32)>,
+    /// Where the host lists the [`LIVING_TOPS`] top-level structures that live, for structures outside the title's memory: its
+    /// address of one then holds the structure's address and row in the list, and rays miss where the two differ.
+    pub rq_living_tops: Option<u64>,
+    pub loop_cap: Option<LoopCap>,
     /// Opt-in fast lighting: set compile-time `FORCE_OPAQUE` on ray queries so the driver folds out
     /// candidate alpha-test callbacks and non-opaque traversal branches.
     pub rq_force_opaque: bool,
@@ -759,6 +782,9 @@ impl std::hash::Hash for ShaderOptions {
             user_sgpr_count,
             user_sgpr_base,
             ps_output_kinds,
+            ps_normalized,
+            ps_unused_channels,
+            material_word,
             compute_rsrc2,
             ps_input_addr,
             ps_in_control,
@@ -772,6 +798,8 @@ impl std::hash::Hash for ShaderOptions {
             ps_baryc_cntl,
             ps_per_sample,
             ps_dual_source,
+            no_hidden_pixels,
+            fills_rect,
             vs_clip_cntl,
             vs_pos_format,
             mesh_max_vertices,
@@ -782,7 +810,6 @@ impl std::hash::Hash for ShaderOptions {
             mesh_table,
             row_param,
             mesh_draws,
-            dispatch_grid,
             dispatch_rows,
             ngg_es_verts,
             payload_bytes,
@@ -794,7 +821,7 @@ impl std::hash::Hash for ShaderOptions {
             probe,
             card_formats,
             full_buffers,
-            gfx1151_buffers,
+            gfx115_buffers,
             card_missed,
             card_range,
             card_check,
@@ -805,6 +832,8 @@ impl std::hash::Hash for ShaderOptions {
             table_views,
             rq_null_tlas_counter,
             rq_part_off,
+            rq_living_tops,
+            loop_cap,
             rq_force_opaque,
             rq_tmax_cap,
             fast_lighting_gather,
@@ -818,8 +847,14 @@ impl std::hash::Hash for ShaderOptions {
             tree_fade,
             child_fade,
             sun_alpha,
+            sun_alpha_full,
             raw_reflections,
+            order,
         } = self;
+        if let Some(order) = order {
+            state.write(b"pengvin-lane-order-v2");
+            std::hash::Hash::hash(order, state);
+        }
         if let Some(offsets) = pixel_offsets {
             state.write(b"pengvin-pixel-offsets-v1");
             std::hash::Hash::hash(offsets, state);
@@ -833,6 +868,9 @@ impl std::hash::Hash for ShaderOptions {
         }
         if *sun_alpha {
             state.write(b"sun-alpha-v1");
+        }
+        if *sun_alpha_full {
+            state.write(b"sun-alpha-full-v1");
         }
         if *child_fade {
             state.write(b"tree-linked-child-endpoints-v2");
@@ -875,13 +913,23 @@ impl std::hash::Hash for ShaderOptions {
             guarded_lane_shuffle: _,
             widen_rcp_f16: _,
             nvidia_shapes: _,
+            nvidia_sm: _,
+            nvidia_tuning: _,
+            shared_loads: _,
             compute_ssa: _,
             nvk_ir: _,
             nvk_constants: _,
             nvk_blocks: _,
             nvk_vectors: _,
             nvk_texel_slots: _,
+            nvk_features: _,
             texel_windows: _,
+            card_windows: _,
+            joined_images: _,
+            card_cells: _,
+            flat_images: _,
+            short_stores: _,
+            lane_textures: _,
             turns: _,
             log2: _,
             flushes_f32_denormals: _,
@@ -893,16 +941,30 @@ impl std::hash::Hash for ShaderOptions {
             f2i_sat: _,
             rtz_f32: _,
             abs_as_select: _,
+            constant_phi_as_select: _,
+            view_facts: _,
+            root_buffers: _,
+            half_by_bit: _,
+            pixels,
+            fold_waves: _,
+            card_math: _,
             quad_mask_word,
             ray_traversal_primitive_culling: _,
             fast_shaders,
             automatic_shaders,
+            lane_flow: _,
+            lane_ir: _,
+            whole_waves,
+            lone_lanes: _,
+            image_handles: _,
+            ray_lanes: _,
+            ray_triangles,
         } = target;
         if *mesh_via_compute
             && (*stage == ShaderStage::Mesh
                 || *stage == ShaderStage::Pixel && (!target.nvk_ir || psin::primitive_count(*ps_in_control) != 0))
         {
-            state.write(b"mesh-stream-v1");
+            state.write(b"mesh-stream-v2");
         }
         if *stage == ShaderStage::Mesh && pixel_reads.0.is_some() && target.compact_mesh_streams() {
             state.write(b"pengvin-compact-mesh-stream-v1");
@@ -917,6 +979,18 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(user_sgpr_count, state);
         std::hash::Hash::hash(user_sgpr_base, state);
         std::hash::Hash::hash(ps_output_kinds, state);
+        if let Some(value) = material_word {
+            state.write(b"pengvin-material-word-v2");
+            std::hash::Hash::hash(value, state);
+        }
+        if *ps_unused_channels != 0 {
+            state.write(b"pengvin-ps-unused-v1");
+            state.write_u32(*ps_unused_channels);
+        }
+        if target.lane_ir && *ps_normalized != 0 {
+            state.write(b"pengvin-ps-normalized-v1");
+            state.write_u8(*ps_normalized);
+        }
         std::hash::Hash::hash(compute_rsrc2, state);
         std::hash::Hash::hash(ps_input_addr, state);
         std::hash::Hash::hash(ps_in_control, state);
@@ -950,9 +1024,6 @@ impl std::hash::Hash for ShaderOptions {
         if *mesh_draws {
             state.write(b"pengvin-mesh-materials-v1");
         }
-        if *dispatch_grid {
-            state.write(b"pengvin-dispatch-grid-v2");
-        }
         if *dispatch_rows {
             state.write(b"pengvin-dispatch-rows-v1");
         }
@@ -977,7 +1048,7 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(probe, state);
         std::hash::Hash::hash(card_formats, state);
         std::hash::Hash::hash(full_buffers, state);
-        if *gfx1151_buffers {
+        if *gfx115_buffers {
             state.write(b"pengvin-gfx1151-vsharp-v1");
         }
         std::hash::Hash::hash(gfx11_native_buffers, state);
@@ -993,6 +1064,31 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_seams(state);
         target.hash_extra_facts(state);
         target.hash_nvidia_shapes(state);
+        target.hash_lone_lanes(state);
+        if *stage == ShaderStage::Compute && !*wave64 {
+            target.hash_shared_loads(state);
+        }
+        let mut features = *target;
+        if *stage != ShaderStage::Compute {
+            features.nvidia_tuning &= !(1 << 8 | 1 << 14);
+        }
+        if *stage != ShaderStage::Mesh {
+            features.nvidia_tuning &= !(1 << crate::lane::LEAN_MESHES | 1 << crate::lane::PLIED_MESHES);
+        }
+        if *stage != ShaderStage::Pixel {
+            features.nvidia_tuning &= !(1 << 6 | 1 << 7 | 1 << 22 | 1 << 23);
+        }
+        if *ps_unused_channels == 0 {
+            features.nvidia_tuning &= !(1 << 17);
+        }
+        if table_views.is_empty() {
+            features.nvidia_tuning &= !(1 << 18);
+        }
+        if material_word.is_none() {
+            features.nvidia_tuning &= !(1 << 20);
+        }
+        features.hash_nvk_features(state);
+        target.hash_lane_textures(state);
         if self.compute_ssa() {
             state.write(b"pengvin-compute-ssa-v1");
         }
@@ -1028,11 +1124,48 @@ impl std::hash::Hash for ShaderOptions {
             }
             std::hash::Hash::hash(table_views, state);
         }
+        if target.joined_images {
+            state.write(b"pengvin-joined-images-v1");
+        }
+        if target.card_cells {
+            state.write(b"pengvin-card-cells-v1");
+        }
+        if target.flat_images {
+            state.write(b"pengvin-flat-images-v1");
+        }
+        if target.card_windows {
+            state.write(b"pengvin-card-windows-v1");
+            std::hash::Hash::hash(table_views, state);
+        }
+        if self.knows_views() && !self.nvk_views() {
+            if self.target.view_facts {
+                state.write(b"pengvin-view-facts-v1");
+            }
+            if self.root_buffers() {
+                state.write(b"pengvin-root-buffers-v1");
+            }
+            std::hash::Hash::hash(table_views, state);
+        }
+        if target.lane_ir && whole_waves.has(*stage) {
+            state.write(b"pengvin-whole-waves-v1");
+        }
+        if target.lane_ir {
+            state.write(b"pengvin-lane");
+            state.write(&crate::lane::VERSION.to_le_bytes());
+            state.write(&[u8::from(target.image_handles)]);
+            if crate::lane::module(self) {
+                state.write(&crate::ir::nir::NUMBERED_VERSION.to_le_bytes());
+            }
+            std::hash::Hash::hash(table_views, state);
+        }
         if target.nvk_ir && rq_part_off.is_some() {
             state.write(b"pengvin-nvk-rt-pages-v1");
         }
         if target.nvk_ir && self.compute_ssa() && *wave64 && *compute_rsrc2 == 0x194 && *vgprs == 72 {
             state.write(b"pengvin-nvk-material-class-v1");
+        }
+        if self.ray_lanes() {
+            state.write(b"pengvin-ray-lanes-v1");
         }
         if self.nvk_mesh() {
             state.write(b"pengvin-nvk-mesh-v3");
@@ -1040,11 +1173,26 @@ impl std::hash::Hash for ShaderOptions {
         if self.nvk_waves() {
             state.write(b"pengvin-nvk-waves-v4");
         }
+        if self.lane_flow() {
+            state.write(b"pengvin-lane-flow-v1");
+        }
         target.hash_partial_hw_f32_flush(state);
         target.hash_f2i_sat(state);
         target.hash_nir(state);
         target.hash_recode(state);
         target.hash_abs_as_select(state);
+        if target.abs_as_select && target.lane_ir {
+            state.write(b"pengvin-lane-abs-as-select-v1");
+        }
+        if self.card_math() {
+            target.hash_card_math(state);
+        }
+        target.hash_short_stores(state);
+        target.hash_constant_phi_as_select(state);
+        target.hash_half_by_bit(state);
+        if self.wave64 && self.stage == ShaderStage::Compute {
+            target.hash_fold_waves(state);
+        }
         target.hash_rtz_f32(state);
         target.hash_ray_traversal_primitive_culling(state);
         if target.rdna1_boxes() {
@@ -1060,6 +1208,16 @@ impl std::hash::Hash for ShaderOptions {
         }
         if !*fast_shaders {
             state.write(b"pengvin-fast-shaders-off-v1");
+            if self.native_rdna2_or_3() {
+                state.write(b"pengvin-rdna2-native-auto-v1");
+            }
+            if *automatic_shaders
+                && *stage == ShaderStage::Pixel
+                && target.gfx == HostGfx::Gfx10_3
+                && *wave64
+            {
+                state.write(b"pengvin-s36-rdna2-auto-v1");
+            }
         }
         // Auto and On translate this one program apart, so they may not share its key.
         if *automatic_shaders && lower::s45_material_options(self) {
@@ -1072,6 +1230,18 @@ impl std::hash::Hash for ShaderOptions {
         if let Some(part) = rq_part_off {
             state.write(b"pengvin-rq-part-off-v1");
             std::hash::Hash::hash(part, state);
+        }
+        if *ray_triangles && *stage == ShaderStage::Compute {
+            state.write(b"pengvin-ray-triangles-v1");
+        }
+        if let Some(list) = rq_living_tops {
+            state.write(b"pengvin-rq-living-tops-v2");
+            std::hash::Hash::hash(list, state);
+        }
+
+        if let Some(cap) = loop_cap {
+            state.write(b"pengvin-loop-cap-v1");
+            std::hash::Hash::hash(cap, state);
         }
         // Only when set: every key made without fast-lighting opaque rays stays as it was.
         if *rq_force_opaque {
@@ -1094,6 +1264,15 @@ impl std::hash::Hash for ShaderOptions {
         if *ps_dual_source {
             state.write(b"pengvin-ps-dual-source-v1");
         }
+        if *no_hidden_pixels {
+            state.write(b"pengvin-ps-no-hidden-pixels-v1");
+        }
+        if *fills_rect {
+            state.write(b"pengvin-vs-fills-rect-v1");
+        }
+        if *stage == ShaderStage::Pixel {
+            PixelPaths::hash(*pixels, state);
+        }
         if let Some(v) = variants {
             state.write(b"pengvin-variants-v1");
             std::hash::Hash::hash(v, state);
@@ -1112,7 +1291,9 @@ impl Default for ShaderOptions {
             tree_fade: false,
             child_fade: false,
             sun_alpha: false,
+            sun_alpha_full: false,
             raw_reflections: false,
+            order: None,
             stage: ShaderStage::Compute,
             target: Target::default(),
             wave64: true,
@@ -1124,6 +1305,9 @@ impl Default for ShaderOptions {
             user_sgpr_base: 0,
             vertex_buffer_extents: HashedVertexExtents(false),
             ps_output_kinds: [0; 8],
+            ps_normalized: 0,
+            ps_unused_channels: 0,
+            material_word: None,
             compute_rsrc2: 0,
             ps_input_addr: 0,
             ps_in_control: 0,
@@ -1137,6 +1321,8 @@ impl Default for ShaderOptions {
             ps_baryc_cntl: 0,
             ps_per_sample: false,
             ps_dual_source: false,
+            no_hidden_pixels: false,
+            fills_rect: false,
             vs_clip_cntl: 0,
             vs_pos_format: 0,
             mesh_max_vertices: 256,
@@ -1147,7 +1333,6 @@ impl Default for ShaderOptions {
             mesh_table: false,
             row_param: None,
             mesh_draws: false,
-            dispatch_grid: false,
             dispatch_rows: false,
             ngg_es_verts: 0,
             payload_bytes: 0,
@@ -1159,7 +1344,7 @@ impl Default for ShaderOptions {
             probe: None,
             card_formats: [0; 2],
             full_buffers: false,
-            gfx1151_buffers: false,
+            gfx115_buffers: false,
             card_missed: None,
             card_range: None,
             card_check: None,
@@ -1169,6 +1354,8 @@ impl Default for ShaderOptions {
             table_views: Vec::new(),
             rq_null_tlas_counter: None,
             rq_part_off: None,
+            rq_living_tops: None,
+            loop_cap: None,
             rq_force_opaque: false,
             rq_tmax_cap: None,
             fast_lighting_gather: false,
@@ -1218,6 +1405,40 @@ impl ShaderOptions {
             && self.target.addresses == Addresses::Direct && !self.strip_custom_ext_for_validation
     }
 
+    fn knows_views(&self) -> bool {
+        self.nvk_views()
+            || (self.target.view_facts || self.target.root_buffers)
+                && !self.table_views.is_empty()
+                && self.target.descriptors == Descriptors::Indexed
+                && self.harness.is_none()
+                && self.card_check.is_none()
+                && self.card_range.is_none()
+                && self.variants.is_none()
+    }
+
+    fn trusts_views(&self) -> bool {
+        self.nvk_views() || self.target.view_facts && self.knows_views()
+    }
+
+    pub fn texture_mirror(&self) -> bool {
+        self.target.nvk_features.has(NvkFeatures::TEXTURE_MIRROR)
+            && self.target.descriptors == Descriptors::Indexed
+            && self.target.addresses == Addresses::Direct
+            && !self.strip_custom_ext_for_validation
+    }
+
+    fn buffer_mirror(&self) -> bool {
+        self.texture_mirror() && self.target.nvk_features.has(NvkFeatures::BUFFER_MIRROR)
+    }
+
+    pub(crate) fn null_window(&self) -> bool {
+        self.nvk_constants() && self.target.nvk_features.has(NvkFeatures::NULL_WINDOW)
+    }
+
+    fn constant_buffers(&self) -> bool {
+        self.null_window() && self.target.nvk_features.has(NvkFeatures::CONSTANT_BUFFERS)
+    }
+
     fn nvk_views(&self) -> bool {
         !self.table_views.is_empty()
             && self.target.nvk_ir
@@ -1252,6 +1473,36 @@ impl ShaderOptions {
             && !self.strip_custom_ext_for_validation
     }
 
+    fn lane_flow(&self) -> bool {
+        self.target.lane_flow
+            && (self.target.nvidia_shapes || self.nvk_ir() || self.nvk_pixel())
+            && self.harness.is_none()
+            && self.probe.is_none()
+            && self.card_check.is_none()
+            && self.card_range.is_none()
+            && self.variants.is_none()
+    }
+
+    fn card_math(&self) -> bool {
+        self.target.card_math && (self.target.nvidia_shapes || self.stage == ShaderStage::Pixel)
+    }
+
+    fn ray_lanes(&self) -> bool {
+        self.target.ray_lanes
+            && self.stage == ShaderStage::Compute
+            && !self.wave64
+            && self.harness.is_none()
+            && self.probe.is_none()
+            && self.card_check.is_none()
+            && self.card_range.is_none()
+    }
+
+    fn nvk_threads(&self) -> bool {
+        self.target.nvk_features.has(NvkFeatures::WAVE_PHASES)
+            && self.stage != ShaderStage::Mesh
+            && (self.nvk_ir() || self.nvk_pixel())
+    }
+
     fn nvk_ir(&self) -> bool {
         self.target.nvk_ir
             && (self.compute_ssa() || self.target.mesh_via_compute && self.nvk_mesh())
@@ -1276,14 +1527,10 @@ impl ShaderOptions {
     }
 
     fn native_rdna2_or_3(&self) -> bool {
-        self.supports_mesh_draws()
-    }
-
-    fn supports_mesh_draws(&self) -> bool {
         self.native_rdna3()
             || (self.target.gfx == HostGfx::Gfx10_3
                 && self.target.native_lanes()
-                && self.target.fast_shaders
+                && (self.target.fast_shaders || self.target.automatic_shaders)
                 && !self.target.nvidia_shapes
                 && matches!(self.stage, ShaderStage::Mesh | ShaderStage::Pixel | ShaderStage::Compute)
                 && self.harness.is_none()
@@ -1291,6 +1538,10 @@ impl ShaderOptions {
                 && self.card_check.is_none()
                 && self.card_range.is_none()
                 && mem::native_buffers_allowed(self))
+    }
+
+    fn supports_mesh_draws(&self) -> bool {
+        self.native_rdna3() || (self.target.fast_shaders && self.native_rdna2_or_3())
     }
 
     fn supports_mesh_grid(&self, plan: &task::MeshPlan<'_>) -> bool {
@@ -1382,6 +1633,8 @@ pub enum SpirvError {
     UnsupportedOpcode { offset: usize, opcode: String },
     #[error("SPIR-V lowering error: {0}")]
     Lowering(String),
+    #[error("the halves of a 64-lane wave meet")]
+    HalvesMeet,
     #[error("GFX10 code at {offset:#x}: refused address: {reason}")]
     CodeAddress { offset: usize, reason: String },
 }
@@ -1495,7 +1748,7 @@ pub fn translate_gfx10_to_spirv(
     code: &[u8],
     options: &ShaderOptions,
 ) -> Result<CompiledShader, SpirvError> {
-    translate(code, options, None)
+    emit(code, options, None)
 }
 
 pub struct Decoded {
@@ -1511,27 +1764,39 @@ pub fn translate_variant(
     options: &ShaderOptions,
     previous: &mut Option<Box<Decoded>>,
 ) -> Result<CompiledShader, SpirvError> {
-    emit(code, options, None, Some(previous))
-}
-
-fn translate(
-    code: &[u8],
-    options: &ShaderOptions,
-    trace: Option<&mut family::Trace>,
-) -> Result<CompiledShader, SpirvError> {
-    emit(code, options, trace, None)
+    emit(code, options, Some(previous))
 }
 
 fn emit(
     code: &[u8],
     options: &ShaderOptions,
-    trace: Option<&mut family::Trace>,
     previous: Option<&mut Option<Box<Decoded>>>,
 ) -> Result<CompiledShader, SpirvError> {
     if let Some(seam) = options.target.unported() {
         return Err(SpirvError::Lowering(format!("the target asks for {seam}, which is not ported yet")));
     }
     float_mode::refuse_start(code, options.float_mode)?;
+    if options.target.lane_ir && !options.strip_custom_ext_for_validation
+        && !options.target.whole_waves.has(options.stage)
+    {
+        match crate::lane::translate(code, options) {
+            Ok(made) => return Ok(made),
+            Err(why) if crate::lane::module(options)
+                && !task::amplified(options)
+                && !(options.stage == ShaderStage::Mesh && options.nvk_ir()) =>
+            {
+                return Err(SpirvError::Lowering(why.0));
+            }
+            Err(_) => {
+                if crate::lane::title_closes() {
+                    return Err(SpirvError::Lowering("the title is closing".into()));
+                }
+            }
+        }
+    }
+    if options.order.is_some() {
+        return Err(SpirvError::Lowering("only a program told lane by lane can change its order".into()));
+    }
     let (cfg, rq_plan, paired_mesh) = lift(code, options, previous)?;
     let plan = task::analyze(&cfg, code, options)?;
     // The group keeps `Paired`'s flat shape; the lowering is the one for a host's own waves.
@@ -1539,6 +1804,29 @@ fn emit(
     let halves;
     let mut wave = wave64::Wave64Vars::analyze(&cfg, options, &rq_plan);
     wave.halves |= options.nvk_material(code);
+    if (!wave.halves || wave.split_fences) && wave64::foldable(&cfg, options, &rq_plan) {
+        if !wave.halves {
+            let apart = wave.without_meetings();
+            match lower::lower_program(&cfg, options, &plan, &rq_plan, flat, apart, None) {
+                Err(SpirvError::HalvesMeet) => {}
+                done => return done,
+            }
+        }
+        let threads: u32 = options.workgroup_size.iter().map(|&t| t.max(1)).product();
+        let lanes = Some(threads.div_ceil(64) * 32);
+        wave64::uniform_w64_census(|c| {
+            c.meetings.clear();
+            c.path = "folded";
+        });
+        match lower::lower_program(&cfg, options, &plan, &rq_plan, lanes, wave.folded(), None) {
+            Ok(done) => return Ok(done),
+            Err(why) => wave64::uniform_w64_census(|c| {
+                c.meetings.clear();
+                c.path = "";
+                c.unfolded = why.to_string();
+            }),
+        }
+    }
     let options = if wave.halves {
         halves = ShaderOptions {
             target: Target { wave64: Wave64::Native, ..options.target },
@@ -1548,10 +1836,18 @@ fn emit(
     } else {
         options
     };
-    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave, paired_mesh, trace)
+    lower::lower_program(&cfg, options, &plan, &rq_plan, flat, wave, paired_mesh)
 }
 
-fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {
+pub(crate) fn halves_cut(cfg: &cfg::Cfg, float_mode: u8) -> std::collections::HashSet<usize> {
+    rounding::by_instruction(cfg, float_mode)
+        .into_iter()
+        .filter(|&(_, how)| how == rounding::Rounds::TowardZero)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+pub(crate) fn lifted(code: &[u8], options: &ShaderOptions) -> Result<(cfg::Cfg, rayquery::Plan), SpirvError> {
     let (cfg, plan, _) = lift(code, options, None)?;
     Ok((cfg.into_owned(), plan))
 }
@@ -1592,6 +1888,11 @@ fn lift<'a>(
     } else {
         Cow::Owned(cfg::Cfg::build(code, wave64, vgprs)?)
     };
+    if options.target.lane_ir {
+        for (b, term) in crate::gfx10::blocks::endless(cfg.blocks.iter().map(|b| &b.term)) {
+            cfg.to_mut().blocks[b].term = term;
+        }
+    }
     if let Some(variants) = &options.variants {
         if options.wave64 || options.stage != ShaderStage::Compute {
             return Err(SpirvError::Lowering("merged programs are wave32 compute only".into()));
@@ -1647,6 +1948,9 @@ fn lift<'a>(
     } else {
         rayquery::Plan::default()
     };
+    if options.texture_mirror() && options.harness.is_none() && options.variants.is_none() {
+        mirror::open(&mut cfg, options.wave64);
+    }
     if !rq_plan.is_active() {
         fuse_waterfalls::fuse(&mut cfg, options);
         masked_exits::simplify(&mut cfg, options);
@@ -1737,6 +2041,14 @@ pub fn barrier_shape(code: &[u8], wave64: bool, stage: ShaderStage) -> Result<(B
 pub fn full_compute_waves([x, y, z]: [u32; 3]) -> bool {
     let threads = x.saturating_mul(y).saturating_mul(z);
     threads != 0 && threads.is_multiple_of(64)
+}
+
+pub fn is_nir(words: &[u32]) -> bool {
+    matches!(words, [crate::ir::nir::MAGIC, ..])
+}
+
+pub fn is_numbered(words: &[u32]) -> bool {
+    matches!(words, [crate::ir::nir::MAGIC, crate::ir::nir::NUMBERED_VERSION, ..])
 }
 
 pub fn is_module(words: &[u32]) -> bool {

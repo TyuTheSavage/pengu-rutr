@@ -5,11 +5,6 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_basic : require
-#ifdef REBASED
-#extension GL_EXT_nonuniform_qualifier : require
-#extension GL_EXT_samplerless_texture_functions : require
-#extension GL_EXT_shader_image_load_formatted : require
-#endif
 
 // Final gather shares the spatial search, SH evaluation and outputs.
 // The transmission program reads the second tile list and gathers t387.
@@ -21,77 +16,6 @@ layout(push_constant, std430) uniform Inputs {
     uint p[64];
 } root;
 
-#ifdef REBASED
-#include "indexed_buffers.glsl"
-#include "indexed_math.glsl"
-
-layout(set = 0, binding = 1) uniform sampler gSamplers[];
-layout(set = 0, binding = 3) uniform texture2D gTex2dF[];
-layout(set = 0, binding = 12) uniform utexture2D gTex2dU[];
-layout(set = 0, binding = 30) uniform image2D gImg2dF[];
-layout(set = 0, binding = 37) uniform uimage2D gImg2dU[];
-
-const uint RAW_IMG_2D = 0x1u;
-const uint RAW_IMG_2D_D16 = 0x200001u;
-const uint RAW_SAMPLE_LOD = 0x11u;
-const uint RAW_BUF = 0x9u;
-const uint RAW_BUF_SCALAR = 0x80009u;
-const uint RAW_BUF_FMT = 0x100009u;
-
-layout(constant_id = 0) const uint SAMPLER_LINEAR_CLAMP = 0u;
-layout(constant_id = 1) const uint SAMPLER_LINEAR_WRAP = 0u;
-
-uvec4 slot0Desc(uint off) { return loadDesc(root.p[4], off); }
-uvec4 slot1Desc(uint off) { return loadDesc(root.p[5], off); }
-TSharp slot0Img(uint off) { return loadTSharp(root.p[4], off); }
-TSharp slot1Img(uint off) { return loadTSharp(root.p[5], off); }
-
-vec4 rawImageLoadF(uint f, TSharp h, ivec4 coord, int s) {
-    if ((h.x >> 16u) != 0x4E56u) return vec4(0.0);
-    if ((h.x & 0x40u) != 0u) {
-        if (h.z == 0u) return vec4(0.0);
-        return imageLoad(gImg2dF[h.z], coord.xy);
-    }
-    if (h.y == 0u) return vec4(0.0);
-    return texelFetch(gTex2dF[h.y], coord.xy, 0);
-}
-
-uvec4 rawImageLoadU(uint f, TSharp h, ivec4 coord, int s) {
-    if ((h.x >> 16u) != 0x4E56u) return uvec4(0u);
-    if ((h.x & 0x40u) != 0u) {
-        if (h.z == 0u) return uvec4(0u);
-        return imageLoad(gImg2dU[h.z], coord.xy);
-    }
-    if (h.y == 0u) return uvec4(0u);
-    return texelFetch(gTex2dU[h.y], coord.xy, 0);
-}
-
-vec4 rawSample(uint f, TSharp h, uint sampSlot, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off) {
-    if ((h.x >> 16u) != 0x4E56u || h.y == 0u) return vec4(0.0);
-    return textureLod(sampler2D(gTex2dF[h.y], gSamplers[sampSlot]), coords.xy, aux.x);
-}
-
-void rawImageStoreF(uint f, TSharp h, ivec4 coord, int s, vec4 data) {
-    if ((h.x >> 16u) != 0x4E56u || h.z == 0u) return;
-    imageStore(gImg2dF[h.z], coord.xy, data);
-}
-
-void rawImageStoreU(uint f, TSharp h, ivec4 coord, int s, uvec4 data) {
-    if ((h.x >> 16u) != 0x4E56u || h.z == 0u) return;
-    imageStore(gImg2dU[h.z], coord.xy, data);
-}
-
-void rawImageStoreD16(uint f, TSharp h, ivec4 coord, int s, uvec2 data) {
-    if ((h.x >> 16u) != 0x4E56u || h.z == 0u) return;
-    uint nc = (h.x >> 4u) & 3u;
-    if (nc == 1u) {
-        imageStore(gImg2dU[h.z], coord.xy, uvec4(0u));
-    } else {
-        imageStore(gImg2dF[h.z], coord.xy, vec4(0.0));
-    }
-}
-
-#else
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];
 };
@@ -291,7 +215,6 @@ uvec2 fmtLoad2(uvec4 d, uint idx) {
 
 #endif
 #define LOG2(x) log2(x)
-#endif
 
 float sat(float x) {
     return nclamp(x, 0.0, 1.0);
@@ -508,18 +431,9 @@ Transmission transmission(ivec2 cell, uint surface) {
         uvec2 choices = cbvLoad2(slot0Desc(0x3e0u), 0x5e0u);
         uint index = tag > 32767u ? choices.x : choices.y;
         uvec4 desc = rawBuffer(slot0Desc(0x660u));
-#ifdef REBASED
-        // The rebased loads take no immediate offset; pass it as the scalar one.
-        precise vec3 radii = 0.001 * uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 16u, 0u, 0u));
-#else
         precise vec3 radii = 0.001 * uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 0u, 0u, 16u));
-#endif
         if (0.0 < max(radii.x, max(radii.y, radii.z))) {
-#ifdef REBASED
-            vec3 curve = uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 36u, 0u, 0u));
-#else
             vec3 curve = uintBitsToFloat(rawBufLoad3(RAW_BUF, desc, index * 48u, 0u, 0u, 36u));
-#endif
             precise float t = exp2(curve.x * LOG2(1.0 - opacity));
             precise float n = uintBitsToFloat(0xbef6384fu) * fma(curve.z - curve.y, t, curve.y);
             precise vec3 e = exp2(vec3(n) * (1.0 / max(vec3(0.0001), radii)));
@@ -867,7 +781,7 @@ void main() {
     precise float l3 = sqrt(fma(bn3.z, bn3.z, fma(bn3.x, bn3.x, bn3.y * bn3.y)));
     precise float l4 = sqrt(fma(bn4.z, bn4.z, fma(bn4.x, bn4.x, bn4.y * bn4.y)));
 
-    const float tapW = uintBitsToFloat(0x3f4ccccdu);
+    const float tapW = 0.8;
     bool ok1 = -(surfN.x * bn1.x) < fma(surfN.y, bn1.y, surfN.z * bn1.z);
     float w1 = ok1 ? tapW : 0.0;
     float wSum = ok1 ? uintBitsToFloat(0x3fe66666u) : 1.0;

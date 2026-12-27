@@ -9,10 +9,15 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
-#include "typed_buffer_gfx12.glsl"
 
 layout(local_size_x = 256) in;
 layout(push_constant, std430) uniform Root { uint word[64]; } root;
+
+#ifdef PENGVIN_NVK
+#include "nvk.glsl"
+#define readKey(buf, i) texelU(buf, i).x
+#else
+#include "typed_buffer_gfx12.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
 
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint loadKey(uint flags, uvec4 desc, uint offset, uint scalarOffset, uint index, uint base);
@@ -27,11 +32,18 @@ uint readKey(TypedBuf buf, uint i) {
     uint key = loadKey(0x100009u, buf.desc, offset, 0, 0, 0);
     return buf.fillW && offset == 0x80000000u ? 0u : key;
 }
+#endif
 
 shared uint bucket[256];
 shared uint prefix[8];
 
-#ifdef AHEAD
+#ifdef PENGVIN_NVK
+void readAhead(uvec3 buf, uint first, uint count, out uint keys[AHEAD]) {
+    [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+        keys[k] = texelU(buf, first + 256u * k).x;
+    }
+}
+#elif defined(AHEAD)
 bool dense(TypedBuf buf, uint count) {
     uint hi, lo;
     umulExtended(count, buf.stride, hi, lo);
@@ -49,20 +61,33 @@ void readAhead(TypedBuf buf, uint first, uint count, out uint keys[AHEAD]) {
 
 void main() {
     if (gl_WorkGroupID.x != 0u) return;
+#ifdef PENGVIN_NVK
+    uint table = root.word[5];
+    uint count = readKey(tableTexels(table, 64u), root.word[6]);
+#else
     Table table = Table(uint64_t(root.word[5] & ~3u));
     uvec4 counter = table.data[4];
     uint count = readKey(typedBuf(counter, false), root.word[6] + laneBias(counter));
+#endif
     uint tid = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
     bucket[tid] = 0u;
     barrier();
+#ifdef PENGVIN_NVK
+    uvec3 inputKeys = tableTexels(table, 0u), outputKeys = tableTexels(table, 32u);
+    count = subgroupBroadcastFirst(count);
+    const bool ahead = true;
+#else
     uvec4 source = table.data[0];
     TypedBuf inputKeys = typedBuf(source, false);
     uint bias = laneBias(source);
+#endif
 #ifdef AHEAD
+#ifndef PENGVIN_NVK
     count = subgroupBroadcastFirst(count);
     uvec4 destination = table.data[2];
     TypedBuf outputKeys = typedBuf(destination, true);
     bool ahead = bitfieldExtract(source.w | destination.w, 23, 1) == 0u && dense(inputKeys, count) && dense(outputKeys, count);
+#endif
     uint keys[AHEAD];
     if (ahead) {
         for (uint i = tid; i < count; i += 256u * AHEAD) {
@@ -73,10 +98,14 @@ void main() {
         }
     } else
 #endif
+#ifdef PENGVIN_NVK
+    {}
+#else
     for (uint i = tid; i < count; i += 256u) {
         uint key = readKey(inputKeys, i + bias);
         atomicAdd(bucket[key >> 24u], 1u);
     }
+#endif
     barrier();
 
     uint n = bucket[tid];
@@ -99,20 +128,26 @@ void main() {
             }
             [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
                 if (i + 256u * k < count) {
+#ifdef PENGVIN_NVK
+                    writeTexel(outputKeys, slots[k], uvec4(keys[k]));
+#else
                     storeKey(0x100009u, outputKeys.desc, slots[k] * outputKeys.stride + outputKeys.bias, 0, 0, 0, uvec4(keys[k]));
+#endif
                 }
             }
         }
         return;
     }
-#else
+#elif !defined(PENGVIN_NVK)
     uvec4 destination = table.data[2];
     TypedBuf outputKeys = typedBuf(destination, true);
 #endif
+#ifndef PENGVIN_NVK
     for (uint i = tid; i < count; i += 256u) {
         uint key = readKey(inputKeys, i + bias);
         uint slot = atomicAdd(bucket[key >> 24u], 1u);
         uint offset = recordOffset(outputKeys, slot + laneBias(destination));
         storeKey(0x100009u, outputKeys.desc, offset, 0, 0, 0, uvec4(key));
     }
+#endif
 }

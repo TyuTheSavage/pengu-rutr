@@ -40,6 +40,10 @@ pub fn dstorage_pager_twin_notices() -> [u64; 2] {
     modules::dstorage::destinations::pager_twin_notices()
 }
 
+pub fn on_dstorage_pager_landing(tell: fn(usize, usize)) {
+    modules::dstorage::destinations::on_pager_landing(tell);
+}
+
 /// How many DirectStorage destinations given in the NV05 pager's window B were written at their
 /// window-A twin.
 pub fn dstorage_pager_cpu_views() -> u64 {

@@ -1,5 +1,7 @@
 //! 32-byte `CBV_SRV_UAV` slots, 16-byte `SAMPLER`, 64-byte `RTV`/`DSV` (`RtvDsvRecord`); `GPU VA == CPU VA`.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use crate::d3d12x::backend::UnifiedArena;
 use crate::d3d12x::descriptors::slot;
 use crate::object::{
@@ -33,11 +35,54 @@ struct DescriptorHeap {
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
         slot::heap_destroyed(self.desc, self.start);
+        if self.desc[0] == 0 {
+            views(|held| held.retain(|heap| heap.start != self.start));
+            let_go(self.start);
+        }
     }
 }
 
 fn heap<'a>(this: This) -> &'a DescriptorHeap {
     unsafe { &*this.cast::<DescriptorHeap>() }
+}
+
+fn views<T>(with: impl FnOnce(&mut Vec<std::ops::Range<u64>>) -> T) -> T {
+    static HELD: pengvin_probe::Mutex<Vec<std::ops::Range<u64>>> = pengvin_probe::Mutex::new(Vec::new());
+    with(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub(crate) fn view_heap_at(at: u64) -> Option<std::ops::Range<u64>> {
+    views(|held| held.iter().find(|heap| heap.contains(&at)).cloned())
+}
+
+static UNKEPT: AtomicBool = AtomicBool::new(false);
+
+struct Kept(u64, u64);
+
+static KEPT: pengvin_probe::Mutex<Vec<Kept>> = pengvin_probe::Mutex::new(Vec::new());
+
+#[inline]
+pub(crate) fn keep_tables_in_ram() {
+    if UNKEPT.load(Relaxed) && UNKEPT.swap(false, Relaxed) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        for heap in views(|held| held.clone()) {
+            if !kept.iter().any(|kept| kept.0 == heap.start) {
+                let bytes = (heap.end - heap.start) as usize;
+                kept.push(Kept(heap.start, crate::um::keep(heap.start as usize, bytes, crate::um::Keep::Tables)));
+                tracing::info!(start = format_args!("{:#x}", heap.start), mib = bytes >> 20, "the title's descriptor tables stay in RAM, where they are read as lists are planned");
+            }
+        }
+    }
+}
+
+fn let_go(start: u64) {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).retain(|kept| {
+        let stays = kept.0 != start;
+        if !stays {
+            crate::um::unkeep(kept.1);
+        }
+        stays
+    });
 }
 
 pub(crate) fn heap_kind_and_start(this: This) -> Option<(u32, u64)> {
@@ -121,6 +166,10 @@ pub(crate) extern "win64" fn create_heap(
         }
     };
     slot::heap_created(desc, start, size, placed);
+    if desc[0] == 0 {
+        views(|held| held.push(start..start + size));
+        UNKEPT.store(true, Relaxed);
+    }
     let h = Box::new(DescriptorHeap {
         object: Object::new(&HEAP_FUNCTIONS),
         desc,

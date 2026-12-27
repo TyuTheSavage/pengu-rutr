@@ -4,6 +4,9 @@ use super::ffi::*;
 use super::image::{NativeImage, RenderUse};
 use pengvin_probe::Mutex;
 
+pengvin_core::switch!(STACK_HDR = "dev.gpu.stack_hdr", NvidiaAndNvk, Launch,
+    "Blends an unscaled interface onto its HDR scene and encodes both in one pass.");
+
 pub mod floating;
 pub mod grade;
 mod layers;
@@ -118,6 +121,7 @@ struct OverlayTimes {
 
 #[derive(Clone, Copy)]
 enum Hdr {
+    Stack(VkPipeline),
     Grid((VkImage, VkImageView, VkExtent2D)),
     Unchanged,
 }
@@ -397,6 +401,7 @@ pub struct Composer {
     can_correct: bool,
     colour_filter: &'static std::sync::atomic::AtomicBool,
     unchanged: VkPipeline,
+    stacked: [[VkPipeline; 2]; 2],
     combine: VkPipeline,
     staging: Mutex<Grids>,
     phase_layers: Mutex<Vec<Grids>>,
@@ -500,6 +505,7 @@ impl Composer {
             can_correct: grade.is_some(),
             colour_filter,
             unchanged: VK_NULL_HANDLE,
+            stacked: [[VK_NULL_HANDLE; 2]; 2],
             combine: VK_NULL_HANDLE,
             staging: Mutex::new(Grids::default()),
             phase_layers: Mutex::new(Vec::new()),
@@ -541,7 +547,7 @@ impl Composer {
             grade.is_some() as u32,
             r, g, b, highlights, saturation, vibrance, contrast,
         ];
-        self.pipeline(vertex, &filter.shader(), constants, over, format)
+        self.pipeline(vertex, &filter.shader(), constants, over && filter != Filter::Stack, format)
     }
 
     /// The planes' pipelines onto the grid (`onto` 1), and for SDR onto the target too.
@@ -574,6 +580,21 @@ impl Composer {
             vertex, (Space::Srgb, false, false, Filter::Bilinear), self.format, None,
         )?;
         self.unchanged = self.pipeline(vertex, &builtin!("unchanged"), [], false, self.format)?;
+        if STACK_HDR.on() && self.ctx.properties.vendor_id == pengvin_core::gpu::NVIDIA {
+            for correction in std::iter::once(None).chain(grade.map(Some)) {
+                for srgb in [false, true] {
+                    let settings = (Space::Srgb, true, srgb, Filter::Stack);
+                    let pipeline = self.plane_pipeline(vertex, settings, self.format, correction);
+                    self.stacked[usize::from(correction.is_some())][usize::from(srgb)] = match pipeline {
+                        Ok(pipeline) => pipeline,
+                        Err(why) => {
+                            tracing::warn!(?why, "using the HDR grid instead of the single pass");
+                            VK_NULL_HANDLE
+                        }
+                    };
+                }
+            }
+        }
         Ok(())
     }
 
@@ -836,12 +857,36 @@ impl Composer {
             Overlays::default());
     }
 
+    fn stack_hdr(&self, planes: &[Plane], extent: VkExtent2D) -> Option<VkPipeline> {
+        let [scene, hud] = planes else { return None };
+        let pipeline = self.stacked[usize::from(self.correcting(scene))][usize::from(hud.image.format_info.is_srgb)];
+        if pipeline == VK_NULL_HANDLE || scene.space != Space::Pq || hud.space != Space::Srgb
+            || scene.key.is_some_and(|key| key[3] > 0.0)
+        {
+            return None;
+        }
+        let whole = Placed {
+            viewport: VkViewport {
+                x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32,
+                minDepth: 0.0, maxDepth: 1.0,
+            },
+            uv: [0.0, 0.0, 1.0, 1.0],
+            footprint: [1.0, 1.0],
+        };
+        planes.iter().all(|plane| {
+            plane.shape().covers(extent) && plane_filter(true, plane.image, &whole) == TEXEL_SLOT
+        }).then_some(pipeline)
+    }
+
     /// An HDR10 composition of `planes`, whatever their spaces, in their order.
     pub(crate) fn prepare_hdr10<'a>(
         &self,
         planes: &[Plane<'a>],
         extent: VkExtent2D,
     ) -> Result<HdrComposition<'a>, VkError> {
+        if let Some(pipeline) = self.stack_hdr(planes, extent) {
+            return Ok(HdrComposition { planes: planes.to_vec(), extent, hdr: Hdr::Stack(pipeline) });
+        }
         let lone = match planes {
             [plane]
                 if plane.space == Space::Pq
@@ -867,7 +912,10 @@ impl Composer {
             && planes.iter().all(|p| p.space == Space::Srgb && p.image.desc.dxgi_format == 28)
             && shapes[0].rect() == [0, 0, shapes[0].width as i32, shapes[0].height as i32]
             && shapes[0].spot() == [0.0, 0.0, 1.0, 1.0]
-            && placed[0].is_some_and(|p| p.footprint == [1.0, 1.0])
+            && placed[0].is_some_and(|p| {
+                p.footprint == [1.0, 1.0]
+                    || crisp_reduction([shapes[0].width, shapes[0].height], &p)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,7 +1003,7 @@ impl Composer {
         mut hdr: Option<Hdr>,
         mut overlays: Overlays<'_>,
     ) -> Option<u64> {
-        if matches!(hdr, Some(Hdr::Unchanged)) && !overlays.is_empty() {
+        if matches!(hdr, Some(Hdr::Unchanged | Hdr::Stack(_))) && !overlays.is_empty() {
             if let Some(grid) = self.grid(extent) {
                 hdr = Some(Hdr::Grid(grid));
             } else {
@@ -1066,7 +1114,19 @@ impl Composer {
                 self.barrier(cmd, Some(&WRITTEN), &[to_draw]);
                 let first = placed.first().and_then(Option::as_ref);
                 self.begin(cmd, view, extent, scene_load_op(first, extent));
-                if let Some(Hdr::Unchanged) = hdr {
+                if let Some(Hdr::Stack(pipeline)) = hdr {
+                    let [scene, hud] = planes else { unreachable!() };
+                    self.bind_texture(cmd, 1, hud.image.default_view, VK_IMAGE_LAYOUT_GENERAL);
+                    self.draw(
+                        cmd,
+                        pipeline,
+                        scene.image.default_view,
+                        VK_IMAGE_LAYOUT_GENERAL,
+                        (extent.width, extent.height),
+                        first.unwrap(),
+                        hud.key,
+                    );
+                } else if let Some(Hdr::Unchanged) = hdr {
                     if let ([plane], [Some(whole)]) = (planes, placed.as_slice()) {
                         self.draw(
                             cmd,
@@ -1107,7 +1167,8 @@ impl Drop for Composer {
         unsafe {
             let pipelines = self.pipelines.into_iter().flatten().flatten().flatten().flatten();
             let graded = self.graded.into_iter().flatten().flatten().flatten();
-            for p in pipelines.chain(graded).chain([self.unchanged, self.combine]) {
+            let stacked = self.stacked.into_iter().flatten();
+            for p in pipelines.chain(graded).chain(stacked).chain([self.unchanged, self.combine]) {
                 if p != VK_NULL_HANDLE {
                     (dev.destroy_pipeline)(device, p, std::ptr::null());
                 }
@@ -1121,6 +1182,7 @@ impl Filter {
         match self {
             Self::Bilinear => builtin!("plane0"),
             Self::Texel => builtin!("plane1"),
+            Self::Stack => builtin!("stack_hdr"),
             Self::Aligned(2) | Self::Area(2) => builtin!("plane2"),
             Self::Aligned(3) | Self::Area(3) => builtin!("plane3"),
             Self::Aligned(4) | Self::Area(4) => builtin!("plane4"),
@@ -1135,6 +1197,7 @@ impl Filter {
 pub(crate) enum Filter {
     Bilinear,
     Texel,
+    Stack,
     Area(u32),
     Aligned(u32),
     AreaLoop,
@@ -1174,6 +1237,14 @@ fn aligned_taps(src: u32, dst: f32) -> Option<u32> {
     let taps = src.div_ceil(dst);
     let extra = src - (taps - 1) * dst;
     dst.is_multiple_of(extra).then_some(taps)
+}
+
+const CRISP_MAX: f32 = 1.34;
+
+fn crisp_reduction(size: [u32; 2], placed: &Placed) -> bool {
+    FILTERS.get(reduction(size, placed)) == Some(&Filter::Aligned(2))
+        && placed.footprint[0] < CRISP_MAX
+        && placed.footprint[1] < CRISP_MAX
 }
 
 fn reduction([width, height]: [u32; 2], placed: &Placed) -> usize {

@@ -191,6 +191,9 @@ pub(crate) enum Native {
     RemoveWeapon,
     ExplosionNearby,
     LastVehicle,
+    HaltVehicle,
+    ResumeVehicle,
+    ModelDimensions,
     PopulationType,
     PassengerCapacity,
     SeatOccupant,
@@ -551,7 +554,10 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
         0x44F_D090,
     ),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 57] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 60] = [
+    (Native::HaltVehicle, "BRING_VEHICLE_TO_HALT", 0x61CD_95DF_D9F4_170F, 0x4A7_F340),
+    (Native::ResumeVehicle, "STOP_BRINGING_VEHICLE_TO_HALT", 0x0225_E7D1_83F9_CCF4, 0x4A9_58C0),
+    (Native::ModelDimensions, "GET_MODEL_DIMENSIONS", 0x2FAB_5818_2347_222A, 0x3E8_67B0),
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
     (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
     (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
@@ -1894,7 +1900,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     };
     // The Discord status reads the player through these natives when mission or location is on, and
     // keyboard and mouse the player's seat (`vehicle_seat.rs`).
-    let seat = !downtown && flight.is_none() && rico::enabled();
+    let seat = !downtown && flight.is_none() && crate::vehicle_seat::wanted();
     let presence_natives = presence_for_hook.is_some() || seat;
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
@@ -2121,6 +2127,7 @@ unsafe fn install(
     let checking_view = crate::route::checking_view();
     let startup = downtown || flight || checking_view || route_startup;
     let player = presence && rico::enabled();
+    let seat = presence && crate::vehicle_seat::wanted();
     let player_camera = |native| player && matches!(native, Native::IsGameplayCamRendering | Native::IsCutscenePlaying);
     let active = NATIVES
         .iter()
@@ -2133,15 +2140,15 @@ unsafe fn install(
         .chain(LOADING_NATIVES.iter().filter(|_| startup))
         .chain(STARTUP_NATIVES.iter().filter(|n| startup || player_camera(n.0)))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
-        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant))))
+        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (seat && matches!(n.0, Native::SeatOccupant))))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
-        (presence && matches!(native.0, Native::GetEntityModel))
+        ((presence || flight) && matches!(native.0, Native::GetEntityModel))
             || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
-            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed))
+            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
     });
     let active = active.chain(extra_menu)
-        .chain(RICO_NATIVES.iter().take(if player { RICO_NATIVES.len() } else { 0 }));
+        .chain(RICO_NATIVES.iter().take(if seat { RICO_NATIVES.len() } else { 0 }));
     let required = active.clone().count();
     let reads = LOADING_NATIVES
         .iter()

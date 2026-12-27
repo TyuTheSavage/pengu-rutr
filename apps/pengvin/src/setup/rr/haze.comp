@@ -1,0 +1,26 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D small;
+layout(binding = 1, rgba16f) writeonly uniform image2D spread;
+layout(push_constant) uniform Constants { ivec2 way; };
+
+const int REACH = 8;
+
+// The light a film on glass scatters: most of it close by, and some far.
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(spread);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 wide = vec2(1.2, 3.75) * float(size.y) / 180.0;
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    [[unroll]] for (int i = -REACH; i <= REACH; ++i) {
+        vec2 near = exp(-0.5 * float(i * i) / (wide * wide)) / wide;
+        float weight = 0.6 * near.x + 0.4 * near.y;
+        ivec2 q = p + i * way;
+        total += weight;
+        if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size))) sum += texelFetch(small, q, 0) * weight;
+    }
+    imageStore(spread, p, sum / total);
+}

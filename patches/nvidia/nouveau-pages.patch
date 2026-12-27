@@ -1,0 +1,2053 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if000c.h b/drivers/gpu/drm/nouveau/include/nvif/if000c.h
+index a5a182b..e2d1d74 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if000c.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if000c.h
+@@ -77,12 +77,14 @@ struct nvif_vmm_raw_v0 {
+ #define NVIF_VMM_RAW_V0_MAP	0x2
+ #define NVIF_VMM_RAW_V0_UNMAP	0x3
+ #define NVIF_VMM_RAW_V0_SPARSE	0x4
++#define NVIF_VMM_RAW_V0_FLUSH	0x5
+ 	__u8  op;
+ 	__u8  sparse;
+ 	__u8  ref;
+ 	__u8  shift;
+ 	__u32 argc;
+-	__u8  pad01[7];
++	__u8  defer;
++	__u8  pad01[6];
+ 	__u64 addr;
+ 	__u64 size;
+ 	__u64 offset;
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/os.h b/drivers/gpu/drm/nouveau/include/nvif/os.h
+index 4a1123b..26cd5ca 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/os.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/os.h
+@@ -47,6 +47,9 @@
+ #define iowrite32_native iowrite32
+ #endif
+ 
++#if defined(CONFIG_64BIT) && !defined(__BIG_ENDIAN)
++#define iowrite64_native(v,p) writeq((v), (p))
++#else
+ #define iowrite64_native(v,p) do {                                             \
+ 	u32 __iomem *_p = (u32 __iomem *)(p);                                  \
+ 	u64 _v = (v);                                                          \
+@@ -54,3 +57,4 @@
+ 	iowrite32_native(upper_32_bits(_v), &_p[1]);                           \
+ } while(0)
+ #endif
++#endif
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/vmm.h b/drivers/gpu/drm/nouveau/include/nvif/vmm.h
+index 0ecedd0..b7b222a 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/vmm.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/vmm.h
+@@ -53,5 +53,6 @@ int nvif_vmm_raw_map(struct nvif_vmm *vmm, u64 addr, u64 size, u8 shift,
+ 		     void *argv, u32 argc, struct nvif_mem *mem, u64 offset);
+ int nvif_vmm_raw_unmap(struct nvif_vmm *vmm, u64 addr, u64 size,
+ 		       u8 shift, bool sparse);
++int nvif_vmm_raw_flush(struct nvif_vmm *vmm);
+ int nvif_vmm_raw_sparse(struct nvif_vmm *vmm, u64 addr, u64 size, bool ref);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h b/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h
+index fc0f389..9e1a719 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h
+@@ -44,6 +44,7 @@ struct nvkm_memory_func {
+ struct nvkm_memory_ptrs {
+ 	u32 (*rd32)(struct nvkm_memory *, u64 offset);
+ 	void (*wr32)(struct nvkm_memory *, u64 offset, u32 data);
++	void (*wr64)(struct nvkm_memory *memory, u64 offset, u64 data);
+ };
+ 
+ void nvkm_memory_ctor(const struct nvkm_memory_func *, struct nvkm_memory *);
+@@ -83,8 +84,12 @@ void nvkm_memory_tags_put(struct nvkm_memory *, struct nvkm_device *,
+ 
+ #define nvkm_wo64(o,a,d) do {                                                  \
+ 	u64 __a = (a), __d = (d);                                              \
+-	nvkm_wo32((o), __a + 0, lower_32_bits(__d));                           \
+-	nvkm_wo32((o), __a + 4, upper_32_bits(__d));                           \
++	if ((o)->ptrs->wr64) {                                                 \
++		(o)->ptrs->wr64((o), __a, __d);                                \
++	} else {                                                               \
++		nvkm_wo32((o), __a + 0, lower_32_bits(__d));                   \
++		nvkm_wo32((o), __a + 4, upper_32_bits(__d));                   \
++	}                                                                      \
+ } while(0)
+ 
+ #define nvkm_robj(o,a,p,s) do {                                                \
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
+index abcb0db..0968636 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
+@@ -19,6 +19,7 @@ struct nvkm_vma {
+ 	bool busy:1; /* Region busy (for temporarily preventing user access). */
+ 	bool mapped:1; /* Region contains valid pages. */
+ 	bool no_comp:1; /* Force no memory compression. */
++	bool defer:1;
+ 	struct nvkm_memory *memory; /* Memory currently mapped into VMA. */
+ 	struct nvkm_tags *tags; /* Compression tag reference. */
+ };
+@@ -100,6 +101,7 @@ struct nvkm_vmm_map {
+ 	const struct nvkm_vmm_page *page;
+ 
+ 	bool no_comp;
++	bool defer;
+ 	struct nvkm_tags *tags;
+ 	u64 next;
+ 	u64 type;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index b9ae498..d360e57 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -327,6 +327,10 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 			nouveau_gem_can_place(nouveau_cli_uvmm_locked(cli)) ?
+ 			NOUVEAU_GEM_PLACE_VERSION : 0;
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES:
++		getparam->value = nouveau_large_pages &&
++				  drm->client.device.info.family >= NV_DEVICE_INFO_V0_TURING;
++		break;
+ 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
+ 		getparam->value = 1;
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 0353439..ca0a0ab 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -207,6 +207,27 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
+ 	*size = roundup_64(*size, PAGE_SIZE);
+ }
+ 
++MODULE_PARM_DESC(large_pages, "Map memory that may live in RAM with 64 KiB and 2 MiB pages (default: enabled)");
++bool nouveau_large_pages = true;
++module_param_named(large_pages, nouveau_large_pages, bool, 0600);
++
++static u8
++nouveau_bo_max_page(struct nvif_vmm *vmm, u32 domain, u64 size)
++{
++	int i;
++
++	for (i = 0; i < vmm->page_nr; i++) {
++		const u8 shift = vmm->page[i].shift;
++
++		if (shift > 21 || !((domain & NOUVEAU_GEM_DOMAIN_VRAM) ?
++				    vmm->page[i].vram : vmm->page[i].host))
++			continue;
++		if (IS_ALIGNED(size, 1ULL << shift) || size >> 4 >= 1ULL << shift)
++			return shift;
++	}
++	return PAGE_SHIFT;
++}
++
+ struct nouveau_bo *
+ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		 u32 tile_mode, u32 tile_flags, bool internal)
+@@ -334,9 +355,14 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 			return ERR_PTR(-EINVAL);
+ 		}
+ 		nvbo->page = vmm->page[pi].shift;
++		nvbo->mixed_pages = nouveau_large_pages &&
++				    (domain & NOUVEAU_GEM_DOMAIN_GART) && !nvbo->comp;
++		nvbo->scattered = cli->device.info.family >= NV_DEVICE_INFO_V0_FERMI;
+ 	}
+ 
+ 	nouveau_bo_fixup_align(nvbo, align, size);
++	nvbo->max_page = nvbo->mixed_pages ?
++			 nouveau_bo_max_page(vmm, domain, *size) : nvbo->page;
+ 
+ 	return nvbo;
+ }
+@@ -547,6 +573,7 @@ int nouveau_bo_pin_locked(struct nouveau_bo *nvbo, uint32_t domain, bool contig)
+ {
+ 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
+ 	struct ttm_buffer_object *bo = &nvbo->bo;
++	const bool scattered = nvbo->scattered;
+ 	bool force = false, evict = false;
+ 	int ret = 0;
+ 
+@@ -554,6 +581,7 @@ int nouveau_bo_pin_locked(struct nouveau_bo *nvbo, uint32_t domain, bool contig)
+ 
+ 	if (drm->client.device.info.family >= NV_DEVICE_INFO_V0_TESLA &&
+ 	    domain == NOUVEAU_GEM_DOMAIN_VRAM && contig) {
++		nvbo->scattered = false;
+ 		if (!nvbo->contig) {
+ 			nvbo->contig = true;
+ 			force = true;
+@@ -612,6 +640,7 @@ int nouveau_bo_pin_locked(struct nouveau_bo *nvbo, uint32_t domain, bool contig)
+ 	}
+ 
+ out:
++	nvbo->scattered = scattered;
+ 	if (force && ret)
+ 		nvbo->contig = false;
+ 	return ret;
+@@ -1101,7 +1130,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
+ 	nouveau_bo_del_io_reserve_lru(bo);
+ 
+ 	if (mem && new_reg->mem_type != TTM_PL_SYSTEM &&
+-	    mem->mem.page == nvbo->page) {
++	    (nvbo->mixed_pages || mem->mem.page == nvbo->page)) {
+ 		list_for_each_entry(vma, &nvbo->vma_list, head) {
+ 			nouveau_vma_map(vma, mem);
+ 		}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 76d2fe4..9bc28f0 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -33,6 +33,8 @@ struct nouveau_bo {
+ 	struct drm_gem_object *r_obj;
+ 	bool no_share;
+ 	bool migratable;
++	bool mixed_pages;
++	bool scattered;
+ 	bool gpu_visible;
+ 	bool placing;
+ 	u8 resident;
+@@ -44,6 +46,7 @@ struct nouveau_bo {
+ 
+ 	unsigned contig:1;
+ 	unsigned page:5;
++	unsigned max_page:5;
+ 	unsigned kind:8;
+ 	unsigned comp:3;
+ 	unsigned zeta:3;
+@@ -65,6 +68,7 @@ nouveau_bo_fini(struct nouveau_bo *bo)
+ }
+ 
+ extern struct ttm_device_funcs nouveau_bo_driver;
++extern bool nouveau_large_pages;
+ 
+ void nouveau_bo_move_init(struct nouveau_drm *);
+ struct nouveau_bo *nouveau_bo_alloc(struct nouveau_cli *, u64 *size, int *align,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_ttm.c b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+index cfc0868..3e2295b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+@@ -61,6 +61,33 @@ nouveau_manager_compatible(struct ttm_resource_manager *man,
+ 	return nouveau_mem_compatible(res, place, size);
+ }
+ 
++static int
++nouveau_vram_alloc(struct nouveau_bo *nvbo, struct ttm_resource *res)
++{
++	static const u8 smaller[] = { 16, PAGE_SHIFT };
++	u8 page = nvbo->max_page;
++	unsigned int i = 0;
++	int ret;
++
++	for (;;) {
++		ret = nouveau_mem_vram(res, nvbo->contig, page);
++		if (ret != -ENOSPC)
++			return ret;
++		if (nvbo->contig && nvbo->scattered && nvbo->bo.base.size > 1ULL << page) {
++			ret = nouveau_mem_vram(res, false, page);
++			if (!ret)
++				nvbo->contig = false;
++			if (ret != -ENOSPC)
++				return ret;
++		}
++		while (i < ARRAY_SIZE(smaller) && smaller[i] >= page)
++			i++;
++		if (i == ARRAY_SIZE(smaller) || smaller[i] < nvbo->page)
++			return ret;
++		page = smaller[i];
++	}
++}
++
+ static int
+ nouveau_vram_manager_new(struct ttm_resource_manager *man,
+ 			 struct ttm_buffer_object *bo,
+@@ -80,7 +107,7 @@ nouveau_vram_manager_new(struct ttm_resource_manager *man,
+ 
+ 	ttm_resource_init(bo, place, *res);
+ 
+-	ret = nouveau_mem_vram(*res, nvbo->contig, nvbo->page);
++	ret = nouveau_vram_alloc(nvbo, *res);
+ 	if (ret) {
+ 		nouveau_mem_del(man, *res);
+ 		return ret;
+@@ -313,7 +340,8 @@ nouveau_ttm_init(struct nouveau_drm *drm)
+ 				  (drm_need_swiotlb(drm->client.mmu.dmabits) ?
+ 				   TTM_ALLOCATION_POOL_USE_DMA_ALLOC : 0) |
+ 				  (drm->client.mmu.dmabits <= 32 ?
+-				   TTM_ALLOCATION_POOL_USE_DMA32 : 0));
++				   TTM_ALLOCATION_POOL_USE_DMA32 : 0) |
++				  TTM_ALLOCATION_POOL_BENEFICIAL_ORDER(16 - PAGE_SHIFT));
+ 	if (ret) {
+ 		NV_ERROR(drm, "error initialising bo driver, %d\n", ret);
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index 0be8320..203ca52 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -54,6 +54,8 @@ struct nouveau_uvma_prealloc {
+ 	struct nouveau_uvma *map;
+ 	struct nouveau_uvma *prev;
+ 	struct nouveau_uvma *next;
++	bool prev_owns;
++	bool next_owns;
+ };
+ 
+ struct bind_job_op {
+@@ -168,6 +170,12 @@ nouveau_uvmm_vmm_map(struct nouveau_uvmm *uvmm,
+ 				&mem->mem, bo_offset);
+ }
+ 
++static void
++nouveau_uvmm_vmm_flush(struct nouveau_uvmm *uvmm)
++{
++	nvif_vmm_raw_flush(&uvmm->vmm.vmm);
++}
++
+ static int
+ nouveau_uvma_region_sparse_unref(struct nouveau_uvma_region *reg)
+ {
+@@ -177,28 +185,82 @@ nouveau_uvma_region_sparse_unref(struct nouveau_uvma_region *reg)
+ 	return nouveau_uvmm_vmm_sparse_unref(reg->uvmm, addr, range);
+ }
+ 
+-static int
++static void
++nouveau_uvma_vmm_put_range(struct nouveau_uvma *uvma, u64 addr, u64 range)
++{
++	u32 shifts = uvma->shifts;
++
++	if (!range)
++		return;
++
++	for (; shifts; shifts &= shifts - 1)
++		nouveau_uvmm_vmm_put(to_uvmm(uvma), addr, range, __ffs(shifts));
++}
++
++static void
+ nouveau_uvma_vmm_put(struct nouveau_uvma *uvma)
+ {
++	nouveau_uvma_vmm_put_range(uvma, uvma->va.va.addr, uvma->va.va.range);
++}
++
++static int
++nouveau_uvma_vmm_get(struct nouveau_uvma *uvma)
++{
++	struct nouveau_uvmm *uvmm = to_uvmm(uvma);
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 range = uvma->va.va.range;
+-	u8 page_shift = uvma->page_shift;
++	u32 shifts, held = 0;
++	int ret;
+ 
+-	return nouveau_uvmm_vmm_put(to_uvmm(uvma), addr, range, page_shift);
++	for (shifts = uvma->shifts; shifts; shifts &= shifts - 1) {
++		ret = nouveau_uvmm_vmm_get(uvmm, addr, range, __ffs(shifts));
++		if (ret)
++			goto put;
++		held |= shifts & -shifts;
++	}
++	return 0;
++
++put:
++	for (; held; held &= held - 1)
++		nouveau_uvmm_vmm_put(uvmm, addr, range, __ffs(held));
++	return ret;
+ }
+ 
+ static int
+-nouveau_uvma_map(struct nouveau_uvma *uvma,
+-		 struct nouveau_mem *mem)
++nouveau_uvma_map_at(struct nouveau_uvma *uvma, struct nouveau_mem *mem,
++		    u32 shifts)
+ {
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 offset = uvma->va.gem.offset;
+ 	u64 range = uvma->va.va.range;
+-	u8 page_shift = uvma->page_shift;
++	u8 mapped_shift = uvma->mapped_shift;
++	int ret = -EINVAL;
++	u8 shift = 0;
++
++	while (shifts && ret == -EINVAL) {
++		shift = __fls(shifts);
++		shifts &= ~BIT(shift);
++		if (shifts && mem->mem.type & NVIF_MEM_VRAM &&
++		    mem->mem.page < shift)
++			continue;
++		ret = nouveau_uvmm_vmm_map(to_uvmm(uvma), addr, range, shift,
++					   offset, uvma->kind, mem);
++	}
++	if (ret)
++		return ret;
+ 
+-	return nouveau_uvmm_vmm_map(to_uvmm(uvma), addr, range,
+-				    page_shift, offset, uvma->kind,
+-				    mem);
++	if (mapped_shift && mapped_shift != shift)
++		nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range,
++				       mapped_shift, !!uvma->region);
++	WRITE_ONCE(uvma->mapped_shift, shift);
++	return 0;
++}
++
++static int
++nouveau_uvma_map(struct nouveau_uvma *uvma,
++		 struct nouveau_mem *mem)
++{
++	return nouveau_uvma_map_at(uvma, mem, uvma->shifts);
+ }
+ 
+ static int
+@@ -206,12 +268,13 @@ nouveau_uvma_unmap(struct nouveau_uvma *uvma)
+ {
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 range = uvma->va.va.range;
+-	u8 page_shift = uvma->page_shift;
++	u8 page_shift = uvma->mapped_shift;
+ 	bool sparse = !!uvma->region;
+ 
+-	if (drm_gpuva_invalidated(&uvma->va))
++	if (drm_gpuva_invalidated(&uvma->va) || !page_shift)
+ 		return 0;
+ 
++	WRITE_ONCE(uvma->mapped_shift, 0);
+ 	return nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range, page_shift, sparse);
+ }
+ 
+@@ -510,34 +573,58 @@ select_page_shift(struct nouveau_uvmm *uvmm, struct drm_gpuva_op_map *op)
+ 	return PAGE_SHIFT;
+ }
+ 
++static u32
++select_page_shifts(struct nouveau_uvmm *uvmm, struct drm_gpuva_op_map *op)
++{
++	struct nouveau_bo *nvbo = nouveau_gem_object(op->gem.obj);
++	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
++	u32 shifts = BIT(PAGE_SHIFT);
++	int i;
++
++	if (!nvbo->mixed_pages)
++		return BIT(select_page_shift(uvmm, op));
++
++	for (i = 0; i < vmm->page_nr; i++) {
++		const u8 shift = vmm->page[i].shift;
++
++		if (shift > PAGE_SHIFT && shift <= nvbo->max_page &&
++		    (vmm->page[i].vram || vmm->page[i].host) &&
++		    op_map_aligned_to_page_shift(op, shift))
++			shifts |= BIT(shift);
++	}
++	return shifts;
++}
++
+ static void
+ nouveau_uvmm_sm_prepare_unwind(struct nouveau_uvmm *uvmm,
+ 			       struct nouveau_uvma_prealloc *new,
+ 			       struct drm_gpuva_ops *ops,
+-			       struct drm_gpuva_op *last,
+-			       struct uvmm_map_args *args)
++			       struct drm_gpuva_op *last)
+ {
+ 	struct drm_gpuva_op *op = last;
+-	u64 vmm_get_start = args ? args->addr : 0;
+-	u64 vmm_get_end = args ? args->addr + args->range : 0;
+ 
+-	/* Unwind GPUVA space. */
+ 	drm_gpuva_for_each_op_from_reverse(op, ops) {
+ 		switch (op->op) {
+ 		case DRM_GPUVA_OP_MAP:
++			nouveau_uvma_vmm_put(new->map);
+ 			op_map_prepare_unwind(new->map);
+ 			break;
+ 		case DRM_GPUVA_OP_REMAP: {
+ 			struct drm_gpuva_op_remap *r = &op->remap;
+-			struct drm_gpuva *va = r->unmap->va;
+ 
+-			if (r->next)
++			if (r->next) {
++				if (new->next_owns)
++					nouveau_uvma_vmm_put(new->next);
+ 				op_map_prepare_unwind(new->next);
++			}
+ 
+-			if (r->prev)
++			if (r->prev) {
++				if (new->prev_owns)
++					nouveau_uvma_vmm_put(new->prev);
+ 				op_map_prepare_unwind(new->prev);
++			}
+ 
+-			op_unmap_prepare_unwind(va);
++			op_unmap_prepare_unwind(r->unmap->va);
+ 			break;
+ 		}
+ 		case DRM_GPUVA_OP_UNMAP:
+@@ -547,97 +634,6 @@ nouveau_uvmm_sm_prepare_unwind(struct nouveau_uvmm *uvmm,
+ 			break;
+ 		}
+ 	}
+-
+-	/* Unmap operation don't allocate page tables, hence skip the following
+-	 * page table unwind.
+-	 */
+-	if (!args)
+-		return;
+-
+-	drm_gpuva_for_each_op(op, ops) {
+-		switch (op->op) {
+-		case DRM_GPUVA_OP_MAP: {
+-			u64 vmm_get_range = vmm_get_end - vmm_get_start;
+-
+-			if (vmm_get_range)
+-				nouveau_uvmm_vmm_put(uvmm, vmm_get_start,
+-						     vmm_get_range,
+-						     select_page_shift(uvmm, &op->map));
+-			break;
+-		}
+-		case DRM_GPUVA_OP_REMAP: {
+-			struct drm_gpuva_op_remap *r = &op->remap;
+-			struct drm_gpuva *va = r->unmap->va;
+-			u64 ustart = va->va.addr;
+-			u64 urange = va->va.range;
+-			u64 uend = ustart + urange;
+-
+-			if (r->prev)
+-				vmm_get_start = uend;
+-
+-			if (r->next)
+-				vmm_get_end = ustart;
+-
+-			if (r->prev && r->next)
+-				vmm_get_start = vmm_get_end = 0;
+-
+-			break;
+-		}
+-		case DRM_GPUVA_OP_UNMAP: {
+-			struct drm_gpuva_op_unmap *u = &op->unmap;
+-			struct drm_gpuva *va = u->va;
+-			u64 ustart = va->va.addr;
+-			u64 urange = va->va.range;
+-			u64 uend = ustart + urange;
+-			u8 page_shift = uvma_from_va(va)->page_shift;
+-
+-			/* Nothing to do for mappings we merge with. */
+-			if (uend == vmm_get_start ||
+-			    ustart == vmm_get_end)
+-				break;
+-
+-			if (ustart > vmm_get_start) {
+-				u64 vmm_get_range = ustart - vmm_get_start;
+-
+-				nouveau_uvmm_vmm_put(uvmm, vmm_get_start,
+-						     vmm_get_range,
+-						     page_shift);
+-			}
+-			vmm_get_start = uend;
+-			break;
+-		}
+-		default:
+-			break;
+-		}
+-
+-		if (op == last)
+-			break;
+-	}
+-}
+-
+-static void
+-nouveau_uvmm_sm_map_prepare_unwind(struct nouveau_uvmm *uvmm,
+-				   struct nouveau_uvma_prealloc *new,
+-				   struct drm_gpuva_ops *ops,
+-				   u64 addr, u64 range)
+-{
+-	struct drm_gpuva_op *last = drm_gpuva_last_op(ops);
+-	struct uvmm_map_args args = {
+-		.addr = addr,
+-		.range = range,
+-	};
+-
+-	nouveau_uvmm_sm_prepare_unwind(uvmm, new, ops, last, &args);
+-}
+-
+-static void
+-nouveau_uvmm_sm_unmap_prepare_unwind(struct nouveau_uvmm *uvmm,
+-				     struct nouveau_uvma_prealloc *new,
+-				     struct drm_gpuva_ops *ops)
+-{
+-	struct drm_gpuva_op *last = drm_gpuva_last_op(ops);
+-
+-	nouveau_uvmm_sm_prepare_unwind(uvmm, new, ops, last, NULL);
+ }
+ 
+ static int
+@@ -655,7 +651,7 @@ op_map_prepare(struct nouveau_uvmm *uvmm,
+ 
+ 	uvma->region = args->region;
+ 	uvma->kind = args->kind;
+-	uvma->page_shift = select_page_shift(uvmm, op);
++	uvma->shifts = select_page_shifts(uvmm, op);
+ 
+ 	drm_gpuva_map(&uvmm->base, &uvma->va, op);
+ 
+@@ -672,6 +668,32 @@ op_unmap_prepare(struct drm_gpuva_op_unmap *u)
+ 	drm_gpuva_unmap(u);
+ }
+ 
++static int
++op_remap_prepare(struct nouveau_uvmm *uvmm,
++		 struct nouveau_uvma **puvma, bool *owns,
++		 struct drm_gpuva_op_map *op,
++		 struct nouveau_uvma *old)
++{
++	struct uvmm_map_args args = {
++		.kind = old->kind,
++		.region = old->region,
++	};
++	int ret;
++
++	ret = op_map_prepare(uvmm, puvma, op, &args);
++	if (ret)
++		return ret;
++
++	*owns = (*puvma)->shifts != old->shifts;
++	if (!*owns)
++		return 0;
++
++	ret = nouveau_uvma_vmm_get(*puvma);
++	if (ret)
++		op_map_prepare_unwind(*puvma);
++	return ret;
++}
++
+ /*
+  * Note: @args should not be NULL when calling for a map operation.
+  */
+@@ -682,104 +704,57 @@ nouveau_uvmm_sm_prepare(struct nouveau_uvmm *uvmm,
+ 			struct uvmm_map_args *args)
+ {
+ 	struct drm_gpuva_op *op;
+-	u64 vmm_get_start = args ? args->addr : 0;
+-	u64 vmm_get_end = args ? args->addr + args->range : 0;
+ 	int ret;
+ 
+ 	drm_gpuva_for_each_op(op, ops) {
+ 		switch (op->op) {
+-		case DRM_GPUVA_OP_MAP: {
+-			u64 vmm_get_range = vmm_get_end - vmm_get_start;
+-
++		case DRM_GPUVA_OP_MAP:
+ 			ret = op_map_prepare(uvmm, &new->map, &op->map, args);
+ 			if (ret)
+ 				goto unwind;
+ 
+-			if (vmm_get_range) {
+-				ret = nouveau_uvmm_vmm_get(uvmm, vmm_get_start,
+-							   vmm_get_range,
+-							   new->map->page_shift);
+-				if (ret) {
+-					op_map_prepare_unwind(new->map);
+-					goto unwind;
+-				}
++			ret = nouveau_uvma_vmm_get(new->map);
++			if (ret) {
++				op_map_prepare_unwind(new->map);
++				goto unwind;
+ 			}
+-
+ 			break;
+-		}
+ 		case DRM_GPUVA_OP_REMAP: {
+ 			struct drm_gpuva_op_remap *r = &op->remap;
+ 			struct drm_gpuva *va = r->unmap->va;
+-			struct uvmm_map_args remap_args = {
+-				.kind = uvma_from_va(va)->kind,
+-				.region = uvma_from_va(va)->region,
+-			};
+-			u64 ustart = va->va.addr;
+-			u64 urange = va->va.range;
+-			u64 uend = ustart + urange;
++			struct nouveau_uvma *old = uvma_from_va(va);
+ 
+ 			op_unmap_prepare(r->unmap);
+ 
+ 			if (r->prev) {
+-				ret = op_map_prepare(uvmm, &new->prev, r->prev,
+-						     &remap_args);
+-				if (ret)
+-					goto unwind;
+-
+-				if (args)
+-					vmm_get_start = uend;
+-			}
+-
+-			if (r->next) {
+-				ret = op_map_prepare(uvmm, &new->next, r->next,
+-						     &remap_args);
++				ret = op_remap_prepare(uvmm, &new->prev,
++						       &new->prev_owns,
++						       r->prev, old);
+ 				if (ret) {
+-					if (r->prev)
+-						op_map_prepare_unwind(new->prev);
++					op_unmap_prepare_unwind(va);
+ 					goto unwind;
+ 				}
+-
+-				if (args)
+-					vmm_get_end = ustart;
+ 			}
+ 
+-			if (args && (r->prev && r->next))
+-				vmm_get_start = vmm_get_end = 0;
+-
+-			break;
+-		}
+-		case DRM_GPUVA_OP_UNMAP: {
+-			struct drm_gpuva_op_unmap *u = &op->unmap;
+-			struct drm_gpuva *va = u->va;
+-			u64 ustart = va->va.addr;
+-			u64 urange = va->va.range;
+-			u64 uend = ustart + urange;
+-			u8 page_shift = uvma_from_va(va)->page_shift;
+-
+-			op_unmap_prepare(u);
+-
+-			if (!args)
+-				break;
+-
+-			/* Nothing to do for mappings we merge with. */
+-			if (uend == vmm_get_start ||
+-			    ustart == vmm_get_end)
+-				break;
+-
+-			if (ustart > vmm_get_start) {
+-				u64 vmm_get_range = ustart - vmm_get_start;
+-
+-				ret = nouveau_uvmm_vmm_get(uvmm, vmm_get_start,
+-							   vmm_get_range, page_shift);
++			if (r->next) {
++				ret = op_remap_prepare(uvmm, &new->next,
++						       &new->next_owns,
++						       r->next, old);
+ 				if (ret) {
++					if (r->prev) {
++						if (new->prev_owns)
++							nouveau_uvma_vmm_put(new->prev);
++						op_map_prepare_unwind(new->prev);
++					}
+ 					op_unmap_prepare_unwind(va);
+ 					goto unwind;
+ 				}
+ 			}
+-			vmm_get_start = uend;
+-
+ 			break;
+ 		}
++		case DRM_GPUVA_OP_UNMAP:
++			op_unmap_prepare(&op->unmap);
++			break;
+ 		default:
+ 			ret = -EINVAL;
+ 			goto unwind;
+@@ -791,8 +766,7 @@ nouveau_uvmm_sm_prepare(struct nouveau_uvmm *uvmm,
+ unwind:
+ 	if (op != drm_gpuva_first_op(ops))
+ 		nouveau_uvmm_sm_prepare_unwind(uvmm, new, ops,
+-					       drm_gpuva_prev_op(op),
+-					       args);
++					       drm_gpuva_prev_op(op));
+ 	return ret;
+ }
+ 
+@@ -864,33 +838,58 @@ op_unmap(struct drm_gpuva_op_unmap *u)
+ }
+ 
+ static void
+-op_unmap_range(struct drm_gpuva_op_unmap *u,
+-	       u64 addr, u64 range)
++op_unmap_range(struct nouveau_uvma *uvma, u64 addr, u64 range)
++{
++	if (range)
++		nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range,
++				       uvma->mapped_shift, !!uvma->region);
++}
++
++static void
++op_unmap_kept(struct drm_gpuva_op_unmap *u, struct nouveau_uvma *map)
+ {
+ 	struct nouveau_uvma *uvma = uvma_from_va(u->va);
+-	u8 page_shift = uvma->page_shift;
+-	bool sparse = !!uvma->region;
+ 
+-	if (!drm_gpuva_invalidated(u->va))
+-		nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range, page_shift, sparse);
++	if (uvma->mapped_shift != map->mapped_shift)
++		nouveau_uvma_unmap(uvma);
++	uvma->mapped_shift = 0;
++}
++
++static bool
++op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old)
++{
++	struct nouveau_bo *nvbo = nouveau_gem_object(uvma->va.gem.obj);
++	const u32 shifts = uvma->shifts & GENMASK(old->mapped_shift, 0);
++
++	if (!uvma->mapped_shift && !drm_gpuva_invalidated(&uvma->va)) {
++		if (owns)
++			nouveau_uvma_map_at(uvma, nouveau_mem(nvbo->bo.resource),
++					    shifts ?: uvma->shifts);
++		else
++			WRITE_ONCE(uvma->mapped_shift, old->mapped_shift);
++	}
++	return uvma->mapped_shift == old->mapped_shift;
+ }
+ 
+ static void
+ op_remap(struct drm_gpuva_op_remap *r,
+ 	 struct nouveau_uvma_prealloc *new)
+ {
+-	struct drm_gpuva_op_unmap *u = r->unmap;
+-	struct nouveau_uvma *uvma = uvma_from_va(u->va);
++	struct nouveau_uvma *uvma = uvma_from_va(r->unmap->va);
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 end = uvma->va.va.addr + uvma->va.va.range;
+ 
+-	if (r->prev)
++	if (drm_gpuva_invalidated(&uvma->va) || !uvma->mapped_shift)
++		return;
++
++	if (r->prev && op_remap_keep(new->prev, new->prev_owns, uvma))
+ 		addr = r->prev->va.addr + r->prev->va.range;
+ 
+-	if (r->next)
++	if (r->next && op_remap_keep(new->next, new->next_owns, uvma))
+ 		end = r->next->va.addr;
+ 
+-	op_unmap_range(u, addr, end - addr);
++	op_unmap_range(uvma, addr, end - addr);
++	uvma->mapped_shift = 0;
+ }
+ 
+ static int
+@@ -916,6 +915,11 @@ nouveau_uvmm_sm(struct nouveau_uvmm *uvmm,
+ 		}
+ 	}
+ 
++	drm_gpuva_for_each_op(op, ops) {
++		if (op->op == DRM_GPUVA_OP_UNMAP && op->unmap.keep)
++			op_unmap_kept(&op->unmap, new->map);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -938,47 +942,33 @@ nouveau_uvmm_sm_unmap(struct nouveau_uvmm *uvmm,
+ static void
+ nouveau_uvmm_sm_cleanup(struct nouveau_uvmm *uvmm,
+ 			struct nouveau_uvma_prealloc *new,
+-			struct drm_gpuva_ops *ops, bool unmap)
++			struct drm_gpuva_ops *ops)
+ {
+ 	struct drm_gpuva_op *op;
+ 
+ 	drm_gpuva_for_each_op(op, ops) {
+ 		switch (op->op) {
+-		case DRM_GPUVA_OP_MAP:
+-			break;
+ 		case DRM_GPUVA_OP_REMAP: {
+ 			struct drm_gpuva_op_remap *r = &op->remap;
+-			struct drm_gpuva_op_map *p = r->prev;
+-			struct drm_gpuva_op_map *n = r->next;
+-			struct drm_gpuva *va = r->unmap->va;
+-			struct nouveau_uvma *uvma = uvma_from_va(va);
+-			u8 page_shift = uvma->page_shift;
+-
+-			if (unmap) {
+-				u64 addr = va->va.addr;
+-				u64 end = addr + va->va.range;
+-
+-				if (p)
+-					addr = p->va.addr + p->va.range;
++			struct nouveau_uvma *uvma = uvma_from_va(r->unmap->va);
++			u64 addr = uvma->va.va.addr;
++			u64 end = addr + uvma->va.va.range;
+ 
+-				if (n)
+-					end = n->va.addr;
++			if (r->prev && !new->prev_owns)
++				addr = r->prev->va.addr + r->prev->va.range;
+ 
+-				nouveau_uvmm_vmm_put(uvmm, addr, end - addr, page_shift);
+-			}
++			if (r->next && !new->next_owns)
++				end = r->next->va.addr;
+ 
++			nouveau_uvma_vmm_put_range(uvma, addr, end - addr);
+ 			nouveau_uvma_gem_put(uvma);
+ 			nouveau_uvma_free(uvma);
+ 			break;
+ 		}
+ 		case DRM_GPUVA_OP_UNMAP: {
+-			struct drm_gpuva_op_unmap *u = &op->unmap;
+-			struct drm_gpuva *va = u->va;
+-			struct nouveau_uvma *uvma = uvma_from_va(va);
+-
+-			if (unmap)
+-				nouveau_uvma_vmm_put(uvma);
++			struct nouveau_uvma *uvma = uvma_from_va(op->unmap.va);
+ 
++			nouveau_uvma_vmm_put(uvma);
+ 			nouveau_uvma_gem_put(uvma);
+ 			nouveau_uvma_free(uvma);
+ 			break;
+@@ -989,22 +979,6 @@ nouveau_uvmm_sm_cleanup(struct nouveau_uvmm *uvmm,
+ 	}
+ }
+ 
+-static void
+-nouveau_uvmm_sm_map_cleanup(struct nouveau_uvmm *uvmm,
+-			    struct nouveau_uvma_prealloc *new,
+-			    struct drm_gpuva_ops *ops)
+-{
+-	nouveau_uvmm_sm_cleanup(uvmm, new, ops, false);
+-}
+-
+-static void
+-nouveau_uvmm_sm_unmap_cleanup(struct nouveau_uvmm *uvmm,
+-			      struct nouveau_uvma_prealloc *new,
+-			      struct drm_gpuva_ops *ops)
+-{
+-	nouveau_uvmm_sm_cleanup(uvmm, new, ops, true);
+-}
+-
+ static int
+ nouveau_uvmm_validate_range(struct nouveau_uvmm *uvmm, u64 addr, u64 range)
+ {
+@@ -1267,6 +1241,57 @@ bind_lock_validate(struct nouveau_job *job, struct drm_exec *exec,
+ 	return 0;
+ }
+ 
++static bool
++bind_op_resizes(struct drm_gpuva *va, const struct nouveau_uvma *new, bool grows)
++{
++	const struct nouveau_uvma *old = uvma_from_va(va);
++	const u8 mapped = READ_ONCE(old->mapped_shift);
++
++	if (!new || (old->shifts | new->shifts) == BIT(PAGE_SHIFT))
++		return false;
++	if (!mapped)
++		return old->shifts != new->shifts || grows;
++	return !(new->shifts & BIT(mapped)) || (grows && !is_power_of_2(new->shifts));
++}
++
++static bool
++bind_resizes_live(struct nouveau_uvmm *uvmm,
++		  struct nouveau_uvmm_bind_job *bind_job)
++{
++	struct bind_job_op *op;
++
++	list_for_each_op(op, &bind_job->ops) {
++		struct nouveau_uvma_prealloc *new = &op->new;
++		struct drm_gpuva_op *va_op;
++
++		if (!op->ops)
++			continue;
++
++		drm_gpuva_for_each_op(va_op, op->ops) {
++			struct drm_gem_object *obj;
++			struct drm_gpuva *va;
++			bool resizes;
++
++			if (va_op->op == DRM_GPUVA_OP_REMAP) {
++				va = va_op->remap.unmap->va;
++				resizes = (va_op->remap.prev && bind_op_resizes(va, new->prev, false)) ||
++					  (va_op->remap.next && bind_op_resizes(va, new->next, false));
++			} else if (va_op->op == DRM_GPUVA_OP_UNMAP && va_op->unmap.keep) {
++				va = va_op->unmap.va;
++				resizes = bind_op_resizes(va, new->map, true);
++			} else {
++				continue;
++			}
++
++			obj = va->gem.obj;
++			if (resizes && obj->resv == drm_gpuvm_resv(&uvmm->base))
++				return true;
++		}
++	}
++
++	return false;
++}
++
+ static int
+ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 			     struct drm_gpuvm_exec *vme)
+@@ -1441,6 +1466,18 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
+ 		}
+ 	}
+ 
++	if (bind_resizes_live(uvmm, bind_job)) {
++		ret = drm_sched_job_add_resv_dependencies(&job->base,
++							  drm_gpuvm_resv(&uvmm->base),
++							  DMA_RESV_USAGE_BOOKKEEP);
++		if (ret) {
++			op = list_last_op(&bind_job->ops);
++			goto unwind;
++		}
++		job->resv_usage = DMA_RESV_USAGE_KERNEL;
++		uvmm->placements = true;
++	}
++
+ 	/* Link and unlink GPUVAs while holding the dma_resv lock.
+ 	 *
+ 	 * As long as we validate() all GEMs and add fences to all GEMs DMA
+@@ -1488,18 +1525,19 @@ unwind:
+ 		case OP_UNMAP_SPARSE:
+ 			op->reg->dirty = false;
+ 			__nouveau_uvma_region_insert(uvmm, op->reg);
+-			nouveau_uvmm_sm_unmap_prepare_unwind(uvmm, &op->new,
+-							     op->ops);
++			nouveau_uvmm_sm_prepare_unwind(uvmm, &op->new,
++						       op->ops,
++						       drm_gpuva_last_op(op->ops));
+ 			break;
+ 		case OP_MAP:
+-			nouveau_uvmm_sm_map_prepare_unwind(uvmm, &op->new,
+-							   op->ops,
+-							   op->va.addr,
+-							   op->va.range);
++			nouveau_uvmm_sm_prepare_unwind(uvmm, &op->new,
++						       op->ops,
++						       drm_gpuva_last_op(op->ops));
+ 			break;
+ 		case OP_UNMAP:
+-			nouveau_uvmm_sm_unmap_prepare_unwind(uvmm, &op->new,
+-							     op->ops);
++			nouveau_uvmm_sm_prepare_unwind(uvmm, &op->new,
++						       op->ops,
++						       drm_gpuva_last_op(op->ops));
+ 			break;
+ 		}
+ 
+@@ -1552,6 +1590,7 @@ nouveau_uvmm_bind_job_run(struct nouveau_job *job)
+ 	}
+ 
+ out:
++	nouveau_uvmm_vmm_flush(uvmm);
+ 	if (ret)
+ 		NV_PRINTK(err, job->cli, "bind job failed: %d\n", ret);
+ 	return ERR_PTR(ret);
+@@ -1576,8 +1615,7 @@ nouveau_uvmm_bind_job_cleanup(struct nouveau_job *job)
+ 			break;
+ 		case OP_UNMAP_SPARSE:
+ 			if (!IS_ERR_OR_NULL(op->ops))
+-				nouveau_uvmm_sm_unmap_cleanup(uvmm, &op->new,
+-							      op->ops);
++				nouveau_uvmm_sm_cleanup(uvmm, &op->new, op->ops);
+ 
+ 			if (op->reg) {
+ 				nouveau_uvma_region_sparse_unref(op->reg);
+@@ -1591,13 +1629,11 @@ nouveau_uvmm_bind_job_cleanup(struct nouveau_job *job)
+ 			break;
+ 		case OP_MAP:
+ 			if (!IS_ERR_OR_NULL(op->ops))
+-				nouveau_uvmm_sm_map_cleanup(uvmm, &op->new,
+-							    op->ops);
++				nouveau_uvmm_sm_cleanup(uvmm, &op->new, op->ops);
+ 			break;
+ 		case OP_UNMAP:
+ 			if (!IS_ERR_OR_NULL(op->ops))
+-				nouveau_uvmm_sm_unmap_cleanup(uvmm, &op->new,
+-							      op->ops);
++				nouveau_uvmm_sm_cleanup(uvmm, &op->new, op->ops);
+ 			break;
+ 		}
+ 
+@@ -1854,6 +1890,7 @@ nouveau_uvmm_bo_map_all(struct nouveau_bo *nvbo, struct nouveau_mem *mem)
+ 			nouveau_uvma_map(uvma, mem);
+ 			drm_gpuva_invalidate(va, false);
+ 		}
++		nouveau_uvmm_vmm_flush(uvmm_from_gpuvm(vm_bo->vm));
+ 	}
+ }
+ 
+@@ -1873,6 +1910,7 @@ nouveau_uvmm_bo_unmap_all(struct nouveau_bo *nvbo)
+ 			nouveau_uvma_unmap(uvma);
+ 			drm_gpuva_invalidate(va, true);
+ 		}
++		nouveau_uvmm_vmm_flush(uvmm_from_gpuvm(vm_bo->vm));
+ 	}
+ }
+ 
+@@ -1996,6 +2034,7 @@ nouveau_uvmm_fini(struct nouveau_uvmm *uvmm)
+ 		dma_resv_unlock(obj->resv);
+ 
+ 		nouveau_uvma_unmap(uvma);
++		nouveau_uvmm_vmm_flush(uvmm);
+ 		nouveau_uvma_vmm_put(uvma);
+ 
+ 		nouveau_uvma_gem_put(uvma);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index b81b9fd..9eb251b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -34,7 +34,8 @@ struct nouveau_uvma {
+ 
+ 	struct nouveau_uvma_region *region;
+ 	u8 kind;
+-	u8 page_shift;
++	u8 mapped_shift;
++	u32 shifts;
+ };
+ 
+ #define uvmm_from_gpuvm(x) container_of((x), struct nouveau_uvmm, base)
+diff --git a/drivers/gpu/drm/nouveau/nvif/vmm.c b/drivers/gpu/drm/nouveau/nvif/vmm.c
+index 579af70..ad6fa06 100644
+--- a/drivers/gpu/drm/nouveau/nvif/vmm.c
++++ b/drivers/gpu/drm/nouveau/nvif/vmm.c
+@@ -149,6 +149,7 @@ nvif_vmm_raw_map(struct nvif_vmm *vmm, u64 addr, u64 size, u8 shift,
+ 		.offset = offset,
+ 		.argv = (u64)(uintptr_t)argv,
+ 		.argc = argc,
++		.defer = true,
+ 	};
+ 
+ 
+@@ -167,6 +168,19 @@ nvif_vmm_raw_unmap(struct nvif_vmm *vmm, u64 addr, u64 size,
+ 		.size = size,
+ 		.shift = shift,
+ 		.sparse = sparse,
++		.defer = true,
++	};
++
++	return nvif_object_mthd(&vmm->object, NVIF_VMM_V0_RAW,
++				&args, sizeof(args));
++}
++
++int
++nvif_vmm_raw_flush(struct nvif_vmm *vmm)
++{
++	struct nvif_vmm_raw_v0 args = {
++		.version = 0,
++		.op = NVIF_VMM_RAW_V0_FLUSH,
+ 	};
+ 
+ 	return nvif_object_mthd(&vmm->object, NVIF_VMM_V0_RAW,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
+index 1e7d439..f4d219d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
+@@ -115,10 +115,17 @@ nv50_instobj_rd32(struct nvkm_memory *memory, u64 offset)
+ 	return ioread32_native(nv50_instobj(memory)->map + offset);
+ }
+ 
++static void
++nv50_instobj_wr64(struct nvkm_memory *memory, u64 offset, u64 data)
++{
++	iowrite64_native(data, nv50_instobj(memory)->map + offset);
++}
++
+ static const struct nvkm_memory_ptrs
+ nv50_instobj_fast = {
+ 	.rd32 = nv50_instobj_rd32,
+ 	.wr32 = nv50_instobj_wr32,
++	.wr64 = nv50_instobj_wr64,
+ };
+ 
+ static void
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c
+index fefbe65..551023c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/uvmm.c
+@@ -397,6 +397,7 @@ nvkm_uvmm_mthd_raw_map(struct nvkm_uvmm *uvmm, struct nvif_vmm_raw_v0 *args)
+ 		.used = true,
+ 		.mapref = false,
+ 		.no_comp = true,
++		.defer = args->defer,
+ 	};
+ 	struct nvkm_memory *memory;
+ 	void *argv = (void *)(uintptr_t)args->argv;
+@@ -442,7 +443,7 @@ nvkm_uvmm_mthd_raw_unmap(struct nvkm_uvmm *uvmm, struct nvif_vmm_raw_v0 *args)
+ 		return ret;
+ 
+ 	nvkm_vmm_raw_unmap(vmm, args->addr, args->size,
+-			   args->sparse, refd);
++			   args->sparse, refd, args->defer);
+ 
+ 	return 0;
+ }
+@@ -481,6 +482,9 @@ nvkm_uvmm_mthd_raw(struct nvkm_uvmm *uvmm, void *argv, u32 argc)
+ 		return nvkm_uvmm_mthd_raw_map(uvmm, &args->v0);
+ 	case NVIF_VMM_RAW_V0_UNMAP:
+ 		return nvkm_uvmm_mthd_raw_unmap(uvmm, &args->v0);
++	case NVIF_VMM_RAW_V0_FLUSH:
++		nvkm_vmm_raw_flush(uvmm->vmm);
++		return 0;
+ 	case NVIF_VMM_RAW_V0_SPARSE:
+ 		return nvkm_uvmm_mthd_raw_sparse(uvmm, &args->v0);
+ 	default:
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c
+index 190c082..2102efd 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c
+@@ -29,6 +29,7 @@ nvkm_vmm_pt_del(struct nvkm_vmm_pt **ppgt)
+ {
+ 	struct nvkm_vmm_pt *pgt = *ppgt;
+ 	if (pgt) {
++		bitmap_free(pgt->leaf);
+ 		kvfree(pgt->pde);
+ 		kfree(pgt);
+ 		*ppgt = NULL;
+@@ -65,6 +66,13 @@ nvkm_vmm_pt_new(const struct nvkm_vmm_desc *desc, bool sparse,
+ 			kfree(pgt);
+ 			return NULL;
+ 		}
++		if (desc->func->mem) {
++			pgt->leaf = bitmap_zalloc(pten, GFP_KERNEL);
++			if (!pgt->leaf) {
++				nvkm_vmm_pt_del(&pgt);
++				return NULL;
++			}
++		}
+ 	}
+ 
+ 	return pgt;
+@@ -78,9 +86,35 @@ struct nvkm_vmm_iter {
+ 	u16 max, lvl;
+ 	u32 pte[NVKM_VMM_LEVELS_MAX];
+ 	struct nvkm_vmm_pt *pt[NVKM_VMM_LEVELS_MAX];
++	struct nvkm_mmu_pt *dead[NVKM_VMM_LEVELS_MAX];
++	u32 deads;
+ 	int flush;
++	bool sync;
+ };
+ 
++static inline bool
++nvkm_vmm_pde_leaf(const struct nvkm_vmm_pt *pgd, u32 pdei)
++{
++	return pgd->leaf && test_bit(pdei, pgd->leaf);
++}
++
++static void
++nvkm_vmm_lock_map(struct nvkm_vmm_iter *it)
++{
++	if (it->vmm->managed.raw)
++		mutex_lock(&it->vmm->mutex.map);
++}
++
++static void
++nvkm_vmm_unlock_map(struct nvkm_vmm_iter *it)
++{
++	if (it->vmm->managed.raw)
++		mutex_unlock(&it->vmm->mutex.map);
++	while (it->deads)
++		nvkm_mmu_ptc_put(it->vmm->mmu, it->vmm->bootstrapped,
++				 &it->dead[--it->deads]);
++}
++
+ #ifdef CONFIG_NOUVEAU_DEBUG_MMU
+ static const char *
+ nvkm_vmm_desc_type(const struct nvkm_vmm_desc *desc)
+@@ -127,7 +161,10 @@ static inline void
+ nvkm_vmm_flush(struct nvkm_vmm_iter *it)
+ {
+ 	if (it->flush != NVKM_VMM_LEVELS_MAX) {
+-		if (it->vmm->func->flush) {
++		if (it->sync && it->vmm->func->flush_sync) {
++			TRA(it, "flush sync: %d", it->flush);
++			it->vmm->func->flush_sync(it->vmm);
++		} else if (it->vmm->func->flush) {
+ 			TRA(it, "flush: %d", it->flush);
+ 			it->vmm->func->flush(it->vmm, it->flush);
+ 		}
+@@ -150,6 +187,7 @@ nvkm_vmm_unref_pdes(struct nvkm_vmm_iter *it)
+ 	it->lvl++;
+ 	if (--pgd->refs[0]) {
+ 		const struct nvkm_vmm_desc_func *func = desc[it->lvl].func;
++		const bool leaf = nvkm_vmm_pde_leaf(pgd, pdei);
+ 		/* PD has other valid PDEs, so we need a proper update. */
+ 		TRA(it, "PDE unmap %s", nvkm_vmm_desc_type(&desc[it->lvl - 1]));
+ 		pgt->pt[type] = NULL;
+@@ -157,10 +195,12 @@ nvkm_vmm_unref_pdes(struct nvkm_vmm_iter *it)
+ 			/* PDE no longer required. */
+ 			if (pgd->pt[0]) {
+ 				if (pgt->sparse) {
+-					func->sparse(vmm, pgd->pt[0], pdei, 1);
++					if (!leaf)
++						func->sparse(vmm, pgd->pt[0], pdei, 1);
+ 					pgd->pde[pdei] = NVKM_VMM_PDE_SPARSE;
+ 				} else {
+-					func->unmap(vmm, pgd->pt[0], pdei, 1);
++					if (!leaf)
++						func->unmap(vmm, pgd->pt[0], pdei, 1);
+ 					pgd->pde[pdei] = NULL;
+ 				}
+ 			} else {
+@@ -171,7 +211,7 @@ nvkm_vmm_unref_pdes(struct nvkm_vmm_iter *it)
+ 				func->pde(vmm, pgd, pdei);
+ 				pgd->pde[pdei] = NULL;
+ 			}
+-		} else {
++		} else if (!leaf) {
+ 			/* PDE was pointing at dual-PTs and we're removing
+ 			 * one of them, leaving the other in place.
+ 			 */
+@@ -179,6 +219,7 @@ nvkm_vmm_unref_pdes(struct nvkm_vmm_iter *it)
+ 		}
+ 
+ 		/* GPU may have cached the PTs, flush before freeing. */
++		it->sync = true;
+ 		nvkm_vmm_flush_mark(it);
+ 		nvkm_vmm_flush(it);
+ 	} else {
+@@ -188,7 +229,8 @@ nvkm_vmm_unref_pdes(struct nvkm_vmm_iter *it)
+ 
+ 	/* Destroy PD/PT. */
+ 	TRA(it, "PDE free %s", nvkm_vmm_desc_type(&desc[it->lvl - 1]));
+-	nvkm_mmu_ptc_put(vmm->mmu, vmm->bootstrapped, &pt);
++	if (pt)
++		it->dead[it->deads++] = pt;
+ 	if (!pgt->refs[!type])
+ 		nvkm_vmm_pt_del(&pgt);
+ 	it->lvl--;
+@@ -202,55 +244,24 @@ nvkm_vmm_unref_sptes(struct nvkm_vmm_iter *it, struct nvkm_vmm_pt *pgt,
+ 	const u32 sptb = desc->bits - pair->bits;
+ 	const u32 sptn = 1 << sptb;
+ 	struct nvkm_vmm *vmm = it->vmm;
+-	u32 spti = ptei & (sptn - 1), lpti, pteb;
++	u32 spti = ptei & (sptn - 1), lpti;
+ 
+-	/* Determine how many SPTEs are being touched under each LPTE,
+-	 * and drop reference counts.
+-	 */
+ 	for (lpti = ptei >> sptb; ptes; spti = 0, lpti++) {
+ 		const u32 pten = min(sptn - spti, ptes);
+-		pgt->pte[lpti].s.sptes -= pten;
+-		ptes -= pten;
+-	}
++		union nvkm_pte_tracker *pte = &pgt->pte[lpti];
+ 
+-	/* We're done here if there's no corresponding LPT. */
+-	if (!pgt->refs[0])
+-		return;
++		pte->s.sptes -= pten;
++		ptes -= pten;
+ 
+-	for (ptei = pteb = ptei >> sptb; ptei < lpti; pteb = ptei) {
+-		/* Skip over any LPTEs that still have valid SPTEs. */
+-		if (pgt->pte[pteb].s.sptes) {
+-			for (ptes = 1, ptei++; ptei < lpti; ptes++, ptei++) {
+-				if (!(pgt->pte[ptei].s.sptes))
+-					break;
+-			}
++		if (!pgt->refs[0] || pte->s.sptes || pte->s.live)
+ 			continue;
+-		}
+ 
+-		/* As there's no more non-UNMAPPED SPTEs left in the range
+-		 * covered by a number of LPTEs, the LPTEs once again take
+-		 * control over their address range.
+-		 *
+-		 * Transition each LPTE individually as each may have a
+-		 * different target state (sparse, invalid, or valid).
+-		 */
+-		for (ptei++; ptei < lpti; ptei++) {
+-			if (pgt->pte[ptei].s.sptes)
+-				break;
+-		}
+-
+-		while (pteb < ptei) {
+-			pgt->pte[pteb].s.spte_valid = false;
+-			if (pgt->pte[pteb].s.sparse) {
+-				TRA(it, "LPTE %05x: U -> S", pteb);
+-				pair->func->sparse(vmm, pgt->pt[0], pteb, 1);
+-			} else if (!pgt->pte[pteb].s.lpte_valid) {
+-				if (pair->func->invalid) {
+-					TRA(it, "LPTE %05x: U -> I", pteb);
+-					pair->func->invalid(vmm, pgt->pt[0], pteb, 1);
+-				}
+-			}
+-			pteb++;
++		if (pte->s.sparse) {
++			TRA(it, "LPTE %05x: U -> S", lpti);
++			pair->func->sparse(vmm, pgt->pt[0], lpti, 1);
++		} else if (pair->func->invalid) {
++			TRA(it, "LPTE %05x: U -> I", lpti);
++			pair->func->invalid(vmm, pgt->pt[0], lpti, 1);
+ 		}
+ 	}
+ }
+@@ -268,6 +279,7 @@ nvkm_vmm_unref_ptes(struct nvkm_vmm_iter *it, bool pfn, u32 ptei, u32 ptes)
+ 		dma = desc->func->pfn_clear(it->vmm, pgt->pt[type], ptei, ptes);
+ 		if (dma) {
+ 			/* GPU may have cached the PT, flush before unmap. */
++			it->sync = true;
+ 			nvkm_vmm_flush_mark(it);
+ 			nvkm_vmm_flush(it);
+ 			desc->func->pfn_unmap(it->vmm, pgt->pt[type], ptei, ptes);
+@@ -281,12 +293,12 @@ nvkm_vmm_unref_ptes(struct nvkm_vmm_iter *it, bool pfn, u32 ptei, u32 ptes)
+ 	if (desc->type == SPT && (pgt->refs[0] || pgt->refs[1]))
+ 		nvkm_vmm_unref_sptes(it, pgt, desc, ptei, ptes);
+ 
+-	if (desc->type == LPT && (pgt->refs[0] || pgt->refs[1])) {
+-		for (u32 lpti = ptei; ptes; lpti++) {
+-			pgt->pte[lpti].s.lptes--;
+-			if (pgt->pte[lpti].s.lptes == 0)
+-				pgt->pte[lpti].s.lpte_valid = false;
+-			ptes--;
++	if (!it->vmm->managed.raw) {
++		if (desc->type == LPT) {
++			for (u32 i = 0; i < ptes; i++)
++				pgt->pte[ptei + i].s.live = false;
++		} else if (pgt->leaf) {
++			bitmap_clear(pgt->leaf, ptei, ptes);
+ 		}
+ 	}
+ 
+@@ -310,64 +322,27 @@ nvkm_vmm_ref_sptes(struct nvkm_vmm_iter *it, struct nvkm_vmm_pt *pgt,
+ 	const u32 sptb = desc->bits - pair->bits;
+ 	const u32 sptn = 1 << sptb;
+ 	struct nvkm_vmm *vmm = it->vmm;
+-	u32 spti = ptei & (sptn - 1), lpti, pteb;
++	u32 spti = ptei & (sptn - 1), lpti;
+ 
+-	/* Determine how many SPTEs are being touched under each LPTE,
+-	 * and increase reference counts.
+-	 */
+ 	for (lpti = ptei >> sptb; ptes; spti = 0, lpti++) {
+ 		const u32 pten = min(sptn - spti, ptes);
+-		pgt->pte[lpti].s.sptes += pten;
+-		ptes -= pten;
+-	}
++		union nvkm_pte_tracker *pte = &pgt->pte[lpti];
++		const bool first = !pte->s.sptes;
+ 
+-	/* We're done here if there's no corresponding LPT. */
+-	if (!pgt->refs[0])
+-		return;
++		pte->s.sptes += pten;
++		ptes -= pten;
+ 
+-	for (ptei = pteb = ptei >> sptb; ptei < lpti; pteb = ptei) {
+-		/* Skip over any LPTEs that already have valid SPTEs. */
+-		if (pgt->pte[pteb].s.spte_valid) {
+-			for (ptes = 1, ptei++; ptei < lpti; ptes++, ptei++) {
+-				if (!pgt->pte[ptei].s.spte_valid)
+-					break;
+-			}
++		if (!first || !pgt->refs[0])
+ 			continue;
+-		}
+ 
+-		/* As there are now non-UNMAPPED SPTEs in the range covered
+-		 * by a number of LPTEs, we need to transfer control of the
+-		 * address range to the SPTEs.
+-		 *
+-		 * Determine how many LPTEs need to transition state.
+-		 */
+-		pgt->pte[ptei].s.spte_valid = true;
+-		pgt->pte[ptei].s.lpte_valid = false;
+-		for (ptes = 1, ptei++; ptei < lpti; ptes++, ptei++) {
+-			if (pgt->pte[ptei].s.spte_valid)
+-				break;
+-			pgt->pte[ptei].s.spte_valid = true;
+-			pgt->pte[ptei].s.lpte_valid = false;
++		if (pte->s.sparse) {
++			TRA(it, "SPTE %05x: U -> S %d PTEs", lpti * sptn, sptn);
++			desc->func->sparse(vmm, pgt->pt[1], lpti * sptn, sptn);
+ 		}
+ 
+-		if (pgt->pte[pteb].s.sparse) {
+-			const u32 spti = pteb * sptn;
+-			const u32 sptc = ptes * sptn;
+-			/* The entire LPTE is marked as sparse, we need
+-			 * to make sure that the SPTEs are too.
+-			 */
+-			TRA(it, "SPTE %05x: U -> S %d PTEs", spti, sptc);
+-			desc->func->sparse(vmm, pgt->pt[1], spti, sptc);
+-			/* Sparse LPTEs prevent SPTEs from being accessed. */
+-			TRA(it, "LPTE %05x: S -> U %d PTEs", pteb, ptes);
+-			pair->func->unmap(vmm, pgt->pt[0], pteb, ptes);
+-		} else
+-		if (pair->func->invalid) {
+-			/* MMU supports blocking SPTEs by marking an LPTE
+-			 * as INVALID.  We need to reverse that here.
+-			 */
+-			TRA(it, "LPTE %05x: I -> U %d PTEs", pteb, ptes);
+-			pair->func->unmap(vmm, pgt->pt[0], pteb, ptes);
++		if (!pte->s.live && (pte->s.sparse || pair->func->invalid)) {
++			TRA(it, "LPTE %05x: -> U", lpti);
++			pair->func->unmap(vmm, pgt->pt[0], lpti, 1);
+ 		}
+ 	}
+ }
+@@ -386,15 +361,6 @@ nvkm_vmm_ref_ptes(struct nvkm_vmm_iter *it, bool pfn, u32 ptei, u32 ptes)
+ 	if (desc->type == SPT)
+ 		nvkm_vmm_ref_sptes(it, pgt, desc, ptei, ptes);
+ 
+-	if (desc->type == LPT) {
+-		for (u32 lpti = ptei; ptes; lpti++) {
+-			pgt->pte[lpti].s.spte_valid = false;
+-			pgt->pte[lpti].s.lpte_valid = true;
+-			pgt->pte[lpti].s.lptes++;
+-			ptes--;
+-		}
+-	}
+-
+ 	return true;
+ }
+ 
+@@ -447,18 +413,19 @@ nvkm_vmm_ref_hwpt(struct nvkm_vmm_iter *it, struct nvkm_vmm_pt *pgd, u32 pdei)
+ 
+ 	pgd->refs[0]++;
+ 
+-	pgt->pt[type] = nvkm_mmu_ptc_get(mmu, size, desc->align, zero);
+-	if (!pgt->pt[type]) {
++	pt = nvkm_mmu_ptc_get(mmu, size, desc->align, zero);
++	nvkm_vmm_lock_map(it);
++	pgt->pt[type] = pt;
++	if (!pt) {
+ 		it->lvl--;
+ 		nvkm_vmm_unref_pdes(it);
++		nvkm_vmm_unlock_map(it);
+ 		return false;
+ 	}
+ 
+ 	if (zero)
+ 		goto done;
+ 
+-	pt = pgt->pt[type];
+-
+ 	if (desc->type == LPT && pgt->refs[1]) {
+ 		/* SPT already exists covering the same range as this LPT,
+ 		 * which means we need to be careful that any LPTEs which
+@@ -474,17 +441,15 @@ nvkm_vmm_ref_hwpt(struct nvkm_vmm_iter *it, struct nvkm_vmm_pt *pgd, u32 pdei)
+ 					break;
+ 			}
+ 
+-			if (!spte) {
+-				if (pgt->sparse)
+-					desc->func->sparse(vmm, pt, pteb, ptes);
+-				else
+-					desc->func->invalid(vmm, pt, pteb, ptes);
+-				memset32(&pgt->pte[pteb].u, 0x00, ptes);
+-			} else {
++			if (spte)
+ 				desc->func->unmap(vmm, pt, pteb, ptes);
+-				while (ptes--)
+-					pgt->pte[pteb++].s.spte_valid = true;
+-			}
++			else if (pgt->sparse)
++				desc->func->sparse(vmm, pt, pteb, ptes);
++			else
++				desc->func->invalid(vmm, pt, pteb, ptes);
++
++			while (ptes--)
++				pgt->pte[pteb++].s.sparse = pgt->sparse;
+ 		}
+ 	} else {
+ 		if (pgt->sparse) {
+@@ -497,8 +462,10 @@ nvkm_vmm_ref_hwpt(struct nvkm_vmm_iter *it, struct nvkm_vmm_pt *pgd, u32 pdei)
+ 
+ done:
+ 	TRA(it, "PDE write %s", nvkm_vmm_desc_type(desc));
+-	it->desc[it->lvl].func->pde(it->vmm, pgd, pdei);
++	if (!nvkm_vmm_pde_leaf(pgd, pdei))
++		it->desc[it->lvl].func->pde(it->vmm, pgd, pdei);
+ 	nvkm_vmm_flush_mark(it);
++	nvkm_vmm_unlock_map(it);
+ 	return true;
+ }
+ 
+@@ -510,15 +477,88 @@ nvkm_vmm_ref_swpt(struct nvkm_vmm_iter *it, struct nvkm_vmm_pt *pgd, u32 pdei)
+ 
+ 	pgt = nvkm_vmm_pt_new(desc, NVKM_VMM_PDE_SPARSED(pgt), it->page);
+ 	if (!pgt) {
+-		if (!pgd->refs[0])
++		if (!pgd->refs[0]) {
++			nvkm_vmm_lock_map(it);
+ 			nvkm_vmm_unref_pdes(it);
++			nvkm_vmm_unlock_map(it);
++		}
+ 		return false;
+ 	}
+ 
++	nvkm_vmm_lock_map(it);
+ 	pgd->pde[pdei] = pgt;
++	nvkm_vmm_unlock_map(it);
+ 	return true;
+ }
+ 
++static void
++nvkm_vmm_ptes_live(const struct nvkm_vmm_desc *desc, struct nvkm_vmm_pt *pgt,
++		   u32 ptei, u32 ptes)
++{
++	if (desc->type == LPT) {
++		while (ptes--)
++			pgt->pte[ptei++].s.live = true;
++	} else if (pgt->leaf) {
++		bitmap_set(pgt->leaf, ptei, ptes);
++	}
++}
++
++static bool
++nvkm_vmm_pte_below(const struct nvkm_vmm_desc *desc, struct nvkm_vmm_pt *pgt,
++		   u32 ptei)
++{
++	struct nvkm_vmm_pt *child;
++
++	if (desc->type == LPT)
++		return pgt->pte[ptei].s.sptes;
++	child = pgt->pde[ptei];
++	return !NVKM_VMM_PDE_INVALID(child) && (child->pt[0] || child->pt[1]);
++}
++
++static void
++nvkm_vmm_ptes_clear(struct nvkm_vmm *vmm, const struct nvkm_vmm_desc *desc,
++		    struct nvkm_vmm_pt *pgt, u32 ptei, u32 ptes,
++		    nvkm_vmm_pxe_func CLR_PTES)
++{
++	struct nvkm_mmu_pt *pt = pgt->pt[desc->type == SPT];
++
++	if (desc->type != LPT && !pgt->leaf) {
++		CLR_PTES(vmm, pt, ptei, ptes);
++		return;
++	}
++
++	while (ptes) {
++		u32 pten = 0;
++
++		if (desc->type == LPT)
++			pgt->pte[ptei].s.live = false;
++		else
++			clear_bit(ptei, pgt->leaf);
++
++		if (nvkm_vmm_pte_below(desc, pgt, ptei)) {
++			if (desc->type == LPT)
++				desc->func->unmap(vmm, pt, ptei, 1);
++			else
++				desc->func->pde(vmm, pgt, ptei);
++			ptei++;
++			ptes--;
++			continue;
++		}
++
++		do {
++			if (desc->type == LPT)
++				pgt->pte[ptei + pten].s.live = false;
++			else
++				clear_bit(ptei + pten, pgt->leaf);
++			pten++;
++		} while (pten < ptes && !nvkm_vmm_pte_below(desc, pgt, ptei + pten));
++
++		CLR_PTES(vmm, pt, ptei, pten);
++		ptei += pten;
++		ptes -= pten;
++	}
++}
++
+ static inline u64
+ nvkm_vmm_iter(struct nvkm_vmm *vmm, const struct nvkm_vmm_page *page,
+ 	      u64 addr, u64 size, const char *name, bool ref, bool pfn,
+@@ -535,6 +575,8 @@ nvkm_vmm_iter(struct nvkm_vmm *vmm, const struct nvkm_vmm_page *page,
+ 	it.vmm = vmm;
+ 	it.cnt = size >> page->shift;
+ 	it.flush = NVKM_VMM_LEVELS_MAX;
++	it.deads = 0;
++	it.sync = CLR_PTES || vmm->managed.raw;
+ 
+ 	/* Deconstruct address into PTE indices for each mapping level. */
+ 	for (it.lvl = 0; desc[it.lvl].bits; it.lvl++) {
+@@ -582,16 +624,23 @@ nvkm_vmm_iter(struct nvkm_vmm *vmm, const struct nvkm_vmm_page *page,
+ 		}
+ 
+ 		/* Handle PTE updates. */
++		if (REF_PTES)
++			nvkm_vmm_lock_map(&it);
+ 		if (!REF_PTES || REF_PTES(&it, pfn, ptei, ptes)) {
+ 			struct nvkm_mmu_pt *pt = pgt->pt[type];
+ 			if (MAP_PTES || CLR_PTES) {
+-				if (MAP_PTES)
++				if (MAP_PTES) {
+ 					MAP_PTES(vmm, pt, ptei, ptes, map);
+-				else
+-					CLR_PTES(vmm, pt, ptei, ptes);
++					nvkm_vmm_ptes_live(desc, pgt, ptei, ptes);
++				} else {
++					nvkm_vmm_ptes_clear(vmm, desc, pgt, ptei,
++							    ptes, CLR_PTES);
++				}
+ 				nvkm_vmm_flush_mark(&it);
+ 			}
+ 		}
++		if (REF_PTES)
++			nvkm_vmm_unlock_map(&it);
+ 
+ 		/* Walk back up the tree to the next position. */
+ 		it.pte[it.lvl] += ptes;
+@@ -604,7 +653,8 @@ nvkm_vmm_iter(struct nvkm_vmm *vmm, const struct nvkm_vmm_page *page,
+ 		}
+ 	}
+ 
+-	nvkm_vmm_flush(&it);
++	if (!map || !map->defer)
++		nvkm_vmm_flush(&it);
+ 	return ~0ULL;
+ 
+ fail:
+@@ -1453,6 +1503,28 @@ nvkm_vmm_unmap(struct nvkm_vmm *vmm, struct nvkm_vma *vma)
+ 	}
+ }
+ 
++static bool
++nvkm_vmm_map_contig(const struct nvkm_vmm_map *map, u64 size)
++{
++	const u32 span = BIT(map->page->shift - PAGE_SHIFT);
++	const dma_addr_t *dma, *end;
++	u32 i;
++
++	if (map->mem || !map->dma || !map->page->desc->func->dma)
++		return false;
++
++	dma = map->dma + (map->offset >> PAGE_SHIFT);
++	for (end = dma + (size >> PAGE_SHIFT); dma < end; dma += span) {
++		if (!IS_ALIGNED(dma[0], 1ULL << map->page->shift))
++			return false;
++		for (i = 1; i < span; i++) {
++			if (dma[i] != dma[0] + ((dma_addr_t)i << PAGE_SHIFT))
++				return false;
++		}
++	}
++	return true;
++}
++
+ static int
+ nvkm_vmm_map_valid(struct nvkm_vmm *vmm, struct nvkm_vma *vma,
+ 		   void *argv, u32 argc, struct nvkm_vmm_map *map)
+@@ -1479,7 +1551,8 @@ nvkm_vmm_map_valid(struct nvkm_vmm *vmm, struct nvkm_vma *vma,
+ 	if (!IS_ALIGNED(     vma->addr, 1ULL << map->page->shift) ||
+ 	    !IS_ALIGNED((u64)vma->size, 1ULL << map->page->shift) ||
+ 	    !IS_ALIGNED(   map->offset, 1ULL << map->page->shift) ||
+-	    nvkm_memory_page(map->memory) < map->page->shift) {
++	    (nvkm_memory_page(map->memory) < map->page->shift &&
++	     !(vmm->managed.raw && nvkm_vmm_map_contig(map, vma->size)))) {
+ 		VMM_DEBUG(vmm, "alignment %016llx %016llx %016llx %d %d",
+ 		    vma->addr, (u64)vma->size, map->offset, map->page->shift,
+ 		    nvkm_memory_page(map->memory));
+@@ -1509,6 +1582,7 @@ nvkm_vmm_map_locked(struct nvkm_vmm *vmm, struct nvkm_vma *vma,
+ 	int ret;
+ 
+ 	map->no_comp = vma->no_comp;
++	map->defer = vma->defer;
+ 
+ 	/* Make sure we won't overrun the end of the memory object. */
+ 	if (unlikely(nvkm_memory_size(map->memory) < map->offset + vma->size)) {
+@@ -1869,11 +1943,29 @@ nvkm_vmm_get(struct nvkm_vmm *vmm, u8 page, u64 size, struct nvkm_vma **pvma)
+ 
+ void
+ nvkm_vmm_raw_unmap(struct nvkm_vmm *vmm, u64 addr, u64 size,
+-		   bool sparse, u8 refd)
++		   bool sparse, u8 refd, bool defer)
+ {
+ 	const struct nvkm_vmm_page *page = &vmm->func->page[refd];
++	const struct nvkm_vmm_desc_func *func = page->desc->func;
++	struct nvkm_vmm_map map = { .defer = defer };
+ 
+-	nvkm_vmm_ptes_unmap(vmm, page, addr, size, sparse, false);
++	mutex_lock(&vmm->mutex.map);
++	nvkm_vmm_iter(vmm, page, addr, size, "unmap", false, false,
++		      NULL, NULL, &map,
++		      sparse ? func->sparse : func->invalid ? func->invalid :
++							      func->unmap);
++	mutex_unlock(&vmm->mutex.map);
++}
++
++void
++nvkm_vmm_raw_flush(struct nvkm_vmm *vmm)
++{
++	mutex_lock(&vmm->mutex.map);
++	if (vmm->func->flush_sync)
++		vmm->func->flush_sync(vmm);
++	else if (vmm->func->flush)
++		vmm->func->flush(vmm, 0);
++	mutex_unlock(&vmm->mutex.map);
+ }
+ 
+ void
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h
+index 4ec0a3a..4faf3fe 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.h
+@@ -8,10 +8,8 @@ union nvkm_pte_tracker {
+ 	u32 u;
+ 	struct {
+ 		u32 sparse:1;
+-		u32 spte_valid:1;
+-		u32 lpte_valid:1;
+-		u32 lptes:13;
+-		u32 sptes:16;
++		u32 live:1;
++		u32 sptes:30;
+ 	} s;
+ };
+ 
+@@ -55,6 +53,8 @@ struct nvkm_vmm_pt {
+ 	 *
+ 	 * This information is used to manage LPTE state transitions.
+ 	 */
++	unsigned long *leaf;
++
+ 	union nvkm_pte_tracker pte[];
+ };
+ 
+@@ -139,6 +139,7 @@ struct nvkm_vmm_page {
+ #define NVKM_VMM_PAGE_SVHx             (NVKM_VMM_PAGE_SVxx | NVKM_VMM_PAGE_HOST)
+ #define NVKM_VMM_PAGE_xVxC             (NVKM_VMM_PAGE_xVxx | NVKM_VMM_PAGE_COMP)
+ #define NVKM_VMM_PAGE_SVxC             (NVKM_VMM_PAGE_SVxx | NVKM_VMM_PAGE_COMP)
++#define NVKM_VMM_PAGE_SVHC             (NVKM_VMM_PAGE_SVHx | NVKM_VMM_PAGE_COMP)
+ #define NVKM_VMM_PAGE_xxHC             (NVKM_VMM_PAGE_xxHx | NVKM_VMM_PAGE_COMP)
+ #define NVKM_VMM_PAGE_SxHC             (NVKM_VMM_PAGE_SxHx | NVKM_VMM_PAGE_COMP)
+ 	u8 type;
+@@ -154,6 +155,7 @@ struct nvkm_vmm_func {
+ 	int (*valid2)(struct nvkm_vmm *, bool ro, bool priv, u8 kind, u8 comp,
+ 		      struct nvkm_vmm_map *);
+ 	void (*flush)(struct nvkm_vmm *, int depth);
++	void (*flush_sync)(struct nvkm_vmm *vmm);
+ 
+ 	int (*mthd)(struct nvkm_vmm *, struct nvkm_client *,
+ 		    u32 mthd, void *argv, u32 argc);
+@@ -187,7 +189,8 @@ void nvkm_vmm_unmap_region(struct nvkm_vmm *, struct nvkm_vma *);
+ int nvkm_vmm_raw_get(struct nvkm_vmm *vmm, u64 addr, u64 size, u8 refd);
+ void nvkm_vmm_raw_put(struct nvkm_vmm *vmm, u64 addr, u64 size, u8 refd);
+ void nvkm_vmm_raw_unmap(struct nvkm_vmm *vmm, u64 addr, u64 size,
+-			bool sparse, u8 refd);
++			bool sparse, u8 refd, bool defer);
++void nvkm_vmm_raw_flush(struct nvkm_vmm *vmm);
+ int nvkm_vmm_raw_sparse(struct nvkm_vmm *, u64 addr, u64 size, bool ref);
+ 
+ static inline bool
+@@ -265,6 +268,7 @@ void gp100_vmm_invalidate_pdb(struct nvkm_vmm *, u64 addr);
+ int gv100_vmm_join(struct nvkm_vmm *, struct nvkm_memory *);
+ 
+ void tu102_vmm_flush(struct nvkm_vmm *, int depth);
++void tu102_vmm_flush_sync(struct nvkm_vmm *vmm);
+ 
+ int nv04_vmm_new(struct nvkm_mmu *, bool, u64, u64, void *, u32,
+ 		 struct lock_class_key *, const char *, struct nvkm_vmm **);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
+index 5614df3..06de07f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
+@@ -82,12 +82,25 @@ gh100_vmm_lpt_invalid(struct nvkm_vmm *vmm,
+ 	VMM_FO064(pt, vmm, ptei * NV_MMU_VER3_PTE__SIZE, data, ptes);
+ }
+ 
++static void
++gh100_vmm_lpt_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt, u32 ptei, u32 ptes,
++		  struct nvkm_vmm_map *map)
++{
++	nvkm_kmap(pt->memory);
++	while (ptes--) {
++		VMM_WO064(pt, vmm, ptei++ * NV_MMU_VER3_PTE__SIZE, *map->dma | map->type);
++		map->dma += BIT(map->page->shift - PAGE_SHIFT);
++	}
++	nvkm_done(pt->memory);
++}
++
+ static const struct nvkm_vmm_desc_func
+ gh100_vmm_desc_lpt = {
+ 	.invalid = gh100_vmm_lpt_invalid,
+ 	.unmap = gf100_vmm_pgt_unmap,
+ 	.sparse = gh100_vmm_pgt_sparse,
+ 	.mem = gh100_vmm_pgt_mem,
++	.dma = gh100_vmm_lpt_dma,
+ };
+ 
+ static inline void
+@@ -109,6 +122,19 @@ gh100_vmm_pd0_mem(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 	VMM_MAP_ITER_MEM(vmm, pt, ptei, ptes, map, gh100_vmm_pd0_pte);
+ }
+ 
++static void
++gh100_vmm_pd0_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
++		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map)
++{
++	nvkm_kmap(pt->memory);
++	while (ptes--) {
++		VMM_WO128(pt, vmm, ptei++ * NV_MMU_VER3_DUAL_PDE__SIZE,
++			  *map->dma | map->type, 0ULL);
++		map->dma += BIT(map->page->shift - PAGE_SHIFT);
++	}
++	nvkm_done(pt->memory);
++}
++
+ static inline bool
+ gh100_vmm_pde(struct nvkm_mmu_pt *pt, u64 *data)
+ {
+@@ -147,7 +173,8 @@ gh100_vmm_pd0_pde(struct nvkm_vmm *vmm, struct nvkm_vmm_pt *pgd, u32 pdei)
+ 		return;
+ 
+ 	nvkm_kmap(pd->memory);
+-	VMM_WO128(pd, vmm, pdei * NV_MMU_VER3_DUAL_PDE__SIZE, data[0], data[1]);
++	VMM_WO064(pd, vmm, pdei * NV_MMU_VER3_DUAL_PDE__SIZE + 8, data[1]);
++	VMM_WO064(pd, vmm, pdei * NV_MMU_VER3_DUAL_PDE__SIZE, data[0]);
+ 	nvkm_done(pd->memory);
+ }
+ 
+@@ -173,6 +200,7 @@ gh100_vmm_desc_pd0 = {
+ 	.sparse = gh100_vmm_pd0_sparse,
+ 	.pde = gh100_vmm_pd0_pde,
+ 	.mem = gh100_vmm_pd0_mem,
++	.dma = gh100_vmm_pd0_dma,
+ };
+ 
+ static void
+@@ -284,13 +312,14 @@ gh100_vmm = {
+ 	.valid = gp100_vmm_valid,
+ 	.valid2 = gh100_vmm_valid,
+ 	.flush = tu102_vmm_flush,
++	.flush_sync = tu102_vmm_flush_sync,
+ 	.page = {
+ 		{ 56, &gh100_vmm_desc_16[5], NVKM_VMM_PAGE_Sxxx },
+ 		{ 47, &gh100_vmm_desc_16[4], NVKM_VMM_PAGE_Sxxx },
+ 		{ 38, &gh100_vmm_desc_16[3], NVKM_VMM_PAGE_Sxxx },
+ 		{ 29, &gh100_vmm_desc_16[2], NVKM_VMM_PAGE_SVxC },
+-		{ 21, &gh100_vmm_desc_16[1], NVKM_VMM_PAGE_SVxC },
+-		{ 16, &gh100_vmm_desc_16[0], NVKM_VMM_PAGE_SVxC },
++		{ 21, &gh100_vmm_desc_16[1], NVKM_VMM_PAGE_SVHC },
++		{ 16, &gh100_vmm_desc_16[0], NVKM_VMM_PAGE_SVHC },
+ 		{ 12, &gh100_vmm_desc_12[0], NVKM_VMM_PAGE_SVHx },
+ 		{}
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+index ed15a44..ee3c2db 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+@@ -203,12 +203,25 @@ gp100_vmm_lpt_invalid(struct nvkm_vmm *vmm,
+ 	VMM_FO064(pt, vmm, ptei * 8, BIT_ULL(5) /* PRIV. */, ptes);
+ }
+ 
++static void
++gp100_vmm_lpt_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
++		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map)
++{
++	nvkm_kmap(pt->memory);
++	while (ptes--) {
++		VMM_WO064(pt, vmm, ptei++ * 8, (*map->dma >> 4) | map->type);
++		map->dma += BIT(map->page->shift - PAGE_SHIFT);
++	}
++	nvkm_done(pt->memory);
++}
++
+ static const struct nvkm_vmm_desc_func
+ gp100_vmm_desc_lpt = {
+ 	.invalid = gp100_vmm_lpt_invalid,
+ 	.unmap = gf100_vmm_pgt_unmap,
+ 	.sparse = gp100_vmm_pgt_sparse,
+ 	.mem = gp100_vmm_pgt_mem,
++	.dma = gp100_vmm_lpt_dma,
+ };
+ 
+ static inline void
+@@ -233,6 +246,18 @@ gp100_vmm_pd0_mem(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 	VMM_MAP_ITER_MEM(vmm, pt, ptei, ptes, map, gp100_vmm_pd0_pte);
+ }
+ 
++static void
++gp100_vmm_pd0_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
++		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map)
++{
++	nvkm_kmap(pt->memory);
++	while (ptes--) {
++		VMM_WO128(pt, vmm, ptei++ * 0x10, (*map->dma >> 4) | map->type, 0ULL);
++		map->dma += BIT(map->page->shift - PAGE_SHIFT);
++	}
++	nvkm_done(pt->memory);
++}
++
+ static inline bool
+ gp100_vmm_pde(struct nvkm_mmu_pt *pt, u64 *data)
+ {
+@@ -263,7 +288,8 @@ gp100_vmm_pd0_pde(struct nvkm_vmm *vmm, struct nvkm_vmm_pt *pgd, u32 pdei)
+ 		return;
+ 
+ 	nvkm_kmap(pd->memory);
+-	VMM_WO128(pd, vmm, pdei * 0x10, data[0], data[1]);
++	VMM_WO064(pd, vmm, pdei * 0x10 + 8, data[1]);
++	VMM_WO064(pd, vmm, pdei * 0x10, data[0]);
+ 	nvkm_done(pd->memory);
+ }
+ 
+@@ -372,6 +398,7 @@ gp100_vmm_desc_pd0 = {
+ 	.sparse = gp100_vmm_pd0_sparse,
+ 	.pde = gp100_vmm_pd0_pde,
+ 	.mem = gp100_vmm_pd0_mem,
++	.dma = gp100_vmm_pd0_dma,
+ 	.pfn = gp100_vmm_pd0_pfn,
+ 	.pfn_clear = gp100_vmm_pd0_pfn_clear,
+ 	.pfn_unmap = gp100_vmm_pd0_pfn_unmap,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c
+index 4b30eab..053b829 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c
+@@ -23,11 +23,10 @@
+ 
+ #include <subdev/timer.h>
+ 
+-void
+-tu102_vmm_flush(struct nvkm_vmm *vmm, int depth)
++static void
++tu102_vmm_invalidate(struct nvkm_vmm *vmm, u32 type)
+ {
+ 	struct nvkm_device *device = vmm->mmu->subdev.device;
+-	u32 type = 0;
+ 
+ 	type |= 0x00000001; /* PAGE_ALL */
+ 	if (atomic_read(&vmm->engref[NVKM_SUBDEV_BAR]))
+@@ -50,6 +49,22 @@ tu102_vmm_flush(struct nvkm_vmm *vmm, int depth)
+ 	mutex_unlock(&vmm->mmu->mutex);
+ }
+ 
++void
++tu102_vmm_flush(struct nvkm_vmm *vmm, int depth)
++{
++	tu102_vmm_invalidate(vmm, 0);
++}
++
++void
++tu102_vmm_flush_sync(struct nvkm_vmm *vmm)
++{
++	const u32 sys_membar = 0x00000040;
++	const u32 ack_globally = 0x00000080;
++	const bool bar = atomic_read(&vmm->engref[NVKM_SUBDEV_BAR]);
++
++	tu102_vmm_invalidate(vmm, bar ? 0 : sys_membar | ack_globally);
++}
++
+ static const struct nvkm_vmm_func
+ tu102_vmm = {
+ 	.join = gv100_vmm_join,
+@@ -57,13 +72,14 @@ tu102_vmm = {
+ 	.aper = gf100_vmm_aper,
+ 	.valid = gp100_vmm_valid,
+ 	.flush = tu102_vmm_flush,
++	.flush_sync = tu102_vmm_flush_sync,
+ 	.mthd = gp100_vmm_mthd,
+ 	.page = {
+ 		{ 47, &gp100_vmm_desc_16[4], NVKM_VMM_PAGE_Sxxx },
+ 		{ 38, &gp100_vmm_desc_16[3], NVKM_VMM_PAGE_Sxxx },
+ 		{ 29, &gp100_vmm_desc_16[2], NVKM_VMM_PAGE_Sxxx },
+-		{ 21, &gp100_vmm_desc_16[1], NVKM_VMM_PAGE_SVxC },
+-		{ 16, &gp100_vmm_desc_16[0], NVKM_VMM_PAGE_SVxC },
++		{ 21, &gp100_vmm_desc_16[1], NVKM_VMM_PAGE_SVHC },
++		{ 16, &gp100_vmm_desc_16[0], NVKM_VMM_PAGE_SVHC },
+ 		{ 12, &gp100_vmm_desc_12[0], NVKM_VMM_PAGE_SVHx },
+ 		{}
+ 	}
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index 9b427a3..0256444 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -76,6 +76,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_HAS_VMA_TILEMODE 20
+ #define NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE 0x50564701
+ #define NOUVEAU_GEM_PLACE_VERSION 3
++#define NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES 0x50564702
+ #define NOUVEAU_GEM_PLACE_MAX 32
+ 
+ struct drm_nouveau_getparam {

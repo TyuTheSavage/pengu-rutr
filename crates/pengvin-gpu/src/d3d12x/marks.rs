@@ -32,6 +32,7 @@ use crate::d3d12x::backend::{
     VkMemoryMarkerInfo,
 };
 use crate::vk::context::VkBufferAlloc;
+use crate::vk::sent::{self, Sent};
 
 pub(crate) const COMPUTE_ROOT_WORDS: usize = pengvin_shader::spirv::DISPATCH_THREADS as usize + 3;
 
@@ -116,7 +117,7 @@ pub(crate) enum InternalSite {
 }
 
 impl InternalSite {
-    fn from_code(code: u32) -> Option<Self> {
+    pub(super) fn from_code(code: u32) -> Option<Self> {
         Some(match code {
             1 => Self::SyncTwin,
             2 => Self::CopyMemory,
@@ -139,7 +140,7 @@ impl InternalSite {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::SyncTwin => "list::sync_twin",
             Self::CopyMemory => "list::copy_memory",
@@ -222,6 +223,10 @@ struct CallSnapshot {
 }
 
 impl CallSnapshot {
+    fn title_programs(&self) -> [u32; 4] {
+        if self.kind == Some(Kind::Internal) { [0; 4] } else { self.programs }
+    }
+
     fn format_text(&self, phase_name: fn(u32) -> Option<&'static str>) -> String {
         let kind = self.kind.map_or("?", Kind::label);
         let [gx, gy, gz] = self.groups;
@@ -286,8 +291,17 @@ impl CallSnapshot {
     }
 }
 
+struct Standing {
+    queue: usize,
+    turn: u64,
+    first: u64,
+    before: Option<u64>,
+    calls: u32,
+}
+
 struct MarkTable {
     calls: Box<[Call]>,
+    lists: Box<[(AtomicU64, AtomicU64)]>,
     write_locks: Box<[Mutex<()>]>,
     slots: usize,
     next: AtomicU64,
@@ -310,6 +324,7 @@ impl MarkTable {
             .into_boxed_slice();
         Self {
             calls,
+            lists: (0..slots).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect(),
             write_locks,
             slots,
             next: AtomicU64::new(start_id.max(1)),
@@ -598,6 +613,71 @@ impl MarkTable {
         (low, after_ended)
     }
 
+    fn drawing(&self, next: u64, read_marker: &impl Fn(usize) -> u32) -> Option<(CallSnapshot, bool)> {
+        let mut last = None;
+        for id in self.scan_range(next).rev() {
+            let (slot, tag) = ((id as usize) % self.slots, marker_tag(id));
+            if read_marker(slot) != tag {
+                continue;
+            }
+            let ended = read_marker(self.slots + slot) == tag;
+            if ended && last.is_some() {
+                continue;
+            }
+            let drawn = |call: &CallSnapshot| matches!(call.kind, Some(Kind::Draw | Kind::Indexed | Kind::Mesh | Kind::IndirectDraw));
+            if let Some(call) = self.snapshot(id).filter(drawn) {
+                last = Some((call, ended));
+            }
+        }
+        last
+    }
+
+    fn recorded_in(&self, id: u64, cmd: VkCommandBuffer, sent_before: u64) {
+        let (list, turn) = &self.lists[(id as usize) % self.slots];
+        list.store(cmd as u64, Ordering::Relaxed);
+        turn.store(sent_before, Ordering::Release);
+    }
+
+    fn list_of(&self, id: u64) -> (VkCommandBuffer, u64) {
+        let (list, turn) = &self.lists[(id as usize) % self.slots];
+        let sent_before = turn.load(Ordering::Acquire);
+        (list.load(Ordering::Relaxed) as VkCommandBuffer, sent_before)
+    }
+
+    fn standing(
+        &self,
+        next: u64,
+        read_marker: &impl Fn(usize) -> u32,
+        sent: impl Fn(VkCommandBuffer) -> Option<Sent>,
+    ) -> Vec<Standing> {
+        let ended = |id: u64| {
+            let (slot, tag) = ((id as usize) % self.slots, marker_tag(id));
+            (read_marker(slot) == tag).then(|| read_marker(self.slots + slot) == tag)
+        };
+        let mut queues: Vec<Standing> = Vec::new();
+        for id in self.scan_range(next).filter(|&id| ended(id) == Some(false)) {
+            let (list, sent_before) = self.list_of(id);
+            let at = sent(list).filter(|at| at.turn > sent_before);
+            let (queue, turn) = at.map_or((0, u64::MAX), |at| (at.queue, at.turn));
+            match queues.iter_mut().find(|of| of.queue == queue) {
+                Some(of) => {
+                    of.calls += 1;
+                    if turn < of.turn {
+                        (of.first, of.turn) = (id, turn);
+                    }
+                }
+                None => queues.push(Standing { queue, turn, first: id, before: None, calls: 1 }),
+            }
+        }
+        for of in &mut queues {
+            let list = self.list_of(of.first);
+            let earlier = self.scan_range(next).start..of.first;
+            of.before = earlier.rev().find(|&id| self.list_of(id) == list && ended(id) == Some(true));
+        }
+        queues.sort_unstable_by_key(|of| of.turn);
+        queues
+    }
+
     fn count_ring(&self, next: u64, read_marker: &impl Fn(usize) -> u32) -> (u32, u32) {
         let range = self.scan_range(next);
         if range.is_empty() {
@@ -880,6 +960,99 @@ impl DetectorState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stuck {
+    pub seconds: u32,
+    pub kind: &'static str,
+    pub site: Option<&'static str>,
+    pub programs: [u32; 4],
+    pub groups: [u32; 3],
+    pub args_at: Option<u64>,
+    pub phase: Option<&'static str>,
+    pub phase_id: Option<u32>,
+    pub started: u32,
+    pub ended: u32,
+    pub standing: u32,
+    pub before: [u32; 4],
+    pub draw: Option<Drawn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drawn {
+    pub kind: &'static str,
+    pub programs: [u32; 4],
+    pub groups: [u32; 3],
+    pub phase: Option<&'static str>,
+    pub phase_id: Option<u32>,
+    pub ended: bool,
+}
+
+static ON_STUCK: OnceLock<fn(&Stuck)> = OnceLock::new();
+
+pub fn on_stuck(tell: fn(&Stuck)) {
+    let _ = ON_STUCK.set(tell);
+}
+
+fn tell_stuck(seconds: u32, oldest: Option<&CallSnapshot>, table: &MarkTable, read_marker: &impl Fn(usize) -> u32) {
+    let next = table.next_id();
+    let standing = table.standing(next, read_marker, sent::last);
+    if matches!(seconds, 0 | 1 | 3 | 10 | 30) {
+        sent::report(if seconds == 0 { "device loss" } else { "stalled calls" });
+        for of in &standing {
+            let first = table.describe(of.first, crate::frame::phase_name);
+            let before = of.before.map_or_else(
+                || "no marked call".to_owned(),
+                |id| table.describe(id, crate::frame::phase_name),
+            );
+            tracing::warn!(
+                "gpu marks: {} calls stand on queue {:#x}, the first it was sent is {first} ; the last that ended before it in the same list: {before}",
+                of.calls,
+                of.queue,
+            );
+        }
+    }
+    let first = standing.first();
+    let snapshot = first.and_then(|of| table.snapshot(of.first));
+    let (Some(call), Some(tell)) = (snapshot.as_ref().or(oldest), ON_STUCK.get()) else { return };
+    let internal = call.kind == Some(Kind::Internal);
+    let (started, ended) = table.count_ring(next, read_marker);
+    let draw = table.drawing(next, read_marker).map(|(draw, ended)| Drawn {
+        kind: draw.kind.map_or("unknown", Kind::label),
+        programs: draw.programs,
+        groups: draw.groups,
+        phase: draw.phase_id.and_then(crate::frame::phase_name),
+        phase_id: draw.phase_id,
+        ended,
+    });
+    tell(&Stuck {
+        seconds,
+        kind: call.kind.map_or("unknown", Kind::label),
+        site: internal.then(|| InternalSite::from_code(call.programs[0]).map(InternalSite::name)).flatten(),
+        programs: call.title_programs(),
+        groups: call.groups,
+        args_at: Some(call.extra).filter(|&at| !internal && at != 0),
+        phase: call.phase_id.and_then(crate::frame::phase_name),
+        phase_id: call.phase_id,
+        started,
+        ended,
+        standing: first.map_or(0, |of| of.calls),
+        before: first
+            .and_then(|of| table.snapshot(of.before?))
+            .map_or([0; 4], |before| before.title_programs()),
+        draw,
+    });
+}
+
+pub(super) fn lost() {
+    if FINISHED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(Some(live)) = LIVE.get() else { return };
+    let ring = live.buffer.mapped as *mut u32;
+    let read_marker = |slot: usize| unsafe { AtomicU32::from_ptr(ring.add(slot)).load(Ordering::Acquire) };
+    tell_stuck(0, None, &live.table, &read_marker);
+}
+
 fn log_report(report: Report) {
     match report {
         Report::Heartbeat {
@@ -925,6 +1098,7 @@ fn log_report(report: Report) {
             }
         }
         Report::Unmoved { next, started, lowest, after_ended } => {
+            sent::report(&format!("idle marks for {} s, {started} started, next {next}, first unstarted: {}", UNMOVED_AFTER.as_secs(), lowest.join("; ")));
             tracing::warn!(
                 next,
                 started,
@@ -940,14 +1114,15 @@ fn log_report(report: Report) {
         }
         Report::StillStuck {
             stood_secs,
+            snapshot,
             text,
             next_recorded,
-            ..
         } => {
             tracing::warn!(
                 "gpu marks: oldest call in flight STILL standing {stood_secs} s: {text} ; next recorded: {}",
                 next_recorded.join(" | ")
             );
+            crate::vk::warps::stands(stood_secs, snapshot.as_ref().map_or([0; 4], CallSnapshot::title_programs));
         }
     }
 }
@@ -1046,10 +1221,17 @@ struct Live {
 }
 
 static LIVE: OnceLock<Option<Live>> = OnceLock::new();
+static FINISHED: AtomicBool = AtomicBool::new(false);
+
+pub fn finish_loading() {
+    FINISHED.store(true, Ordering::Release);
+    sent::stop_watching();
+    shutdown();
+}
 
 #[inline]
 pub(crate) fn enabled() -> bool {
-    crate::settings::settings().marks
+    crate::settings::settings().marks && !FINISHED.load(Ordering::Acquire)
 }
 
 /// Initializes and returns the live shared host-coherent marker ring and sampler thread.
@@ -1062,7 +1244,7 @@ fn live() -> Option<&'static Live> {
     if !enabled() {
         return None;
     }
-    LIVE.get_or_init(|| {
+    let live = LIVE.get_or_init(|| {
         let vk = backend::get()?;
         let visible = crate::vk::ffi::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
             | crate::vk::ffi::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -1105,6 +1287,7 @@ fn live() -> Option<&'static Live> {
         }
         // SAFETY: `alloc.mapped` points to `bytes` of freshly allocated host-visible memory.
         unsafe { std::ptr::write_bytes(alloc.mapped, 0, bytes as usize) };
+        sent::watch();
         let table = Arc::new(MarkTable::new(SLOTS));
         let ring_addr = alloc.mapped as usize;
         let sampler_table = Arc::clone(&table);
@@ -1116,7 +1299,13 @@ fn live() -> Option<&'static Live> {
                 // process, and `slot < 2 * SLOTS`.
                 unsafe { AtomicU32::from_ptr(ring.add(slot)).load(Ordering::Acquire) }
             };
-            detector.poll(&sampler_table, Instant::now(), &read_marker, &mut log_report);
+            super::loop_cap::report();
+            detector.poll(&sampler_table, Instant::now(), &read_marker, &mut |report| {
+                if let Report::StillStuck { stood_secs, snapshot, .. } = &report {
+                    tell_stuck(*stood_secs, snapshot.as_ref(), &sampler_table, &read_marker);
+                }
+                log_report(report);
+            });
         }) {
             Ok(sampler) => sampler,
             Err(why) => {
@@ -1134,8 +1323,23 @@ fn live() -> Option<&'static Live> {
             buffer: alloc,
             sampler: pengvin_probe::Mutex::new(Some(sampler)),
         })
-    })
-    .as_ref()
+    });
+    if FINISHED.load(Ordering::Acquire) {
+        shutdown();
+        return None;
+    }
+    live.as_ref()
+}
+
+pub(super) fn oldest_programs() -> [u32; 4] {
+    if FINISHED.load(Ordering::Acquire) {
+        return [0; 4];
+    }
+    let Some(Some(live)) = LIVE.get() else { return [0; 4] };
+    let ring = live.buffer.mapped as *mut u32;
+    let read_marker = |slot: usize| unsafe { AtomicU32::from_ptr(ring.add(slot)).load(Ordering::Acquire) };
+    let (_, oldest, _) = live.table.find_oldest_in_flight(&mut 1, false, false, &read_marker);
+    live.table.snapshot(oldest).map_or([0; 4], |call| call.title_programs())
 }
 
 pub(crate) struct Guard;
@@ -1188,6 +1392,7 @@ pub(crate) fn begin(
     let id = live
         .table
         .record(programs, kind, groups, extra, phase_id, root_args);
+    live.table.recorded_in(id, cmd, sent::last(cmd).map_or(0, |at| at.turn));
     // publish `begin = tag` and clear stale `end == tag` from an earlier execution of a replayed
     // command list. both overlapping concurrent executions and back-to-back single-queue replays
     // of a reusable command list can still race the `TOP_OF_PIPE` clear against the prior
@@ -1207,6 +1412,7 @@ pub(crate) fn begin(
 
 #[inline]
 pub(crate) fn begin_internal(cmd: VkCommandBuffer, site: InternalSite) -> u64 {
+    super::pass_time::ours(cmd, site);
     begin(
         cmd,
         [site as u32, 0, 0, 0],
@@ -1222,7 +1428,7 @@ pub(crate) fn end(cmd: VkCommandBuffer, id: u64) {
     if id == 0 {
         return;
     }
-    if let Some(live) = live() {
+    if let Some(Some(live)) = LIVE.get() {
         let (slot, marker) = end_marker_write(live.table.slots, id);
         write_raw(
             live.vk,

@@ -1,6 +1,7 @@
 //! The title subscribes its event buffer (`+0x41c94d0`) to the first pad and none to the keyboard (registry slot 0); each RAGE device keeps a null-terminated subscriber list `{object, handler, next}` at `device+8`.
 
 pub mod controls;
+mod drill;
 mod exclusive;
 mod listen;
 mod partial;
@@ -457,6 +458,33 @@ impl KeyProfile {
         add(&mut self.by_action, action, key);
     }
 
+    fn hold_wheel_open(&mut self) {
+        for vk in self.keys(OPEN_WHEEL_ACTION).to_vec() {
+            for id in KEEP_WHEEL_OPEN {
+                self.bind(vk, id);
+            }
+        }
+    }
+
+    fn unbind(&mut self, key: u32, action: u32) {
+        for (lines, id, value) in [(&mut self.by_key, key, action), (&mut self.by_action, action, key)] {
+            if let Some((_, list)) = lines.iter_mut().find(|(k, _)| *k == id) {
+                list.retain(|&held| held != value);
+            }
+        }
+    }
+
+    fn part_window_from_door(&mut self) {
+        let shared: Vec<u32> = self.keys(SMASH_WINDOW).iter().copied().filter(|key| self.keys(ENTER).contains(key)).collect();
+        if shared.is_empty() || self.keys(ENTER).contains(&DOOR_KEY) {
+            return;
+        }
+        for key in shared {
+            self.unbind(key, SMASH_WINDOW);
+        }
+        self.bind(DOOR_KEY, SMASH_WINDOW);
+    }
+
     fn keys(&self, action: u32) -> &[u32] {
         self.by_action.iter().find(|(id, _)| *id == action).map_or(&[], |(_, keys)| keys)
     }
@@ -678,6 +706,8 @@ fn parse_key_binds_file(text: &str, natives: &[Line]) -> KeyProfile {
             result.bind(vk, id);
         }
     }
+    result.hold_wheel_open();
+    result.part_window_from_door();
     result.homes.retain(|&(_, vk)| result.by_key.iter().any(|(k, _)| *k == vk) || natives.iter().any(|line| line.key == vk));
     result
 }
@@ -977,6 +1007,10 @@ const RADIO_WHEEL_OPEN_ID: u32 = joaat("RICO_RADIO_WHEEL_OPEN");
 /// On while the aim is held (RICO's own condition, "Key unless RICO_AIMING").
 const AIMING_ID: u32 = joaat("RICO_AIMING");
 const MENU_SCROLL_ID: u32 = joaat("RICO_MENU_SCROLL");
+const PHOTO_MODE_ID: u32 = joaat("RICO_PHOTO_MODE");
+const GAME_CLOCK: usize = 0xabb_ef40;
+const PHOTO_MODE_SEEN: usize = 0x692_cf48;
+const PHOTO_MODE_MS: u32 = 100;
 /// The player's seat and vehicle ([`set_vehicle`]): "RightClick unless RICO_PASSENGER" keeps the
 /// driver's aim off a passenger's right click.
 const DRIVER_ID: u32 = joaat("RICO_DRIVER");
@@ -997,6 +1031,11 @@ pub fn set_vehicle(in_vehicle: bool, driver: bool, aircraft: bool, nitrous: bool
     if SEAT.swap(state, Relaxed) != state {
         tracing::info!(target: "keyboard_events", seat, aircraft = state & AIR != 0, nitrous, "player's seat");
     }
+}
+
+pub fn driving_on_ground() -> bool {
+    let route = capture();
+    route.vehicle && !route.wheel && SEAT.load(Relaxed) & !NITROUS == SEAT_DRIVER
 }
 
 fn vehicle_state(in_vehicle: bool, driver: bool, aircraft: bool, nitrous: bool) -> u8 {
@@ -1045,6 +1084,10 @@ fn menu_scroll<I: Iterator<Item = u32>>(lock_on: bool, mut bindings: impl FnMut(
         })
 }
 
+fn photo_mode(clock: u32, seen: u32) -> bool {
+    seen != 0 && clock.checked_sub(seen).is_some_and(|ms| ms <= PHOTO_MODE_MS)
+}
+
 fn cond_active(id: u32) -> bool {
     let seat = SEAT.load(Relaxed);
     match id {
@@ -1054,6 +1097,7 @@ fn cond_active(id: u32) -> bool {
         IN_VEHICLE_ID => capture().vehicle,
         LEGEND_OPEN_ID => LEGEND_OPEN.load(Relaxed),
         ESC_PROMPT_ID => esc_prompt().is_some() || panel_open(),
+        PHOTO_MODE_ID => base() != 0 && photo_mode(read32(base() + GAME_CLOCK), read32(base() + PHOTO_MODE_SEEN)),
         WHEEL_OPEN_ID => weapon_wheel_open(),
         RADIO_WHEEL_OPEN_ID => radio_wheel_open(),
         AIMING_ID => crate::turn::aiming_now(),
@@ -1498,6 +1542,21 @@ fn trigger_minigame_actions(active: [impl Iterator<Item = (u32, bool)>; 2]) -> b
     has_minigame
 }
 
+// The drill shows Exit on script B, not INPUT_MINIGAME_QUIT. The scope adds more labels.
+fn drill_screen(on: impl Fn(u32) -> bool, labels: &[u32]) -> bool {
+    const EXIT: u32 = 0x56e0_87b9;
+    [joaat("INPUT_SCRIPT_LT"), joaat("INPUT_SCRIPT_RT"), joaat("INPUT_SCRIPT_RRIGHT")].into_iter().all(on)
+        && labels.iter().copied().filter(|&label| label != 0).eq([EXIT])
+}
+
+pub fn partial_press_key() -> Option<&'static str> {
+    let vk = lock(&KEY_MAP).iter().find(|line| line.play.first() == Some(&PARTIAL_TOGGLE))?.key;
+    if bound_key(vk) {
+        return None;
+    }
+    if vk == partial::KEY { Some(partial::BINDING.1) } else { key_token(vk) }
+}
+
 fn trigger_minigame_now() -> bool {
     let active = |code| active_actions(code).map(|id| (id, true));
     trigger_minigame_actions([active(0x3009), active(0x300c)])
@@ -1511,7 +1570,11 @@ const SELECT_NEXT_WHEEL: u32 = 0x77e5_6fb3;
 const WEAPON_WHEEL_TAB: u32 = 0x7bf4_4e8b;
 /// INPUT_VEH_CAR_AIM (the pad's LB in a car).
 const VEH_CAR_AIM: u32 = 0x6777_b840;
+const ENTER: u32 = joaat("INPUT_ENTER");
+const SMASH_WINDOW: u32 = 0x7b24_7722;
+const DOOR_KEY: u32 = 0x45;
 const OPEN_WHEEL_ACTION: u32 = 0xac4b_d4f1;
+const KEEP_WHEEL_OPEN: [u32; 2] = [0xc294_bf44, 0x16b3_b441];
 const OPEN_EMOTE_WHEEL: u32 = 0xe2b5_57a3;
 const SELECT_ITEM_WHEEL: u32 = 0x1f6d_95e5;
 const WHEEL_ACTIONS: [u32; 3] = [OPEN_WHEEL_ACTION, OPEN_EMOTE_WHEEL, SELECT_ITEM_WHEEL];
@@ -1597,10 +1660,17 @@ const DIRECT_MARK: u32 = 0x1000_0000;
 const INTERACTION_MARK: u32 = 0x0800_0000;
 const PARTIAL_MARK: u32 = 0x0400_0000;
 
+fn eases_triggers(route: Capture) -> bool {
+    route.drill && !partial::on()
+}
+
 fn axis_value(held: &[HeldKey], source: u32) -> f32 {
     // The trigger-circle minigame keeps the menu for the camera; its triggers still scale part way.
     let route = capture();
     let menu = route.menu && !(matches!(source, 0x3009 | 0x300c) && route.trigger_minigame);
+    if eases_triggers(route) && drill::TRIGGERS.contains(&source) {
+        return drill::level(source);
+    }
     let sum: f32 = held
         .iter()
         .filter(|h| h.source == source)
@@ -1809,7 +1879,8 @@ fn bound_slot(key: u32) -> Option<usize> {
 fn digit_slot(key: u32, ids: &[u32]) -> Option<usize> {
     // The two LB actions keep the wheel open after the initial press. Leave
     // custom keys with unrelated actions on their normal route.
-    let wheel = [OPEN_WHEEL_ACTION, 0xc294_bf44, 0x16b3_b441];
+    let [first, second] = KEEP_WHEEL_OPEN;
+    let wheel = [OPEN_WHEEL_ACTION, first, second];
     if ids.len() != wheel.len() || !wheel.iter().all(|id| ids.contains(id)) {
         return None;
     }
@@ -1894,26 +1965,17 @@ impl SteerRamp {
 
 static STEER_RAMP: Mutex<SteerRamp> = Mutex::new(SteerRamp::IDLE);
 
-static TAP_LEVEL: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
+static HOTWIRE_KEYS: AtomicU8 = AtomicU8::new(0);
 
-const TAP_TOP: f32 = 0.5;
-
-fn tap_level(add: f32) -> f32 {
-    let (fall, now) = (crate::turn::tap_tune().1, Instant::now());
-    let mut t = lock(&TAP_LEVEL);
-    let dt = t.1.map_or(0.0, |was| now.duration_since(was).as_secs_f32().min(0.5));
-    t.0 = ((t.0 - fall * dt).max(0.0) + add).min(TAP_TOP);
-    t.1 = Some(now);
-    t.0
+fn hotwire_direction(keys: u8) -> Option<(f32, f32)> {
+    let axis = |plus: u8, minus: u8| f32::from(keys >> plus & 1) - f32::from(keys >> minus & 1);
+    let (x, y) = (axis(3, 2), axis(0, 1));
+    let length = x.hypot(y);
+    (length > 0.0).then(|| (x / length, y / length))
 }
 
 pub fn minigame_left() -> (f32, f32) {
-    let level = tap_level(0.0);
-    if level <= 0.0 {
-        return (0.0, 0.0);
-    }
-    let angle = (-0.25 + level) * std::f32::consts::TAU;
-    (angle.cos(), angle.sin())
+    hotwire_direction(HOTWIRE_KEYS.load(Relaxed)).unwrap_or_default()
 }
 
 fn free_move_stick(key: u32) -> Option<(u32, f32)> {
@@ -2116,6 +2178,8 @@ fn keys_axes(route: Capture) -> [f32; 6] {
         return [mx, my, nx, ny, 0.0, 0.0];
     }
     let held = lock(&HELD);
+    let eased = eases_triggers(route);
+    drill::advance(eased, drill::TRIGGERS.map(|trigger| button_down(&held, trigger)), Instant::now());
     let (lx, ly) = if route.hotwire {
         minigame_left()
     } else if held.is_empty() {
@@ -2135,9 +2199,9 @@ fn keys_axes(route: Capture) -> [f32; 6] {
         axis_value(&held, 0x3009),
         axis_value(&held, 0x300c),
     ];
-    let triggers = (axes[4] != 0.0 || axes[5] != 0.0) && held.iter().any(|h| {
+    let triggers = (axes[4] != 0.0 || axes[5] != 0.0) && (eased || held.iter().any(|h| {
         h.key & (PARTIAL_MARK | PROMPT_MARK) != 0 && matches!(h.source, 0x3009 | 0x300c)
-    });
+    }));
     drop(held);
     if !pad_first() && !route.vehicle && !route.wheel && (!route.menu || route.trigger_minigame)
         && (triggers || (route.scripted() && axes[..4] != [0.0; 4]))
@@ -2648,9 +2712,12 @@ const STUDY: u32 = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
 // The two of the title's 168 weapons it flags as binoculars.
 const BINOCULARS: [u32; 2] = [0x9b1c_613c, 0xa120_af7b];
 static STUDY_ALLOWED: AtomicBool = AtomicBool::new(false);
+static ARMED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_selected_weapon(weapon: Option<u32>) {
-    STUDY_ALLOWED.store(allows_study(weapon), Relaxed);
+    let study = allows_study(weapon);
+    STUDY_ALLOWED.store(study, Relaxed);
+    ARMED.store(weapon.is_some() && !study, Relaxed);
 }
 
 fn allows_study(weapon: Option<u32>) -> bool {
@@ -2721,7 +2788,10 @@ fn scan_button(row: DrawnPrompt) -> Option<u32> {
 
 pub(crate) fn interaction_picture_key(picture: u32) -> Option<u32> {
     let (button, 0, 0) = crate::prompts::pad_source_of_picture(picture as i32)? else { return None };
-    if button == STUDY_ANIMAL.button && drawn_prompts()?.any(|p| p.picture == picture && scan_button(p).is_some()) {
+    let menu = capture().menu;
+    if button == STUDY_ANIMAL.button
+        && drawn_prompts()?.any(|p| p.picture == picture && ((menu && p.live && p.action == STUDY) || scan_button(p).is_some()))
+    {
         return own_key(STUDY);
     }
     let interaction = available_interactions().find(|i| i.button == button)?;
@@ -2745,14 +2815,20 @@ fn interaction_button(key: u32) -> Option<u32> {
     {
         return Some(button);
     }
-    available_interactions().find_map(|i| {
-        if !key_drives(key, i.action) {
-            return None;
-        }
-        let action = find_action(i.action);
-        (action_active(action) && i.offered(&screen_prompts()?, || exclusive::now(action))
-            && first_pad_source(action) == Some(i.button) && pad_ready("interaction")).then_some(i.button)
-    })
+    available_interactions()
+        .filter(|i| key_drives(key, i.action))
+        .chain(armed_study(key))
+        .find_map(|i| {
+            let action = find_action(i.action);
+            (action_active(action) && i.offered(&screen_prompts()?, || exclusive::now(action))
+                && first_pad_source(action) == Some(i.button) && pad_ready("interaction")).then_some(i.button)
+        })
+}
+
+fn armed_study(key: u32) -> Option<Interaction> {
+    let route = capture();
+    (ARMED.load(Relaxed) && !route.menu && !route.wheel && !route.vehicle
+        && home_key(&profile().homes, STUDY_ANIMAL.button, true) == Some(key)).then_some(STUDY_ANIMAL)
 }
 
 /// A menu's own right stick click (a wAInk card's tabs, the map's): its prompt shows the key that
@@ -3026,6 +3102,13 @@ impl PanelLatch {
             }
             (Self::Idle, 7) if focused && !in_menu && panel_key => (Self::Down { key, at: now, other: false }, false, None),
             _ => (self, false, None),
+        }
+    }
+
+    fn latched(self) -> Option<u32> {
+        match self {
+            Self::Open { key } | Self::Closing { key, .. } => Some(key),
+            _ => None,
         }
     }
 
@@ -3518,9 +3601,7 @@ fn native_key(me: Relay, key: u32, kind: u32, route: Capture) {
                 return;
             }
             if !in_menu && route.hotwire && let Some(direction) = move_direction(key) {
-                if direction == 0 {
-                    tap_level(crate::turn::tap_tune().0);
-                }
+                HOTWIRE_KEYS.fetch_or(1 << direction, Relaxed);
                 return;
             }
             if lock(&RADIO_Z).holds(key) {
@@ -3549,6 +3630,9 @@ fn native_key(me: Relay, key: u32, kind: u32, route: Capture) {
             }
         }
         11 => {
+            if let Some(direction) = move_direction(key) {
+                HOTWIRE_KEYS.fetch_and(!(1 << direction), Relaxed);
+            }
             end_wheel_hold(|owner| owner == key);
             apply_release(&mut held, key, send);
         }
@@ -3599,6 +3683,7 @@ impl KeyHolds<'_> {
 
 /// Into a menu the buffer handler needs a thread with a TEB (see [`release_all_held_into_menu`]).
 fn release_all_held(into_menu: bool) {
+    HOTWIRE_KEYS.store(0, Relaxed);
     let target = relay_target();
     let send = |source, kind, value| {
         if let Some(me) = target {
@@ -3629,17 +3714,18 @@ fn release_all_held(into_menu: bool) {
     }
 }
 
-/// [`release_all_held`] into a menu from the menu watch ([`watch_menus`]), which has no TEB: on
+/// Releases into a menu from the menu watch ([`watch_menus`]), which has no TEB: on
 /// a thread of its own that gets one, joined, so the keys are let go before the watch goes on as
 /// when it sent them itself. From the watch the handler took a SIGSEGV at title +0x4b52 (`mov
 /// rax, gs:[0x58]`) on the bar's menu opened with E. If the thread does not start,
 /// the release goes with the next key ([`PENDING`]).
-fn release_all_held_into_menu() {
+fn release_into_menu(release: impl Fn(bool) + Clone + Send + 'static) {
+    let now = release.clone();
     let started = pengvin_win32::thread::spawn_with_teb(
         pengvin_linux::thread::Class::Io,
         "menu release",
         0,
-        || release_all_held(true),
+        move || now(true),
     );
     match started {
         Ok(thread) => match thread.join() {
@@ -3651,9 +3737,13 @@ fn release_all_held_into_menu() {
         },
         Err(e) => {
             tracing::warn!(target: "keyboard_events", "no thread for the menu's key release ({e}): sent with the next key");
-            release_all_held(false);
+            release(false);
         }
     }
+}
+
+fn release_all_held_into_menu() {
+    release_into_menu(release_all_held);
 }
 
 /// A held key's moves between its line's actions this hold: `(key, from, to, when)`, the last one
@@ -3786,6 +3876,51 @@ fn prune_presses(held: &mut Vec<DeepPress>, down: impl Fn(u32) -> bool) -> Vec<D
         p.missed = missed;
         lost
     }).collect()
+}
+
+fn lost_natives(missed: &mut Vec<u32>, held: &[HeldKey], keys_down: &[u32], down: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut up: Vec<u32> = held.iter().map(|h| h.key).chain(keys_down.iter().copied())
+        .filter(|&key| key <= 0xff && !matches!(key, 0x81 | 0x82) && !down(key))
+        .collect();
+    up.sort_unstable();
+    up.dedup();
+    let lost = up.iter().copied().filter(|key| missed.contains(key)).collect();
+    *missed = up;
+    lost
+}
+
+fn prune_native_held() {
+    static MISSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if base() == 0 {
+        return;
+    }
+    let panel = lock(&PANEL).latched();
+    let lost = {
+        let (held, keys_down) = (lock(&HELD), lock(&DOWN));
+        lost_natives(&mut lock(&MISSED), &held, &keys_down, |key| panel == Some(key) || key_down_in_title(key))
+    };
+    if lost.is_empty() {
+        return;
+    }
+    tracing::info!(target: "keyboard_events", keys = ?lost.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(), "native keys: recovered a lost release");
+    lock(&DOWN).retain(|key| !lost.contains(key));
+    end_wheel_hold(|owner| lost.contains(&owner));
+    let release = move |now: bool| {
+        let Some(me) = relay_target() else { return };
+        let mut held = lock(&HELD);
+        for &key in &lost {
+            if now {
+                apply_release(&mut held, key, me.emit());
+            } else {
+                apply_release(&mut held, key, queue);
+            }
+        }
+    };
+    if capture().menu {
+        release_into_menu(release);
+    } else {
+        release(false);
+    }
 }
 
 /// Deep keys the code thinks are held but that are up in the title's own keyboard state in two
@@ -4024,20 +4159,23 @@ fn typing_screen(walking: bool, script_triggers: bool, pad_in_use: bool) -> bool
 
 fn report_phase(found: bool, control: bool, menu: bool) {
     static POLLS: AtomicU32 = AtomicU32::new(0);
-    static FOCUSED: AtomicBool = AtomicBool::new(true);
+    static IN_FRONT: AtomicBool = AtomicBool::new(true);
     if !pengvin_core::diagnostics::perf::title::on() {
         return;
     }
     if POLLS.fetch_add(1, Relaxed).is_multiple_of(4) {
-        FOCUSED.store(pengvin_win32::window::focused(), Relaxed);
+        IN_FRONT.store(pengvin_win32::window::focused() && !pengvin_win32::window::hidden(), Relaxed);
     }
-    pengvin_core::diagnostics::perf::title::input(found, control, menu, FOCUSED.load(Relaxed));
+    pengvin_core::diagnostics::perf::title::input(found, control, menu, IN_FRONT.load(Relaxed));
 }
+
+const RESUMING: Duration = Duration::from_millis(500);
 
 fn watch_menus() {
     let mut retranslate_tick = 0u32;
     let mut bend_latched = false;
     let mut screen_watch = screen::Watch::default();
+    let (mut stick_screen, mut paused) = (false, Instant::now());
     loop {
         let ramp_running = lock(&STEER_RAMP).active();
         std::thread::sleep(Duration::from_millis(if ramp_running { 16 } else { 50 }));
@@ -4050,13 +4188,14 @@ fn watch_menus() {
             lock(&STEER_RAMP).tick(now);
         }
         prune_deep_held();
+        prune_native_held();
         let start = capture();
         let listen = crate::settings::settings().rico.listen;
         let actions = ActionTable::read(base());
         if actions.find(PLAY_ACTION) == 0 {
             report_phase(false, false, false);
             bend_latched = false;
-            let _ = Capture { cue_placement: false, lure: false, trigger_minigame: false, script_stick: false, ..start }
+            let _ = Capture { drill: false, cue_placement: false, lure: false, trigger_minigame: false, script_stick: false, ..start }
                 .publish(start);
             continue;
         }
@@ -4103,10 +4242,17 @@ fn watch_menus() {
         }
         let Capture { menu, wheel, walking, map, hotwire, vehicle: veh, .. } = next;
         let sticks = !menu && !wheel && !crate::turn::in_alt_view();
+        if menu || wheel {
+            paused = now;
+        }
+        stick_screen &= menu || wheel || next.scripted() && (screen::mouse_on_right_stick(&bound)
+            || bound.is_empty() && now.duration_since(paused) < RESUMING);
+        let prompt_up = prompt_up || stick_screen && next.scripted();
         if sticks && cfg!(feature = "diagnostics") {
             log_unseen_right_stick(&bound, bound.contains(&LOOK_LR));
         }
         let rotate = sticks && (rotate_screen(prompt_up, bound.contains(&LOOK_LR), script_stick) || look_prompt);
+        stick_screen |= rotate;
         let gym = !menu && !wheel && typing_screen(walking, SCRIPT_TRIGGERS.into_iter().all(on), pad_first());
         next.tabs = tabs;
         next.cue = sticks && bound.contains(&CUE_AIM);
@@ -4117,6 +4263,9 @@ fn watch_menus() {
         next.preview = menu && !map && !next.free_move && !wheel && screen::shop_preview();
         next.lure = sticks && lure_stick(&bound, drawn_prompts().into_iter().flatten());
         next.trigger_minigame = menu && !on(VEH_ACCEL_ACTION) && no_real_menu && trigger_minigame_now();
+        let read = gym && (typing::on() || typing::prompt_up(now_ms()));
+        let labels = (read || next.trigger_minigame || listen).then(|| typing::read_labels(base())).flatten();
+        next.drill = next.trigger_minigame && labels.as_deref().is_some_and(|seen| drill_screen(on, seen));
         if !next.publish(start) { continue }
         bend_latched = next_bend_latched;
         report_phase(true, next.walking, menu);
@@ -4125,8 +4274,6 @@ fn watch_menus() {
         // machine it has not met, or one with a trigger per arm, keeps the mouse); once on it
         // stays for as long as the screen's actions do. Only while the prompts' labels can be
         // read: without them a done word's wait would never end, so the mouse stays the input.
-        let read = typing::screen() && (typing::on() || typing::prompt_up(now_ms()));
-        let labels = (read || listen).then(|| typing::read_labels(base())).flatten();
         let seen = labels.as_deref().filter(|_| read);
         let typing = typing::stays_on(typing::on(), seen);
         typing::set_on(typing, now_ms() as usize);
@@ -4149,7 +4296,6 @@ fn watch_menus() {
         if start.minigame() != minigame {
             tracing::info!(target: "keyboard_events", minigame, hotwire, rotate, "input context changed: minigame");
             release_all_held(false);
-            *lock(&TAP_LEVEL) = (0.0, None);
             if !minigame && !menu {
                 press_again(next);
             }
@@ -4244,7 +4390,9 @@ pub(crate) fn key_for_pad_source(code: u32, negative: Option<bool>) -> Option<u3
     if base() == 0 {
         return None;
     }
-    active_actions(code).find_map(|id| key_for_action(id, code, negative))
+    let mut actions: Vec<u32> = active_actions(code).collect();
+    actions.sort_by_key(|&id| id != SHOW_SWITCH_CHARACTER);
+    actions.into_iter().find_map(|id| key_for_action(id, code, negative))
 }
 
 pub(crate) fn key_of_action(id: u32, code: u32, negative: Option<bool>) -> Option<u32> {
@@ -4673,16 +4821,34 @@ pub enum PadKind {
     Xbox = 0,
     PlayStation = 1,
     Nintendo = 2,
+    Steam = 3,
 }
 
 static PAD_KIND: AtomicU8 = AtomicU8::new(PadKind::Xbox as u8);
 
-pub fn pad_used(kind: PadKind) {
+static SWITCH_LABELS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn switch_labels() -> bool {
+    SWITCH_LABELS.load(Relaxed)
+}
+
+pub fn pad_used(kind: PadKind, switch_labels: bool) {
+    SWITCH_LABELS.store(switch_labels, Relaxed);
     if PAD_KIND.swap(kind as u8, Relaxed) != kind as u8 {
         tracing::info!(target: "keyboard_events", ?kind, "prompts: the controller in use changed kind");
     }
     REORDER_STATE.request(true);
     claim_pad_device();
+}
+
+/// The one the prompts show now.
+pub fn pad_kind() -> PadKind {
+    match PAD_KIND.load(Relaxed) {
+        1 => PadKind::PlayStation,
+        2 => PadKind::Nintendo,
+        3 => PadKind::Steam,
+        _ => PadKind::Xbox,
+    }
 }
 
 pub fn playstation() -> bool {
@@ -4691,6 +4857,10 @@ pub fn playstation() -> bool {
 
 pub fn nintendo() -> bool {
     PAD_KIND.load(Relaxed) == PadKind::Nintendo as u8
+}
+
+pub fn steam() -> bool {
+    PAD_KIND.load(Relaxed) == PadKind::Steam as u8
 }
 
 /// Picks which binding belongs at `list[0]` for `pad_first`, or `None` if `list[0]` is already
@@ -4865,6 +5035,7 @@ pub fn start(base: usize) {
                     result.bind(*vk, id);
                 }
             }
+            result.hold_wheel_open();
             Some(result)
         }
         None => text.as_deref().map(|text| parse_key_binds_file(text, &lock(&KEY_MAP))),

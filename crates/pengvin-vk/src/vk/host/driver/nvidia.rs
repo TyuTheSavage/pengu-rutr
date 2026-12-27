@@ -11,7 +11,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         share: 16,
         clamp: Some((768 * MIB, 1024 * MIB)),
     },
-    mesh_batches: crate::vk::host::MeshBatches::NativeMesh,
+    mesh_batches: crate::vk::host::MeshBatches::Lanes,
     spills_to_system_only_memory: true,
     quad_control: crate::vk::host::QuadControlUses { mesh_multi_draw: false, fragment_quad_derivatives: true },
     spills_textures_on_budget: true,
@@ -61,6 +61,10 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         // still lets a worker's worth of them run beside the large ones: 32 are 2 GiB.
         precompile_heavy_min_bytes: 64 << 20,
     },
+    imports_title_memory: true,
+    // Many channel groups were proved costly on NVIDIA's GSP firmware (#755 U70, the plan
+    // `kowalski` made); one for compute saves about 2 ms a frame where memory is shared.
+    compute_queues: [0, 1],
     probes_f32_flush: true,
     neural_reconstruction: false,
     shader: ShaderRules {
@@ -77,6 +81,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         // the card, so the translation works the logarithm out itself.
         log2: false,
         abs_as_select: true,
+        constant_phi_as_select: true,
     },
     imports_dma_buf_heap: false,
 };

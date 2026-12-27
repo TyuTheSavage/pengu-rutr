@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicUsize, mpsc};
 
 use super::*;
 use crate::d3d12x::first_use;
@@ -17,9 +17,37 @@ type Known = std::collections::HashMap<[u8; 32], Vec<(u8, Targets)>>;
 
 static KNOWN: OnceLock<Known> = OnceLock::new();
 
+/// Pipelines whose shaders were started when the title created them.
+static AHEAD: AtomicUsize = AtomicUsize::new(0);
+
+/// What a pipeline gets between its creation and its first draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Early {
+    /// The journal's stage objects are looked up, so the first draw only binds them.
+    Planned,
+    /// Its shaders are made for the targets it declares.
+    Made,
+    Nothing,
+}
+
+/// Plans are AMD's only: NVK can also take a stage from an older cache, which a plan does not know.
+/// Nothing is early on NVIDIA's own driver (`nvidia_shapes`). Its compiles share a gate that does not
+/// know a job's priority, so a draw could wait there behind compiles that nothing waits for.
+fn early(target: &pengvin_shader::Target, keeps_objects: bool, unlisted: bool) -> Early {
+    if !keeps_objects || target.nvidia_shapes {
+        Early::Nothing
+    } else if unlisted {
+        Early::Made
+    } else if target.nvk_ir || target.nvk_vectors {
+        Early::Nothing
+    } else {
+        Early::Planned
+    }
+}
+
 enum Shape {
     Graphics { timed_pixel: Option<u32> },
-    Compute { native: bool, grid: bool },
+    Compute { native: bool },
 }
 
 pub(super) struct Plan {
@@ -80,7 +108,7 @@ impl Plan {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        used_in_title(&stages, &name(), kind, false, || self.key);
+        used_in_title(&stages, &name(), kind, || self.key);
         let mut objects: Vec<_> = stages.into_iter().map(|stage| stage.object).collect();
         let bound = match self.shape {
             Shape::Graphics { timed_pixel } => {
@@ -88,10 +116,9 @@ impl Plan {
                 bound.timed_pixel = timed_pixel;
                 bound
             }
-            Shape::Compute { native, grid } => {
+            Shape::Compute { native } => {
                 let mut bound = Bound::compute(objects.pop()?).ok()?;
                 bound.native_compute = native;
-                bound.dispatch_grid = grid;
                 bound
             }
         };
@@ -113,32 +140,31 @@ pub(super) fn created(this: This) {
     };
     let pso = Held::new(pso);
     match KNOWN.get() {
-        Some(known) if pso.unlisted(known) => {
-            ahead(pso);
-        }
+        Some(known) if pso.unlisted(known) => ahead(pso),
         _ => drop(queue.send(pso)),
     }
 }
 
-fn ahead(pso: Held) -> bool {
+fn ahead(pso: Held) {
     let Some(targets) = declared(&pso) else {
-        return false;
+        return;
     };
     let Some(template) = pso.graphics_template() else {
-        return false;
+        return;
     };
     let ahead = Ahead {
         priority: crate::d3d12x::compiler::StagePriority::behind(),
         key: OnceLock::new(),
+        done: super::Done::default(),
     };
     if template.variant(targets).cell.ahead.set(Box::new(ahead)).is_err() {
-        return false;
+        return;
     }
     crate::d3d12x::compiler::submit_ahead(move || {
         let pso = pso;
         pso.graphics_ahead(&targets);
     });
-    true
+    AHEAD.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(in crate::d3d12x) fn run(vk: &'static backend::VkBackend) {
@@ -150,26 +176,28 @@ pub(in crate::d3d12x) fn run(vk: &'static backend::VkBackend) {
     else {
         return;
     };
-    let target = backend::shader_target();
-    if target.nvk_ir || target.nvk_vectors || target.nvidia_shapes || !vk.keeps_objects() {
+    let (target, keeps) = (backend::shader_target(), vk.keeps_objects());
+    if early(&target, keeps, true) == Early::Nothing {
         return;
     }
     let known = KNOWN.get_or_init(first_use::by_origin);
-    let (mut created, mut planned, mut unlisted) = (0usize, 0usize, 0usize);
+    let (mut created, mut planned) = (0usize, 0usize);
     let mut took = std::time::Duration::ZERO;
-    let mut told = false;
+    let mut told: Option<(std::time::Instant, usize)> = None;
     loop {
         let pso = match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(pso) => pso,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if created != 0 && !std::mem::replace(&mut told, true) {
+                let unlisted = AHEAD.load(Ordering::Relaxed);
+                if created != 0 && told.is_none_or(|(at, count)| count != unlisted && at.elapsed().as_secs() >= 60) {
+                    told = Some((std::time::Instant::now(), unlisted));
                     tracing::info!(
                         created,
                         known = known.len(),
                         planned,
                         unlisted,
                         ms = took.as_millis() as u64,
-                        "pipelines: the known ones planned ahead of their first draw"
+                        "pipelines: the known ones planned and the unlisted ones made ahead of their first draw"
                     );
                 }
                 continue;
@@ -178,9 +206,13 @@ pub(in crate::d3d12x) fn run(vk: &'static backend::VkBackend) {
         };
         let started = std::time::Instant::now();
         created += 1;
-        if pso.unlisted(known) {
-            unlisted += usize::from(ahead(pso));
-            continue;
+        match early(&target, keeps, pso.unlisted(known)) {
+            Early::Made => {
+                ahead(pso);
+                continue;
+            }
+            Early::Nothing => continue,
+            Early::Planned => {}
         }
         for (kind, targets) in pso
             .origin()
@@ -230,7 +262,6 @@ impl PipelineState {
                     inputs: smallvec::smallvec![(recipe.input(vk), recipe.id)],
                     shape: Shape::Compute {
                         native: matches!(recipe.program, Program::Native(_)),
-                        grid: recipe.options.dispatch_grid,
                     },
                 };
                 (cell, plan)
@@ -243,10 +274,8 @@ impl PipelineState {
                 let staging = t.staging(targets);
                 let stages = staging.plan(vk);
                 if stages.is_empty()
-                    || stages.iter().any(|s| {
-                        s.input.stage == VK_SHADER_STAGE_COMPUTE_BIT
-                            || vk.graphics_families_active(s.input.stage)
-                    })
+                    || staging.fills_rect
+                    || stages.iter().any(|s| s.input.stage == VK_SHADER_STAGE_COMPUTE_BIT)
                 {
                     return false;
                 }

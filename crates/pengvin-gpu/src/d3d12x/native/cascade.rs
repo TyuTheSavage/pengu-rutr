@@ -16,11 +16,10 @@ const _: () = {
 
 fn matches_abi(code: &[u8], opts: &ShaderOptions) -> bool {
     let target = &opts.target;
-    let supported = target.indexed_nvidia()
-        || opts.mesh_rows
-            && target.native_lanes()
-            && !target.uniform_mesh_outputs
-            && target.declares_f32_flush();
+    let supported = opts.mesh_rows
+        && target.native_lanes()
+        && !target.uniform_mesh_outputs
+        && target.declares_f32_flush();
     code.len() == 3096
         && supported
         && opts.wave64

@@ -4,6 +4,7 @@ mod nvidia;
 
 use std::path::Path;
 
+use pengvin_core::gpu::NVIDIA;
 use pengvin_core::diagnostics::gpu::{
     Amd, Attribution, Client, Finding, GpuFault, Memory, Nvidia, Resources, Title,
 };
@@ -16,6 +17,7 @@ use crate::run::record::{self, KernelReport};
 pub struct Evidence<'a> {
     pub said: &'a [Message],
     pub kernel_log: Option<&'a Path>,
+    pub log: Option<&'a Path>,
     pub kernel: &'a KernelReport,
     pub dump: Option<&'a Path>,
     pub title_pid: Option<u32>,
@@ -107,7 +109,12 @@ fn finding(fault: &GpuFault, refused_last: bool) -> Finding {
     if let Some(resources) = &fault.resources {
         return access(resources);
     }
-    if amd.is_some_and(|amd| amd.page_faults > 0) || xid(nvidia::MMU_FAULT) {
+    if amd.is_some_and(|amd| amd.page_faults > 0)
+        || fault
+            .nvidia
+            .as_ref()
+            .is_some_and(|nvidia| nvidia.xids.iter().any(nvidia::page_fault))
+    {
         return Finding::PageFault;
     }
     if amd.is_some_and(|amd| {
@@ -188,7 +195,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         .find_map(|message| match message {
             Message::GpuFault { title } => Some(title.as_ref()),
             _ => None,
-        });
+        })
+        .filter(|title| **title != Title::default());
     let device_lost = evidence
         .said
         .iter()
@@ -210,6 +218,16 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
     let mut stood = dump.as_deref().map(amd::stood).unwrap_or_default();
     stood.extend(amd.reached.take());
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
+    let on_nvidia = evidence.gpus.iter().any(|gpu| gpu.vendor == NVIDIA);
+    if on_nvidia && (device_lost || !nvidia.xids.is_empty()) {
+        stood.extend(nvidia::wrote(kernel.as_deref(), !nvidia.xids.is_empty()));
+        stood.extend(evidence.log.map(nvidia::nvk_said).unwrap_or_default());
+        stood.extend(nvidia::iommu(evidence.gpus));
+    }
+    if on_nvidia {
+        stood.extend(evidence.log.map(nvidia::turned_down).unwrap_or_default());
+    }
+    stood.extend(evidence.log.map(nvidia::oversized).unwrap_or_default());
     let memory = memory::facts(
         title.and_then(|title| title.memory),
         evidence.bus.and_then(Bus::rebar),

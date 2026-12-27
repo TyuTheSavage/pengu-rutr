@@ -30,6 +30,9 @@ const STREAMING_TIMEOUT: Duration = Duration::from_secs(2);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static QUANTUM: AtomicU32 = AtomicU32::new(0);
+/// What [`notify_loop`] sleeps on: a quantum went by, or the title finished a pass late.
+static NOTIFY: AtomicU32 = AtomicU32::new(0);
+static LATE_PASSES: AtomicU64 = AtomicU64::new(0);
 static RT_SKIPS: AtomicU64 = AtomicU64::new(0);
 const RT_LOCK_SPINS: u32 = 256;
 
@@ -81,6 +84,21 @@ fn tick_quantum() {
     QUANTUM.fetch_add(1, Ordering::Release);
     // The title's pump waits on `QUANTUM`; wake every waiter.
     futex::wake(&QUANTUM, u32::MAX);
+    wake_notifier();
+}
+
+fn wake_notifier() {
+    NOTIFY.fetch_add(1, Ordering::Release);
+    futex::wake(&NOTIFY, u32::MAX);
+}
+
+/// The title wrote a pass. If the next one is already due, asks for it now: waiting for the next
+/// quantum would lose the rest of this one, up to seven passes of 256 samples in 2048.
+pub(super) fn pass_written(shared: &SharedState) {
+    if lock(&shared.pw_pacer).next <= clock::monotonic() {
+        LATE_PASSES.fetch_add(1, Ordering::Relaxed);
+        wake_notifier();
+    }
 }
 
 pub(super) struct Pacer {
@@ -117,6 +135,8 @@ impl Pacer {
         let capacity = ring.queue_limit() as u64;
         let reserve = ring.reserve_frames as u64;
         let refill = reserve > 0 && padding < reserve + cycle.saturating_sub(self.period_frames);
+        // A dry reserve is a gap: the title then mixes as fast as it can.
+        let behind = ring.primed && padding < reserve / 2;
         drop(ring);
         if progress == self.last_request {
             return false;
@@ -144,7 +164,7 @@ impl Pacer {
         }
         self.last_request = progress;
         self.retry_deadline = now + self.period * 3 / 2;
-        let earliest = now + self.period * 9 / 10;
+        let earliest = if behind { now } else { now + self.period * 9 / 10 };
         self.next = if refill { earliest } else { (self.next + self.period).max(earliest) };
         true
     }
@@ -172,16 +192,19 @@ fn notify_loop(
     failed: Arc<AtomicBool>,
 ) {
     pengvin_linux::thread::prefer_latency();
+    let mut seen_notify = NOTIFY.load(Ordering::Acquire);
     let mut seen_quantum = QUANTUM.load(Ordering::Acquire);
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
+    let mut reported_late = LATE_PASSES.load(Ordering::Relaxed);
     let mut playing = false;
     let mut check = clock::monotonic() + STREAMING_TIMEOUT;
     let mut deadline = check;
     let mut snapshot: Vec<Arc<SharedState>> = Vec::with_capacity(4);
     let mut seen_sinks_gen: u64 = 0;
     while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
-        futex::wait(&QUANTUM, seen_quantum, clock::Deadline::Monotonic(deadline));
+        futex::wait(&NOTIFY, seen_notify, clock::Deadline::Monotonic(deadline));
+        seen_notify = NOTIFY.load(Ordering::Acquire);
         let now_quantum = QUANTUM.load(Ordering::Acquire);
         if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
             break;
@@ -215,6 +238,15 @@ fn notify_loop(
                         "audio pw-native: quanta mixed with a contended lock"
                     );
                     reported_skips = skips;
+                }
+                let late = LATE_PASSES.load(Ordering::Relaxed);
+                if late != reported_late {
+                    tracing::info!(
+                        late = late - reported_late,
+                        total = late,
+                        "audio pw-native: passes asked for at once, the title was behind"
+                    );
+                    reported_late = late;
                 }
             }
         }
@@ -576,7 +608,7 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
         scratch[read * ch..samples].fill(0.0);
         sink.frames_played.fetch_add(frames as u64, Ordering::Relaxed);
         let volume = f32::from_bits(sink.volume_bits.load(Ordering::Relaxed));
-        let muted = sink.muted.load(Ordering::Relaxed);
+        let muted = sink.muted.load(Ordering::Relaxed) || super::muted();
         apply_volume_and_mute(&mut scratch[..samples], volume, muted);
         mix_add_f32(&mut mix[..samples], &scratch[..samples], 1.0);
     }

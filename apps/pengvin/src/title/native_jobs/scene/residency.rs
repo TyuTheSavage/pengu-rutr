@@ -1,8 +1,7 @@
 use super::{GLOBAL, LOCAL, global, key};
 use crate::title::native_jobs::fan::fan;
-use crate::title::native_jobs::image::{Code, base, entry, fetch, over, place, read, same};
+use crate::title::native_jobs::image::{Code, base, fetch, over, read, same};
 use crate::title::native_jobs::sweeps::{Shares, part};
-use pengvin_loader::replace::ReplaceError;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -10,7 +9,6 @@ static MISSING: AtomicUsize = AtomicUsize::new(0);
 
 type Submit = unsafe extern "win64" fn(usize, *const Missing, u16, u16);
 type Find = unsafe extern "win64" fn(usize, u32) -> usize;
-type Sort = unsafe extern "win64" fn(*mut usize, usize, usize, usize);
 
 #[repr(C)]
 struct Missing {
@@ -41,15 +39,8 @@ struct Module {
     used: usize,
 }
 
-#[derive(Default)]
-struct Space {
-    missing: Vec<u32>,
-    keys: Vec<u8>,
-    order: Vec<usize>,
-}
-
 thread_local! {
-    static SPACE: RefCell<Space> = RefCell::default();
+    static SPACE: RefCell<Vec<u32>> = RefCell::default();
     static SHARES: RefCell<Shares<Vec<u32>>> = RefCell::default();
 }
 
@@ -202,7 +193,7 @@ unsafe fn collect(request: *const u8, missing: &mut Vec<u32>) {
 
 unsafe extern "win64" fn request(request: *const u8) {
     unsafe {
-        let mut space = SPACE.with(|space| std::mem::take(&mut space.borrow_mut().missing));
+        let mut space = SPACE.take();
         space.clear();
         collect(request, &mut space);
         if !space.is_empty() {
@@ -215,48 +206,11 @@ unsafe extern "win64" fn request(request: *const u8) {
             let priority = read::<u16>(request.addr() + 0x15c);
             submit(read(base + 0x764_b240), &list, priority, 0);
         }
-        SPACE.with(|slot| slot.borrow_mut().missing = space);
+        SPACE.set(space);
     }
 }
 
-unsafe extern "win64" fn order(items: *mut usize, count: usize, size: usize, compare: usize) {
-    unsafe {
-        if size != 8 {
-            let sort = read::<usize>(base() + 0x679_48b8);
-            return std::mem::transmute::<usize, Sort>(sort)(items, count, size, compare);
-        }
-        if count < 2 {
-            return;
-        }
-        let items = std::slice::from_raw_parts_mut(items, count);
-        SPACE.with(|space| {
-            let Space { keys, order, .. } = &mut *space.borrow_mut();
-            keys.clear();
-            let mut next = [0usize; 4];
-            for i in 0..count {
-                if let Some(&ahead) = items.get(i + 12) {
-                    fetch(ahead + 4);
-                }
-                let key = 3 - (read::<u32>(items[i] + 4) & 3) as u8;
-                keys.push(key);
-                next[usize::from(key)] += 1;
-            }
-            let mut at = 0;
-            for slot in &mut next {
-                at += std::mem::replace(slot, at);
-            }
-            order.clear();
-            order.extend_from_slice(items);
-            for (&item, &key) in order.iter().zip(&*keys) {
-                let slot = &mut next[usize::from(key)];
-                items[*slot] = item;
-                *slot += 1;
-            }
-        });
-    }
-}
-
-pub(super) fn install() -> Result<(), ReplaceError> {
+pub(super) fn install() {
     let collect = [
         Code(
             0x4da21d0,
@@ -279,18 +233,6 @@ pub(super) fn install() -> Result<(), ReplaceError> {
             "590ef72e70e3ed1b58fe30bf87400f67f2ddb477039d52b04a52f8539935d75e",
         ),
     ];
-    let sort = [
-        Code(
-            0x55ab1d0,
-            0x55ab1e5,
-            "2fa0591b720f5b5e0b11f10b550630ccde027187fff971721095ce7413d62959",
-        ),
-        Code(
-            0x55ab1f0,
-            0x55ab35e,
-            "77d300fa0203f9652c30723fdba61cd421d912431dd800dd3b703b1a817d90ab",
-        ),
-    ];
     if same("missing resources", &collect) {
         over(
             "missing resources",
@@ -301,17 +243,4 @@ pub(super) fn install() -> Result<(), ReplaceError> {
             &MISSING,
         );
     }
-    if same("missing resources", &sort) {
-        place(
-            "resource order",
-            &[entry(
-                "resource_order",
-                0x55a_b34d,
-                &[0x48, 0xff, 0x25, 0x64, 0x95, 0x1e, 0x01],
-                order as *const () as usize,
-            )],
-            &[],
-        )?;
-    }
-    Ok(())
 }

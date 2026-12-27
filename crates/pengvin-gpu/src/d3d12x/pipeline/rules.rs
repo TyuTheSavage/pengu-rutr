@@ -10,22 +10,21 @@ fn view_offsets(code: &[u8]) -> SmallVec<[u32; 16]> {
             continue;
         }
         let opcode = word >> 18 & 0xff;
-        if !matches!(opcode, 2..=4) {
+        if opcode > 4 {
             continue;
         }
-        let bytes = u32::from_le_bytes(pair[1]) & 0x1f_ffff;
-        if bytes & 0x10_0003 != 0 {
-            continue;
+        let first = (u32::from_le_bytes(pair[1]) << 11) as i32 >> 13;
+        let end = first + (1 << opcode);
+        if end > 0 {
+            offsets.extend(first.max(0) as u32..end as u32);
         }
-        let first = bytes / 4;
-        offsets.extend((first..first + (1 << opcode)).step_by(4));
     }
     offsets.sort_unstable();
     offsets.dedup();
     offsets
 }
 
-pub(super) fn key_options(recipe: &Recipe<'_>) -> Option<ShaderOptions> {
+pub(super) fn key_options(recipe: &Recipe<'_>, hash: &mut blake3::Hasher) -> Option<ShaderOptions> {
     let original = &recipe.options;
     if !original.target.nvk_texel_slots
         || !original.target.nvk_vectors
@@ -45,14 +44,21 @@ pub(super) fn key_options(recipe: &Recipe<'_>) -> Option<ShaderOptions> {
     let offsets = view_offsets(&recipe.code);
     let mut options = original.clone();
     let views = &mut options.table_views;
-    views.retain(|view| offsets.binary_search(&view.table_offset_dwords).is_ok());
+    let extents = original.target.lane_ir && original.target.tunes(18);
+    let mut tables = [0u8; 64];
+    views.retain(|view| {
+        let user = usize::from(view.user_data);
+        let flags = 1 | (u8::from(view.kind == ResourceType::Uav) << 1);
+        tables[user / 4] |= flags << (2 * (user % 4));
+        extents && view.dwords == 4 && matches!(view.kind, ResourceType::Cbv | ResourceType::Srv | ResourceType::Uav)
+            || offsets.binary_search(&view.table_offset_dwords).is_ok()
+    });
+    hash.update(b"nvk-table-access-v1");
+    hash.update(&tables);
     views.sort_by_key(|view| (view.user_data, view.table_offset_dwords));
     for view in views {
         view.lower_bound = 0;
         view.slot = 0;
-        if view.dwords == 8 || view.kind == ResourceType::Cbv {
-            view.stride = 0;
-        }
     }
     Some(options)
 }

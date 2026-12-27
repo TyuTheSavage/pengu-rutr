@@ -18,6 +18,7 @@ impl Kernel {
             (Self::DispatchRecords, true) => Self::DispatchPacked,
             (Self::DrawRecords, false) => Self::DrawTable,
             (Self::DrawRecords, true) => Self::DrawPacked,
+            (Self::VisibleDraws, false) => Self::VisibleTable,
             (Self::MeshRecords, false) => Self::MeshTable,
             (Self::MeshRecords, true) => Self::MeshPacked,
             (Self::MeshGrid, false) => Self::GridTable,
@@ -46,6 +47,7 @@ pub(crate) fn bound(kernel: Kernel) -> Option<&'static Arc<Bound>> {
             _ => kernel,
         };
         let (code, what) = kernel.module();
+        crate::vk::warps::name(&code, what);
         let bound = objects::internal_compute(vk, &code)
             .inspect_err(|why| tracing::error!(%why, "internal compute stage object creation failed"))
             .ok()?;
@@ -60,7 +62,7 @@ pub(crate) const RECORD_ROW: u64 = size_of::<RecordArgs>() as u64;
 const _: () = assert!(size_of::<RecordArgs>() == size_of::<MeshArgs>());
 
 pub(crate) mod stat {
-    pub(crate) use super::{DROPPED, ODD, ODD_AT, REFUSED, WANTED, WIDE};
+    pub(crate) use super::{CANDIDATES, DROPPED, ODD, ODD_AT, REFUSED, VISIBLE, WANTED, WIDE};
     pub(crate) const WORDS: usize = 32;
 }
 
@@ -138,6 +140,9 @@ pub(crate) struct RegionArgs {
 const _: () = assert!(size_of::<RegionArgs>() as u64 == RECORD_ROW);
 
 const _: () = assert!(MESH_ROW_COUNT == 7 && RECORD_ROW == 48);
+const _: () = assert!(
+    STREAM_RECORD == pengvin_shader::spirv::STREAM_RECORD as u64 && STREAM_INDEXED == pengvin_shader::spirv::STREAM_INDEXED
+);
 
 #[cfg(test)]
 mod tests {

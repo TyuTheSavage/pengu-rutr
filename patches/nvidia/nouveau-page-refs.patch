@@ -1,0 +1,149 @@
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -81,6 +81,7 @@
+ #define NOUVEAU_GETPARAM_PENGVIN_UNMAPS 0x50564706
+ #define NOUVEAU_UNMAPS_LATE (1 << 0)
+ #define NOUVEAU_UNMAPS_READ_ZERO (1 << 1)
++#define NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS 0x50564707
+ #define NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS 0x50564703
+ #define NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE 0x50564704
+ #define NOUVEAU_GEM_PLACE_MAX 32
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -11,6 +11,8 @@
+ 	struct drm_gpuvm base;
+ 	struct nouveau_vmm vmm;
+ 	struct maple_tree region_mt;
++	atomic64_t reused_bytes;
++	bool keep_refs;
+ 	struct mutex mutex;
+ 	bool placements;
+ 	bool ram_in_l2;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -341,6 +341,17 @@
+ 				  !READ_ONCE(cli->uvmm.small_pages) &&
+ 				  drm->client.device.info.family >= NV_DEVICE_INFO_V0_TURING;
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS: {
++		struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
++
++		if (!uvmm)
++			return -EINVAL;
++		if (getparam->value == 1)
++			WRITE_ONCE(uvmm->keep_refs, true);
++		else
++			getparam->value = atomic64_read(&uvmm->reused_bytes);
++		break;
++	}
+ 	case NOUVEAU_GETPARAM_PENGVIN_UNMAPS:
+ 		getparam->value = nouveau_uvmm_unmaps(cli, getparam->value);
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -56,6 +56,7 @@
+ 	struct nouveau_uvma *next;
+ 	bool prev_owns;
+ 	bool next_owns;
++	bool map_keeps;
+ };
+ 
+ struct bind_job_op {
+@@ -682,7 +683,8 @@
+ 	drm_gpuva_for_each_op_from_reverse(op, ops) {
+ 		switch (op->op) {
+ 		case DRM_GPUVA_OP_MAP:
+-			nouveau_uvma_vmm_put(new->map);
++			if (!new->map_keeps)
++				nouveau_uvma_vmm_put(new->map);
+ 			op_map_prepare_unwind(new->map);
+ 			break;
+ 		case DRM_GPUVA_OP_REMAP: {
+@@ -742,6 +744,43 @@
+ op_unmap_prepare(struct drm_gpuva_op_unmap *u)
+ {
+ 	drm_gpuva_unmap(u);
++}
++
++static bool
++op_inherits_tables(struct nouveau_uvma_prealloc *new, struct drm_gpuva_ops *ops)
++{
++	struct nouveau_uvma *map = new->map;
++	u64 base = map->va.va.addr, end = base + map->va.va.range, at = base;
++	struct drm_gpuva_op *op;
++
++	if (new->prev_owns || new->next_owns)
++		return false;
++
++	drm_gpuva_for_each_op(op, ops) {
++		struct nouveau_uvma *old;
++		u64 lo, hi;
++
++		switch (op->op) {
++		case DRM_GPUVA_OP_MAP:
++			return at == end && op == drm_gpuva_last_op(ops);
++		case DRM_GPUVA_OP_UNMAP:
++			old = uvma_from_va(op->unmap.va);
++			break;
++		case DRM_GPUVA_OP_REMAP:
++			old = uvma_from_va(op->remap.unmap->va);
++			break;
++		default:
++			return false;
++		}
++		if (old->shifts != map->shifts || old->region != map->region)
++			return false;
++		lo = old->va.va.addr;
++		hi = lo + old->va.va.range;
++		if (max(lo, base) != at || hi <= at || at >= end)
++			return false;
++		at = min(hi, end);
++	}
++	return false;
+ }
+ 
+ static int
+@@ -789,6 +828,10 @@
+ 			if (ret)
+ 				goto unwind;
+ 
++			new->map_keeps = READ_ONCE(uvmm->keep_refs) &&
++					 op_inherits_tables(new, ops);
++			if (new->map_keeps)
++				break;
+ 			ret = nouveau_uvma_vmm_get(new->map);
+ 			if (ret) {
+ 				op_map_prepare_unwind(new->map);
+@@ -1115,7 +1158,8 @@
+ 			if (r->next && !new->next_owns)
+ 				end = r->next->va.addr;
+ 
+-			nouveau_uvma_vmm_put_range(uvma, addr, end - addr);
++			if (!new->map_keeps)
++				nouveau_uvma_vmm_put_range(uvma, addr, end - addr);
+ 			nouveau_uvma_gem_put(uvma);
+ 			nouveau_uvma_free(uvma);
+ 			break;
+@@ -1123,7 +1167,8 @@
+ 		case DRM_GPUVA_OP_UNMAP: {
+ 			struct nouveau_uvma *uvma = uvma_from_va(op->unmap.va);
+ 
+-			nouveau_uvma_vmm_put(uvma);
++			if (!new->map_keeps)
++				nouveau_uvma_vmm_put(uvma);
+ 			nouveau_uvma_gem_put(uvma);
+ 			nouveau_uvma_free(uvma);
+ 			break;
+@@ -1689,6 +1734,8 @@
+ 		case OP_MAP:
+ 		case OP_UNMAP:
+ 			bind_link_gpuvas(op);
++			if (op->new.map_keeps)
++				atomic64_add(op->va.range, &uvmm->reused_bytes);
+ 			break;
+ 		default:
+ 			break;

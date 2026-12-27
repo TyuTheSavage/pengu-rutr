@@ -8,9 +8,10 @@ const PROGRAM: [u8; 32] = [
 
 pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
     code.len() == 768
-        && opts.target.native_lanes()
-        && opts.target.declares_f32_flush()
-        && (opts.target.gfx != pengvin_shader::HostGfx::Gfx11 || opts.target.gfx11_native_buffers)
+        && (opts.target.on_nvk()
+            || opts.target.native_lanes()
+                && opts.target.declares_f32_flush()
+                && (opts.target.gfx != pengvin_shader::HostGfx::Gfx11 || opts.target.gfx11_native_buffers))
         && opts.wave64
         && opts.vgprs == 24
         && opts.float_mode == 0xc0

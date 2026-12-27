@@ -1,3 +1,4 @@
+pub mod nvidia;
 pub mod phase;
 pub mod shadows;
 pub mod streamed;

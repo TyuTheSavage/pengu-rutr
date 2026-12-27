@@ -28,7 +28,7 @@ OWN_JOBS = ("pengvin-shader", "pengvin-gpu", "pengvin-vk")
 # (include_bytes!, include_str!, #[path]). Files outside every package already test everything.
 READS = {
     "pengvin-win32": ("crates/pengvin-gui/assets/",),
-    "pengvin": ("mods/spotify-radio/mod.toml", "crates/pengvin-nvml/src/lib.rs"),
+    "pengvin": ("mods/spotify-radio/mod.toml", "crates/pengvin-nvml/src/lib.rs", "apps/pengvin-priority/signed/"),
 }
 
 

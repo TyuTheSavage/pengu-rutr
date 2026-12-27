@@ -4,6 +4,8 @@ use super::{
     backend::{self, NativeImageHandle, VkComponentMapping, VkImageSubresourceRange},
     descriptors::DescriptorBackend,
     sync,
+    textures::ImageViewKey,
+    views::DEFAULT_MAPPING,
 };
 use crate::{
     resource::ResourceDesc,
@@ -53,6 +55,11 @@ pub fn configure_sun_maps(maps: SunMaps, long: bool) {
     MAP_POLICY
         .set((maps, long))
         .expect("sun shadows already configured");
+}
+
+pub(super) fn shader_key() -> [u8; 2] {
+    let (maps, long) = MAP_POLICY.get().copied().unwrap_or_default();
+    [maps as u8, u8::from(long)]
 }
 
 fn variant() -> SunMaps {
@@ -129,11 +136,12 @@ pub(super) fn classify(code: &mut [u8]) {
 
 fn allocate(parent: u64, side: u32) -> Option<Map> {
     let vk = backend::get()?;
-    let DescriptorBackend::Native(descriptors) = &vk.descriptors else {
-        return None;
-    };
     use pengvin_shader::HostGfx;
-    if !matches!(vk.host_gfx, HostGfx::Gfx11 | HostGfx::Gfx12) {
+    let read = match &vk.descriptors {
+        DescriptorBackend::Native(_) => matches!(vk.host_gfx, HostGfx::Gfx11 | HostGfx::Gfx12),
+        DescriptorBackend::Indexed(_) => variant() == SunMaps::Ultra && backend::shader_target().lane_ir,
+    };
+    if !read {
         return None;
     }
     let mut props = ffi::VkFormatProperties::default();
@@ -192,7 +200,20 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         0.,
         false,
     )?;
-    let Some(words) = descriptors.sampled_image_tsharp(view).filter(|w| w[0] != 0) else {
+    let key = ImageViewKey {
+        dxgi_format: 56,
+        view_type: 1,
+        base_mip: 0,
+        mip_count: 1,
+        base_layer: 0,
+        layer_count: 1,
+        swizzle_mapping: DEFAULT_MAPPING,
+        usage: 4,
+        min_lod: 0,
+        plane_slice: 0,
+    };
+    let words = vk.descriptors.sampled_image_slot(view, key, 124, 1, [side, side, 1]);
+    let Some(words) = words.map(|words| words.slot).filter(|w| w[0] != 0) else {
         vk.destroy_image_view(view);
         return None;
     };

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use pengvin_linux::input::{self as host, ControllerState};
 use serde::{Deserialize, Serialize};
@@ -41,10 +41,10 @@ pengvin_core::choices!(Button {
     Button::Rs => "RS",
     Button::View => "View",
     Button::Menu => "Menu",
-    Button::Up => "D-pad up",
-    Button::Down => "D-pad down",
-    Button::Left => "D-pad left",
-    Button::Right => "D-pad right",
+    Button::Up => "D-pad Up",
+    Button::Down => "D-pad Down",
+    Button::Left => "D-pad Left",
+    Button::Right => "D-pad Right",
     Button::Nothing => "None",
 });
 
@@ -94,6 +94,21 @@ impl Button {
         }
     }
 
+    /// Switch A is on the right and X is at the top. The same exchange maps
+    /// a prompt back to its physical position after reversing custom bindings.
+    pub(crate) fn position(self, switch_labels: bool) -> Self {
+        if !switch_labels {
+            return self;
+        }
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+            Self::X => Self::Y,
+            Self::Y => Self::X,
+            other => other,
+        }
+    }
+
     fn level(self, state: &ControllerState) -> f32 {
         match self {
             Self::Lt => state.left_trigger,
@@ -130,6 +145,30 @@ impl Button {
     }
 }
 
+static STICK_DRIVES: AtomicBool = AtomicBool::new(false);
+const STICK_REST: f32 = 0.15;
+
+pub fn set_stick_drives(on: bool) {
+    STICK_DRIVES.store(on, Ordering::Relaxed);
+}
+
+pub fn stick_drives() -> bool {
+    STICK_DRIVES.load(Ordering::Relaxed)
+}
+
+pub fn drive_with_stick(state: ControllerState) -> ControllerState {
+    if !stick_drives() || !crate::keyboard_events::driving_on_ground() {
+        return state;
+    }
+    let push = |level: f32| ((level - STICK_REST) / (1.0 - STICK_REST)).clamp(0.0, 1.0);
+    ControllerState {
+        left_trigger: state.left_trigger.max(push(-state.left_y)),
+        right_trigger: state.right_trigger.max(push(state.left_y)),
+        left_y: 0.0,
+        ..state
+    }
+}
+
 static SENDS: [AtomicU8; 16] = {
     let mut sends = [const { AtomicU8::new(0) }; 16];
     let mut at = 0;
@@ -159,12 +198,16 @@ pub fn pressed_by(to: Button) -> Option<Button> {
     Button::PHYSICAL.into_iter().find(|&from| sends(from) == to)
 }
 
-pub fn remap(state: ControllerState) -> ControllerState {
+pub fn remap(state: ControllerState, switch_labels: bool) -> ControllerState {
+    mapped(state, switch_labels, sends)
+}
+
+fn mapped(state: ControllerState, switch_labels: bool, binding: impl Fn(Button) -> Button) -> ControllerState {
     let physical = Button::PHYSICAL.iter().fold(0, |bits, button| bits | button.bit());
     let start = ControllerState { buttons: state.buttons & !physical, left_trigger: 0.0, right_trigger: 0.0, ..state };
     Button::PHYSICAL.into_iter().fold(start, |mut out, from| {
-        let level = from.level(&state);
-        match sends(from) {
+        let level = from.position(switch_labels).level(&state);
+        match binding(from) {
             Button::Lt => out.left_trigger = out.left_trigger.max(level),
             Button::Rt => out.right_trigger = out.right_trigger.max(level),
             to if level >= TRIGGER_PRESS => out.buttons |= to.bit(),

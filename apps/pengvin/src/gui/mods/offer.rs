@@ -89,6 +89,7 @@ impl Offer {
         let buildable = self.refused.is_none();
         ModEntry {
             file: s(key(self.spec)),
+            id: s(self.spec.id),
             title: s(self.spec.name),
             label: s(en("Built in")),
 

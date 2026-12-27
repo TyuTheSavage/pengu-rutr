@@ -461,7 +461,7 @@ fn apply_look(
     if look::enabled() {
         let direct = !suppressed && !state.wheel_free && !route.menu && !route.wheel && !route.cue
             && !route.phone && !route.lure && !route.script_stick && !route.minigame();
-        look::capture(direct.then(|| [super::sensitivity(), crate::settings::settings().mouse_aim_sensitivity.get()]));
+        look::capture(direct.then(|| [super::sensitivity(), super::aim_sensitivity()]));
     }
     let preview = route.preview && route.menu && !route.map && !route.wheel
         && !state.wheel_free && !suppressed && !super::menu_mouse_step();

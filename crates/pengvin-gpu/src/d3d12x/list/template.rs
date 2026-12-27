@@ -8,13 +8,11 @@ pub(super) struct Program {
     spill: u64,
     amplification: u64,
     short: bool,
-    variant: pipeline::GraphicsVariant,
 }
 
 impl Program {
     fn build(list: &CommandList, pso: &pipeline::PipelineState, short: bool) -> Option<Self> {
         let root = list.graphics.root;
-        let variant = list.graphics_variant;
         let mut user = 0u64;
         let mut spill = 0u64;
         let mut seen = 0;
@@ -43,13 +41,8 @@ impl Program {
                 } else {
                     usize::from(root.end)
                 };
-                let len = if variant.is_empty() {
-                    32
-                } else {
-                    n.clamp(3, 32)
-                };
-                if first < len {
-                    let mask = ((1u64 << heaps.min(len - first)) - 1) << first;
+                if first < 32 {
+                    let mask = ((1u64 << heaps.min(32 - first)) - 1) << first;
                     src &= !mask;
                     table &= !mask;
                 }
@@ -62,19 +55,6 @@ impl Program {
             if pso.draw_offsets() != [0; 2] {
                 fixed |= 3u64 << pengvin_shader::spirv::PIXEL_OFFSETS;
             }
-            if !variant.is_empty() {
-                let mut zeros = [0u32; 64];
-                let mut ones = [u32::MAX; 64];
-                variant.write(&mut zeros);
-                variant.write(&mut ones);
-                for i in 0..64 {
-                    if zeros[i] == ones[i] {
-                        fixed |= 1u64 << i;
-                    } else if zeros[i] != 0 || ones[i] != u32::MAX {
-                        return None;
-                    }
-                }
-            }
             amplification &= !fixed;
             user &= !(fixed | amplification);
             spill &= !(fixed | amplification);
@@ -86,7 +66,6 @@ impl Program {
             spill,
             amplification,
             short,
-            variant,
         })
     }
 }
@@ -105,15 +84,12 @@ impl CommandList {
             pengvin_probe::total!("mesh unchanged draws", 1);
             return;
         }
-        let short = self.graphics.mesh_user.is_some()
-            && self.graphics_variant.is_empty()
-            && vk.quad_mask_on_card().is_some();
+        let short = self.graphics.mesh_user.is_some() && vk.quad_mask_on_card().is_some();
         let plan = match self.mesh_batch.plan {
             Some(p)
                 if p.serial == pso.serial
                     && p.root == self.graphics.root
-                    && p.short == short
-                    && p.variant == self.graphics_variant =>
+                    && p.short == short =>
             {
                 p
             }

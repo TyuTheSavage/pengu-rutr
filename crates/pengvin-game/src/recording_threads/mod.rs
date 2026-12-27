@@ -1432,6 +1432,16 @@ mod runtime {
         Ok(())
     }
 
+    pub unsafe fn leave_async_off(base: usize) -> Result<(), String> {
+        let site = &SUBRENDER_1_0_2_1.async_compute;
+        let mut off = site.old.to_vec();
+        *off.last_mut().unwrap() = 0;
+        unsafe { pengvin_loader::detour::patch(base + site.rva, site.old, &off) }
+            .map_err(|e| format!("async compute's switch at title+{:#x} not patched: {e}", site.rva))?;
+        tracing::info!("recording threads: {BUILT}, the title's own; async compute off");
+        Ok(())
+    }
+
     const DETOUR_MAX_DISPLACED: usize = 19;
 
     struct Patcher<'a> {
@@ -1857,6 +1867,7 @@ mod runtime {
 
 pub enum Plan {
     Stock,
+    StockWithoutAsync,
     Wide,
     LightingFirst,
     Expanded { threads: usize, keep_async: bool },
@@ -1866,6 +1877,7 @@ impl Plan {
     pub fn resolve(threads: usize, keep_async: bool, lighting_first: bool) -> Self {
         match threads {
             BUILT if lighting_first => Self::LightingFirst,
+            BUILT if !keep_async => Self::StockWithoutAsync,
             BUILT => Self::Stock,
             _ => Self::Expanded { threads, keep_async },
         }
@@ -1877,6 +1889,7 @@ impl Plan {
             Self::Stock => Ok(()),
             Self::Wide if !retail => Ok(()),
             _ if !retail => Err("recording threads: unsupported title build".into()),
+            Self::StockWithoutAsync => unsafe { runtime::leave_async_off(base) },
             Self::Wide => {
                 unsafe { blocks::install(base) }.map_err(|e| e.to_string())?;
                 unsafe { runtime::install(base, WIDEST, true) }

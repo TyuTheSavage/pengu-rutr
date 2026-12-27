@@ -27,6 +27,8 @@ use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 const DEFAULT_STARTUP: u32 = 180;
 
 use pengvin_core::measurement::{self, Task};
+#[cfg(feature = "launcher")]
+use pengvin_core::mesa::Driver as Mesa;
 
 #[cfg(feature = "launcher")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,7 +64,7 @@ pub(crate) struct Cli {
     export: Option<PathBuf>,
     /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
     #[arg(long)]
-    pub(super) allow_fg: bool,
+    pub(crate) allow_fg: bool,
     /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
     #[arg(long, value_name = "FILE")]
     capture_fg: Option<PathBuf>,
@@ -117,6 +119,8 @@ enum Command {
     },
     /// Run a deterministic matrix of upscalers, qualities, and frame generation modes.
     Matrix(super::matrix::MatrixArgs),
+    #[command(about = "Measure this card on its own: find what stops it, time every option and pass, and save one file to share.")]
+    Round(super::round::command::Args),
 }
 
 static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
@@ -125,6 +129,19 @@ static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
 pub(crate) fn instruments(step: bool) -> Option<measurement::Instruments> {
     let (prepare, selected) = INSTRUMENTS.get()?;
     (step == *prepare).then(|| selected.clone())
+}
+
+pub(crate) fn switches() -> Result<Vec<Flag>, Failure> {
+    let Some((step, inputs)) = INSTRUMENTS.get() else { return Ok(Vec::new()) };
+    let asked = inputs.parameters.iter().filter(|(name, _)| name.starts_with(pengvin_core::switch::PREFIX));
+    let mut sets: Vec<String> = asked.map(|(name, on)| format!("{name}={}", *on != 0)).collect();
+    if inputs.parameters.get("switches.safe").is_some_and(|on| *on != 0) {
+        sets.extend(super::round::launcher::safest(false));
+    }
+    if *step {
+        sets.extend(super::round::command::first_set(inputs));
+    }
+    sets.iter().map(|set| Flag::set(set)).collect()
 }
 
 pub(crate) fn configuration(settings: &Settings, decided: &crate::settings::Decided) {
@@ -152,7 +169,10 @@ pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
         })?
     );
     if let Some(inputs) = request.instruments {
-        let step = matches!(request.task, Task::Prepare | Task::Probe { .. });
+        let step = matches!(request.task, Task::Prepare | Task::Identify | Task::Probe { .. });
+        if super::round::command::wanted(&inputs) {
+            crate::settings::accept_other_versions();
+        }
         let _ = INSTRUMENTS.set((step, inputs));
     }
     let precompile = if INSTRUMENTS.get().is_some_and(|(_, i)| i.precompile_off) {
@@ -162,7 +182,11 @@ pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
     } else {
         Precompile::All
     };
+    let round = instruments(false).filter(super::round::command::wanted);
     match request.task {
+        Task::Gameplay { route: measurement::Route::Tour, .. } if round.is_some() => {
+            super::round::command::measure(&round.expect("checked"), precompile)
+        }
         Task::Gameplay {
             route,
             diagnostics,
@@ -218,6 +242,7 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
             super::matrix::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some(Command::Round(args)) => return super::round::command::run(args),
         None => launch(&cli, reporter, None),
     };
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))
@@ -857,10 +882,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         game.is_dir() && settings.paths.deps.is_absolute(),
         "The title is not installed."
     );
+    let mesa = driver.mesa(settings);
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
-        mesa: driver.mesa(settings),
+        mesa,
+        builds_mesa: mesa != Some(Mesa::Nvk) || builds_nvk(driver.selected_gpu(settings, &cards)),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),
@@ -870,6 +897,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         config,
         check_graphics: crate::settings::Settings::check_graphics,
     })
+}
+#[cfg(feature = "launcher")]
+/// Whether NVK built here can run the title as an experiment needs it: with the patched Nouveau module.
+fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> bool {
+    gpu.is_some_and(|gpu| matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older))
+        && crate::setup::mesa::missing(Mesa::Nvk).is_none()
 }
 #[cfg(feature = "launcher")]
 fn experiment_blocker(settings: &Settings) -> Option<&'static str> {

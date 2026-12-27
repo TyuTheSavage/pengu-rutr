@@ -52,6 +52,7 @@ rico.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tar = { version = "0.4", default-features = false }
 
 [build-dependencies]
 syn = { version = "2", features = ["full", "visit"] }

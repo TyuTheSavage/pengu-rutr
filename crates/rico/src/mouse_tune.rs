@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,8 +12,6 @@ pub struct Tune {
     pub turn_invert_y: bool,
     pub turn_recentre_hold: f32,
     pub turn_vehicle_hold: f32,
-    pub minigame_tap_step: f32,
-    pub minigame_tap_fall: f32,
     pub lockon_flick_counts: f32,
     pub lockon_flick_ms: f32,
     pub sens: Option<f32>,
@@ -31,8 +30,6 @@ const UNSET: Tune = Tune {
     turn_invert_y: false,
     turn_recentre_hold: 2.0,
     turn_vehicle_hold: 1.0,
-    minigame_tap_step: 0.06,
-    minigame_tap_fall: 0.15,
     lockon_flick_counts: 50.0,
     lockon_flick_ms: 120.0,
     sens: None,
@@ -79,8 +76,6 @@ fn checked(text: &str) -> (Tune, bool) {
             "turn_invert_y" => t.turn_invert_y = v != 0.0,
             "turn_recentre_hold" if (0.0..=60.0).contains(&v) => t.turn_recentre_hold = v,
             "turn_vehicle_hold" if (0.0..=60.0).contains(&v) => t.turn_vehicle_hold = v,
-            "minigame_tap_step" if v > 0.0 && v <= 1.0 => t.minigame_tap_step = v,
-            "minigame_tap_fall" if (0.0..=10.0).contains(&v) => t.minigame_tap_fall = v,
             "lockon_flick_counts" if (5.0..=2000.0).contains(&v) => t.lockon_flick_counts = v,
             "lockon_flick_ms" if (16.0..=1000.0).contains(&v) => t.lockon_flick_ms = v,
             "sens" if v >= 0.0 => t.sens = Some(v.max(0.01)),
@@ -90,6 +85,7 @@ fn checked(text: &str) -> (Tune, bool) {
             "full_speed" if v >= 0.0 => t.full_speed = v.max(50.0),
             "deadzone" if v >= 0.0 => t.deadzone = v.min(0.9),
             "curve" if v >= 0.0 => t.curve = v.clamp(0.2, 5.0),
+            "minigame_tap_step" | "minigame_tap_fall" => {}
             _ => valid = false
         }
     }
@@ -125,7 +121,23 @@ impl Live {
 
 static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(|| Mutex::new(Live::new()));
 
+/// Whether the mouse was inverted (1) or not (0) since the title started; 2 while it is as the settings had it.
+static INVERT_Y: AtomicU8 = AtomicU8::new(2);
+
+pub fn invert_y(on: bool) {
+    INVERT_Y.store(on.into(), Ordering::Relaxed);
+}
+
 pub fn current() -> Tune {
+    let mut tune = tuned();
+    tune.turn_invert_y ^= match INVERT_Y.load(Ordering::Relaxed) {
+        2 => crate::settings::settings().mouse_invert_y,
+        on => on == 1,
+    };
+    tune
+}
+
+fn tuned() -> Tune {
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = &crate::settings::settings().mouse_tune else {
         return live.tune;

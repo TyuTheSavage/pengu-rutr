@@ -11,7 +11,7 @@ use crate::input::pad::{
     self, ABS_BYTES, AbsInfo, Found, Kind, Pad as LinuxPad,
 };
 use crate::input::icons;
-use crate::input::steam;
+use crate::input::{steam, steam_virtual};
 
 use super::sdl_map;
 use super::hid::{Generic, Sony, generic, normalise, pedal};
@@ -365,6 +365,8 @@ fn keychron(s: &Snapshot) -> ControllerState {
 }
 
 /// `BTN_JOYSTICK` + n is HID button n + 1 (hid-input's numbering).
+const JOYSTICK_BUTTONS: u16 = 16;
+
 fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> ControllerState {
     let hat = match s.hat() {
         (0, -1) => Some(0),
@@ -381,7 +383,7 @@ fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> ControllerState {
         axes: [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ].map(|code| s.axis(code)),
         hat,
         pedals: [s.pedal(ABS_BRAKE), s.pedal(ABS_GAS)],
-        buttons: (0..16u16)
+        buttons: (0..JOYSTICK_BUTTONS)
             .filter(|n| s.held(BTN_JOYSTICK + n))
             .map(|n| n + 1)
             .collect(),
@@ -465,6 +467,54 @@ impl Activity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum StickRange {
+    #[default]
+    Unknown,
+    Settling { sticks: [f32; 4], since: Instant },
+    Full,
+    Half([f32; 4]),
+}
+
+const HALF_REST: std::ops::RangeInclusive<f32> = 0.35..=0.65;
+const STEADY: f32 = 0.02;
+const SETTLED_AFTER: Duration = Duration::from_millis(250);
+
+impl StickRange {
+    fn observe(&mut self, sticks: [f32; 4], now: Instant) -> bool {
+        let since = match *self {
+            Self::Full | Self::Half(_) => return false,
+            _ if sticks == [0.0; 4] => return false,
+            Self::Settling { sticks: from, since } if sticks.iter().zip(from).all(|(at, from)| (at - from).abs() <= STEADY) => since,
+            _ => {
+                *self = Self::Settling { sticks, since: now };
+                return false;
+            }
+        };
+        if now.duration_since(since) < SETTLED_AFTER {
+            return false;
+        }
+        if sticks.iter().all(|v| HALF_REST.contains(&v.abs())) {
+            tracing::info!(?sticks, "evdev pad's sticks rest halfway: read from there");
+            *self = Self::Half(sticks);
+            return true;
+        }
+        if sticks.iter().all(|v| v.abs() < *HALF_REST.start()) {
+            *self = Self::Full;
+        }
+        false
+    }
+
+    fn apply(self, sticks: [f32; 4]) -> [f32; 4] {
+        let Self::Half(rest) = self else { return sticks };
+        std::array::from_fn(|i| {
+            let (moved, rest) = (sticks[i] - rest[i], rest[i]);
+            let reach = if moved * rest < 0.0 { rest.abs() } else { 1.0 - rest.abs() };
+            (moved / reach).clamp(-1.0, 1.0)
+        })
+    }
+}
+
 struct LeftOut {
     pad: LinuxPad,
     centred: bool,
@@ -473,18 +523,19 @@ struct LeftOut {
 struct Pad {
     id: u64,
     activity: Activity,
+    stick_range: StickRange,
     pad: LinuxPad,
     layout: Layout,
     abs: [u8; ABS_BYTES],
     rx_ry_triggers: bool,
-    sony: bool,
-    /// Labelled as a Nintendo Switch pad is (and not Sony's): the prompts show its letters.
-    nintendo: bool,
+    /// The family of button pictures the pad's ids (or, behind Steam Input, Steam's word) name.
+    prompts: icons::Family,
     /// An SDL mapping for the pad, with its buttons and axes in SDL's numbering: read through it, not `layout`.
     sdl: Option<(&'static sdl_map::Mapping, sdl_map::Numbering)>,
     last: ControllerState,
     create_down: bool,
     create_pressed: bool,
+    latched: Option<u16>,
     read_failure: Option<std::io::ErrorKind>,
     taken: bool,
 }
@@ -512,7 +563,20 @@ impl Pad {
         let sony = sony_driver || sdl_map::playstation(pad.found.vendor, pad.found.product);
         // Nintendo prompts for Switch-labelled pads: hid-nintendo's, Nintendo's, and those SDL's list types so.
         let nintendo =
-            !sony && (pad.found.driver == "hid-nintendo" || sdl_map::nintendo(pad.found.vendor, pad.found.product));
+            !sony && (matches!(pad.found.driver.as_str(), "nintendo" | "hid-nintendo") || sdl_map::nintendo(pad.found.vendor, pad.found.product));
+        // Steam Input's virtual pad stands for the controller Steam says is behind it.
+        let behind_steam = steam_virtual::is_virtual(pad.found.vendor, pad.found.product)
+            .then(|| steam_virtual::family(&pad.found.name))
+            .flatten();
+        let prompts = behind_steam.unwrap_or(match pad.found.kind {
+            _ if sony => icons::Family::PlayStation,
+            _ if nintendo => icons::Family::Nintendo,
+            Kind::SteamController2015 | Kind::SteamController2026 => icons::Family::Steam,
+            _ if pad.found.vendor == steam_virtual::VENDOR && pad.found.product == 0x1205 => {
+                icons::Family::Steam
+            }
+            _ => icons::Family::Xbox,
+        });
         // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on a driver that leaves
         // its buttons as HID button numbers with no names: a pad a driver names keeps the layout above.
         let database = hid_numbered(&pad.found.driver) && !sony_driver;
@@ -571,8 +635,8 @@ impl Pad {
             vendor = format_args!("{:04x}", pad.found.vendor),
             product = format_args!("{:04x}", pad.found.product),
             version = format_args!("{:04x}", pad.found.version),
-            playstation_prompts = sony,
-            nintendo_prompts = nintendo,
+            ?prompts,
+            behind_steam_input = behind_steam.is_some(),
             can_rumble = pad.can_rumble(),
             touchpad = ?pad.found.touchpad.as_ref().map(|t| t.display().to_string()),
             rx_ry_triggers,
@@ -598,16 +662,17 @@ impl Pad {
         Ok(Pad {
             id,
             activity: Activity::Unread,
+            stick_range: StickRange::default(),
             pad,
             layout,
             abs,
             rx_ry_triggers,
-            sony,
-            nintendo,
+            prompts,
             sdl,
             last: ControllerState::default(),
             create_down: false,
             create_pressed: false,
+            latched: None,
             read_failure: None,
             taken: false,
         })
@@ -618,6 +683,19 @@ impl Pad {
     }
 
     /// The pad's state now; `None` once the device is gone (`ENODEV`). Any other failure keeps the last state, so the title sees no disconnect.
+    fn let_go_of_latched(&mut self, keys: &mut [u8]) {
+        if self.layout != Layout::Joystick || self.sdl.is_some() {
+            return;
+        }
+        let codes = || (0..JOYSTICK_BUTTONS).map(|n| (n, BTN_JOYSTICK + n));
+        let down = codes().filter(|&(_, code)| bit(keys, code)).fold(0u16, |all, (n, _)| all | 1 << n);
+        let latched = self.latched.map_or(down, |latched| latched & down);
+        self.latched = Some(latched);
+        for (_, code) in codes().filter(|&(n, _)| latched & 1 << n != 0) {
+            keys[usize::from(code / 8)] &= !(1 << (code % 8));
+        }
+    }
+
     fn state(&mut self) -> Option<ControllerState> {
         self.create_pressed = false;
         if let Err(err) = self.pad.refresh() {
@@ -632,6 +710,7 @@ impl Pad {
         if self.pad.taken() != self.taken {
             self.taken = !self.taken;
             self.activity = Activity::Unread;
+            self.latched = None;
             tracing::info!(path = %self.path().display(), taken = self.taken, "evdev pad held by another program");
         }
         if self.taken {
@@ -639,7 +718,8 @@ impl Pad {
             self.create_down = false;
             return Some(self.last);
         }
-        let keys = *self.pad.keys();
+        let mut keys = *self.pad.keys();
+        self.let_go_of_latched(&mut keys);
         let steam = self.pad.found.driver == "hid-steam";
         let right_pad_up = steam
             && self.pad.found.kind == Kind::SteamController2015
@@ -665,6 +745,13 @@ impl Pad {
             }
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
+        if self.pad.found.driver == "nintendo" {
+            let sticks = [self.last.left_x, self.last.left_y, self.last.right_x, self.last.right_y];
+            if self.stick_range.observe(sticks, Instant::now()) {
+                self.activity = Activity::Unread;
+            }
+            [self.last.left_x, self.last.left_y, self.last.right_x, self.last.right_y] = self.stick_range.apply(sticks);
+        }
         let touchpad = self.pad.has_touchpad().then(|| self.pad.touchpad_state());
         let (buttons, extras, pressed) =
             create_and_touchpad((self.last.buttons, self.last.extras), &mut self.create_down, touchpad);
@@ -747,6 +834,7 @@ pub struct Controllers {
     resting: Vec<LeftOut>,
     unfit: Vec<Found>,
     steam: Vec<(u64, steam::Controller)>,
+    has_steam_grips: bool,
     manual: Vec<PathBuf>,
     focused: bool,
     scanned: Option<Instant>,
@@ -818,7 +906,8 @@ impl Controllers {
 
     fn scan(&mut self, dev: &Path, sys: &Path, ignored: &[(u16, u16)]) {
         let found = pad::scan(dev, sys);
-        let clients = pad::steam_clients(dev, sys);
+        let (clients, has_grips) = pad::steam_interfaces(dev, sys, false);
+        self.has_steam_grips = has_grips;
         self.manual.retain(|node| node.exists());
         self.failures.retain(|node, _| found.iter().any(|f| f.event == *node) || clients.iter().any(|c| c.node == *node));
         self.left_out
@@ -833,6 +922,7 @@ impl Controllers {
                 .iter()
                 .any(|f| f.idle_joystick() && f.event == pad.path())
         });
+        self.refresh_steam_virtual_prompts();
         if self.focused {
             self.open_steam(&clients, &found, ignored);
         }
@@ -903,6 +993,35 @@ impl Controllers {
         }
     }
 
+    fn refresh_steam_virtual_prompts(&mut self) {
+        if !self
+            .pads
+            .iter()
+            .any(|p| steam_virtual::is_virtual(p.pad.found.vendor, p.pad.found.product))
+        {
+            return;
+        }
+        let Some(text) = steam_virtual::read() else {
+            return;
+        };
+        for pad in &mut self.pads {
+            if !steam_virtual::is_virtual(pad.pad.found.vendor, pad.pad.found.product) {
+                continue;
+            }
+            if let Some(prompts) = steam_virtual::refresh(&text, &pad.pad.found.name)
+                && prompts != pad.prompts
+            {
+                tracing::info!(
+                    path = %pad.path().display(),
+                    previous = ?pad.prompts,
+                    ?prompts,
+                    "evdev pad behind Steam Input changed controller family"
+                );
+                pad.prompts = prompts;
+            }
+        }
+    }
+
     fn open_steam(&mut self, clients: &[pad::SteamClient], found: &[Found], ignored: &[(u16, u16)]) {
         for client in clients {
             let node = client.node.as_path();
@@ -947,6 +1066,30 @@ impl Controllers {
         self.pads.iter().find(|pad| pad.id == id).is_none_or(|pad| pad.read_failure.is_none())
     }
 
+    /// The physical HID worker validates Steam's slot metadata. Never route
+    /// grip output to a second controller or take the virtual pad's inputs.
+    pub fn steam_grips(&self, seats: &[Option<u64>], strength: f32) -> Option<u64> {
+        // All Steam Input pads look alike. Only consider taking over rumble
+        // if a physical Steam Controller or receiver was also present.
+        if !self.has_steam_grips {
+            steam::grips::route(None, strength);
+            return None;
+        }
+        let mut candidates = self.pads.iter().filter_map(|pad| {
+            let found = &pad.pad.found;
+            if (found.vendor, found.product) != (0x28de, 0x11ff) {
+                return None;
+            }
+            let slot = found.name.strip_prefix("Microsoft X-Box 360 pad ")?.parse::<u8>().ok()?;
+            Some((pad.id, slot))
+        });
+        let pair = candidates.next().filter(|(id, _)| {
+            self.focused && self.steam.is_empty() && candidates.next().is_none() && seats.contains(&Some(*id))
+        });
+        let playing = steam::grips::route(pair.map(|(_, slot)| slot), strength);
+        pair.filter(|_| playing).map(|(id, _)| id)
+    }
+
     /// Per seat: whether the pad seated there pressed Create (a camera change) on this read.
     pub fn create_pressed<const N: usize>(&self, seats: &[Option<u64>; N]) -> [bool; N] {
         seats.map(|seat| seat.is_some_and(|id| self.pads.iter().any(|p| p.id == id && p.create_pressed)))
@@ -962,11 +1105,36 @@ impl Controllers {
         self.icons(id) == icons::Family::Nintendo
     }
 
+    /// Whether the pad's prompts show Steam Controller buttons: it is one, Steam Input says one is behind it, or
+    /// the player chose them.
+    pub fn is_steam(&self, id: u64) -> bool {
+        self.icons(id) == icons::Family::Steam
+    }
+
+    pub fn has_switch_labels(&self, id: u64) -> bool {
+        self.pads.iter().any(|pad| {
+            pad.id == id
+                && pad.prompts == icons::Family::Nintendo
+                && pad.pad.found.vendor == NINTENDO
+        })
+    }
+
+    pub fn by_label(&self, id: u64, state: ControllerState) -> ControllerState {
+        if !super::switch_labels() || !self.has_switch_labels(id) {
+            return state;
+        }
+        let swapped = [(super::A, super::B), (super::B, super::A), (super::X, super::Y), (super::Y, super::X)];
+        let faces = swapped.iter().fold(0, |bits, &(from, to)| if state.buttons & from != 0 { bits | to } else { bits });
+        ControllerState { buttons: state.buttons & !(super::A | super::B | super::X | super::Y) | faces, ..state }
+    }
+
     fn icons(&self, id: u64) -> icons::Family {
-        let named = match self.pads.iter().find(|p| p.id == id) {
-            Some(pad) if pad.sony => icons::Family::PlayStation,
-            Some(pad) if pad.nintendo => icons::Family::Nintendo,
-            _ => icons::Family::Xbox,
+        let named = if let Some(pad) = self.pads.iter().find(|p| p.id == id) {
+            pad.prompts
+        } else if self.steam.iter().any(|(i, _)| *i == id) {
+            icons::Family::Steam
+        } else {
+            icons::Family::Xbox
         };
         icons::shown(named)
     }

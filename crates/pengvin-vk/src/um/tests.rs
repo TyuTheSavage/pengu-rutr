@@ -29,6 +29,7 @@ fn paged(window: u64, bytes: u64, origin: Origin, card: bool) -> Pool {
         dead: false,
         want_card: card,
         pages: pages_of(bytes, card),
+        places: Vec::new(),
     }
 }
 

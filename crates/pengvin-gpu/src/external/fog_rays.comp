@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "fog_pixels.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D glass;
+layout(binding = 1) uniform texture2D reach;
+layout(binding = 2) uniform texture2D depths;
+layout(binding = 3) uniform texture2D chosen;
+layout(binding = 4) uniform texture2D glassOwn;
+layout(binding = 5, r32ui) uniform writeonly uimage2D glassA;
+layout(binding = 6, r32ui) uniform writeonly uimage2D glassB;
+layout(binding = 7, r32ui) uniform writeonly uimage2D glassC;
+layout(binding = 8, r16f) uniform writeonly image2D reachA;
+layout(binding = 9, r16f) uniform writeonly image2D reachB;
+layout(binding = 10, r16f) uniform writeonly image2D reachC;
+layout(binding = 11, rg32f) uniform writeonly image2D raysA;
+layout(binding = 12, rg32f) uniform writeonly image2D raysB;
+layout(binding = 13, rg32f) uniform writeonly image2D raysC;
+// Its passes look at the bits: this for glass behind what a ray ends at, and no number of any kind for none at all.
+const uint BEHIND = 0xffffffffu, INFINITE = 0x7f800000u;
+
+// The three pixels of four that the title does not trace in this frame, with what it notes of its own.
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy), last = textureSize(depths, 0) - 1;
+    if (any(greaterThanEqual(q, textureSize(chosen, 0)))) return;
+    float pane = uintBitsToFloat(INFINITE), far = 0.0;
+    uint none = 0u;
+    bool some = false;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 p = min(q * 2 + PLACES[i], last);
+        float here = texelFetch(glass, p, 0).x;
+        if (floatBitsToUint(here) <= INFINITE) {
+            pane = min(pane, here);
+            some = true;
+        } else none = floatBitsToUint(here);
+        far = max(far, texelFetch(reach, p, 0).x);
+    }
+    // It rebuilds four by four rays at a time, without glass where none of its own has any.
+    bool clear = true;
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+        ivec2 p = min((q & ~3) + ivec2(x, y), textureSize(glassOwn, 0) - 1);
+        clear = clear && floatBitsToUint(texelFetch(glassOwn, p, 0).x) >= INFINITE;
+    }
+    int own = int(texelFetch(chosen, q, 0).x);
+    vec2 rays[3];
+    uint panesOf[3];
+    for (int k = 0; k < 3; ++k) {
+        int place = (own + k + 1) & 3;
+        float depth = texelFetch(depths, min(q * 2 + PLACES[place], last), 0).x;
+        rays[k] = vec2(place, depth);
+        panesOf[k] = !some ? none : depth < pane ? BEHIND : floatBitsToUint(pane);
+        if (clear && panesOf[k] < INFINITE) panesOf[k] = BEHIND;
+    }
+    imageStore(glassA, q, uvec4(panesOf[0]));
+    imageStore(glassB, q, uvec4(panesOf[1]));
+    imageStore(glassC, q, uvec4(panesOf[2]));
+    imageStore(reachA, q, vec4(far));
+    imageStore(reachB, q, vec4(far));
+    imageStore(reachC, q, vec4(far));
+    imageStore(raysA, q, vec4(rays[0], 0.0, 0.0));
+    imageStore(raysB, q, vec4(rays[1], 0.0, 0.0));
+    imageStore(raysC, q, vec4(rays[2], 0.0, 0.0));
+}

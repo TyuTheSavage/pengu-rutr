@@ -388,8 +388,8 @@ fn offer(
     {
         use pengvin_game::frame_rate::{Interval, title_rate};
         let limit = match display.frame_interval {
-            Interval::Title => en("Title default").into(),
-            Interval::Ms(0.) => en("Uncapped").into(),
+            Interval::Title => pengvin_core::config::TITLE_DEFAULT.into(),
+            Interval::Ms(0.) => Interval::UNCAPPED.into(),
             Interval::Ms(ms) => format!("{} FPS", title_rate(ms)),
         };
         let inherits = |key: &str| {
@@ -463,14 +463,14 @@ fn offer(
     if !settings.collect.is_empty() {
         facts.push(fact(en("Shares"), collectors(&data)));
     }
-    if let Some(plan) = &settings.radv {
+    if let Some(plan) = &settings.mesa {
         let count = plan
             .patches
             .iter()
             .collect::<std::collections::HashSet<_>>()
             .len();
         facts.push(fact(
-            "RADV",
+            plan.driver.name(),
             if count == 1 {
                 en("One experimental driver").to_owned()
             } else {

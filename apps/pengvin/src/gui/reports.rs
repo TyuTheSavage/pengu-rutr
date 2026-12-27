@@ -24,6 +24,7 @@ use crate::diagnostics::{
 };
 use crate::revision;
 use crate::run::failure::Failure;
+use crate::run::nouveau;
 use crate::setup::Step;
 
 const CATEGORIES: [(Category, &str, &str); 9] = [
@@ -346,6 +347,24 @@ impl Trouble {
             id: format!("launcher-{at}"),
             title,
             name,
+            text,
+            at,
+        }
+    }
+
+    pub(super) fn switch(at: u64, log: &str) -> Self {
+        let home = pengvin_core::paths::home();
+        let home = home.to_string_lossy();
+        let mut text = format!("Launcher: {} ({})\n", revision::SHORT, revision::DATE);
+        for line in log.lines() {
+            text += &scrub(line, &home);
+            text.push('\n');
+        }
+        Self {
+            step: Some(Step::Nouveau),
+            id: format!("driver-switch-{at}"),
+            title: en("Driver switch error").to_owned(),
+            name: "pengvin-driver-switch-error.txt",
             text,
             at,
         }
@@ -1403,6 +1422,26 @@ impl App {
         self.next_review();
     }
 
+    fn offer_switch(&self) {
+        let desk = self.desk.borrow();
+        if desk.category != Some(Category::Installation) || desk.trouble.is_some() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let Some(switched) = nouveau::failed_switch() else {
+                return;
+            };
+            post(move |app| {
+                if app.desk.borrow().trouble.is_none() {
+                    app.desk
+                        .borrow_mut()
+                        .failed(Trouble::switch(switched.at, &switched.log));
+                    app.show_draft();
+                }
+            });
+        });
+    }
+
     fn review_trouble(&self) {
         let reports = self.reports();
         reports.set_problem(s(""));
@@ -1671,6 +1710,7 @@ impl App {
                 .and_then(|index| CATEGORIES.get(index))
                 .map(|(category, ..)| *category);
             me.show_draft();
+            me.offer_switch();
         });
         let me = self.clone();
         reports.on_add_files(move || me.add_files());

@@ -24,6 +24,11 @@ pub(super) enum Pass {
         stencil: Option<u32>,
         samples: u32,
     },
+    /// Depth, or one bit of stencil.
+    Planes {
+        format: VkFormat,
+        bit: Option<u32>,
+    },
 }
 
 impl PipelineLayout<'_> {
@@ -82,6 +87,31 @@ impl PipelineLayout<'_> {
                     samples,
                 )
             }
+            Pass::Planes { format, bit } => {
+                let format = vk::Format::from_raw(format as i32);
+                rendering = rendering
+                    .depth_attachment_format(format)
+                    .stencil_attachment_format(format);
+                depth = match bit {
+                    None => depth
+                        .depth_test_enable(true)
+                        .depth_write_enable(true)
+                        .depth_compare_op(vk::CompareOp::ALWAYS),
+                    Some(bit) => {
+                        let face = vk::StencilOpState::default()
+                            .pass_op(vk::StencilOp::REPLACE)
+                            .compare_op(vk::CompareOp::ALWAYS)
+                            .write_mask(bit)
+                            .reference(255);
+                        depth.stencil_test_enable(true).front(face).back(face)
+                    }
+                };
+                (
+                    vk::PrimitiveTopology::TRIANGLE_STRIP,
+                    vk::FrontFace::CLOCKWISE,
+                    1,
+                )
+            }
         };
         let attachments = SmallVec::<[_; 8]>::from_elem(colour, colours.len());
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
@@ -115,7 +145,7 @@ impl PipelineLayout<'_> {
                 .vertex_input_state(&vertex)
                 .input_assembly_state(&assembly);
         }
-        if matches!(pass, Pass::Scene { .. }) {
+        if matches!(pass, Pass::Scene { .. } | Pass::Planes { .. }) {
             info = info.depth_stencil_state(&depth);
         }
         let mut pipeline = VK_NULL_HANDLE;
@@ -147,6 +177,7 @@ impl PushLayout {
         format: VkFormat,
         name: &str,
     ) -> Result<VkPipeline, VkError> {
+        super::warps::name(fragment, name);
         let fragment = self.ctx.shader(fragment)?;
         let entries: [_; N] = std::array::from_fn(|i| vk::SpecializationMapEntry {
             constant_id: i as u32,

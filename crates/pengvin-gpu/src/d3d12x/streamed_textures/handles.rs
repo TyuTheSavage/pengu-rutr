@@ -112,6 +112,12 @@ impl<R> Slots<R> {
         self.slots[local as usize].record.as_mut().ok_or(Premise::Stale)
     }
 
+    pub(super) fn each(&self) -> impl Iterator<Item = (u64, &R)> {
+        self.slots.iter().zip(0..).filter_map(|(slot, local)| {
+            Some((handle_of(self.base + local * self.stride, slot.generation), slot.record.as_ref()?))
+        })
+    }
+
     pub(super) fn remove(&mut self, handle: u64) -> Option<R> {
         let local = self.resolve(handle).ok()?;
         let slot = &mut self.slots[local as usize];

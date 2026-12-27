@@ -1,5 +1,7 @@
 pub mod dependencies;
 pub mod harness;
+mod hit_probes;
+pub mod hit_sun;
 include!(concat!(env!("OUT_DIR"), "/translator.rs"));
 
 pub use dxbc::{Container, FourCC, Part, selected_native_part};
@@ -7,7 +9,8 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, fspx_compute_slices,
     native_programs,
 };
-pub use ir::nir::VERSION as NIR_VERSION;
+pub use ir::lift::{Lifted, lift};
+pub use ir::nir::{NUMBERED_VERSION, VERSION as NIR_VERSION};
 pub use spirv::{
     Addresses, CompiledShader, Descriptors, HostGfx, LdsLimits,
     LiteralSamplerSlot, RayNodes, ShaderOptions, ShaderStage, SpirvError, SpirvShape, Target,

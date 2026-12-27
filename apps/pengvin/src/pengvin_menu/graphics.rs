@@ -20,6 +20,8 @@ pub(super) struct MenuRow {
     pub labels: Vec<String>,
     /// The place in `labels` the row stands at.
     pub selected: usize,
+    /// Whether a row that is only on or off is on.
+    pub on: Option<bool>,
     /// A `--set` of this run gives the key.
     pub pinned: bool,
 }
@@ -91,6 +93,34 @@ pub(super) fn listed() -> &'static [&'static str] {
     })
 }
 
+/// Whether `key` changes anything with what the menu holds now, as in the launcher.
+pub(super) fn offered(key: &str) -> bool {
+    use super::config::draft;
+    use pengvin_gpu::{settings::FsrMotion, vk::dlssg::Shown};
+    use settings::FrameGeneration;
+    let settings = settings::get();
+    let mut display = settings.display.clone();
+    display.upscaler = super::gpu_caps::upscaler(draft::upscaler_backend());
+    display.upscaler_quality = super::shared::quality_of(draft::quality());
+    display.neural_rendering = draft::neural_rendering();
+    display.frame_generation = FrameGeneration::at(draft::generation());
+    display.frame_generation_frames = Shown::new(draft::multiplier() as u32 + 2).unwrap_or_default();
+    let fsr = display.frame_generation == FrameGeneration::Fsr;
+    let many = fsr && display.frame_generation_frames.get() >= 3;
+    let motion = display.fsr_motion_available() && display.fsr_motion != FsrMotion::Off;
+    match key {
+        "display.sharp_sun_shadows" => super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration(),
+        "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
+        "display.fsr_paced" => fsr && !many && !display.hud && !motion,
+        "display.fsr_motion" => display.fsr_motion_available(),
+        "display.fsr_graphics_present" => fsr && (display.fsr_paced || motion || many || display.hud),
+        "display.mfg_lean" | "display.mfg_decisive" => many,
+        "input.mouse_invert_y" => settings.input.keyboard_mouse,
+        "display.frame_warp" => settings.input.keyboard_mouse && display.supports_frame_warp(),
+        _ => true,
+    }
+}
+
 pub(super) fn listed_sid(key: &str) -> Option<u32> {
     let at = listed().iter().position(|&listed| listed == key)?;
     Some(FIRST_SID + (KEYS.len() + at) as u32)
@@ -142,6 +172,16 @@ pub(super) fn choose(sid: u32, index: usize) {
     drop(page);
     apply_live(key, value.as_ref());
     super::config::queue(key, value);
+}
+
+/// Turns the row of a setting that is only on or off to `on`.
+pub(super) fn switch(sid: u32, on: bool) {
+    let index = sid.checked_sub(FIRST_SID).and_then(|at| {
+        PAGE.lock().ok()?.items.get(at as usize)?.states()?.iter().position(|&state| state == on)
+    });
+    if let Some(index) = index {
+        choose(sid, index);
+    }
 }
 
 pub(super) fn answer_preset(confirmed: bool) {
@@ -212,13 +252,32 @@ pub(super) fn applied(key: &str) -> Option<Option<toml::Value>> {
 }
 
 pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
-    if key == "display.hud_placement" || key.starts_with("input.buttons.") {
+    if matches!(key, "display.hud_placement" | "display.cutscenes" | "title.achievement_popups" | "input.controller_icons" | "audio.mute" | "input.mouse_invert_y" | "input.background_gamepad" | "input.nintendo_by_label") || key.starts_with("input.buttons.") {
         if let Ok(mut applied) = APPLIED.lock() {
             applied.insert(key, value.cloned());
         }
     }
     if key == "display.hud_placement" {
         pengvin_game::ultrawide::center_hud(value.and_then(toml::Value::as_str) == Some("centered"));
+    }
+    if key == "display.cutscenes" {
+        let cutscenes = value.and_then(|value| value.clone().try_into::<settings::Cutscenes>().ok()).unwrap_or_default();
+        pengvin_game::ultrawide::frame_cutscenes(cutscenes.into());
+    }
+    if key == "title.achievement_popups" {
+        pengvin_win32::achievements::set_popups(value.and_then(toml::Value::as_bool) != Some(false));
+    }
+    let on = value.and_then(toml::Value::as_bool) == Some(true);
+    match key {
+        "audio.mute" => pengvin_hle::modules::audio::sink::mute(on),
+        "input.mouse_invert_y" => rico::mouse_tune::invert_y(on),
+        "input.background_gamepad" => pengvin_hle::modules::set_background_gamepad(on),
+        "input.nintendo_by_label" => pengvin_linux::input::set_switch_labels(value.and_then(toml::Value::as_bool) != Some(false)),
+        _ => {}
+    }
+    if key == "input.controller_icons" {
+        let icons = value.and_then(|value| value.clone().try_into().ok()).unwrap_or(settings::ControllerIcons::Auto);
+        pengvin_linux::input::icons::set(icons.icons());
     }
     if let Some((from, to)) = settings::button_pair(key, value) {
         rico::pad::layout::set(from, to);
@@ -298,7 +357,7 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
     if pinned("title.console") {
         resolved.settings.title.console = booted.title.console;
         if matches!(resolved.origins.of("graphics.preset"), pengvin_core::config::Source::Default) {
-            resolved.settings.graphics.preset = settings::console_preset(booted.title.console);
+            resolved.settings.graphics.preset = settings::default_preset(booted.title.console, booted.driver.gpu);
         }
     }
     let mut values = resolved.values();
@@ -331,7 +390,7 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
     Ok(items)
 }
 
-fn entries(settings: &Settings) -> Vec<Entry> {
+pub(super) fn entries(settings: &Settings) -> Vec<Entry> {
     let mut out = Vec::new();
     settings.entries("", &Origins::default(), &mut out);
     out
@@ -409,8 +468,18 @@ impl Item {
             help: help.join("\n"),
             labels: self.picks.iter().map(|pick| pick.label.clone()).collect(),
             selected: self.selected,
+            on: self.states().and_then(|states| states.get(self.selected).copied()),
             pinned: self.pinned,
         }
+    }
+
+    /// Whether each pick turns the setting on, for a setting that is only on or off.
+    fn states(&self) -> Option<Vec<bool>> {
+        self.picks.iter().map(|pick| match (&pick.value, &self.field) {
+            (Some(value), _) => value.as_bool(),
+            (None, Field::Graphics(row)) => row.inherited().as_bool(),
+            (None, Field::Direct { .. }) => None,
+        }).collect()
     }
 
     fn choose(&mut self, index: usize) -> Option<(&'static str, Option<toml::Value>)> {

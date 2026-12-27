@@ -2,7 +2,9 @@
 //! store holds under the app's key, and the three places the title asks about a picture answer for
 //! those keys. The title 1.0.2.1 only, every function checked by its bytes.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, RwLock};
 
 use pengvin_loader::title_read;
 
@@ -117,25 +119,9 @@ const KEY_BASE: u64 = 0x5056_5049_0000_0000;
 /// The title's slot number for none.
 const NO_SLOT: u32 = 0x3F_FFFF;
 
-/// The pictures made so far: key, texture hash, width and height. Read by the title's threads.
-struct Made {
-    key: AtomicU64,
-    hash: AtomicU32,
-    size: AtomicU64,
-}
-
-/// The most pictures: the apps' icons, the folders' looks and the phone's backgrounds.
-const MOST: usize = super::apps::MOST_ICONS
-    + super::penguins::COLORS.len() * super::penguins::PENGUINS.len()
-    + super::wall::MOST;
-
-static MADE: [Made; MOST] = [const {
-    Made {
-        key: AtomicU64::new(0),
-        hash: AtomicU32::new(0),
-        size: AtomicU64::new(0),
-    }
-}; MOST];
+/// The pictures made so far by their keys: texture hash, width and height. Read by the title's
+/// threads.
+static MADE: LazyLock<RwLock<HashMap<u64, (u32, u32, u32)>>> = LazyLock::new(RwLock::default);
 static ASSET_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static READY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SIZE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -167,16 +153,13 @@ fn ours(key: u64) -> Option<(u32, u32, u32)> {
     if key & !0xFFFF_FFFF != KEY_BASE {
         return None;
     }
-    MADE.iter()
-        .find(|m| m.key.load(Ordering::Acquire) == key)
-        .map(|m| {
-            let size = m.size.load(Ordering::Acquire);
-            (
-                m.hash.load(Ordering::Acquire),
-                size as u32,
-                (size >> 32) as u32,
-            )
-        })
+    let made = MADE.read().unwrap_or_else(|e| e.into_inner());
+    made.get(&key).copied()
+}
+
+fn made(key: u64, picture: (u32, u32, u32)) {
+    let mut made = MADE.write().unwrap_or_else(|e| e.into_inner());
+    made.insert(key, picture);
 }
 
 /// Whether `key` is of a picture of PengVIn's.
@@ -227,9 +210,6 @@ pub(super) fn make(t: Title, number: u32, icon: &Icon) -> Result<Result<u64, &'s
     if ours(key).is_some() {
         return Ok(Ok(key));
     }
-    let Some(made) = MADE.iter().find(|m| m.key.load(Ordering::Acquire) == 0) else {
-        return Ok(Err("no room for another picture"));
-    };
     if !icon.within(super::SCREEN) {
         return Ok(Err("the icon's sizes do not hold together"));
     }
@@ -251,12 +231,7 @@ pub(super) fn make(t: Title, number: u32, icon: &Icon) -> Result<Result<u64, &'s
     if let Some(why) = insert.refused {
         return Ok(Err(why));
     }
-    made.hash.store(number, Ordering::Release);
-    made.size.store(
-        u64::from(icon.width) | u64::from(icon.height) << 32,
-        Ordering::Release,
-    );
-    made.key.store(key, Ordering::Release);
+    made(key, (number, icon.width, icon.height));
     Ok(Ok(key))
 }
 

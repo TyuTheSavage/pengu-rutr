@@ -35,6 +35,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Caps gameplay FPS for steadier motion while menus follow the screen refresh."),
             en("A lower cap frees up the GPU but can make controls feel slower."),
         ),
+        "display.menu_frame_rate" => (
+            en("Settings and Help draw the world behind them, so without a limit they can use more power than playing."),
+            en("The cursor and the map move less smoothly at 30 FPS. Gameplay keeps its own limit."),
+        ),
         "display.vsync" => (
             en("Keeps two frames from appearing on screen at once during camera pans."),
             en("Waiting for the next refresh can delay input and limit FPS."),
@@ -80,6 +84,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "display.hud_placement" => (
             en("Keeps the HUD near the centre on wide screens or moves it to the edges."),
             en("Moving the HUD has no meaningful rendering cost."),
+        ),
+        "display.cutscenes" => (
+            en("On a wide screen, choose more of the scene at the sides, side bars, or a cropped shot."),
+            en("This choice has no meaningful effect on FPS."),
         ),
         "display.minimap_zoom" => (
             en("Go below the default of 5 to see more streets or above it for a closer view."),
@@ -131,9 +139,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("On Radeon, reduces speckles in reflections, bounced light and distant shadows."),
             en("Cleaning up more ray-traced effects can take extra GPU time."),
         ),
-        "display.full_regeneration" => (
-            en("Keeps slightly finer detail in full-resolution reflections, such as in puddles."),
-            en("Cleaning up those reflections takes more than twice the GPU time."),
+        "display.regeneration_quality" => (
+            en("Keeps finer detail in full-resolution reflections, such as in puddles."),
+            en("Native AA takes more than twice the GPU time of Performance to clean up those reflections."),
         ),
         "display.anti_aliasing" => (
             en("With upscaling off, TAA smooths jagged edges but can soften moving detail."),
@@ -147,22 +155,26 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         "display.neural_model" => (
             en("Changes how the model fills in details such as strands of hair and cloth."),
-            en("Silver Aardwold is larger than Small FP8 and may use more video memory."),
+            en("Silver Aardwold needs more GPU time than Small FP8, and the optimized models need less."),
+        ),
+        "display.neural_layers" => (
+            en("Lower levels change fine texture slightly compared with the full model."),
+            en("Each step down saves a little GPU time."),
         ),
         "display.neural_style" => (
-            en("Changes colours and contrast, most visible in skin tones and shaded areas."),
+            en("Changes colors and contrast, most visible in skin tones and shaded areas."),
             en("The model still runs at every style, so expect little change in FPS."),
         ),
         "display.neural_style_grade" => (
-            en("Applies the style's colour palette as well as its texture treatment."),
-            en("The colour adjustment adds a small amount of GPU work."),
+            en("Applies the style's color palette as well as its texture treatment."),
+            en("The color adjustment adds a small amount of GPU work."),
         ),
         "display.neural_grade_acceleration" => (
-            en("Aims to keep the same colours and contrast with a faster grading method."),
+            en("Aims to keep the same colors and contrast with a faster grading method."),
             en("Can save GPU time when style grading is on."),
         ),
         "display.neural_intensity" => (
-            en("Blends in more or less of the enhanced image, including colour and texture."),
+            en("Blends in more or less of the enhanced image, including color and texture."),
             en("Turning the effect off saves more GPU time than lowering its strength."),
         ),
         "display.neural_local_tone" => (
@@ -220,7 +232,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Can improve FPS when the GPU limits performance."),
         ),
         "display.frame_catch_up" => (
-            en("Shortens the wait of frames that are late and leaves the others alone."),
+            en("Spreads the delay of a late frame over the frames around it."),
             en("Off uses the earlier frame pacing."),
         ),
         "display.fsr_paced" => (
@@ -249,10 +261,6 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
 
         // Ray tracing
-        "display.load_ray_tracing" => (
-            en("Off removes ray-traced light, shadows and reflections until the next launch."),
-            en("Skipping ray data frees more video memory than switching to Minimal."),
-        ),
         "display.ray_tracing" => (
             en("Minimal keeps nearby reflections, while Custom lets you pick individual effects."),
             en("Minimal cuts GPU work by skipping ray-traced lighting and shadows."),
@@ -262,7 +270,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Wet streets can cost more GPU time when many surfaces reflect the scene."),
         ),
         "display.ray_traced_lighting" => (
-            en("Bounces colour from sunlit walls into shade, adding depth to covered areas."),
+            en("Bounces color from sunlit walls into shade, adding depth to covered areas."),
             en("Turning this off can save substantial GPU time in built-up areas."),
         ),
         "display.ray_traced_shadows" => (
@@ -273,13 +281,41 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Keeps leaves, railings and wires apart in the shadows they cast in sunlight."),
             en("Traces the sun for every pixel, which takes GPU time in daylight."),
         ),
+        "display.window_glass" => (
+            en("Reflections in windows get the waves, haze and smears of real glass."),
+            en("Takes a little GPU time, most where windows fill the picture."),
+        ),
+        "display.window_glass_strength" => (
+            en("Higher values make the glass softer, wavier and more smeared."),
+            en("Changing the strength has little effect on FPS."),
+        ),
+        "display.window_glass_distance" => (
+            en("How far away reflected things are when they get the full effect."),
+            en("Changing the distance has little effect on FPS."),
+        ),
         "display.full_reflections" => (
             en("Renders reflections at full detail so street signs look sharper in glass."),
             en("Tracing more pixels can take substantial GPU time at high resolutions."),
         ),
+        "display.smooth_reflection_shadows" => (
+            en("Smooths the blocky edges of sun shadows in reflections."),
+            en("Reads the shadow map four times instead of once wherever a reflection shows sunlight."),
+        ),
+        "display.sharp_reflection_shadows" => (
+            en("Sharpens sun shadows in reflections and adds those of trees that are missing there."),
+            en("Takes a little GPU time in daylight."),
+        ),
         "display.radiance_cache" => (
             en("Reuses light in shade and rough reflections, which can lag behind changes."),
             en("Trades video memory for less repeated work on the GPU."),
+        ),
+        "display.car_paint" => (
+            en("Reflections in car paint get the soft, slightly rippled look of real clear coat."),
+            en("Takes a little GPU time, most where cars fill the picture."),
+        ),
+        "display.car_paint_strength" => (
+            en("Higher values make reflections in car paint softer and more rippled."),
+            en("Changing the strength has little effect on FPS."),
         ),
 
         // Detail and effects
@@ -296,7 +332,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Skipping small objects can ease CPU and GPU load in busy scenes."),
         ),
         "display.vignette" => (
-            en("Darkens the corners and adds a colour gradient around the edge of the screen."),
+            en("Darkens the corners and adds a color gradient around the edge of the screen."),
             en("The shading around the edges usually costs very little GPU time."),
         ),
         "display.depth_of_field" => (
@@ -307,9 +343,17 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Makes distant scenery ripple when viewed through hot air."),
             en("Disabling the distortion can save a little GPU time in hot scenes."),
         ),
+        "display.water_filter" => (
+            en("Calms the grain in water reflections, most of all in water far away."),
+            en("Uses a little more GPU time when water fills the screen."),
+        ),
+        "display.fog_smoothing" => (
+            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
+            en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
+        ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
-            en("Changing the colour balance has little effect on FPS."),
+            en("Changing the color balance has little effect on FPS."),
         ),
         "display.advanced_graphics" => (
             en("Reveals individual controls for lighting, textures and other effects."),
@@ -318,8 +362,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
 
         // Preset and lighting
         "graphics.preset" => (
-            en("Replaces individual graphics choices with a console's lighting and detail levels."),
-            en("Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."),
+            en("Replaces individual graphics choices with a console's detail, or less on Handheld."),
+            en("Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."),
         ),
         "graphics.ambient_lighting_quality" => (
             en("Refines the shading under cars and in corners where little light reaches."),
@@ -330,7 +374,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Higher settings take more GPU time when many lights are in view."),
         ),
         "graphics.global_illumination_quality" => (
-            en("With ray-traced lighting on, improves the colour and detail of light in shade."),
+            en("With ray-traced lighting on, improves the color and detail of light in shade."),
             en("Higher quality can cost substantial GPU time indoors and on city streets."),
         ),
         "graphics.reflection_quality" => (
@@ -388,8 +432,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Layered transparent surfaces can add GPU work when casting shadows."),
         ),
         "graphics.shadow_alpha_tinted_shadows" => (
-            en("Lets coloured glass cast a matching tint on the ground behind it."),
-            en("Adding colour costs a little GPU time where light passes through glass."),
+            en("Lets colored glass cast a matching tint on the ground behind it."),
+            en("Adding color costs a little GPU time where light passes through glass."),
         ),
         "graphics.shadow_grass_shadows" => (
             en("Gives individual clumps of grass more distinct shadows."),
@@ -599,9 +643,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("More samples may clean up edges where objects block reflections on screen."),
             en("Taking more samples can cost GPU time on reflective surfaces."),
         ),
-        "graphics.vrs_enabled" => (
-            en("Lets the title shade selected passes at coarser pixel rates."),
-            en("Can save a small amount of GPU work on devices with hardware VRS."),
+        "graphics.coarse_shading" => (
+            en("Blurs textures, which can shimmer in motion."),
+            en("Saves GPU time on cards with hardware VRS."),
         ),
         "graphics.transfer_queues_enabled" => (
             en("Lets the GPU copy new scenery while drawing, keeping detail the same."),
@@ -655,6 +699,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
         ),
+        "title.docked_power" => (
+            en("Keeps the picture as it is."),
+            en("Raises FPS where the graphics are the limit, with more heat and fan noise."),
+        ),
         "run.precompile" => (
             en("Prepares effects ahead of time without changing how they look."),
             en("Preparing more at launch can mean a longer wait but fewer hitches later."),
@@ -668,7 +716,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Adds work at startup to avoid pauses the next time those effects appear."),
         ),
         "display.fast_shaders" => (
-            en("Uses faster shaders designed to keep the same colours, lighting and effects."),
+            en("Uses faster shaders designed to keep the same colors, lighting and effects."),
             en("Auto can speed up selected effects and On tries all compatible shaders."),
         ),
         _ => return None,

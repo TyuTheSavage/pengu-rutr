@@ -453,6 +453,36 @@ impl Pending {
         self.count(queue);
     }
 
+    /// The ranges to bind apart for what waits over a range or is being bound there: entries that meet in a card page
+    /// of `page` bytes are one, and those that show nothing are first.
+    pub(crate) fn apart(&self, over: Option<(u64, u64)>, page: u64, which: impl Fn(Order) -> bool) -> Vec<(u64, u64)> {
+        let (at, end) = over.unwrap_or((0, u64::MAX));
+        let queue = self.queue();
+        let mut waiting: Vec<Bind> = queue
+            .iter()
+            .flat_map(|queue| {
+                let flying = queue.in_flight.iter().flat_map(|flight| flight.taken.iter().copied());
+                queue.entries.over(at, end).chain(flying.filter(move |(bind, _)| bind.at < end && bind.end() > at))
+            })
+            .filter(|&(_, order)| which(order))
+            .map(|(bind, _)| bind)
+            .collect();
+        waiting.sort_by_key(|bind| bind.at);
+        let mut ranges: Vec<(u64, u64, bool)> = Vec::new();
+        for bind in waiting {
+            let shows = bind.source != Source::Nothing;
+            match ranges.last_mut() {
+                Some((_, end, any)) if bind.at / page <= (*end - 1) / page => {
+                    *end = bind.end().max(*end);
+                    *any |= shows;
+                }
+                _ => ranges.push((bind.at, bind.end(), shows)),
+            }
+        }
+        ranges.sort_by_key(|&(_, _, shows)| shows);
+        ranges.into_iter().map(|(at, end, _)| (at, end)).collect()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.waiting.load(Ordering::Acquire) != 0
     }

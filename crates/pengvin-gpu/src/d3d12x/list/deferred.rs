@@ -8,7 +8,7 @@ use crate::d3d12x::marks::{self, Kind};
 
 #[cfg_attr(feature = "frame-work", derive(Debug, serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy)]
-pub(super) enum DrawCall {
+pub(in crate::d3d12x) enum DrawCall {
     Vertices { count: u32, instances: u32, first: u32, first_instance: u32 },
     Indexed { count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32 },
     Mesh([u32; 3]),
@@ -18,7 +18,7 @@ pub(super) enum DrawCall {
 }
 
 impl DrawCall {
-    pub(super) fn indirect(kind: u32, address: u64, stride: u64, max: u32, count: u64) -> Self {
+    pub(in crate::d3d12x) fn indirect(kind: u32, address: u64, stride: u64, max: u32, count: u64) -> Self {
         DrawCall::Indirect {
             kind,
             range: VkStridedDeviceAddressRange { address, size: stride * u64::from(max), stride },
@@ -27,7 +27,7 @@ impl DrawCall {
         }
     }
 
-    pub(super) fn single_draw(&self) -> bool {
+    pub(in crate::d3d12x) fn single_draw(&self) -> bool {
         match self {
             DrawCall::Vertices { count, instances, .. } | DrawCall::Indexed { count, instances, .. } => *count != 0 && *instances != 0,
             DrawCall::Mesh(groups) => !groups.contains(&0),
@@ -36,7 +36,11 @@ impl DrawCall {
         }
     }
 
-    pub(super) fn indexed(&self) -> bool {
+    pub(in crate::d3d12x) fn draws(&self) -> bool {
+        !matches!(self, DrawCall::Dispatch(_) | DrawCall::DispatchIndirect { .. })
+    }
+
+    pub(in crate::d3d12x) fn indexed(&self) -> bool {
         match self {
             DrawCall::Indexed { .. } => true,
             DrawCall::Indirect { kind, .. } => *kind == indirect::ARG_DRAW_INDEXED,
@@ -44,7 +48,7 @@ impl DrawCall {
         }
     }
 
-    pub(super) fn dispatches(&self) -> u32 {
+    pub(in crate::d3d12x) fn dispatches(&self) -> u32 {
         match self {
             DrawCall::DispatchIndirect { count, .. } => *count,
             _ => 1,
@@ -52,7 +56,7 @@ impl DrawCall {
     }
 }
 
-pub(super) fn emit(
+pub(in crate::d3d12x) fn emit(
     vk: &backend::VkBackend,
     cmd: VkCommandBuffer,
     call: DrawCall,

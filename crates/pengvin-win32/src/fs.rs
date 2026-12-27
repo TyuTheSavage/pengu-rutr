@@ -1671,6 +1671,7 @@ pub unsafe extern "win64" fn WriteFile(
     } else {
         unsafe { std::slice::from_raw_parts(lpBuffer.cast::<u8>(), len) }
     };
+    let _kept = pengvin_linux::mem::far::kept(lpBuffer as usize, len);
     let write = |target: Target<'_>| match target {
         // SAFETY: valid POSIX stdio fd and readable buffer.
         Target::Std(fd) => fd_count(unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) }),

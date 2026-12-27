@@ -176,7 +176,11 @@ pub fn sidebar_label_override(node: usize) -> Option<(&'static [u8], bool)> {
     }
     if node == EXIT_TEXT_NODE.load(Ordering::Acquire) {
         return Some((
-            EXIT_LABEL_CSTR,
+            if pengvin_core::hud::menu_zh_cn() {
+                c"退出游戏".to_bytes_with_nul()
+            } else {
+                EXIT_LABEL_CSTR
+            },
             EXIT_OVERRIDES.fetch_add(1, Ordering::Relaxed) == 0,
         ));
     }
@@ -814,6 +818,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
     pace_page(page, Some(id));
+    pengvin_runtime::phone::page(page, id);
     if id == LANDING_PAGE_ID && PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
         let settings = crate::settings::get();
         let skip = settings.title.skip_press_play
@@ -1056,6 +1061,18 @@ fn submit_prompt(submit: extern "win64" fn(usize, u8, usize, u8), mgr: usize, by
 fn save_prompt_desc(template: &[u8; PROMPT_DESC_LEN], key: u64, label: &[u8], binding: u16, order: u32) -> [u8; PROMPT_DESC_LEN] {
     let mut bytes = *template;
     bytes[0..8].copy_from_slice(&key.to_le_bytes());
+    let label = if pengvin_core::hud::menu_zh_cn() {
+        match label {
+            b"Load" => "读取".as_bytes(),
+            b"Rename" => "重命名".as_bytes(),
+            b"Delete" => "删除".as_bytes(),
+            b"Save" => "保存".as_bytes(),
+            b"Start" => "开始".as_bytes(),
+            _ => label,
+        }
+    } else {
+        label
+    };
     set_prompt_label(&mut bytes, label);
     if binding != IB_TEMPLATE {
         bytes[0x6c..0x6e].copy_from_slice(&binding.to_le_bytes());
@@ -1141,11 +1158,16 @@ fn forget_prompt(mgr: usize, key: u64) {
 
 /// The title's Restore All has no key (a zero first word), so it is found by the label an entry starts with.
 const RESTORE_ALL: &[u8] = b"Restore All";
+const RESTORE_ZH: &[u8] = "全部还原".as_bytes();
 /// Restore All was taken off the Saves tab, so the next tab gets it back.
 static RESTORE_ALL_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn find_restore_all(mgr: usize) -> Option<(usize, u32, u32)> {
-    find_prompt(mgr, |entry| entry.starts_with(RESTORE_ALL) && entry[RESTORE_ALL.len()] == 0)
+    find_prompt(mgr, |entry| {
+        [RESTORE_ALL, RESTORE_ZH]
+            .iter()
+            .any(|s| entry.starts_with(s) && entry.get(s.len()) == Some(&0))
+    })
 }
 
 /// Nothing on the Saves tab has a default to restore, so it shows no Restore All. The tab after it gets the
@@ -1171,7 +1193,8 @@ pub(crate) fn fit_restore_all(saves_tab: bool) {
         return;
     }
     let submit: extern "win64" fn(usize, u8, usize, u8) = unsafe { std::mem::transmute(orig) };
-    set_prompt_label(&mut template, RESTORE_ALL);
+    let original = if template[0x38..].starts_with(RESTORE_ZH) { RESTORE_ZH } else { RESTORE_ALL };
+    set_prompt_label(&mut template, original);
     submit_prompt(submit, mgr, &template, true);
 }
 
@@ -1217,7 +1240,11 @@ unsafe extern "win64" fn hk_newest_save() -> i32 {
 unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize, arg4: u8) {
     let restore_all = desc >= 0x10000
         // SAFETY: `desc` is a valid prompt descriptor struct passed by `0x14226128c`.
-        && prompt_desc_label_matches(&unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) }, b"Restore All");
+        && {
+            let slot = unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) };
+            prompt_desc_label_matches(&slot, RESTORE_ALL)
+                || prompt_desc_label_matches(&slot, RESTORE_ZH)
+        };
     if restore_all && is_new != 0 {
         SETTINGS_PROMPT_MGR.store(mgr, Ordering::Release);
         if let Some(head) = super::sys::peek(desc, PROMPT_DESC_LEN).and_then(|b| <[u8; PROMPT_DESC_LEN]>::try_from(b).ok()) {
@@ -1237,7 +1264,12 @@ unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize
     if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 && desc >= 0x10000 {
         // SAFETY: `desc` is a valid prompt descriptor struct passed by `0x14226128c`.
         let slot = unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) };
-        if prompt_desc_label_matches(&slot, b"EXIT GAME") {
+        let exit_label = if pengvin_core::hud::menu_zh_cn() {
+            "退出游戏".as_bytes()
+        } else {
+            b"EXIT GAME"
+        };
+        if prompt_desc_label_matches(&slot, exit_label) {
             unsafe { std::ptr::write_volatile((desc + 0x88) as *mut i32, i32::MIN) };
         }
     }

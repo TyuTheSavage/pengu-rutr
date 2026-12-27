@@ -2,7 +2,9 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::context::VkQueueHandle;
@@ -91,6 +93,13 @@ impl Pieces {
             .find(|&&(first, last, _)| first <= offset && end <= last)
             .map(|&(first, _, buffer)| (buffer, offset - first))
             .ok_or(VK_ERROR_MEMORY_MAP_FAILED)
+    }
+
+    pub fn reach(&self, offset: u64, len: u64) -> Option<(VkBuffer, u64, u64)> {
+        self.parts[..self.count]
+            .iter()
+            .find(|&&(first, last, _)| first <= offset && offset < last)
+            .map(|&(first, last, buffer)| (buffer, offset - first, len.min(last - offset)))
     }
 
     /// `len` bytes at `offset`, cut where they cross from one buffer into the next: each
@@ -290,6 +299,10 @@ pub struct Footprint {
     pub leaving: u64,
     pub pooled: u64,
     pub held: Vec<(u64, bool)>,
+    /// Imports of the title's RAM, and their bytes (shared mode).
+    pub imports: u64,
+    pub imported_bytes: u64,
+    pub home_bytes: u64,
     pub wait: Duration,
     pub copy: Duration,
 }
@@ -318,6 +331,9 @@ pub struct Counted {
     free: u64,
     leaving: u64,
     pooled: u64,
+    imports: u64,
+    imported_bytes: u64,
+    home_bytes: u64,
     pages: Vec<(u64, Option<PoolPage>, bool)>,
 }
 
@@ -341,6 +357,9 @@ impl Counted {
             leaving: self.leaving,
             pooled: self.pooled,
             held,
+            imports: self.imports,
+            imported_bytes: self.imported_bytes,
+            home_bytes: self.home_bytes,
             wait: Duration::ZERO,
             copy: Duration::ZERO,
         }
@@ -356,6 +375,30 @@ struct Table {
     free: Vec<Piece>,
     leaving: VecDeque<(u64, Piece)>,
     chunks: HashMap<VkDeviceMemory, usize>,
+    imports: HashMap<VkDeviceMemory, Import>,
+    /// The import of each `(pool, chunk offset)`.
+    homes: HashMap<(u64, u64), VkDeviceMemory>,
+    past: Option<Option<Instant>>,
+}
+
+/// The chunk offset of a card home, which is a whole pool and stays in `Table::homes` while it lives.
+const WHOLE: u64 = u64::MAX;
+
+/// One [`CHUNK`] of a pool's RAM, or what there is of it, imported; or a card home.
+struct Import {
+    home: (u64, u64),
+    bytes: u64,
+    /// The pool pages in `shared` that point into it.
+    held: usize,
+    /// The bind that took the last of them.
+    left: u64,
+}
+
+/// Where a pool's bytes are in the pools' file.
+pub(super) struct PoolFile {
+    pub fd: Arc<OwnedFd>,
+    pub start: u64,
+    pub bytes: u64,
 }
 
 pub(super) struct Grant {
@@ -370,6 +413,10 @@ pub(super) struct Batch {
     pub changes: Vec<Change>,
     pub grants: Vec<Grant>,
     pub retire: Vec<(std::ops::Range<u64>, Renewal)>,
+    /// Unbinds what no address shows now, not once it has been idle.
+    pub clear: bool,
+    /// The pool of each grant, in shared mode.
+    pub files: HashMap<u64, PoolFile>,
 }
 
 impl Table {
@@ -383,7 +430,14 @@ impl Table {
             free: Vec::new(),
             leaving: VecDeque::new(),
             chunks: HashMap::new(),
+            imports: HashMap::new(),
+            homes: HashMap::new(),
+            past: None,
         }
+    }
+
+    fn settled(&self, since: Instant) -> bool {
+        self.past.flatten().is_some_and(|at| since <= at)
     }
 
     pub fn page(&self) -> u64 {
@@ -396,11 +450,15 @@ impl Table {
             .iter()
             .map(|(page, held)| (page * self.page, held.pool, held.stale.is_some()))
             .collect();
+        let of = |card_home: bool| self.imports.values().filter(move |import| (import.home.1 == WHOLE) == card_home).map(|import| import.bytes);
         Counted {
             chunks: self.chunks.values().sum::<usize>() as u64,
             free: self.free.len() as u64,
-            leaving: self.leaving.len() as u64,
+            leaving: self.leaving.iter().filter(|(_, piece)| !self.imports.contains_key(&piece.memory)).count() as u64,
             pooled: self.shared.len() as u64,
+            imports: of(false).count() as u64,
+            imported_bytes: of(false).sum(),
+            home_bytes: of(true).sum(),
             pages,
         }
     }
@@ -468,14 +526,55 @@ impl Table {
         freed
     }
 
-    pub fn settle(&mut self, reached: u64) {
+    /// The imports the card is done with, to be freed; `picked` are pages a plan under way points into.
+    fn settle(&mut self, reached: u64, picked: &[FreshPage]) -> Vec<VkDeviceMemory> {
+        let mut gone = Vec::new();
         while let Some(&(value, piece)) = self.leaving.front() {
             if value > reached {
                 break;
             }
             self.leaving.pop_front();
-            self.free.push(piece);
+            let Some(import) = self.imports.get(&piece.memory) else {
+                self.free.push(piece);
+                continue;
+            };
+            let alive = import.home.1 == WHOLE && self.homes.contains_key(&import.home);
+            if import.held == 0 && !alive && import.left == value && !picked.iter().any(|f| f.piece.memory == piece.memory) {
+                self.homes.remove(&import.home);
+                self.imports.remove(&piece.memory);
+                gone.push(piece.memory);
+            }
         }
+        gone
+    }
+
+    /// Where pool page `at` is: in its card home, or in the title's own RAM, importing its chunk the first time.
+    fn home(&mut self, at: PoolPage, file: &PoolFile, picked: &[FreshPage], card: &mut impl Card) -> Result<Piece, VkResult> {
+        if let Some(&memory) = self.homes.get(&(at.pool, WHOLE)) {
+            return Ok(Piece { memory, offset: at.offset });
+        }
+        let chunk = at.offset / CHUNK * CHUNK;
+        let home = (at.pool, chunk);
+        let memory = match self.homes.get(&home) {
+            Some(&memory) => memory,
+            None => {
+                let bytes = CHUNK.min(file.bytes - chunk);
+                let memory = loop {
+                    match card.import_ram(file.fd.as_raw_fd(), file.start + chunk, bytes, self.leaving.is_empty()) {
+                        // What is already leaving may be what there is no RAM for.
+                        Err(VK_ERROR_OUT_OF_HOST_MEMORY) if !self.leaving.is_empty() => {
+                            let reached = card.wait_for(self.leaving[0].0)?;
+                            self.settle(reached, picked).into_iter().for_each(|gone| card.free_memory(gone));
+                        }
+                        made => break made?,
+                    }
+                };
+                self.imports.insert(memory, Import { home, bytes, held: 0, left: 0 });
+                self.homes.insert(home, memory);
+                memory
+            }
+        };
+        Ok(Piece { memory, offset: at.offset - chunk })
     }
 
     pub fn plan_with_card(
@@ -488,6 +587,8 @@ impl Table {
             retire: self.retirements(batch, now),
             ..Plan::default()
         };
+        // The title's own RAM holds what the card wrote, so nothing is ever copied.
+        let shared = card.shared();
         let mut wanted: Vec<(u64, Option<PoolPage>, bool)> = Vec::new();
         let mut reclaimed: Vec<(u64, PoolPage)> = Vec::new();
         let mut demoting: Vec<(u64, PoolPage)> = Vec::new();
@@ -541,9 +642,9 @@ impl Table {
                     }
                 }
                 Some(held) => {
-                    plan.behind_lanes = true;
-                    let copy_if_new =
-                        matches!(stale, Some((_, Renewal::Copy))) || (stale.is_none() && wanted_pool.is_none());
+                    plan.behind_lanes |= !stale.is_some_and(|(since, _)| self.settled(since));
+                    let copy_if_new = !shared
+                        && (matches!(stale, Some((_, Renewal::Copy))) || (stale.is_none() && wanted_pool.is_none()));
                     if let Some(pool) = held.pool.filter(|&p| Some(p) == wanted_pool) {
                         renewed.insert(pool);
                     }
@@ -623,13 +724,19 @@ impl Table {
             }
             let (piece, allocated) = match known {
                 Some(piece) => (piece, false),
-                None => match self.piece(card) {
-                    Ok(piece) => (piece, true),
-                    Err(result) => {
-                        self.undo(plan);
-                        return Err(result);
+                None => {
+                    let made = match pool.filter(|_| shared) {
+                        Some(at) => self.home(at, &batch.files[&at.pool], &plan.fresh, card).map(|piece| (piece, false)),
+                        None => self.piece(card).map(|piece| (piece, true)),
+                    };
+                    match made {
+                        Ok(made) => made,
+                        Err(result) => {
+                            self.undo(plan);
+                            return Err(result);
+                        }
                     }
-                },
+                }
             };
             if let Some(decision) = pool.and_then(|pool| decided.get_mut(&pool)) {
                 decision.0 = Some(piece);
@@ -648,7 +755,11 @@ impl Table {
             }),
         );
         for (since, page) in due {
-            if now.saturating_duration_since(since) < self.idle {
+            if !batch.clear && now.saturating_duration_since(since) < self.idle {
+                break;
+            }
+            let settled = self.settled(since);
+            if !batch.clear && !settled && self.past.is_some() {
                 break;
             }
             let idle = plan.retire.get(&page).is_some_and(|&(when, _)| when == since)
@@ -657,7 +768,7 @@ impl Table {
                 && wanted.binary_search_by_key(&page, |&(p, _, _)| p).is_err()
                 && reclaimed.binary_search_by_key(&page, |&(p, _)| p).is_err()
             {
-                plan.behind_lanes = true;
+                plan.behind_lanes |= !settled;
                 plan.cleared.push(page);
             }
         }
@@ -676,7 +787,7 @@ impl Table {
                     while self.free.is_empty() {
                         let leaving_at = self.oldest_leaving().ok_or(result)?;
                         let reached = card.wait_for(leaving_at)?;
-                        self.settle(reached);
+                        self.settle(reached, &[]);
                     }
                 }
             }
@@ -715,6 +826,9 @@ impl Table {
                     piece,
                     pages: BTreeSet::from([page]),
                 });
+                if let Some(import) = self.imports.get_mut(&piece.memory) {
+                    import.held += 1;
+                }
             }
         }
     }
@@ -772,7 +886,15 @@ impl Table {
             if let Entry::Occupied(entry) = self.shared.entry(pool)
                 && entry.get().pages.is_empty()
             {
-                self.leaving.push_back((value, entry.remove().piece));
+                let piece = entry.remove().piece;
+                if let Some(import) = self.imports.get_mut(&piece.memory) {
+                    import.held -= 1;
+                    if import.held > 0 {
+                        continue;
+                    }
+                    import.left = value;
+                }
+                self.leaving.push_back((value, piece));
             }
         }
         while let Some(&(since, page)) = self.unmapped.front() {
@@ -821,6 +943,9 @@ impl Table {
     }
 
     fn in_use(&self) -> usize {
+        if !self.imports.is_empty() {
+            return self.imports.values().map(|import| import.held).sum();
+        }
         self.chunks.values().sum::<usize>() - self.free.len() - self.leaving.len()
     }
 }
@@ -854,6 +979,46 @@ pub trait Card {
 
     /// Releases what was freed and the card is done with, without waiting.
     fn retire_done(&mut self) {}
+
+    fn past(&mut self, _now: Instant) -> Option<Option<Instant>> {
+        None
+    }
+
+    /// Whether pool pages are bound to imports of the title's own RAM, as [`crate::um::shared`].
+    fn shared(&self) -> bool {
+        false
+    }
+
+    /// Imports `len` bytes of `fd` from `start` as memory the arena binds; `free_memory` releases it. RAM others need
+    /// is left free unless this is the `last` way.
+    fn import_ram(&mut self, _fd: RawFd, _start: u64, _len: u64, _last: bool) -> Result<VkDeviceMemory, VkResult> {
+        Err(VK_ERROR_FEATURE_NOT_PRESENT)
+    }
+
+    /// A shared bind the card can never make: every later one would wait behind it.
+    fn refused(&mut self, _why: &str) {}
+
+    /// Makes a card home without the arena's lock, as that is slow; none where the card has no such memory.
+    fn home_maker(&self) -> Option<MakeHome> {
+        None
+    }
+
+    /// The home is the card's from here on; `free_memory` releases it.
+    fn take_home(&mut self, _home: &CardHome) {}
+}
+
+/// Zeroed card memory of a type, so many bytes long, that the CPU maps twice.
+pub type MakeHome = Box<dyn Fn(u32, u64) -> Option<CardHome>>;
+
+#[derive(Clone, Copy)]
+pub struct CardHome {
+    pub memory: VkDeviceMemory,
+    /// The same memory imported again, for `spots`.
+    pub second: VkDeviceMemory,
+    /// Stays whole.
+    pub window: usize,
+    /// Gives its pages away to other addresses.
+    pub spots: usize,
 }
 
 pub type Stopped<'a> = &'a dyn Fn(&mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult>;
@@ -905,6 +1070,8 @@ pub struct Arena<C: Card = VkCard> {
     /// invalidates completed and in-flight scans. Taken after inner, never with it by the feed.
     pub feed: Mutex<FeedState>,
     pub(super) copies: Option<super::feed::Point>,
+    /// The card memory type of card homes, where the card can have them.
+    pub(crate) home_type: Option<u32>,
 }
 
 impl<C: Card> Arena<C> {
@@ -931,6 +1098,7 @@ impl<C: Card> Arena<C> {
             }),
             feed: Mutex::new(FeedState::default()),
             copies: None,
+            home_type: None,
         }
     }
 
@@ -947,7 +1115,52 @@ impl<C: Card> Arena<C> {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
-        inner.card.retire_done();
+        let Inner { table, card, .. } = &mut *inner;
+        card.retire_done();
+        if card.shared()
+            && !table.leaving.is_empty()
+            && let Ok(reached) = card.reached()
+        {
+            table.settle(reached, &[]).into_iter().for_each(|gone| card.free_memory(gone));
+        }
+    }
+
+    pub(super) fn shared(&self) -> bool {
+        self.inner().card.shared()
+    }
+
+    pub(super) fn refused(&self, why: &str) {
+        self.inner().card.refused(why);
+    }
+
+    pub(super) fn make_home(&self, pool: u64, bytes: u64) -> Option<CardHome> {
+        let kind = self.home_type?;
+        let make = self.inner().card.home_maker()?;
+        let home = make(kind, bytes)?;
+        let mut inner = self.inner();
+        inner.card.take_home(&home);
+        inner.table.imports.insert(home.memory, Import { home: (pool, WHOLE), bytes, held: 0, left: 0 });
+        inner.table.homes.insert((pool, WHOLE), home.memory);
+        Some(home)
+    }
+
+    /// `pool` is gone: its card home and what is imported of it are freed now if the card never had them, else once it
+    /// is past the unbind.
+    pub(super) fn free_pool(&self, pool: u64) {
+        let mut inner = self.inner();
+        let Inner { table, card, .. } = &mut *inner;
+        for (_, memory) in table.homes.extract_if(|home, _| home.0 == pool) {
+            let Some(&Import { held, left, .. }) = table.imports.get(&memory) else { continue };
+            if held > 0 || table.leaving.iter().any(|(_, piece)| piece.memory == memory) {
+                continue;
+            }
+            if left == 0 {
+                table.imports.remove(&memory);
+                card.free_memory(memory);
+            } else {
+                table.leaving.push_back((left, Piece { memory, offset: 0 }));
+            }
+        }
     }
 
     pub fn base(&self) -> u64 {
@@ -1042,11 +1255,14 @@ impl<C: Card> Arena<C> {
     ) -> Result<u64, VkResult> {
         let mut inner = self.inner();
         let Inner { table, card, value } = &mut *inner;
-        table.settle(card.reached()?);
+        for gone in table.settle(card.reached()?, &[]) {
+            card.free_memory(gone);
+        }
         for chunk in table.reclaim_chunks(1) {
             card.free_memory(chunk);
         }
         let now = card.now();
+        table.past = card.past(now);
         let plan = table.plan_with_card(batch, now, card)?;
         if !plan.needs_bind() {
             self.committed(table, plan, *value, None, batch, |pieces| {
@@ -1159,7 +1375,7 @@ const USAGE: VkFlags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
     | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
-const PAGE: u64 = 64 << 10;
+pub(super) const PAGE: u64 = 64 << 10;
 
 const HOST_ALLOCATION: VkFlags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
@@ -1178,6 +1394,13 @@ pub struct VkCard {
     clock: VkSemaphore,
     memory_type: u32,
     chunks: HashMap<VkDeviceMemory, VkBuffer>,
+    shared: bool,
+    imports: HashMap<VkDeviceMemory, Shown>,
+    homes: Homes,
+    /// The second import of each card home.
+    seconds: HashMap<VkDeviceMemory, VkDeviceMemory>,
+    sent: VecDeque<(Instant, Vec<(VkSemaphore, u64)>)>,
+    past: Option<Instant>,
     copy_pool: VkCommandPool,
     copy_running: VecDeque<(u64, VkCommandBuffer)>,
     copy_spare: Vec<VkCommandBuffer>,
@@ -1306,6 +1529,163 @@ struct Shown {
     punch: Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)>,
 }
 
+impl Shown {
+    fn map(lo: u64, fd: RawFd, start: u64, bytes: usize) -> Result<Self, VkResult> {
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                start as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(VK_ERROR_MEMORY_MAP_FAILED);
+        }
+        Ok(Self {
+            lo,
+            buffer: VK_NULL_HANDLE,
+            memory: VK_NULL_HANDLE,
+            reserved: None,
+            at: mapped as usize,
+            len: bytes,
+            punch: None,
+        })
+    }
+
+    /// The bytes of the file here that are not in RAM: what an import takes.
+    fn missing(&self) -> usize {
+        let page = pengvin_linux::mem::PAGE;
+        let mut there = vec![0u8; self.len.div_ceil(page)];
+        let told = unsafe { libc::mincore(self.at as *mut std::ffi::c_void, self.len, there.as_mut_ptr()) };
+        if told == 0 { there.iter().filter(|&&page| page & 1 == 0).count() * page } else { self.len }
+    }
+}
+
+/// The RAM to leave for everything else while there is another way: no more than the launcher does.
+fn kept_free() -> usize {
+    let ram = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    (crate::settings::settings().keep_free as usize).min(ram / 8)
+}
+
+/// Reserves free addresses for the pages of a card home to leave and come back to. The kernel gives out no address
+/// down there by itself, so nothing else lands where a page is away.
+fn spots(bytes: usize) -> Result<usize, VkResult> {
+    static NEXT: AtomicUsize = AtomicUsize::new(1 << 44);
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE;
+    let at = NEXT.fetch_add(bytes.next_multiple_of(CHUNK as usize), Ordering::Relaxed);
+    let got = unsafe { libc::mmap(at as *mut std::ffi::c_void, bytes, libc::PROT_NONE, flags, -1, 0) };
+    if got as usize == at { Ok(at) } else { Err(VK_ERROR_MEMORY_MAP_FAILED) }
+}
+
+/// What makes card homes.
+#[derive(Clone, Copy)]
+struct Homes {
+    device: VkDevice,
+    allocate_memory: PFN_vkAllocateMemory,
+    free_memory: PFN_vkFreeMemory,
+    map_memory: PFN_vkMapMemory,
+    map_memory2: Option<PFN_vkMapMemory2>,
+    get_memory_fd: Option<PFN_vkGetMemoryFdKHR>,
+}
+
+impl Homes {
+    /// Zeroed exportable card memory, mapped by the CPU as itself and again as an import of itself.
+    fn make(&self, kind: u32, bytes: u64) -> Result<CardHome, VkResult> {
+        let flags = VkMemoryAllocateFlagsInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            pNext: std::ptr::null(),
+            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            deviceMask: 0,
+        };
+        let export = VkExportMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+            pNext: (&raw const flags).cast(),
+            handleTypes: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+        };
+        let (memory, window) = self.mapped_home(kind, bytes, (&raw const export).cast(), None, None)?;
+        unsafe { std::ptr::write_bytes(window as *mut u8, 0, bytes as usize) };
+        let second = self.memory_fd(memory).and_then(|fd| {
+            let import = VkImportMemoryFdInfoKHR {
+                sType: VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+                pNext: (&raw const flags).cast(),
+                handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                fd: fd.as_raw_fd(),
+            };
+            self.mapped_home(kind, bytes, (&raw const import).cast(), Some(fd), Some(spots(bytes as usize)?))
+        });
+        match second {
+            Ok((second, spots)) => Ok(CardHome { memory, second, window, spots }),
+            Err(result) => {
+                unsafe { (self.free_memory)(self.device, memory, std::ptr::null()) };
+                Err(result)
+            }
+        }
+    }
+
+    fn mapped_home(&self, kind: u32, bytes: u64, next: *const std::ffi::c_void, imported: Option<OwnedFd>, place: Option<usize>) -> Result<(VkDeviceMemory, usize), VkResult> {
+        let info = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: next,
+            allocationSize: bytes,
+            memoryTypeIndex: kind,
+        };
+        let mut memory = VK_NULL_HANDLE;
+        crate::footprint::site(crate::footprint::Site::UmPool);
+        let made = unsafe { (self.allocate_memory)(self.device, &info, std::ptr::null(), &mut memory) };
+        if made != VK_SUCCESS {
+            return Err(made);
+        }
+        // The driver owns the descriptor of an import it took.
+        let _ = imported.map(IntoRawFd::into_raw_fd);
+        let mut at = std::ptr::null_mut();
+        let mapped = match (place, self.map_memory2) {
+            (None, _) => unsafe { (self.map_memory)(self.device, memory, 0, VK_WHOLE_SIZE, 0, &mut at) },
+            (Some(_), None) => VK_ERROR_FEATURE_NOT_PRESENT,
+            (Some(place), Some(map)) => {
+                let place = VkMemoryMapPlacedInfoEXT {
+                    sType: VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+                    pNext: std::ptr::null(),
+                    pPlacedAddress: place as *mut std::ffi::c_void,
+                };
+                let info = VkMemoryMapInfo {
+                    sType: VK_STRUCTURE_TYPE_MEMORY_MAP_INFO,
+                    pNext: (&raw const place).cast(),
+                    flags: VK_MEMORY_MAP_PLACED_BIT_EXT,
+                    memory,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                };
+                unsafe { map(self.device, &info, &mut at) }
+            }
+        };
+        // Pages of it are moved, so it has to start on one.
+        if mapped != VK_SUCCESS || !(at as usize).is_multiple_of(4096) {
+            unsafe { (self.free_memory)(self.device, memory, std::ptr::null()) };
+            return Err(if mapped != VK_SUCCESS { mapped } else { VK_ERROR_MEMORY_MAP_FAILED });
+        }
+        Ok((memory, at as usize))
+    }
+
+    fn memory_fd(&self, memory: VkDeviceMemory) -> Result<OwnedFd, VkResult> {
+        let get = self.get_memory_fd.ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
+        let asked = VkMemoryGetFdInfoKHR {
+            sType: VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            pNext: std::ptr::null(),
+            memory,
+            handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+        };
+        let mut fd = -1;
+        match unsafe { get(self.device, &asked, &mut fd) } {
+            VK_SUCCESS if fd >= 0 => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
+            VK_SUCCESS => Err(VK_ERROR_FEATURE_NOT_PRESENT),
+            result => Err(result),
+        }
+    }
+}
+
 impl VkCard {
     fn offset(&self, at: u64) -> Result<u64, VkResult> {
         at.checked_sub(self.origin)
@@ -1411,28 +1791,7 @@ impl VkCard {
         start: u64,
         query: PFN_vkGetMemoryHostPointerPropertiesEXT,
     ) -> Result<(), VkResult> {
-        let mapped = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                start as libc::off_t,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(VK_ERROR_MEMORY_MAP_FAILED);
-        }
-        let mut shown = Shown {
-            lo,
-            buffer: VK_NULL_HANDLE,
-            memory: VK_NULL_HANDLE,
-            reserved: None,
-            at: mapped as usize,
-            len: bytes,
-            punch: None,
-        };
+        let mut shown = Shown::map(lo, fd, start, bytes)?;
         let made = self.import(&mut shown, query, lo, len);
         match made {
             Ok(()) => {
@@ -1582,13 +1941,6 @@ impl VkCard {
         len: u64,
     ) -> Result<(), VkResult> {
         let check = |result| if result == VK_SUCCESS { Ok(()) } else { Err(result) };
-        let pointer = shown.at as *mut std::ffi::c_void;
-        let mut props = VkMemoryHostPointerPropertiesEXT {
-            sType: VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
-            pNext: std::ptr::null_mut(),
-            memoryTypeBits: 0,
-        };
-        check(unsafe { query(self.device, HOST_ALLOCATION, pointer, &mut props) })?;
         let external = VkExternalMemoryBufferCreateInfo {
             sType: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -1620,38 +1972,14 @@ impl VkCard {
         shown.buffer = buffer;
         let mut needs = VkMemoryRequirements::default();
         unsafe { (self.get_buffer_memory_requirements)(self.device, shown.buffer, &mut needs) };
-        let allowed = props.memoryTypeBits & needs.memoryTypeBits & self.host.coherent;
-        let kind = [allowed & self.host.cached, allowed]
-            .into_iter()
-            .find(|&bits| bits != 0)
-            .map(u32::trailing_zeros)
-            .ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
         if needs.size > len {
             return Err(VK_ERROR_FEATURE_NOT_PRESENT);
         }
-        let import = VkImportMemoryHostPointerInfoEXT {
-            sType: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-            pNext: std::ptr::null(),
-            handleType: HOST_ALLOCATION,
-            pHostPointer: pointer,
-        };
-        let flags = VkMemoryAllocateFlagsInfo {
-            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-            pNext: (&raw const import).cast(),
-            // The buffer is placed by capture replay, so its memory is allocated for it. An import
-            // takes no address of its own: NVIDIA gives it the lowest free range, in the hole
-            // below the heaps.
-            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
-            deviceMask: 0,
-        };
-        let alloc = VkMemoryAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            pNext: (&raw const flags).cast(),
-            allocationSize: len,
-            memoryTypeIndex: kind,
-        };
-        let mut memory = VK_NULL_HANDLE;
-        check(unsafe { (self.allocate_memory)(self.device, &alloc, std::ptr::null(), &mut memory) })?;
+        // The buffer is placed by capture replay, so its memory is allocated for it. An import
+        // takes no address of its own: NVIDIA gives it the lowest free range, in the hole
+        // below the heaps.
+        let flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        let memory = self.host_memory(query, shown, len, needs.memoryTypeBits, flags)?;
         shown.memory = memory;
         if let Some(opaque_of) = self.host.memory_opaque {
             let info = VkDeviceMemoryOpaqueCaptureAddressInfo {
@@ -1673,6 +2001,52 @@ impl VkCard {
             return Err(VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
         }
         Ok(())
+    }
+
+    /// Imports `shown`'s mapping as one of the `types` the CPU sees coherently, cached where one is.
+    fn host_memory(
+        &self,
+        query: PFN_vkGetMemoryHostPointerPropertiesEXT,
+        shown: &Shown,
+        len: u64,
+        types: u32,
+        flags: VkFlags,
+    ) -> Result<VkDeviceMemory, VkResult> {
+        let check = |result| if result == VK_SUCCESS { Ok(()) } else { Err(result) };
+        let pointer = shown.at as *mut std::ffi::c_void;
+        let mut props = VkMemoryHostPointerPropertiesEXT {
+            sType: VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+            pNext: std::ptr::null_mut(),
+            memoryTypeBits: 0,
+        };
+        check(unsafe { query(self.device, HOST_ALLOCATION, pointer, &mut props) })?;
+        let allowed = props.memoryTypeBits & types & self.host.coherent;
+        let kind = [allowed & self.host.cached, allowed]
+            .into_iter()
+            .find(|&bits| bits != 0)
+            .map(u32::trailing_zeros)
+            .ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
+        let import = VkImportMemoryHostPointerInfoEXT {
+            sType: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            pNext: std::ptr::null(),
+            handleType: HOST_ALLOCATION,
+            pHostPointer: pointer,
+        };
+        let flags = VkMemoryAllocateFlagsInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            pNext: (&raw const import).cast(),
+            flags,
+            deviceMask: 0,
+        };
+        let alloc = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: (&raw const flags).cast(),
+            allocationSize: len,
+            memoryTypeIndex: kind,
+        };
+        let mut memory = VK_NULL_HANDLE;
+        check(unsafe { (self.allocate_memory)(self.device, &alloc, std::ptr::null(), &mut memory) })?;
+        Ok(memory)
     }
 
     /// The driver can read the mapping until the memory imported from it is freed.
@@ -1741,7 +2115,7 @@ impl VkCard {
         let begin = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            flags: crate::vk::commands::usage(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
             pInheritanceInfo: std::ptr::null(),
         };
         let begun = unsafe { (self.begin_command_buffer)(cmd, &begin) };
@@ -1774,7 +2148,28 @@ impl VkCard {
 
 }
 
+pengvin_core::switch!(UNBIND_BESIDE_WORK = "dev.gpu.unbind_beside_work", Nvidia, Live,
+    "Addresses the title let go of leave the card once what was sent before is done, without every queue stopping for it.");
+
+const SENT_APART: Duration = Duration::from_millis(50);
+
 impl Card for VkCard {
+    fn past(&mut self, now: Instant) -> Option<Option<Instant>> {
+        if !UNBIND_BESIDE_WORK.on() {
+            self.sent.clear();
+            return None;
+        }
+        while self.sent.front().is_some_and(|(_, points)| self.reached_all(points, 0) == Ok(true)) {
+            self.past = self.sent.pop_front().map(|(at, _)| at);
+        }
+        if self.sent.back().is_none_or(|&(at, _)| now.saturating_duration_since(at) >= SENT_APART)
+            && let Ok(points) = crate::console_side::active_points()
+        {
+            self.sent.push_back((now, points));
+        }
+        Some(self.past)
+    }
+
     /// [`Self::retire`] without waiting; the parts of the holes it frees get the gaps' buffers.
     fn retire_done(&mut self) {
         if self.retiring.is_empty() {
@@ -1847,7 +2242,65 @@ impl Card for VkCard {
         Ok(memory)
     }
 
+    fn shared(&self) -> bool {
+        self.shared
+    }
+
+    fn import_ram(&mut self, fd: RawFd, start: u64, len: u64, last: bool) -> Result<VkDeviceMemory, VkResult> {
+        let query = self.host.pointer_properties.ok_or(VK_ERROR_FEATURE_NOT_PRESENT)?;
+        let shown = Shown::map(0, fd, start, len as usize)?;
+        let short = {
+            let asked = shown.missing();
+            pengvin_linux::mem::available() < asked
+                || !last && pengvin_linux::mem::machine_available() < asked + kept_free()
+        };
+        if short {
+            self.release(shown);
+            return Err(VK_ERROR_OUT_OF_HOST_MEMORY);
+        }
+        // Shared mode only: sparse buffers list no such type (VUID-VkSparseMemoryBind-memory-01096), NVIDIA binds them.
+        match self.host_memory(query, &shown, len, u32::MAX, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) {
+            Ok(memory) => {
+                self.imports.insert(memory, Shown { memory, ..shown });
+                Ok(memory)
+            }
+            Err(result) => {
+                self.release(shown);
+                Err(result)
+            }
+        }
+    }
+
+    fn home_maker(&self) -> Option<MakeHome> {
+        let homes = self.homes;
+        Some(Box::new(move |kind, bytes| {
+            homes
+                .make(kind, bytes)
+                .inspect_err(|&result| tracing::warn!(result, mb = bytes >> 20, "no card memory for a pool; it stays in RAM"))
+                .ok()
+        }))
+    }
+
+    fn take_home(&mut self, home: &CardHome) {
+        // No buffer: it is freed like a chunk.
+        self.chunks.insert(home.memory, VK_NULL_HANDLE);
+        self.seconds.insert(home.memory, home.second);
+    }
+
+    fn refused(&mut self, why: &str) {
+        if self.shared {
+            tracing::error!("the card cannot read the title's memory from RAM, stopping: {why}");
+            pengvin_linux::sys::exit_now(1);
+        }
+    }
+
     fn free_memory(&mut self, memory: VkDeviceMemory) {
+        if let Some(second) = self.seconds.remove(&memory) {
+            unsafe { (self.free_memory)(self.device, second, std::ptr::null()) };
+        }
+        if let Some(import) = self.imports.remove(&memory) {
+            self.release(import);
+        }
         if let Some(chunk_buf) = self.chunks.remove(&memory) {
             unsafe { (self.destroy_buffer)(self.device, chunk_buf, std::ptr::null()) };
             unsafe { (self.free_memory)(self.device, memory, std::ptr::null()) };
@@ -1966,7 +2419,9 @@ impl Card for VkCard {
             pSignalSemaphores: &self.clock,
         };
         let queue = self.queue.lock();
-        let sent = unsafe { (self.queue_bind_sparse)(*queue, 1, &info, VK_NULL_HANDLE) };
+        let sent = super::sent::submit_sparse(&self.queue, waits, (self.clock, signal), || unsafe {
+            (self.queue_bind_sparse)(*queue, 1, &info, VK_NULL_HANDLE)
+        });
         drop(queue);
         if sent == VK_SUCCESS {
             Ok(())
@@ -1983,6 +2438,7 @@ impl Card for VkCard {
         let read =
             unsafe { (self.get_semaphore_counter_value)(self.device, self.clock, &mut value) };
         if read == VK_SUCCESS {
+            crate::vk::sent::observed(self.clock, value);
             Ok(value)
         } else {
             Err(read)
@@ -2007,6 +2463,9 @@ pub struct On<'a> {
     /// Title address ranges left out of the arena's sparse buffers, to be shown
     /// from RAM later; capture replay places the buffers between them.
     pub holes: &'a [(u64, u64)],
+    /// The card reads and writes the title's own RAM: see [`crate::um::shared`].
+    pub shared: bool,
+    pub home_type: Option<u32>,
 }
 
 /// The arena's buffers around `holes`, as title address ranges from `first` to `span`; none
@@ -2073,9 +2532,14 @@ impl Arena<VkCard> {
             | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
             | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
         let create = |flags: VkFlags, size: u64, at: *const std::ffi::c_void| {
+            let external = VkExternalMemoryBufferCreateInfo {
+                sType: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                pNext: at,
+                handleTypes: HOST_ALLOCATION,
+            };
             let info = VkBufferCreateInfo {
                 sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                pNext: at,
+                pNext: if on.shared { (&raw const external).cast() } else { at },
                 flags,
                 size,
                 usage: usage(on.acceleration_structure),
@@ -2249,7 +2713,7 @@ impl Arena<VkCard> {
             families: families.to_vec(),
             coherent,
             cached: coherent & having(VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
-            pointer_properties: if pieces.is_some() {
+            pointer_properties: if pieces.is_some() || on.shared {
                 unsafe { load_device_fn(on.get_device_proc_addr, device, c"vkGetMemoryHostPointerPropertiesEXT") }
             } else {
                 None
@@ -2273,6 +2737,19 @@ impl Arena<VkCard> {
             clock,
             memory_type: card_memory,
             chunks: HashMap::new(),
+            shared: on.shared,
+            imports: HashMap::new(),
+            homes: Homes {
+                device,
+                allocate_memory: dev.allocate_memory,
+                free_memory: dev.free_memory,
+                map_memory: dev.map_memory,
+                map_memory2: dev.map_memory2,
+                get_memory_fd: unsafe { load_device_fn(on.get_device_proc_addr, device, c"vkGetMemoryFdKHR") },
+            },
+            seconds: HashMap::new(),
+            sent: VecDeque::new(),
+            past: None,
             copy_pool,
             copy_running: VecDeque::new(),
             copy_spare: Vec::new(),
@@ -2297,7 +2774,7 @@ impl Arena<VkCard> {
         if card.pieces.cut() {
             card.back_gaps();
         }
-        Ok(Self::with(card, clock, base, origin, span_used, page, idle))
+        Ok(Self { home_type: on.home_type, ..Self::with(card, clock, base, origin, span_used, page, idle) })
     }
 
     pub fn buffer(&self) -> VkBuffer {
@@ -2306,6 +2783,30 @@ impl Arena<VkCard> {
 
     pub fn buffers(&self) -> Pieces {
         self.inner().card.pieces()
+    }
+
+    pub(crate) fn describe_page(&self, at: u64) -> String {
+        let Ok(inner) = self.inner.try_lock() else { return "page table busy".to_owned() };
+        let card = &inner.card;
+        let offset = at - self.origin;
+        let covers = |heap: &Shown| heap.lo <= offset && offset - heap.lo < heap.len as u64;
+        if card.shown.iter().any(covers) {
+            return "imported title heap".to_owned();
+        }
+        if card.retiring.iter().any(|heap| covers(&heap.held)) {
+            return "retiring title heap".to_owned();
+        }
+        if card.gaps.iter().any(|&(lo, end, _)| (lo..end).contains(&offset)) {
+            return "sparse gap between heaps".to_owned();
+        }
+        if card.pieces.place(offset, 1).is_err() {
+            return "hole without a buffer".to_owned();
+        }
+        let Some(held) = inner.table.held.get(&(at / self.page)) else { return "unbound sparse page".to_owned() };
+        let backing = if card.imports.contains_key(&held.piece.memory) { "imported RAM" } else { "card memory" };
+        let alias = held.pool.map(|p| format!(", pool {}+{:#x}", p.pool, p.offset)).unwrap_or_default();
+        let stale = if held.stale.is_some() { ", pending retirement" } else { "" };
+        format!("{backing}{alias}{stale}, latest bind {}", inner.value)
     }
 
     /// [`VkCard::show_from_host`], for the title addresses `at..at + len`.
@@ -2362,7 +2863,13 @@ impl VkCard {
         for retiring in std::mem::take(&mut self.retiring) {
             self.release(retiring.held);
         }
+        for import in std::mem::take(&mut self.imports).into_values() {
+            self.release(import);
+        }
         self.clear_gaps();
+        for (_, second) in self.seconds.drain() {
+            unsafe { (self.free_memory)(self.device, second, std::ptr::null()) };
+        }
         for (memory, chunk_buf) in self.chunks.drain() {
             unsafe { (self.destroy_buffer)(self.device, chunk_buf, std::ptr::null()) };
             unsafe { (self.free_memory)(self.device, memory, std::ptr::null()) };
@@ -2504,6 +3011,18 @@ pub(super) mod tests {
         pub refuse: Option<VkResult>,
         pub lost: Option<VkResult>,
         pub later: Duration,
+        pub shared: bool,
+        /// Each import of title RAM asked for, as `(file offset, bytes)`; its memory is `chunks` after it.
+        pub imports: Vec<(u64, u64)>,
+        pub short_of_ram: u32,
+        /// Less RAM is free than is kept for others.
+        pub under_floor: bool,
+        /// How many more imports there is RAM for.
+        pub ram_for: Option<u32>,
+        pub refuse_import: Option<VkResult>,
+        pub stopped: u32,
+        /// Runs while a card home is made.
+        pub making: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     }
 
     #[derive(Clone)]
@@ -2566,6 +3085,47 @@ pub(super) mod tests {
 
         fn free_memory(&mut self, memory: VkDeviceMemory) {
             self.sent().freed.push(memory);
+        }
+
+        fn shared(&self) -> bool {
+            self.sent().shared
+        }
+
+        fn import_ram(&mut self, _: RawFd, start: u64, len: u64, last: bool) -> Result<VkDeviceMemory, VkResult> {
+            let mut card = self.sent();
+            if card.under_floor && !last {
+                return Err(VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+            if card.short_of_ram > 0 {
+                card.short_of_ram -= 1;
+                return Err(VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+            if let Some(room) = &mut card.ram_for {
+                *room = room.checked_sub(1).ok_or(VK_ERROR_OUT_OF_HOST_MEMORY)?;
+            }
+            if let Some(result) = card.refuse_import {
+                return Err(result);
+            }
+            card.imports.push((start, len));
+            card.chunks += 1;
+            Ok(card.chunks)
+        }
+
+        fn refused(&mut self, _: &str) {
+            self.sent().stopped += 1;
+        }
+
+        fn home_maker(&self) -> Option<MakeHome> {
+            let card = self.clone();
+            Some(Box::new(move |_, _| {
+                let making = card.sent().making.clone();
+                if let Some(making) = making {
+                    making();
+                }
+                let mut card = card.sent();
+                card.chunks += 1;
+                Some(CardHome { memory: card.chunks, second: 0, window: 0, spots: 0 })
+            }))
         }
 
         fn wait_for(&mut self, value: u64) -> Result<u64, VkResult> {
@@ -3107,7 +3667,7 @@ pub(super) mod tests {
         t.done(p4, 4);
         assert_eq!(t.counts(), (0, free_after_first, 1));
         assert_eq!(t.pieces(), 0);
-        t.settle(4);
+        t.settle(4, &[]);
         assert_eq!(t.counts(), (0, free_after_first + 1, 0));
     }
 }

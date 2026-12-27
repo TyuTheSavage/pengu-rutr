@@ -13,6 +13,8 @@ use super::{COLUMNS, ROWS};
 /// Code of the title's: what it is, where, and the bytes there.
 pub(super) type Code = (&'static str, usize, &'static [u8]);
 
+/// The size of the title's image.
+const IMAGE: usize = 184_995_840;
 /// The title's functions this uses.
 pub(super) const NEW: usize = 0x7C_D470;
 pub(super) const ARRAY_STORE: usize = 0x3DF_DBB0;
@@ -34,6 +36,9 @@ pub(super) const NOTIFY_FIELD: usize = 0x151_7F10;
 pub(super) const NOTIFY_APPENDED: usize = 0x44D_1310;
 /// What the title's own clear of a list runs: the views let go of its tiles.
 const NOTIFY_CLEARED: usize = 0x5A7_4BB0;
+/// Runs a script's function: the script's thread, the function, how many arguments and where they
+/// are, where its results go and how many.
+pub(super) const SCRIPT_CALL: usize = 0x3DE_1F10;
 pub(super) const LOCK: usize = 0x4B40;
 pub(super) const UNLOCK: usize = 0x4D9_DAB0;
 /// The scripts' UI lock.
@@ -122,7 +127,7 @@ const HOME_CLASS: u32 = 0x910D_6A0F;
 const WRAPPER_CLASS: u32 = 0x3300_F2B0;
 const ITEM_CLASS: u32 = 0x5E56_4F80;
 /// A class's type, and its flags: a wrapper with a finalizer or of a value class is no template.
-const CLASS_TYPE: u64 = 0x18;
+pub(super) const CLASS_TYPE: u64 = 0x18;
 const CLASS_FLAGS: u64 = 0x6C;
 const CLASS_FLAGS_REFUSED: u32 = 0x405C;
 
@@ -138,6 +143,11 @@ const PILL: [(u64, bool); 4] = [
     (0x90, true),
     (0x98, true),
 ];
+
+/// The list of the reminders, the key of the weather's picture and how warm it is.
+pub(super) const REMINDERS: u64 = 0x30;
+const WEATHER: u64 = 0x68;
+const WARMTH: u64 = 0x70;
 
 const LIST_STORAGE: u64 = 0x8;
 const LIST_COUNT: u64 = 0x10;
@@ -196,7 +206,7 @@ pub(super) type Refused = &'static str;
 
 const MOVED: Refused = "the collector ran";
 
-/// The grid's list as it stands. The collector moves it and all it holds whenever the title
+/// The grid's list as it stands. The collector moves it, the home and all it holds whenever the title
 /// allocates: read it again after any call that can.
 #[derive(Debug, Clone, Copy)]
 struct Grid {
@@ -228,6 +238,57 @@ impl Title {
         // SAFETY: a title function checked by its bytes, given the arguments it takes.
         unsafe { title_read::call_win64_guarded_at(self.base + rva, &all) }
             .map_err(|_why| Fault(what))
+    }
+
+    /// The object a script's `handle` names, 0 for none; `rva` is the title's own look-up.
+    pub(super) fn object(self, rva: usize, handle: [u64; 2]) -> Result<u64, Fault> {
+        let args = [(&raw const handle) as u64, 0, 0];
+        self.call(rva, args, "looking up an object faulted")
+    }
+
+    /// Calls the title's function at `rva` for an `element` of its interface, under its lock.
+    pub(super) fn changed(self, rva: usize, element: u64, what: u64) -> Result<(), Fault> {
+        self.call(rva, [element, what, 0], "a change of the interface faulted")
+            .map(drop)
+    }
+
+    /// The skeleton of `entity`, 0 for none, as the function at `at` of its class gives it.
+    pub(super) fn skeleton(self, entity: u64, at: u64) -> Result<u64, Fault> {
+        let class = read::<u64>(entity).filter(|&class| class != 0);
+        let Some(get) = class.and_then(|class| read::<u64>(class + at)) else {
+            return Ok(0);
+        };
+        let Some(rva) = (get as usize)
+            .checked_sub(self.base)
+            .filter(|&rva| rva < IMAGE)
+        else {
+            return Ok(0);
+        };
+        self.call(rva, [entity, 0, 0], "looking up a skeleton faulted")
+    }
+
+    /// The bone of `skeleton` with the name hashed as `name`; `rva` is the title's own look-up.
+    pub(super) fn bone(self, rva: usize, skeleton: u64, name: u32) -> Result<Option<u32>, Fault> {
+        let mut bone = -1i32;
+        let args = [skeleton, u64::from(name), (&raw mut bone) as u64];
+        let found = self.call(rva, args, "looking up a bone faulted")? as u8 != 0;
+        Ok(u32::try_from(bone).ok().filter(|_| found))
+    }
+
+    /// Runs `function` on the script's `thread` with one result, as [`SCRIPT_CALL`] takes them.
+    pub(super) fn run_script(
+        self,
+        thread: u64,
+        function: u64,
+        args: &[u64],
+        result: u64,
+    ) -> Result<(), Fault> {
+        let at = args.as_ptr() as u64;
+        let all = [thread, function, args.len() as u64, at, result, 1, 0, 0];
+        // SAFETY: a title function checked by its bytes, given the arguments it takes.
+        unsafe { title_read::call_win64_guarded_at(self.base + SCRIPT_CALL, &all) }
+            .map(drop)
+            .map_err(|_why| Fault("a function of the phone's script faulted"))
     }
 
     pub(super) fn lock(self) -> Result<(), Fault> {
@@ -275,7 +336,12 @@ impl Title {
         if read::<u64>(class + 8)? != (self.base + TEXT_WORDS) as u64 {
             return None;
         }
-        let words = read::<u64>(entry + 8).filter(|&w| w != 0)?;
+        Self::line(read::<u64>(entry + 8)?)
+    }
+
+    /// The text at `words`, up to its NUL.
+    fn line(words: u64) -> Option<String> {
+        let words = Some(words).filter(|&w| w != 0)?;
         let bytes = (0..MOST_TEXT as u64).map_while(|i| read::<u8>(words + i).filter(|&b| b != 0));
         let text = String::from_utf8_lossy(&bytes.collect::<Vec<_>>()).into_owned();
         Some(text).filter(|text| !text.is_empty())
@@ -344,7 +410,12 @@ impl Title {
     }
 
     fn grid(self, home: Home) -> Option<Grid> {
-        let list = read::<u64>(self.at(home)? + GRID_FIELD).filter(|&l| l != 0)?;
+        Self::list(self.at(home)? + GRID_FIELD)
+    }
+
+    /// The list whose object `field` names.
+    fn list(field: u64) -> Option<Grid> {
+        let list = read::<u64>(field).filter(|&l| l != 0)?;
         let storage = read::<u64>(list + LIST_STORAGE).filter(|&s| s != 0)?;
         let grid = Grid {
             list,
@@ -570,16 +641,16 @@ impl Title {
 
     /// Makes the grid of `home` show `wanted`, the title's tiles by their id alone and PengVIn's as
     /// they are to look; `board` is the grid as it was last left. `Ok(Ok(true))` when the grid's
-    /// view was built anew: the focus is then to go to the tile at `land`.
+    /// view was built anew, as it is when `moves`: the focus then goes to the tile at `land`.
     pub(super) fn arrange(
         self,
         home: Home,
         board: &mut Board,
         wanted: &[(u32, Option<Cell>)],
-        land: usize,
+        (land, moves): (usize, bool),
     ) -> Result<Result<bool, Refused>, Fault> {
         self.lock()?;
-        let done = self.arrange_locked(home, board, wanted, land);
+        let done = self.arrange_locked(home, board, wanted, (land, moves));
         self.unlock()?;
         done
     }
@@ -621,7 +692,7 @@ impl Title {
         home: Home,
         board: &mut Board,
         wanted: &[(u32, Option<Cell>)],
-        land: usize,
+        (land, moves): (usize, bool),
     ) -> Result<Result<bool, Refused>, Fault> {
         let ids: Vec<u32> = wanted.iter().map(|&(id, _)| id).collect();
         let Some(order) = board.plan(&ids) else {
@@ -637,7 +708,7 @@ impl Title {
         // starts over: one whose tiles change under it loses the focus.
         let shown = board.shown;
         let grows = shown <= ids.len() && board.ids() == ids[..shown];
-        let anew = !(grows && order.iter().take(shown).copied().eq(0..shown));
+        let anew = moves || !(grows && order.iter().take(shown).copied().eq(0..shown));
         let mut done = self.reorder(home, board, &order)?;
         if done.is_ok() {
             done = self.dress_all(home, board, wanted)?;
@@ -781,6 +852,19 @@ impl Title {
     /// The key of the home's background.
     pub(super) fn background(self, home: Home) -> Option<u64> {
         read(self.at(home)? + BACKGROUND)
+    }
+
+    /// The key of the picture of the weather on `home`, and how warm it is.
+    pub(super) fn weather(self, home: Home) -> Option<(u64, i32)> {
+        let at = self.at(home)?;
+        let picture = read::<u64>(at + WEATHER).filter(|&key| key != 0)?;
+        Some((picture, read(at + WARMTH)?))
+    }
+
+    /// How many reminders there are on `home`.
+    pub(super) fn reminders(self, home: Home) -> usize {
+        let list = self.at(home).and_then(|at| Self::list(at + REMINDERS));
+        list.map_or(0, |list| list.count as usize)
     }
 
     /// The home's name pill and Select state.

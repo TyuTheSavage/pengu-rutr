@@ -8,7 +8,7 @@ const TRANSFORM_SKIN_NO_DEFORM: [u8; 32] = [
 
 pub(super) fn matches_abi(opts: &ShaderOptions) -> bool {
     super::vehicle::mesh_abi(opts, 72)
-        && (opts.target.indexed_nvidia() || opts.target.declares_f32_flush())
+        && opts.target.declares_f32_flush()
         && opts.vs_out_config == 16
         && opts.ps_in_control == 9
         && opts.ps_input_cntl

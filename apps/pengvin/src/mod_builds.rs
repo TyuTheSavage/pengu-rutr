@@ -1,6 +1,7 @@
-//! The mods PengVIn builds from its source once a player wants them. [`SPECS`] is all PengVIn
-//! knows about them: where their source is, what their build depends on, and how each sits in a
-//! mods folder. Once built, they are mods like any other.
+//! The mods PengVIn builds from its source once a player wants them, or with the install when they
+//! are on for everybody. [`SPECS`] is all PengVIn knows about them: where their source is, what
+//! their build depends on, and how each sits in a mods folder. Once built, they are mods like any
+//! other.
 //!
 //! Switching one on in the launcher builds it into the mods folder the Mods page lists, and an
 //! update builds again only the ones switched on whose source changed. An installed PengVIn keeps
@@ -33,7 +34,7 @@ pub struct Spec {
     pub name: &'static str,
     pub author: &'static str,
     pub description: &'static str,
-    /// Its icon on the Mods page before it is built (the `icon.svg` a package carries).
+    /// Its icon on the Mods page before it is built (the `icon.svg` or `icon.png` a package carries).
     pub icon: &'static [u8],
     /// Cargo's name for it.
     package: &'static str,
@@ -52,10 +53,12 @@ pub struct Spec {
     /// Recognizes a package created before this mod used the shared ownership marker.
     /// Called only for an existing directory, with the package folder as its argument.
     legacy_package: Option<fn(&Path) -> bool>,
+    /// Switched on for everybody until they switch it off, as `enabled` in its `mod.toml` says too.
+    on: bool,
     pub form: Form,
 }
 
-pub static SPECS: [Spec; 5] = [
+pub static SPECS: [Spec; 6] = [
     Spec {
         id: "cheat-menu",
         name: "Cheat Menu",
@@ -70,6 +73,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -86,6 +90,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg", "release-render.txt"] },
     },
     Spec {
@@ -102,6 +107,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: true,
         build_check: Some(spotify::build_problem),
         legacy_package: Some(spotify::legacy_package),
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -118,6 +124,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -134,7 +141,25 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
+    },
+    Spec {
+        id: "lobo-claus",
+        name: "lobo claus",
+        author: "An Xmas Miracle!",
+        description: "They say a snowman near you would do anything for a cookie.",
+        icon: include_bytes!("../../../mods/lobo-claus/icon.png"),
+        package: "lobo-claus",
+        library: "liblobo_claus.so",
+        artifact: "liblobo_claus.so",
+        folder: "mods/lobo-claus",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
+        cxx: false,
+        build_check: None,
+        legacy_package: None,
+        on: false,
+        form: Form::Package { extras: &["mod.toml", "icon.png"] },
     },
 ];
 
@@ -162,7 +187,7 @@ impl Spec {
 
     /// Whether the mods folder `mods` has it switched on, whether or not it is there.
     pub fn switched_on(&self, mods: &Path) -> bool {
-        pengvin_runtime::mods::switched_on(mods, self.id)
+        pengvin_runtime::mods::switch(mods, self.id).unwrap_or(self.on)
     }
 
     /// The file a mods folder lists for it once it is there, switched off: what the Mods page
@@ -214,6 +239,38 @@ impl Spec {
         }
         Ok(())
     }
+}
+
+pub fn retire_christmas_default(mods: &Path) {
+    if let Err(why) = update_christmas_package(mods) {
+        tracing::warn!(root = %mods.display(), %why, "mods: failed to update the lobo claus default");
+    }
+}
+
+fn update_christmas_package(mods: &Path) -> Result<()> {
+    use pengvin_runtime::mods::{save_enabled_override, switch};
+
+    let Some(spec) = spec("lobo-claus") else { return Ok(()) };
+    let folder = mods.join(spec.id);
+    if !folder.join(MARK).is_file() || !spec.ours(mods) {
+        return Ok(());
+    }
+    let path = folder.join("mod.toml");
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(());
+    }
+    let mut manifest = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+    if manifest.get("enabled").and_then(toml_edit::Item::as_bool) != Some(true) {
+        return Ok(());
+    }
+    if switch(mods, spec.id) == Some(true) && ["villain-wear", "cheat-menu"].iter().all(|id| switch(mods, id).is_some()) {
+        save_enabled_override(mods, spec.id, false)?;
+    }
+    manifest["enabled"] = toml_edit::value(false);
+    let file = tempfile::NamedTempFile::new_in(&folder)?;
+    fs::write(file.path(), manifest.to_string())?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// A build: its library, and the folder that holds a package's extras.
@@ -365,7 +422,7 @@ impl Source {
         }
         let status = cargo.status().context("cargo")?;
         if !status.success() {
-            let why = log.and_then(last_error).unwrap_or_else(|| format!("cargo {status}"));
+            let why = log.and_then(build_error).unwrap_or_else(|| format!("cargo {status}"));
             match log {
                 Some(log) => bail!("{} did not build: {why}. The build log is {}.", spec.name, log.display()),
                 None => bail!("{} did not build: {why}", spec.name),
@@ -522,6 +579,9 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
 /// build is reported and left out, and the install stands.
 pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
     let Some(store) = &source.store else { return };
+    for mods in folders {
+        retire_christmas_default(mods);
+    }
     for spec in &SPECS {
         if !source.has(spec) {
             continue;
@@ -632,13 +692,38 @@ fn on_path(program: &str, path: &OsString) -> bool {
     std::env::split_paths(path).any(|folder| folder.join(program).is_file())
 }
 
-/// The last line of a cargo log that says what failed.
-fn last_error(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
-    text.lines()
-        .rev()
-        .find(|line| line.starts_with("error"))
-        .map(|line| line.trim().to_owned())
+/// The line of a cargo log that says what failed.
+pub(crate) fn build_error(log: &Path) -> Option<String> {
+    let text = fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let error = text.lines().find(|line| line.starts_with("error"));
+    let cause = match error {
+        // Cargo names only the script here.
+        Some(line) if line.starts_with("error: failed to run custom build command") => script_error(&text).or(error),
+        Some(_) => error,
+        None => text.lines().rev().find(|line| !line.trim().is_empty()),
+    };
+    cause.map(|line| line.trim().to_owned())
+}
+
+/// What the C or C++ compiler of a failed build script said, else what the script did.
+fn script_error(text: &str) -> Option<&str> {
+    // Cargo shows a compiler's output as warnings of the package: `warning: vise@0.2.3: a.cpp:1:10: fatal error: ...`.
+    let compiler = text.lines().find_map(|line| {
+        let (package, said) = line.strip_prefix("warning: ")?.split_once(": ")?;
+        (package.contains('@') && said.contains("error: ")).then_some(said)
+    });
+    compiler.or_else(|| {
+        let mut said = text
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "--- stderr")
+            .skip(1)
+            .filter(|line| !line.is_empty());
+        let first = said.next()?;
+        // A panic's message is on the line after its place.
+        if first.starts_with("thread '") { said.next() } else { Some(first) }
+    })
 }
 
 /// The model and features of the first CPU in `cpuinfo`, which a native build depends on.

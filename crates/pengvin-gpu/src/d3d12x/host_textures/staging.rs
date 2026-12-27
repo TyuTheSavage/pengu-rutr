@@ -53,15 +53,18 @@ impl Backing for VkBacking {
 
     fn allocate(&self, size: u64, card: bool) -> Option<VkBufferAlloc> {
         // A retiler reads in tile order. A sequential CPU write to the BAR avoids
-        // many small reads over PCIe. Only use the heap whose budget we checked.
-        if card
-            && let Some(kind) = self.0.find_memory_type(u32::MAX, LOCAL, 0)
-            && self.fits(kind, size)
-            && let Ok(b) = self.0.create_shared_buffer_in(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, LOCAL, true, 1 << kind)
-            && !b.mapped.is_null()
-            && b.device_address != 0
-        {
-            return Some(b);
+        // many small reads over PCIe. Only use the heap whose budget we checked,
+        // and return None if card memory does not fit so `Pool::take_from` falls
+        // back to host blocks without recording a host block as `card_block`.
+        if card {
+            return self.0.find_memory_type(u32::MAX, LOCAL, 0)
+                .filter(|&kind| self.fits(kind, size))
+                .and_then(|kind| {
+                    self.0
+                        .create_shared_buffer_in(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, LOCAL, true, 1 << kind)
+                        .ok()
+                })
+                .filter(|b| !b.mapped.is_null() && b.device_address != 0);
         }
         let host = HOST;
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;

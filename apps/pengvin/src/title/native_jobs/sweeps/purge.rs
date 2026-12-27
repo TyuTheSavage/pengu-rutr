@@ -74,6 +74,9 @@ unsafe fn once() -> (usize, usize) {
         late.iter_mut().for_each(Vec::clear);
         let mut items = global::<*mut usize>(LIST);
         let mut count = usize::from(global::<u16>(COUNT));
+        if count == 0 {
+            return (0, 0);
+        }
         let mut ends = [0; STATES + 1];
         let mut last = HIGHEST;
         let (mut at, mut out) = (0, 0);

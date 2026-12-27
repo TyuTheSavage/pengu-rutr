@@ -54,10 +54,13 @@ struct AsSlab {
     buf: VkBufferAlloc,
     free: Vec<(u64, u64)>,
     used_bytes: u64,
+    /// Card-pool slab that fell back to system memory under VRAM pressure.
+    spilled: bool,
 }
 
 struct AsSlabPoolInner {
     ctx: &'static VkContext,
+    usage: VkFlags,
     /// Slabs in system memory instead of the card's: where pooled structures wait while ray tracing is off.
     ram: bool,
     next_id: u64,
@@ -80,6 +83,7 @@ enum AsBacking {
     },
     Dedicated {
         ram: bool,
+        spilled: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
         buf: Option<VkBufferAlloc>,
     },
@@ -118,11 +122,11 @@ impl Drop for AsBacking {
                 drop(inner);
                 drop(gone);
             }
-            Self::Dedicated { pool, buf, .. } => {
+            Self::Dedicated { pool, buf, spilled, .. } => {
                 let Some(buf) = buf.take() else {
                     return;
                 };
-                if buf.size > AS_SPARE_BYTES {
+                if *spilled || buf.size > AS_SPARE_BYTES {
                     return;
                 }
                 let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,20 +147,20 @@ impl Drop for AsBacking {
 
 impl AsSlabPoolInner {
     #[track_caller]
-    fn create(ctx: &'static VkContext, ram: bool, size: u64, label: &str) -> Result<VkBufferAlloc, String> {
-        let usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    fn create(ctx: &'static VkContext, usage: VkFlags, ram: bool, size: u64, label: &str) -> Result<(VkBufferAlloc, bool), String> {
         if !ram {
             let on_card = ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-            return on_card_or_system(ctx, on_card, size, usage, label).map(|(buf, _)| buf);
+            return on_card_or_system(ctx, on_card, size, usage, label).map(|(buf, on_card)| (buf, !on_card));
         }
         ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
+            .map(|buf| (buf, false))
             .map_err(|e| format!("{label} in RAM ({size}B): {e}"))
     }
 
     fn alloc_slice(pool_arc: &Arc<Mutex<Self>>, alloc_size: u64) -> Result<AsBacking, String> {
         let alloc_size = alloc_size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let (ctx, ram) = (inner.ctx, inner.ram);
+        let (ctx, usage, ram) = (inner.ctx, inner.usage, inner.ram);
         if alloc_size > AS_SLAB_BYTES {
             let best = inner
                 .large
@@ -167,44 +171,47 @@ impl AsSlabPoolInner {
                 .map(|(i, _)| i);
             let spare = best.and_then(|i| inner.large.remove(i));
             drop(inner);
-            let buf = match spare {
+            let (buf, spilled) = match spare {
                 Some((_, buf)) => {
                     pengvin_probe::tally!("ray tracing: large structure bytes reused", alloc_size);
-                    buf
+                    (buf, false)
                 }
                 None => {
-                    let made = Self::create(ctx, ram, alloc_size, "host_rt dedicated AS")?;
+                    let (made, spilled) = Self::create(ctx, usage, ram, alloc_size, "host_rt dedicated AS")?;
                     pengvin_probe::tally!(
                         "ray tracing: large structure bytes allocated",
                         alloc_size
                     );
-                    made
+                    (made, spilled)
                 }
             };
             return Ok(AsBacking::Dedicated {
                 ram,
+                spilled,
                 pool: Arc::clone(pool_arc),
                 buf: Some(buf),
             });
         }
 
-        let mut best: Option<(usize, usize, u64, u64)> = None;
+        let mut best: Option<(usize, usize, bool, u64, u64)> = None;
         for (si, slab) in inner.slabs.iter().enumerate() {
             for (fi, &(_, len)) in slab.free.iter().enumerate() {
                 if len >= alloc_size {
                     let better = match best {
                         None => true,
-                        Some((_, _, best_len, best_used)) => {
-                            len < best_len || (len == best_len && slab.used_bytes > best_used)
+                        Some((_, _, best_spilled, best_len, best_used)) => {
+                            (!slab.spilled && best_spilled)
+                                || (slab.spilled == best_spilled
+                                    && (len < best_len || (len == best_len && slab.used_bytes > best_used)))
                         }
                     };
                     if better {
-                        best = Some((si, fi, len, slab.used_bytes));
+                        best = Some((si, fi, slab.spilled, len, slab.used_bytes));
                     }
                 }
             }
         }
-        if let Some((si, fi, _, _)) = best {
+        if let Some((si, fi, _, _, _)) = best {
             let slab = &mut inner.slabs[si];
             let (off, len) = slab.free[fi];
             if len == alloc_size {
@@ -224,7 +231,7 @@ impl AsSlabPoolInner {
         }
 
         drop(inner);
-        let buf = Self::create(ctx, ram, AS_SLAB_BYTES, "host_rt AS slab")?;
+        let (buf, spilled) = Self::create(ctx, usage, ram, AS_SLAB_BYTES, "host_rt AS slab")?;
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
         let id = inner.next_id;
         inner.next_id += 1;
@@ -241,6 +248,7 @@ impl AsSlabPoolInner {
             buf,
             free,
             used_bytes: alloc_size,
+            spilled,
         });
         Ok(AsBacking::Slab {
             ram,
@@ -280,8 +288,9 @@ impl AsSlabPoolInner {
         }
 
         if slab.used_bytes == 0 {
-            let empty_count = self.slabs.iter().filter(|s| s.used_bytes == 0).count();
-            if empty_count > 1 {
+            let spilled = slab.spilled;
+            let empty_count = self.slabs.iter().filter(|s| !s.spilled && s.used_bytes == 0).count();
+            if spilled || empty_count > 1 {
                 let dead = self.slabs.swap_remove(si);
                 self.total_slab_bytes = self.total_slab_bytes.saturating_sub(dead.buf.size);
                 return Some(dead.buf);
@@ -294,25 +303,49 @@ impl AsSlabPoolInner {
 #[derive(Clone)]
 pub struct AsSlabPool(Arc<Mutex<AsSlabPoolInner>>);
 
+pub(super) struct Slice {
+    pub(super) va: u64,
+    _backing: AsBacking,
+}
+
 impl AsSlabPool {
     pub fn new(ctx: &'static VkContext) -> Self {
-        Self::on(ctx, false)
+        Self::on(ctx, false, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR)
+    }
+
+    /// A pool of what builds read.
+    pub(super) fn of_inputs(ctx: &'static VkContext) -> Self {
+        Self::on(ctx, false, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
     }
 
     /// A pool whose slabs are in system memory.
     pub fn in_ram(ctx: &'static VkContext) -> Self {
-        Self::on(ctx, true)
+        Self::on(ctx, true, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR)
     }
 
-    fn on(ctx: &'static VkContext, ram: bool) -> Self {
+    fn on(ctx: &'static VkContext, ram: bool, usage: VkFlags) -> Self {
         Self(Arc::new(Mutex::new(AsSlabPoolInner {
             ctx,
+            usage,
             ram,
             next_id: 1,
             slabs: Vec::new(),
             large: VecDeque::new(),
             total_slab_bytes: 0,
         })))
+    }
+
+    pub(super) fn take(&self, bytes: u64) -> Result<Slice, String> {
+        let backing = AsSlabPoolInner::alloc_slice(&self.0, bytes)?;
+        let va = match &backing {
+            AsBacking::Slab { slab_id, offset, .. } => {
+                let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                inner.slabs.iter().find(|slab| slab.id == *slab_id).map(|slab| slab.buf.device_address + offset)
+            }
+            AsBacking::Dedicated { buf, .. } => buf.as_ref().map(|buf| buf.device_address),
+            AsBacking::InPlace | AsBacking::Block { .. } => None,
+        };
+        Ok(Slice { va: va.ok_or("a slice of no slab")?, _backing: backing })
     }
 
     pub(super) fn trim(&self) {
@@ -353,6 +386,13 @@ pub struct OwnedAs {
     _backing: AsBacking,
     _hud_usage: Option<crate::d3d12x::usage::Charge>,
     pub(crate) reach: std::sync::atomic::AtomicU8,
+    /// Bytes of the title's memory a pooled structure stands for, 0 where unknown.
+    pub(super) title_bytes: u64,
+    /// For a top tree in the pool, what it names.
+    pub(super) named: Option<Arc<super::remap::Named>>,
+    /// More than one title address names it, so an update must not change it.
+    pub(super) shared: std::sync::atomic::AtomicBool,
+    pub(super) living: Option<crate::d3d12x::rq_null_tlas::LivingTop>,
 }
 
 impl OwnedAs {
@@ -368,6 +408,8 @@ impl OwnedAs {
 
 impl Drop for OwnedAs {
     fn drop(&mut self) {
+        // Before `_backing` goes: a new tree in its place would be listed at the same address.
+        self.living = None;
         if self.handle != VK_NULL_HANDLE
             && let Some(destroy) = self.ctx.dev.destroy_acceleration_structure_khr
         {
@@ -463,6 +505,10 @@ fn create_as_on(
         size: alloc_size,
         _backing: backing,
         reach: std::sync::atomic::AtomicU8::new(0),
+        title_bytes: 0,
+        named: None,
+        shared: std::sync::atomic::AtomicBool::new(false),
+        living: None,
         _hud_usage: (pooled == Some(false)).then(|| crate::d3d12x::usage::Charge::acceleration_structure(alloc_size)),
     })
 }
@@ -849,23 +895,28 @@ pub struct RemapTableBuf {
     uploaded: Arc<Mutex<UploadedRows>>,
     rows: Arc<VkBufferAlloc>,
     counts: Arc<VkBufferAlloc>,
+    on_card: bool,
     pub cap: u32,
     stats_offset: u64,
 }
 
 impl RemapTableBuf {
-    pub fn create(ctx: &'static VkContext, blas_count: usize) -> Result<Self, String> {
+    pub fn create(ctx: &'static VkContext, blas_count: usize, on_card: bool) -> Result<Self, String> {
         let cap = remap_table_cap_for(blas_count);
         let bytes = u64::from(cap) * 16;
         let told = |e| format!("host_rt BLAS address table ({bytes}B): {e}");
-        let rows = ctx.create_fed_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false).map_err(told)?;
+        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let card = on_card
+            .then(|| ctx.create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true).ok())
+            .flatten()
+            .filter(|rows| !rows.mapped.is_null());
+        let on_card = card.is_some();
+        let rows = match card {
+            Some(rows) => rows,
+            None => ctx.create_fed_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false).map_err(told)?,
+        };
         let counts = ctx
-            .create_buffer(
-                REMAP_TAILS * REMAP_TAIL_BYTES,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                true,
-            )
+            .create_buffer(REMAP_TAILS * REMAP_TAIL_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, true)
             .map_err(told)?;
         unsafe {
             std::ptr::write_bytes(rows.mapped, 0, bytes as usize);
@@ -874,10 +925,15 @@ impl RemapTableBuf {
         Ok(Self {
             rows: Arc::new(rows),
             counts: Arc::new(counts),
+            on_card,
             cap,
             stats_offset: 0,
             uploaded: Default::default(),
         })
+    }
+
+    pub(super) fn on_card(&self) -> bool {
+        self.on_card
     }
 
     pub(super) fn next_tail(&self, blas_count: usize) -> Option<Self> {
@@ -993,17 +1049,27 @@ const MAX_POOLED_REMAP_TABLES: usize = 64;
 /// Completed tables may still be pinned by their command buffer; they wait in `retired` until `alone()`, so no buffer is reused while referenced.
 #[derive(Default)]
 pub struct RemapTablePool {
+    /// The card had no memory to show the processor, so tables stay in RAM.
+    off_card: bool,
     free: Vec<RemapTableBuf>,
     retired: Vec<RemapTableBuf>,
 }
 
 impl RemapTablePool {
     /// The ledger's hashed table is kept for one size, so a table of another size rehashes it.
-    pub fn try_acquire(&mut self, blas_count: usize) -> Option<RemapTableBuf> {
+    pub fn try_acquire(&mut self, blas_count: usize, on_card: bool) -> Option<RemapTableBuf> {
         self.reclaim();
         let needed = remap_table_cap_for(blas_count);
-        let idx = self.free.iter().position(|t| t.cap == needed && t.alone())?;
+        let on_card = on_card && !self.off_card;
+        let idx = self.free.iter().position(|t| t.cap == needed && t.on_card() == on_card && t.alone())?;
         Some(self.free.swap_remove(idx))
+    }
+
+    pub(super) fn make(&mut self, ctx: &'static VkContext, blas_count: usize, on_card: bool) -> Result<RemapTableBuf, String> {
+        let on_card = on_card && !self.off_card;
+        let made = RemapTableBuf::create(ctx, blas_count, on_card)?;
+        self.off_card |= on_card && !made.on_card();
+        Ok(made)
     }
 
     pub fn retire(&mut self, table: RemapTableBuf) {
@@ -1142,6 +1208,8 @@ impl QueryPoolRing {
 pub struct BlasHistory {
     pub initial_size: u64,
     pub compacted_since_build: bool,
+    /// Bytes of the title's memory the structure stands for at its address, 0 where unknown.
+    pub title_bytes: u64,
 }
 
 pub struct BlasEntry {
@@ -1166,9 +1234,12 @@ pub struct Tlas {
 
 #[derive(Default)]
 pub struct PinnedResources {
+    /// Clones of what the engine's `outlived` watches to know that the list is done.
+    pub(super) done: Vec<Arc<()>>,
     pub accel_structs: Vec<Arc<OwnedAs>>,
     pub buffers: Vec<Arc<VkBufferAlloc>>,
     pub query_slabs: Vec<Arc<QuerySlab>>,
+    pub(super) slices: Vec<Arc<Slice>>,
 }
 
 impl PinnedResources {
@@ -1189,8 +1260,10 @@ impl PinnedResources {
     }
 
     pub fn extend(&mut self, mut other: Self) {
+        self.done.append(&mut other.done);
         self.accel_structs.append(&mut other.accel_structs);
         self.buffers.append(&mut other.buffers);
+        self.slices.append(&mut other.slices);
         for s in other.query_slabs {
             self.push_query_slab(s);
         }

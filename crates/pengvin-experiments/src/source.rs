@@ -12,6 +12,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+const EARLIER: usize = 3;
 const INPUTS: &[&str] = &[
     ".cargo",
     "Cargo.lock",
@@ -27,6 +28,7 @@ const INPUTS: &[&str] = &[
     "mods",
     "patches",
     "rust-toolchain.toml",
+    "udev",
 ];
 
 pub struct Base {
@@ -55,7 +57,7 @@ fn text(cmd: &mut Command) -> Result<String> {
 }
 fn diff(repo: &Path) -> Command {
     let mut cmd = git(repo);
-    cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-renames"]);
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=1"]);
     cmd
 }
 fn entries(list: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -99,11 +101,9 @@ async fn releases(refresh: bool) -> Vec<(PathBuf, String)> {
     if !output.status.success() || !repo.is_absolute() {
         return Vec::new();
     }
-    fields
-        .filter_map(|raw| std::str::from_utf8(raw).ok())
-        .filter(|id| model::hex(id, 40))
-        .map(|id| (repo.to_owned(), id.to_owned()))
-        .collect()
+    let latest: Vec<_> = fields.filter_map(|raw| std::str::from_utf8(raw).ok()).filter(|id| model::hex(id, 40)).collect();
+    let earlier = latest.get(1).into_iter().flat_map(|unstable| (1..=EARLIER).map(move |back| format!("{unstable}~{back}")));
+    latest.iter().map(|&id| id.to_owned()).chain(earlier).map(|id| (repo.to_owned(), id)).collect()
 }
 
 pub struct Sources {
@@ -387,7 +387,7 @@ impl<'a> Composer<'a> {
             if patch.len() > model::EXPANDED_LIMIT {
                 continue;
             }
-            let bytes = zstd::bulk::compress(&patch, 3)?;
+            let bytes = zstd::bulk::compress(&patch, 19)?;
             if bytes.len() > model::DELTA_LIMIT {
                 continue;
             }
@@ -409,7 +409,7 @@ impl<'a> Composer<'a> {
     }
 }
 
-pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<()> {
+pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8], protocol: u16) -> Result<()> {
     ensure!(
         base.id == delta.base && packed.len() <= model::DELTA_LIMIT && delta.matches(packed),
         "source delta did not match the offer"
@@ -421,7 +421,7 @@ pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<
     let paths = output(
         git(&base.repo)
             .args(["ls-tree", "--name-only", "-z", &base.id, "--"])
-            .args(INPUTS),
+            .args(INPUTS.iter().filter(|input| protocol >= model::UDEV_SOURCES || **input != "udev")),
     )?;
     let paths = entries(&paths)
         .map(std::str::from_utf8)

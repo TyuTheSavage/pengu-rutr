@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use pengvin_linux::input::pad;
 
 use super::bus::Bus;
-use super::driver::{Driver, Gpu, NVIDIA_CACHE_COMPATIBILITY};
+use super::driver::{Driver, Gpu, NVIDIA_CACHE, NVIDIA_CACHE_COMPATIBILITY};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
 use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
@@ -22,8 +23,10 @@ pub(crate) const TITLE_DLLS: [&str; 5] = [
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "libHttpClient.GDK.dll",
-    "Bink2Scarlett.dll",
+    BINK,
 ];
+const BINK: &str = "Bink2Scarlett.dll";
+const BINK_IMAGE: u32 = 0x4_4000;
 const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
 const STARTUP_PACKS: [&str; 4] = [
     "appdata0.rpf",
@@ -32,8 +35,8 @@ const STARTUP_PACKS: [&str; 4] = [
     "pack/core_licenses/core_licenses_data.rpf",
 ];
 const SHOWN: usize = 3;
-const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072";
-const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
+const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=8:glibc.malloc.trim_threshold=131072";
+const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=8:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
 const STEP_TUNABLES: &str = "glibc.pthread.rseq=0";
 
 fn text(bytes: &[u8]) -> String {
@@ -137,6 +140,13 @@ impl GameDir {
         Ok((self, lacking))
     }
 
+    fn own_bink(&self) -> bool {
+        file(&self.0, BINK)
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| pengvin_pe::ImageInfo::parse(&bytes).ok())
+            .is_some_and(|image| image.size_of_image == BINK_IMAGE)
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -216,12 +226,16 @@ pub struct Steps {
 pub enum Note {
     Graphics(crate::setup::Step, String),
     Hud,
+    HudCrashed,
     Memory,
     Settings(String),
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
     PageTables(String),
+    /// The card runs a Nouveau module from another PengVIn version.
+    Module(String),
     Files(usize, String),
+    Bink(String),
     /// A connected pad whose effects this user may not send: the udev rule that hands it over,
     /// written where the fix command can install it from.
     Controller(Controller),
@@ -327,7 +341,7 @@ pub fn offer_gpu_dumps() {
 fn gpu_dump_note() -> Option<Note> {
     let rule = pengvin_core::paths::data_home().join("udev").join(GPU_DUMP_RULE);
     let text = std::fs::read_to_string(&rule).ok()?;
-    let etc = crate::priority::host().join("etc");
+    let etc = crate::setup::tool::host().join("etc");
     if etc.join("NIXOS").exists() {
         return None;
     }
@@ -338,16 +352,21 @@ fn gpu_dump_note() -> Option<Note> {
 impl Note {
     /// The card's bus, with resizable BAR off.
     pub fn rebar(bus: &Bus) -> Self {
-        let cost = if bus.runs_out() {
-            "where it runs out and the GPU is lost within seconds of play"
+        let mb = bus.window >> 20;
+        let fix = "Turn on Above 4G Decoding and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off";
+        Self::Rebar(if bus.runs_out() {
+            format!(
+                "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, so the title's memory stays in \
+                 system RAM, where it runs out and the GPU is lost within seconds of play. {fix}"
+            )
+        } else if !bus.bar_grows() {
+            format!(
+                "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. Only a VBIOS \
+                 update can give it more, and RTX 20 and GTX 16 cards have none"
+            )
         } else {
-            "which costs frame rate"
-        };
-        Self::Rebar(format!(
-            "resizable BAR is off: the CPU reaches {} MB of the card's memory, so the title's memory stays in system RAM, \
-             {cost}. Turn on Above 4G Decoding and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off",
-            bus.window >> 20
-        ))
+            format!("resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. {fix}")
+        })
     }
 
     pub fn page_tables(mode: i32) -> Self {
@@ -356,6 +375,14 @@ impl Note {
              the title's GPU memory, which happens many times a second, so the title stutters. Remove \
              amdgpu.vm_update_mode from the kernel command line"
         ))
+    }
+
+    fn module() -> Self {
+        Self::Module(
+            "nouveau: the card runs a module from another PengVIn version: get this one's with `pengvin setup nouveau`, \
+             then load it with `pengvin driver nouveau --patched`"
+                .to_owned(),
+        )
     }
 
     pub fn files(game: &GameDir, lacking: &[String]) -> Self {
@@ -372,14 +399,24 @@ impl Note {
         Self::Files(lacking.len(), text)
     }
 
+    fn bink(game: &GameDir) -> Self {
+        Self::Bink(format!(
+            "title files: {} is not the original, so the title may stop during startup",
+            game.path().join(BINK).display()
+        ))
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Graphics(_, text)
             | Self::Settings(text)
             | Self::Rebar(text)
             | Self::PageTables(text)
-            | Self::Files(_, text) => text,
+            | Self::Module(text)
+            | Self::Files(_, text)
+            | Self::Bink(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
+            Self::HudCrashed => "hud: MangoHud closed the title in the last session",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
             Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
             Self::GpuDump(_) => "gpu dump: this user may not read what the kernel saves of a hung card; install its udev rule",
@@ -398,6 +435,8 @@ pub struct Plan {
     pub driver: Driver,
     pub scope: bool,
     pub memory_max_mib: u64,
+    /// How much of `memory_max_mib` the title gives back where the card turns out not to share its RAM.
+    pub sharing_mib: u64,
     pub step_memory_max_mib: u64,
     /// The memory a shader pass may use when no title runs beside it.
     pub compile_memory_max_mib: u64,
@@ -437,6 +476,12 @@ pub(crate) fn available_ram_mib() -> u64 {
 /// The memory a step may use out of `available`, keeping `reserve` free; never under 2 GiB.
 fn budget(available: u64, reserve: u64) -> u64 {
     available.saturating_sub(reserve).max(2048)
+}
+
+/// A title that shares its RAM with the card has all of its memory there, and none of what the card uses can be
+/// swapped out: it gets more of the RAM than one whose card has a copy.
+fn title_reserve(keep_free: u64, total: u64, shared: bool, defaulted: bool) -> u64 {
+    if shared && defaulted { keep_free.min(total / 8) } else { keep_free }
 }
 
 fn available_mib() -> u64 {
@@ -488,7 +533,6 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
 
 fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let mode = settings.display.frame_generation.dlssg();
     if driver.dlssg_through_nvxrt(settings) != Some(true) {
         return env;
     }
@@ -498,13 +542,19 @@ fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::
     if let Ok(joined) = std::env::join_paths(paths) {
         env.insert("VK_ADD_LAYER_PATH".to_owned(), joined.to_string_lossy().into_owned());
     }
+    env.extend(nvxrt_env(settings));
+    env
+}
+
+/// How nvxrt runs DLSS Frame Generation's kernels.
+pub(crate) fn nvxrt_env(settings: &Settings) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
     env.insert("NVXRT_CACHE".to_owned(), crate::setup::dlssg_cache(settings).to_string_lossy().into_owned());
     env.insert("NVXRT_TEX".to_owned(), "hw".to_owned());
     env.insert("NVXRT_ACC".to_owned(), "fast".to_owned());
-    // Full's fused launches need all their workgroups on the card at once, which the title's own work beside them prevents.
-    if mode == pengvin_gpu::vk::dlssg::Mode::Full {
-        env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
-    }
+    // Full's fused launches need all their workgroups on the card at once. The title's own work beside them prevents
+    // that, and on NVK they give wrong frames even alone. The menu can switch to Full while the title runs.
+    env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
     env
 }
 
@@ -520,6 +570,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
     }
+    if settings.dev.unified_nvidia && driver.is_proprietary_nvidia(settings) {
+        field(if settings.dev.rt_cores { b"shared_rt_cores" } else { b"shared" });
+    }
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
@@ -527,13 +580,22 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(b"raw_reflections");
     }
     if settings.sharpens_sun_shadows() {
-        field(b"sharp_sun_shadows");
+        field(if settings.reconstructs_rays() { b"sharp_sun_shadows_raw" } else { b"sharp_sun_shadows" });
+    }
+    if settings.smooths_reflection_shadows() {
+        field(b"smooth_reflection_shadows");
+    }
+    if settings.sharpens_reflection_shadows() {
+        field(b"sharp_reflection_shadows");
     }
     if settings.title.fast_lighting {
         field(b"fast_lighting");
     }
     if !settings.dev.recoded_shaders {
         field(b"translated_shaders");
+    }
+    for (name, on) in pengvin_core::switch::changed(crate::settings::switch_host(settings, driver), &settings.dev.gpu) {
+        field(format!("{name}={on}").as_bytes());
     }
     let shaders = match settings.display.fast_shaders {
         FastShaders::Auto if driver.mesa(settings) == Some(MesaDriver::Nvk) => FastShaders::Set(true),
@@ -542,7 +604,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if shaders != FastShaders::Set(false)
         && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
     {
-        // On NVK only Ada cards use every fast shader on Auto, so Auto and On never share a stamp.
+        // NVK's older cards stay on Auto at run time, so Auto and On never share a stamp.
         if settings.display.fast_shaders == FastShaders::Auto {
             field(b"automatic_shaders");
         }
@@ -554,13 +616,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && name.ends_with(".dll") => continue,
             result => result.at(path.display())?,
         };
-        let modified = metadata
-            .modified()
-            .at(path.display())?
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        let modified = (i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())).max(0);
         field(name.as_bytes());
-        field(format!("{} {}", metadata.len(), modified.as_nanos()).as_bytes());
+        field(format!("{} {modified}", metadata.len()).as_bytes());
     }
     field(driver.identity(gpus).at("the Vulkan driver's library")?.as_bytes());
     for gpu in gpus {
@@ -636,13 +694,16 @@ impl Plan {
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
         }
+        if !game.own_bink() {
+            notes.push(Note::bink(&game));
+        }
         if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
             let title = kind.title();
             match mesa::Mesa::of(settings).installed() {
-                mesa::Installed::Broken { library } => notes.push(Note::Graphics(
+                mesa::Installed::Broken { why } => notes.push(Note::Graphics(
                     Step::Mesa,
-                    format!("{title} needs {library}, which is gone from this system, and will be built again before launch"),
+                    format!("{title} stopped loading and will be built again before launch: {why}"),
                 )),
                 mesa::Installed::Stale => notes.push(Note::Graphics(
                     Step::Mesa,
@@ -654,8 +715,12 @@ impl Plan {
         for step in crate::setup::pending(settings) {
             notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));
         }
-        if settings.display.hud && !super::driver::mangohud_layer() {
-            notes.push(Note::Hud);
+        if settings.display.hud {
+            if !super::driver::mangohud_layer() {
+                notes.push(Note::Hud);
+            } else if super::driver::hud_crashed() {
+                notes.push(Note::HudCrashed);
+            }
         }
         let user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty())
             || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
@@ -671,6 +736,9 @@ impl Plan {
             && let Some(mode) = super::driver::cpu_page_tables()
         {
             notes.push(Note::page_tables(mode));
+        }
+        if driver.selected_gpu(settings, &super::driver::gpus()).map(super::nouveau::of) == Some(super::nouveau::Module::Older) {
+            notes.push(Note::module());
         }
         if driver.family == Family::Radv {
             notes.extend(gpu_dump_note());
@@ -706,9 +774,18 @@ impl Plan {
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
+        let ram_mib = crate::shared_memory::meminfo_mib("MemTotal");
+        let reserve = title_reserve(
+            settings.run.keep_free.mib(),
+            ram_mib,
+            settings.dev.unified_nvidia && driver.is_proprietary_nvidia(&settings),
+            matches!(resolved.origins.of("run.keep_free"), Source::Default),
+        );
+        let memory_max_mib = budget(ram_mib, reserve);
+        let sharing_mib = memory_max_mib - budget(ram_mib, settings.run.keep_free.mib());
         let step_room = crate::shared_memory::step_room_mib(&gpus, settings.driver.gpu, available);
-        let memory_max_mib = budget(crate::shared_memory::meminfo_mib("MemTotal"), settings.run.keep_free.mib())
-            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu);
+        let memory_max_mib = memory_max_mib
+            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu, driver.family == Family::Radv);
         let step_memory_max_mib = budget(step_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {
@@ -721,6 +798,7 @@ impl Plan {
             driver,
             scope,
             memory_max_mib,
+            sharing_mib,
             step_memory_max_mib,
             compile_memory_max_mib,
             stamp,
@@ -734,9 +812,16 @@ impl Plan {
     }
 
     pub fn steps(&self) -> Steps {
+        let mut env = env(&self.settings, &self.driver, false, false);
+        if crate::settings::switched(&self.settings, &self.driver, &pengvin_gpu::d3d12x::precompile::ONE_CACHE)
+            && self.driver.is_proprietary_nvidia(&self.settings)
+            && !self.settings.driver.env.keys().any(|key| key.as_str() == NVIDIA_CACHE)
+        {
+            env.insert(NVIDIA_CACHE.to_owned(), "0".to_owned());
+        }
         Steps {
             exe: self.exe.clone(),
-            env: env(&self.settings, &self.driver, false, false),
+            env,
             game: self.game.clone(),
             stamp: self.stamp.clone(),
             memory_mib: self.step_memory_max_mib,

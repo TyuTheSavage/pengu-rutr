@@ -25,10 +25,9 @@ const float ENOUGH = 0.25;
 const ivec2 NODES = ivec2(5, 7);
 struct Node {
     float inverseDepth;
-    vec3 ray;
     vec3 normal;
     vec3 light;
-    bool through;
+    // Whether its light is that of a thin surface, and which pixels around have such light.
     uint lit;
 };
 shared Node nodes[NODES.x * NODES.y];
@@ -43,19 +42,21 @@ vec3 color;
 float mass, near;
 
 Node nodeAt(ivec2 node, ivec2 last, vec2 invSize) {
-    Node none = Node(0.0, vec3(0.0), vec3(0.0), vec3(0.0), false, 0u);
+    Node none = Node(0.0, vec3(0.0), vec3(0.0), 0u);
     if (any(lessThan(node, ivec2(0))) || any(greaterThan(node, last))) return none;
     ivec2 q = node * 4;
     float d = texelFetch(depth, q, 0).x;
     vec3 clean = texelFetch(filtered, node, 0).rgb;
+    vec4 material = texelFetch(normalGloss, q, 0);
+    float side = texelFetch(given, node, 0).a;
     none.lit = right.w > 0.0 ? texelFetch(lit, node, 0).x : 0u;
     if (d <= 0.0 || !all(greaterThanEqual(clean, vec3(0.0))) || any(isinf(clean))) return none;
-    return Node(inverseZ(d), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(texelFetch(normalGloss, q, 0))), clean,
-                right.w > 0.0 && texelFetch(given, node, 0).a < 0.0, none.lit);
+    return Node(inverseZ(d), direction(octahedron(material)), clean,
+                none.lit | (right.w > 0.0 && side < 0.0 ? 1u << 16 : 0u));
 }
 
-void gather(Point own, int index, float weight, bool through) {
-    if (weight <= 0.0 || nodes[index].through != through || !sameSurface(own, nodes[index].inverseDepth, nodes[index].ray)) return;
+void gather(Point own, int index, float weight, bool through, vec3 ray) {
+    if (weight <= 0.0 || ((nodes[index].lit >> 16) != 0u) != through || !sameSurface(own, nodes[index].inverseDepth, ray)) return;
     float alike = dot(own.normal, nodes[index].normal), full = weight;
     weight *= max(smoothstep(0.95, 1.0, alike), UNLIKE * max(alike, 0.0));
     if (weight <= 0.0) return;
@@ -64,24 +65,31 @@ void gather(Point own, int index, float weight, bool through) {
     mass += weight;
 }
 
-// The filter's light at a pixel, and what remains of its own where too few texels are of its surface.
-vec3 filteredAt(Point own, int node, vec2 f, bool through, vec3 source) {
+void gatherAt(Point own, int node, vec2 f, bool through) {
+    // Two texels of the filter lie four pixels apart.
+    vec2 step = 8.0 / vec2(textureSize(depth, 0));
+    vec3 across = right.xyz * step.x, down = -up.xyz * step.y, first = own.ray - f.x * across - f.y * down;
     color = vec3(0.0);
     mass = near = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 offset = ivec2(i & 1, i >> 1);
         vec2 w = mix(1.0 - f, f, vec2(offset));
-        gather(own, node + offset.y * NODES.x + offset.x, w.x * w.y, through);
+        gather(own, node + offset.y * NODES.x + offset.x, w.x * w.y, through, first + float(offset.x) * across + float(offset.y) * down);
     }
     if (mass < ENOUGH) {
         for (int y = -1; y <= 2; ++y) {
             for (int x = -1; x <= 2; ++x) {
                 if (x >= 0 && x <= 1 && y >= 0 && y <= 1) continue;
                 vec2 away = vec2(x, y) - f;
-                gather(own, node + y * NODES.x + x, 0.25 * exp2(-dot(away, away)), through);
+                gather(own, node + y * NODES.x + x, 0.25 * exp2(-dot(away, away)), through, first + float(x) * across + float(y) * down);
             }
         }
     }
+}
+
+// The filter's light at a pixel, and what remains of its own where too few texels are of its surface.
+vec3 filteredAt(Point own, int node, vec2 f, bool through, vec3 source) {
+    gatherAt(own, node, f, through);
     return mass > 0.0 ? mix(source, color / mass, min(1.0, near / ENOUGH)) : source;
 }
 
@@ -105,18 +113,35 @@ float detail(ivec2 at, float now) {
     return mix(all > 0.01 ? sum / all : 1.0, min(now, BRIGHTEST), 1.0 / LONGEST);
 }
 
-// Whether a pixel without thin light lies in a surface that has it.
-bool inThin(ivec2 at, ivec2 corner, float inverseDepth) {
-    int around = 0;
-    for (int i = 0; i < 4; ++i) {
-        ivec2 q = at + ivec2(i == 0 ? 1 : i == 1 ? -1 : 0, i == 2 ? 1 : i == 3 ? -1 : 0);
-        if (pattern == 1u) q.y = q.y * 2 + (q.x & 1);
-        ivec2 node = (q + 2 >> 2) - corner, bit = q + 2 & 3;
-        if ((nodes[node.y * NODES.x + node.x].lit >> (bit.y * 4 + bit.x) & 1u) == 0u) continue;
-        float d = texelFetch(depth, q, 0).x;
-        if (d > 0.0 && abs(inverseZ(d) - inverseDepth) <= 0.02 * inverseDepth) ++around;
+const int AROUND = 4, WIDE = int(gl_WorkGroupSize.x) + 2 * AROUND;
+shared uvec2 raw[WIDE * WIDE];
+
+// The light of thin surfaces has six and five bits after the point: a word holds it as it is.
+uint packed(vec3 c) {
+    uvec3 h = uvec3(packHalf2x16(vec2(c.r, 0.0)), packHalf2x16(vec2(c.g, 0.0)), packHalf2x16(vec2(c.b, 0.0)));
+    return h.r >> 4 | h.g >> 4 << 11 | h.b >> 5 << 22;
+}
+vec3 unpacked(uint v) {
+    return vec3(unpackHalf2x16((v & 2047u) << 4).x, unpackHalf2x16((v >> 11 & 2047u) << 4).x, unpackHalf2x16(v >> 22 << 5).x);
+}
+shared uint anyAlone;
+
+float inverseAt(ivec2 at, ivec2 size) {
+    ivec2 pixel = pattern == 1u ? ivec2(at.x, at.y * 2 + (at.x & 1)) : at;
+    float d = all(greaterThanEqual(pixel, ivec2(0))) && all(lessThan(pixel, size)) ? texelFetch(depth, pixel, 0).x : 0.0;
+    return d > 0.0 ? inverseZ(d) : 0.0;
+}
+
+vec3 gatheredAround(ivec2 local, float inverseDepth, vec3 source) {
+    vec4 sum = vec4(0.0);
+    for (int y = -AROUND; y <= AROUND; ++y) {
+        for (int x = -AROUND; x <= AROUND; ++x) {
+            uvec2 one = raw[(local.y + AROUND + y) * WIDE + local.x + AROUND + x];
+            vec4 other = vec4(unpacked(one.x), uintBitsToFloat(one.y));
+            if (other.rgb != vec3(0.0) && abs(other.a - inverseDepth) <= 0.02 * inverseDepth) sum += vec4(other.rgb, 1.0);
+        }
     }
-    return around >= 3;
+    return sum.a > 0.0 ? sum.rgb / sum.a : source;
 }
 
 void main() {
@@ -127,30 +152,32 @@ void main() {
     int index = int(gl_LocalInvocationIndex);
     if (index < NODES.x * NODES.y)
         nodes[index] = nodeAt(corner + ivec2(index % NODES.x, index / NODES.x), last, invSize);
-    if (index == 0) anyThrough = 0u;
+    if (index == 0) anyThrough = anyAlone = 0u;
     barrier();
-    if (index < NODES.x * NODES.y && nodes[index].through) atomicOr(anyThrough, 1u);
+    if (index < NODES.x * NODES.y && nodes[index].lit != 0u) atomicOr(anyThrough, 1u);
     barrier();
 
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(at, imageSize(radiance)))) return;
     ivec2 pixel = pattern == 1u ? ivec2(at.x, at.y * 2 + (at.x & 1)) : at;
-    if (any(greaterThanEqual(pixel, size))) return;
-    float d = texelFetch(depth, pixel, 0).x, share = 0.0;
-    if (d <= 0.0) {
-        imageStore(after, at, vec4(0.0));
-        return;
-    }
-    Point own = Point(inverseZ(d), viewRay((vec2(pixel) + 0.5) * invSize),
-                      direction(octahedron(texelFetch(normalGloss, pixel, 0))));
-    ivec2 local = (pixel >> 2) - corner;
-    int node = local.y * NODES.x + local.x;
-    vec2 f = vec2(pixel & 3) * 0.25;
-    if (anyThrough != 0u) {
-        vec3 source = imageLoad(thin, at).rgb;
-        if (source != vec3(0.0) || inThin(at, corner, own.inverseDepth)) {
+    bool inside = all(lessThan(at, imageSize(radiance))) && all(lessThan(pixel, size)), alone = false;
+    vec4 material = texelFetch(normalGloss, pixel, 0);
+    float d = inside ? texelFetch(depth, pixel, 0).x : 0.0, share = 0.0, covered = 0.0;
+    Point own = Point(0.0, vec3(0.0), vec3(0.0));
+    vec3 source = vec3(0.0), clean = vec3(0.0);
+    if (d > 0.0) {
+        own = Point(inverseZ(d), viewRay((vec2(pixel) + 0.5) * invSize), direction(octahedron(material)));
+        ivec2 local = (pixel >> 2) - corner;
+        int node = local.y * NODES.x + local.x;
+        vec2 f = vec2(pixel & 3) * 0.25;
+        if (anyThrough != 0u) source = imageLoad(thin, at).rgb;
+        if (source != vec3(0.0)) {
             vec3 light = filteredAt(own, node, f, true, source);
             if (mass > 0.0) {
+                clean = color / mass;
+                covered = min(1.0, near / ENOUGH);
+            }
+            alone = covered < 1.0;
+            if (!alone) {
                 // The rays of the other half of a checkerboard are not here.
                 if (pattern == 0u) {
                     share = detail(at, luma(source) / max(luma(light), 1e-6));
@@ -159,9 +186,31 @@ void main() {
                 imageStore(thin, at, vec4(light, 0.0));
             }
         }
+        gatherAt(own, node, f, false);
+        if (mass > 0.0) {
+            vec3 light = color / mass;
+            // Nearly none needs its own light.
+            if (near < ENOUGH) light = mix(unpackLight(imageLoad(radiance, at).x), light, near / ENOUGH);
+            imageStore(radiance, at, uvec4(packLight(light)));
+        }
     }
     // Also where there is no thin light, or what an earlier frame left would count for the next.
-    imageStore(after, at, vec4(share));
-    vec3 light = filteredAt(own, node, f, false, unpackLight(imageLoad(radiance, at).x));
-    if (mass > 0.0) imageStore(radiance, at, uvec4(packLight(light)));
+    if (inside) imageStore(after, at, vec4(share));
+
+    if (alone) atomicOr(anyAlone, 1u);
+    barrier();
+    if (anyAlone != 0u) {
+        ivec2 first = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) - AROUND;
+        for (int i = index; i < WIDE * WIDE; i += int(gl_WorkGroupSize.x * gl_WorkGroupSize.y)) {
+            ivec2 q = first + ivec2(i % WIDE, i / WIDE);
+            float inverse = inverseAt(q, size);
+            vec3 light = inverse > 0.0 ? imageLoad(thin, q).rgb : vec3(0.0);
+            raw[i] = uvec2(packed(light), floatBitsToUint(inverse));
+        }
+    }
+    barrier();
+    if (alone) {
+        vec3 around = gatheredAround(ivec2(gl_LocalInvocationID.xy), own.inverseDepth, source);
+        imageStore(thin, at, vec4(mix(around, clean, covered), 0.0));
+    }
 }

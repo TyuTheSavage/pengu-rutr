@@ -1,5 +1,6 @@
 use super::lane_path::guarded_arm;
 use super::{BasicBlock, Cond, Effects, Encoding, Fields, LoweringCtx, Operand, Region, Sgprs, SpirvError};
+use crate::gfx10::effects::Vgprs;
 use crate::spirv::cfg::LiveScalars;
 use std::collections::{HashMap, HashSet};
 
@@ -202,13 +203,28 @@ impl LoweringCtx<'_> {
         then_body: &'a Region,
         else_body: Option<&'a Region>,
     ) -> Option<(&'a Region, Active)> {
-        if !self.b.project_masks || self.w64.active() && !self.w64.guards.contains(&header) || self.cfg.uses_dynamic_vgprs
+        if !self.b.project_masks || self.w64.folded || self.w64.active() && !self.w64.guards.contains(&header) || self.cfg.uses_dynamic_vgprs
             || self.lane_gate.is_some() || self.in_region || self.coherent || self.opts.variants.is_some()
             || self.wave64 && self.opts.vgprs != 0 && self.cfg.max_vgpr > self.opts.vgprs
         {
             return None;
         }
         self.prove_arm(header, then_body, else_body)
+    }
+
+    /// The rays of an arm are not among its instructions.
+    fn traces_or_merges(&self, body: &Region) -> bool {
+        match body {
+            Region::Block(b) | Region::End(b) => self.rq.is_query_header(*b) || self.rq.merged_by_block.contains_key(b),
+            Region::Seq(items) | Region::Dispatch(items) => items.iter().any(|r| self.traces_or_merges(r)),
+            Region::If { header, then_body, else_body, .. } => {
+                self.traces_or_merges(&Region::Block(*header))
+                    || self.traces_or_merges(then_body)
+                    || else_body.as_deref().is_some_and(|r| self.traces_or_merges(r))
+            }
+            Region::Loop(body) => self.traces_or_merges(body),
+            Region::Break | Region::Continue | Region::Return | Region::Exit(_) => false,
+        }
     }
 
     fn prove_arm<'a>(
@@ -218,6 +234,9 @@ impl LoweringCtx<'_> {
         else_body: Option<&'a Region>,
     ) -> Option<(&'a Region, Active)> {
         let (exit, body) = guarded_arm(&self.cfg.blocks[header], then_body, else_body)?;
+        if self.rq.is_active() && self.traces_or_merges(body) {
+            return None;
+        }
         let live = *self.sgpr_live_in.get(exit)?;
         let mut bits = Predicates::default();
         let entry = bits.atom()?;
@@ -232,13 +251,21 @@ impl LoweringCtx<'_> {
         Some((body, proof.prove(body, live)?))
     }
 
-    pub(crate) fn emit_lanes(&mut self, body: &Region, active: Active) -> Result<bool, SpirvError> {
+    pub(crate) fn emit_lanes(&mut self, body: &Region, active: Active, idle: Vgprs) -> Result<bool, SpirvError> {
         let participating = self.exec_active();
         let first = self.b.alloc_id();
         let join = self.b.alloc_id();
+        let skip = if idle == Vgprs::NONE { join } else { self.b.alloc_id() };
         let saved = self.cache.clone();
         self.b.selection_merge_lanes(join);
-        self.b.branch_cond(participating, first, join);
+        self.b.branch_cond(participating, first, skip);
+        if skip != join {
+            self.b.label(skip);
+            self.enter_dom_arm(Some(&saved));
+            self.drop_vgprs(idle);
+            self.b.branch(join);
+            self.pop_written_track();
+        }
         self.b.label(first);
         self.enter_dom_arm(Some(&saved));
         self.lane_domains.push(active);

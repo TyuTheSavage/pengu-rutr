@@ -310,7 +310,7 @@ struct BenchmarkPanel {
     regions: Option<Arc<[VkBufferImageCopy2]>>,
 }
 
-pub use pengvin_core::hud::TypingView;
+pub use pengvin_core::hud::{Labels, TypingView};
 
 #[derive(Default)]
 pub struct Status {
@@ -332,11 +332,11 @@ impl BenchmarkLayer {
     fn same_picture(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Curtain, Self::Curtain) => true,
-            (Self::Landing(a), Self::Landing(b)) => Arc::ptr_eq(a, b),
+            (Self::Landing(a, a_labels), Self::Landing(b, b_labels)) => Arc::ptr_eq(a, b) && a_labels == b_labels,
             (Self::PreparationError(a), Self::PreparationError(b)) => Arc::ptr_eq(a, b),
             (Self::Typing(a), Self::Typing(b)) => a == b,
-            (Self::Results(a, a_export, a_focus), Self::Results(b, b_export, b_focus)) => {
-                Arc::ptr_eq(a, b) && a_export == b_export && a_focus == b_focus
+            (Self::Results(a, a_export, a_focus, a_labels), Self::Results(b, b_export, b_focus, b_labels)) => {
+                Arc::ptr_eq(a, b) && a_export == b_export && a_focus == b_focus && a_labels == b_labels
             }
             _ => false,
         }
@@ -691,7 +691,7 @@ impl Hud {
             let mut regions = None;
             let canvas = match &layer {
                 BenchmarkLayer::Curtain => results::curtain(output),
-                BenchmarkLayer::Landing(availability) => layout::landing_hint(output, availability),
+                BenchmarkLayer::Landing(availability, labels) => layout::landing_hint(output, availability, *labels),
                 BenchmarkLayer::PreparationError(reason) => {
                     layout::benchmark_hint(output, "Benchmark could not start", Some(reason))
                 }
@@ -702,8 +702,8 @@ impl Hud {
                     canvas
                 }
 
-                BenchmarkLayer::Results(report, export, focus) => {
-                    results::paint(report, export, *focus, output)
+                BenchmarkLayer::Results(report, export, focus, labels) => {
+                    results::paint(report, export, *focus, *labels, output)
                 }
                 BenchmarkLayer::None => unreachable!(),
             };
@@ -730,7 +730,7 @@ impl Hud {
             self.benchmark_uploaded[slot] = Some(encoding);
         }
         let (width, height) = (canvas.width as u32, canvas.height as u32);
-        let offset = if matches!(panel.layer, BenchmarkLayer::Landing(_) | BenchmarkLayer::PreparationError(_)) {
+        let offset = if matches!(panel.layer, BenchmarkLayer::Landing(..) | BenchmarkLayer::PreparationError(_)) {
             let margin = output.1 / 24;
             (margin.min(output.0 - width), (output.1 - height).saturating_sub(margin))
         } else if matches!(panel.layer, BenchmarkLayer::Typing(_)) {

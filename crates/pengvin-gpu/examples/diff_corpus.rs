@@ -13,7 +13,8 @@ use pengvin_shader::gfx10::exec::{OPAQUE, Program, Trap, Wave};
 use pengvin_shader::gfx10::{Fields, Operand};
 use pengvin_shader::harness::generate::{self, BACKGROUND, Outcome, Ready, SLICE, SPAN, Seed, WINDOW};
 use pengvin_shader::harness::{Finding, Layout, existing, Mode, PUSH_BUDGET, PUSH_COUNT, PUSH_DWORDS, PUSH_FROM, PUSH_HIGH, PUSH_IN, PUSH_LOW, PUSH_OUT, PUSH_TRACE, PUSH_TRASH, Record, Severity, compare_memory, corpus, first_divergence, writers};
-use pengvin_shader::{HostGfx, ShaderStage, translate_gfx10_to_spirv};
+use pengvin_shader::spirv::Addresses;
+use pengvin_shader::{HostGfx, ShaderStage, Target, translate_gfx10_to_spirv};
 
 const SLOTS: usize = 64;
 const CASES: usize = SLOTS - 1;
@@ -263,6 +264,7 @@ struct Options {
     seeds: usize,
     rounds: usize,
     host: HostGfx,
+    target: Target,
     verbose: bool,
     dry: bool,
     cross: bool,
@@ -346,11 +348,10 @@ fn traced(
 ) -> Result<Option<pengvin_shader::harness::Divergence>, String> {
     let TraceCase { layout, stage, ready, slot } = *case;
     let mut options = stage.options.clone();
-    options.target.gfx = o.host;
-    runner.context().host().shader_facts.apply(&mut options.target);
+    options.target = o.target;
     options.harness = Some(Mode { trace: true, block, loads: None });
     let compiled = translate_gfx10_to_spirv(&stage.code, &options).map_err(|e| format!("trace variant refused: {e}"))?;
-    let pipeline = runner.pipeline(&compiled.words, stage.options.wave64).map_err(|e| format!("trace variant did not build: {e}"))?;
+    let pipeline = runner.pipeline_for_target(&compiled.words, stage.options.wave64, &options.target).map_err(|e| format!("trace variant did not build: {e}"))?;
     for p in program.points.iter_mut() {
         *p = false;
     }
@@ -521,8 +522,7 @@ fn check(runner: &Runner, worker: &mut Worker, stage: &corpus::Stage, o: &Option
     let layout = Layout::of(&program);
     row.insts = program.insts.len();
     let mut options = stage.options.clone();
-    options.target.gfx = o.host;
-    runner.context().host().shader_facts.apply(&mut options.target);
+    options.target = o.target;
     options.harness = Some(Mode { trace: false, block: None, loads: None });
     let compiled = match translate_gfx10_to_spirv(&stage.code, &options) {
         Ok(c) => c,
@@ -564,7 +564,7 @@ fn check(runner: &Runner, worker: &mut Worker, stage: &corpus::Stage, o: &Option
         row.verdict = "dry";
         return row;
     }
-    let pipeline = match runner.pipeline(&compiled.words, stage.options.wave64) {
+    let pipeline = match runner.pipeline_for_target(&compiled.words, stage.options.wave64, &options.target) {
         Ok(p) => p,
         Err(e) => {
             row.verdict = "unbuilt";
@@ -657,7 +657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut report: Option<PathBuf> = None;
     let mut journal: Option<PathBuf> = None;
     let mut forms: Option<PathBuf> = None;
-    let mut o = Options { seeds: 6, rounds: 40, host: HostGfx::Gfx12, verbose: false, dry: false, cross: false, view: None };
+    let mut o = Options { seeds: 6, rounds: 40, host: HostGfx::Gfx12, target: Target::default(), verbose: false, dry: false, cross: false, view: None };
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().unwrap_or_default();
@@ -687,6 +687,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = VkContext::global().expect("Vulkan");
     if let Some(h) = ctx.host().generation() {
         o.host = h;
+        o.target.gfx = h;
+        ctx.host().shader_facts.apply(&mut o.target);
+    } else {
+        o.target = Target { addresses: Addresses::Identity, ..ctx.host().shader_target().expect("a target for this card") };
+        o.host = o.target.gfx;
     }
     let (journal_file, seen, rows) = if let Some(path) = &journal {
         let header = o.journal_header(&dump, (ctx.host().card.vendor, ctx.host().card.device));

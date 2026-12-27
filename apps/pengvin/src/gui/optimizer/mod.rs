@@ -72,7 +72,6 @@ impl Review {
 
 fn field<T: Copy + PartialEq>(
     key: &str,
-    title: &str,
     values: &[T],
     choice: Option<T>,
     label: impl Fn(T) -> String,
@@ -93,7 +92,7 @@ fn field<T: Copy + PartialEq>(
     };
     SetupChoice {
         key: s(key),
-        label: s(title),
+        label: s(settings::title(key)),
         options: strings(labels),
         enabled,
         selected: selected as i32,
@@ -151,18 +150,16 @@ impl Dialog {
         ui.set_fields(view::model(vec![
             field(
                 "display.output",
-                en("Output resolution"),
                 &self.outputs,
                 output,
                 |v| match v {
-                    Output::Monitor => said(en("Match monitor ({width} × {height})"), &[("width", &w.to_string()), ("height", &h.to_string())]),
+                    Output::Monitor => said(en("Match Monitor ({width} × {height})"), &[("width", &w.to_string()), ("height", &h.to_string())]),
                     Output::Size(x, y) => format!("{x} × {y}"),
                 },
                 true,
             ),
             field(
                 "display.upscaler",
-                en("Upscaler"),
                 &self.machine.upscalers,
                 upscaler,
                 |v| v.label().into(),
@@ -170,7 +167,6 @@ impl Dialog {
             ),
             field(
                 "display.upscaler_quality",
-                en("Upscaling mode"),
                 self.qualities(),
                 quality,
                 |v| {
@@ -184,7 +180,6 @@ impl Dialog {
             ),
             field(
                 "display.frame_generation",
-                en("Frame generation"),
                 &self.machine.generators,
                 generation,
                 |v| generation_label(settings, v),
@@ -253,7 +248,7 @@ impl Dialog {
                 .expect("known graphics setting");
             let (before, after) = if key == "display.output" {
                 let output_label = |output| match output {
-                    Output::Monitor => en("Match monitor").to_owned(),
+                    Output::Monitor => crate::pengvin_menu::shared::match_monitor().to_owned(),
                     Output::Size(w, h) => format!("{w} × {h}"),
                 };
                 (

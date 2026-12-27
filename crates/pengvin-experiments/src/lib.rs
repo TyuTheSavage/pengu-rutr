@@ -1,4 +1,5 @@
 use pengvin_core::bench_stats;
+use pengvin_core::mesa::{Driver, part_for};
 mod cache;
 mod compiler;
 mod confinement;
@@ -8,9 +9,9 @@ mod executor;
 mod filter;
 mod hardware;
 mod host;
+mod mesa;
 mod model;
 mod quality;
-mod radv;
 mod sandbox;
 mod save;
 pub use save::{Save as BenchmarkSave, confirm_profile, profile_confirmed};
@@ -25,7 +26,7 @@ mod wire;
 use crate::model::{
     Architecture, Collector, Experiment, Plan, Preset, Sample, Settings, Target, Vendor,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use pengvin_link::{hosts, official};
 use serde::Deserialize;
@@ -67,6 +68,8 @@ enum Command {
         key_file: Option<PathBuf>,
         #[arg(long, value_name = "RECEIVER_ID")]
         diagnostics: Option<iroh::EndpointId>,
+        #[arg(long, default_value_t = 0, help = "UDP port to listen on, for a router that forwards it")]
+        port: u16,
     },
     Run {
         source: String,
@@ -137,6 +140,7 @@ enum Gpu {
     Rdna2,
     Rdna3,
     Rdna4,
+    Turing,
     Ampere,
     Ada,
     Blackwell,
@@ -390,6 +394,74 @@ fn rush_hour_digest(file: impl Fn(&str) -> Result<Vec<u8>>) -> Result<String> {
     Ok(route_hash.finalize().to_hex().to_string())
 }
 
+/// The drivers whose part of `patches/mesa.patch` is not the same in every setup.
+struct Differing {
+    radv: bool,
+    nvk: bool,
+}
+
+impl Differing {
+    fn between(patches: &[Vec<u8>]) -> Self {
+        let differs = |driver| {
+            let first = part_for(driver, &patches[0]);
+            patches.iter().any(|patch| part_for(driver, patch) != first)
+        };
+        Self {
+            radv: differs(Driver::Radv),
+            nvk: differs(Driver::Nvk),
+        }
+    }
+
+    /// The driver to build for every setup, if they need one each. `radv` and `named` are the author's: build RADV even
+    /// from equal patches, and take a setup's patch from a revision.
+    fn driver(&self, target: &Target, radv: bool, named: bool) -> Result<Option<Driver>> {
+        let vendor = target.only();
+        let runs = |driver| vendor.is_none_or(|only| only == Vendor::of(driver));
+        Ok(match (self.radv && runs(Driver::Radv), self.nvk && runs(Driver::Nvk)) {
+            _ if radv => Some(Driver::Radv),
+            (true, true) => bail!(
+                "The setups differ in a part of patches/mesa.patch that both drivers use. \
+                 Pick one with --gpu amd for RADV or --gpu nvidia for NVK."
+            ),
+            (true, false) => Some(Driver::Radv),
+            (false, true) => Some(Driver::Nvk),
+            (false, false) if named && !self.radv && !self.nvk => {
+                Some(if vendor == Some(Vendor::Nvidia) { Driver::Nvk } else { Driver::Radv })
+            }
+            (false, false) if vendor == Some(Vendor::Nvidia) && target.driver.to_ascii_lowercase().contains("nouveau") => {
+                Some(Driver::Nvk)
+            }
+            (false, false) => None,
+        })
+    }
+}
+
+/// Stops at two setups that are the same on `target`'s cards, because only a part of the patch they don't use differs.
+/// Cards that are neither AMD's nor NVIDIA's use no part of it.
+fn distinct(sources: &source::Composer, target: &Target, plan: &Plan, trees: &[String], patches: &[Vec<u8>]) -> Result<()> {
+    let driver = match target.only() {
+        Some(Vendor::Amd) => Some(Driver::Radv),
+        Some(Vendor::Nvidia) => Some(Driver::Nvk),
+        Some(Vendor::Intel | Vendor::Other) => None,
+        None => return Ok(()),
+    };
+    for b in 1..trees.len() {
+        for a in 0..b {
+            let same = patches[a] != patches[b]
+                && driver.is_none_or(|driver| part_for(driver, &patches[a]) == part_for(driver, &patches[b]))
+                && plan.variants[a].config == plan.variants[b].config
+                && sources.changed(&trees[a], &trees[b])?.iter().all(|path| path == "patches/mesa.patch");
+            ensure!(
+                !same,
+                "Setups {} and {} only differ in a part of patches/mesa.patch that these graphics cards don't use",
+                a,
+                b
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Spec {
     fn sweep(&mut self, settings: &[String], params: &[String]) -> Result<()> {
         if settings.is_empty() && params.is_empty() {
@@ -523,8 +595,9 @@ impl Spec {
         let mut inputs = Vec::new();
         let mut reference = None;
         let mut route = None;
-        let mut patch_ids = Vec::new();
-        let mut build_radv = self.build_radv;
+        let mut mesa_patches = Vec::new();
+        let mut mesa_named = false;
+        let mut trees = Vec::new();
         for v in variants {
             let source = sources.pin(&v.source)?;
             let merge = v.merge.as_deref().map(|r| sources.pin(r)).transpose()?;
@@ -549,7 +622,7 @@ impl Spec {
             let mesa = v.mesa.as_deref().map(|r| sources.pin(r)).transpose()?;
             let tree = match &mesa {
                 Some(from) => {
-                    build_radv = true;
+                    mesa_named = true;
                     sources.with_mesa(&tree, from)?
                 }
                 None => tree,
@@ -563,12 +636,9 @@ impl Spec {
             }
             let base = reference.get_or_insert_with(|| tree.clone());
             let changed = sources.changed(base, &tree)?;
-            build_radv |= changed.iter().any(|p| p == "patches/mesa.patch");
-            let patch = sources
-                .file(&tree, "patches/mesa.patch")
-                .ok()
-                .map(|data| model::digest(&data));
-            patch_ids.push(patch.clone());
+            let mesa_patch = sources.file(&tree, "patches/mesa.patch").ok();
+            let patch = mesa_patch.as_deref().map(model::digest);
+            mesa_patches.push(mesa_patch.unwrap_or_default());
             ensure!(
                 self.pr.is_none() || merge.is_none() || !changed.is_empty(),
                 "the PR makes no change to the selected build inputs"
@@ -577,6 +647,7 @@ impl Spec {
                 prepared.insert(tree.clone(), sources.prepare(&tree, bases, blobs)?);
             }
             let build = prepared[&tree].clone();
+            trees.push(tree.clone());
             let has = |path| sources.file(&tree, path).is_ok();
             let runtime = has("crates/pengvin-core/src/measurement.rs");
             let instruments = has("crates/pengvin-core/src/measurement/instruments.rs");
@@ -625,32 +696,33 @@ impl Spec {
             });
         }
         let mut target = self.target;
-        if build_radv {
+        let differing = Differing::between(&mesa_patches);
+        let driver = differing.driver(&target, self.build_radv, mesa_named)?;
+        if let Some(driver) = driver {
+            let vendor = Vendor::of(driver);
             ensure!(
-                target.vendor.is_none_or(|v| v == Vendor::Amd)
-                    && target.architectures.iter().all(|a| matches!(
-                        a,
-                        Architecture::Rdna2 | Architecture::Rdna3 | Architecture::Rdna4
-                    )),
-                "a Mesa comparison requires AMD GPUs"
+                target.vendor.is_none_or(|v| v == vendor)
+                    && target.architectures.iter().all(|a| a.vendor() == vendor),
+                "a comparison of {} builds requires {}",
+                driver.name(),
+                match driver {
+                    Driver::Radv => "AMD GPUs",
+                    Driver::Nvk => "NVIDIA GPUs",
+                }
             );
-            target.vendor = Some(Vendor::Amd);
-            let patches = patch_ids
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .context("a setup lacks patches/mesa.patch")?;
-            settings.radv = Some(radv::Plan::new(patches));
+            target.vendor = Some(vendor);
+        }
+        if !self.build_radv {
+            distinct(&sources, &target, &plan, &trees, &mesa_patches)?;
+        }
+        if let Some(driver) = driver {
+            ensure!(mesa_patches.iter().all(|patch| !patch.is_empty()), "a setup lacks patches/mesa.patch");
+            settings.mesa = Some(mesa::Plan::new(driver, mesa_patches));
         }
         let gameplay = settings.launches_title();
-        let minimum = if settings.native() {
-            ensure!(every(&inputs, "view_checks") && every(&inputs, "instruments"),
-                "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
-            if settings.scenario == model::Scenario::RushHour {
-                model::FULL_RUSH_HOUR
-            } else {
-                model::VERIFIED
-            }
-        } else if gameplay { save::PROTOCOL } else { 1 };
+        ensure!(!settings.native() || every(&inputs, "view_checks") && every(&inputs, "instruments"),
+            "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
+        let minimum = model::UDEV_SOURCES.max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol));
         let min_protocol = self.min_protocol.unwrap_or(minimum);
         ensure!(min_protocol >= minimum, "This route requires protocol {minimum}");
         let exp = Experiment {
@@ -759,6 +831,7 @@ async fn create(
             Gpu::Rdna2 => target.architectures.push(Architecture::Rdna2),
             Gpu::Rdna3 => target.architectures.push(Architecture::Rdna3),
             Gpu::Rdna4 => target.architectures.push(Architecture::Rdna4),
+            Gpu::Turing => target.architectures.push(Architecture::Turing),
             Gpu::Ampere => target.architectures.push(Architecture::Ampere),
             Gpu::Ada => target.architectures.push(Architecture::Ada),
             Gpu::Blackwell => target.architectures.push(Architecture::Blackwell),
@@ -994,6 +1067,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
     if let Command::Host {
         key_file,
         diagnostics,
+        port,
     } = cli.command
     {
         pengvin_link::Access::check()?;
@@ -1015,7 +1089,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
             );
         }
         confinement::restrict(&path)?;
-        return runtime()?.block_on(host::serve(path, key, diagnostics));
+        return runtime()?.block_on(host::serve(path, key, diagnostics, port));
     }
     let repo = cli.checkout.unwrap_or(std::env::current_dir()?);
     runtime()?.block_on(dispatch(cli.command, path, repo, services))

@@ -275,7 +275,7 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    static RESCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static RESCANS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     static WRITEBACKS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -303,14 +303,14 @@ fn cpu_pool_writeback(regs: &SiteRegs) -> bool {
 }
 
 fn announce_writeback(regs: &SiteRegs, vendor: Option<u32>) {
+    let (at, len) = (regs.rcx as u64, regs.rdx as u64);
     if vendor == Some(NVIDIA) && cpu_pool_writeback(regs) {
-        pengvin_gpu::um::rescan_cpu_writes();
+        pengvin_gpu::um::rescan_cpu_writes(at, len);
         #[cfg(test)]
-        RESCANS.set(RESCANS.get() + 1);
+        RESCANS.with_borrow_mut(|ranges| ranges.push((at, len)));
         return;
     }
     // Indirect argument resets can match the last CPU copy even after the GPU advanced the counts.
-    let (at, len) = (regs.rcx as u64, regs.rdx as u64);
     pengvin_gpu::um::writeback(at, len);
     #[cfg(test)]
     WRITEBACKS.with_borrow_mut(|ranges| ranges.push((at, len)));
@@ -342,6 +342,7 @@ extern "win64" fn seen(kind: usize, saved: *const Saved) {
     if let Outcome::Told(at, len) = outcome {
         #[cfg(test)]
         TOLD.with_borrow_mut(|told| told.push((at, len)));
+        pengvin_linux::mem::far::told(at, len);
         if span == Span::RcxCount {
             announce_writeback(&regs, pengvin_gpu::device_vendor_id());
         }
@@ -434,6 +435,25 @@ unsafe fn place_all(sites: &[(&str, usize, WriteSite)]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn target(at: usize, code: &[u8], call: usize) -> usize {
+    let displacement = i32::from_le_bytes([code[call + 1], code[call + 2], code[call + 3], code[call + 4]]);
+    (at + call + 5).wrapping_add_signed(displacement as isize)
+}
+
+fn record_writers(base: usize, w: &TitleWrites) -> Vec<std::ops::Range<usize>> {
+    const PACK: usize = 0x80;
+    let packed = w.entity_transform;
+    let pack = target(base + packed.rva, packed.code, packed.at - 5);
+    let mut out = vec![pack..pack + PACK];
+    for site in [w.entity_z, w.entity_distance] {
+        let at = base + site.site();
+        let call = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
+        let stub = target(at, call, 0);
+        out.push(stub..stub + site.before);
+    }
+    out
+}
+
 /// Places every site of `w` in the image at `base`; on an error the sites already placed get
 /// their bytes back.
 ///
@@ -444,6 +464,7 @@ pub(crate) unsafe fn install(base: usize, w: &TitleWrites) -> anyhow::Result<()>
     let sites = w.sites().map(|(name, site)| (name, base + site.site(), site));
     // SAFETY: the checked retail sites (`pengvin_game::hooks` documents each), not running.
     unsafe { place_all(&sites) }?;
+    pengvin_linux::mem::far::keep_writes(pengvin_gpu::um::records_in_ram, record_writers(base, w));
     pengvin_gpu::um::arena::told();
     // This leaf has no .pdata entry. The hook table checks the whole function
     // before place_all replaces its opening LEA with the observer call.
@@ -715,9 +736,9 @@ mod tests {
         };
 
         let pool_return = base + 0x267_829D;
-        RESCANS.set(0);
+        RESCANS.take();
         assert!(flush(0x10DE, pool_return, 0x7000_0000, 8).is_empty());
-        assert_eq!(RESCANS.get(), 1);
+        assert_eq!(RESCANS.take(), [(0x7000_0000, 8)]);
         for (vendor, ret, at, len) in [
             (0x1002, pool_return, 0x7000_0000, 8),
             (0x10DE, base + 0x267_828A, 0x7000_0000, 8),
@@ -729,7 +750,7 @@ mod tests {
         }
         image.as_mut_slice().unwrap()[0x267_828A] ^= 1;
         assert_eq!(flush(0x10DE, pool_return, 0x7000_0000, 8), [(0x7000_0000, 8)]);
-        assert_eq!(RESCANS.get(), 1);
+        assert!(RESCANS.take().is_empty());
     }
 
     #[test]

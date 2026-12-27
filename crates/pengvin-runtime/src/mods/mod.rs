@@ -5,6 +5,7 @@
 
 pub mod audio;
 mod actions;
+mod calls;
 mod canvases;
 mod code;
 mod commands;
@@ -66,7 +67,7 @@ pub use last_load::{LastLoad, last_loads};
 pub use packages::{
     DiscoveredMod, HookCollision, ModFile, ModStatus, PackagePlan, data_dir,
     discover as discover_packages, inventory, migrate_legacy_state,
-    save_enabled_override, switched_on,
+    save_enabled_override, switch, switched_on,
 };
 pub use pengvin_mod as api;
 pub use pengvin_mod::input::{Pad, PadVendor};
@@ -687,6 +688,7 @@ impl ModContext {
             },
             phone: phone::api(ctx_ptr),
             files: files::api(ctx_ptr),
+            calls: calls::api(ctx_ptr),
         }
     }
 
@@ -699,6 +701,7 @@ impl ModContext {
         let services = &session.services;
         self.screens.close();
         phone::close_owner(&self.calls);
+        calls::close_owner(&self.calls);
         if services.graphics { tex::release_custom_bc7(&self.calls, callbacks.is_some()); }
         self.watchers.unwatch_all();
         self.audio.stop_taps();
@@ -2434,15 +2437,13 @@ pub unsafe fn load(
     // Before any mod starts, and so before the card opens: see `programs`.
     let plan = discover_packages(folder);
     if plan.load_order.is_empty() {
-        // What the player changed on the phone needs no mod.
-        if crate::phone::kept_in(folder) {
-            TITLE_BASE.store(base, Ordering::Release);
-            TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
-            // SAFETY: the caller's promise.
-            if unsafe { natives::prepare(folder, base, info) }.is_ok() {
-                let title = exe.parent().unwrap_or(Path::new("."));
-                crate::phone::start(base, title, folder);
-            }
+        // The phone turns, and is as the player changed it, without any mod.
+        TITLE_BASE.store(base, Ordering::Release);
+        TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
+        // SAFETY: the caller's promise.
+        if unsafe { natives::prepare(folder, base, info) }.is_ok() {
+            let title = exe.parent().unwrap_or(Path::new("."));
+            crate::phone::start(base, title, folder);
         }
         phone_ready(&[]);
         return Ok(());
@@ -2673,10 +2674,6 @@ pub fn set_window_focused(focused: bool) {
 
 pub fn set_pad_vendor(slot: usize, vendor: PadVendor) {
     input::state().set_pad_vendor(slot, vendor);
-}
-
-pub(crate) fn pad_vendor(slot: usize) -> PadVendor {
-    input::state().pad_vendor(slot)
 }
 
 /// The pointer at window pixels `(x, y)` of a `w` x `h` window: the title-frame position

@@ -23,6 +23,8 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 }
 
 pub const EXIT_DEADLINE: Duration = Duration::from_secs(4);
+/// How long after that deadline the process still has to end, before [`end_anyway`] ends it.
+const LAST_RESORT: Duration = Duration::from_secs(15);
 
 static DEFERRALS: Mutex<Option<usize>> = Mutex::new(Some(0));
 static DRAINED: Condvar = Condvar::new();
@@ -185,6 +187,15 @@ fn begin(why: &'static str, then: Then, on_clean_exit: Option<fn() -> bool>) -> 
         tracing::info!("{why}: the title has not drawn yet and has nothing to suspend");
         (Vec::new(), Vec::new())
     };
+    let last = pengvin_linux::thread::spawn(
+        pengvin_linux::thread::Class::Background,
+        "title last resort",
+        0,
+        move || end_anyway(exit_by + LAST_RESORT),
+    );
+    if let Err(e) = last {
+        tracing::error!("no thread to end the process from as a last resort: {e}");
+    }
     // Not on the calling thread: titles hand the suspend to another thread
     // and wait for it inside the routine.
     let suspending = crate::thread::spawn_title_thread(
@@ -232,6 +243,21 @@ fn begin(why: &'static str, then: Then, on_clean_exit: Option<fn() -> bool>) -> 
         tracing::error!("no thread to keep the suspend deadline on: {e}");
     }
     true
+}
+
+/// Ends the process at `by`, however the close stands. The deadline above logs a line and takes
+/// locks, and a thread the title suspended may hold any of them, or the allocator's. This allocates
+/// nothing and takes no lock.
+fn end_anyway(by: Instant) -> ! {
+    const LINE: &[u8] = b"PengVIn: the title was closed and the process did not end; ending it now\n";
+    while let Some(wait) = by.checked_duration_since(Instant::now()) {
+        std::thread::sleep(wait);
+    }
+    // SAFETY: a write of a constant, and `_exit`, which does not return.
+    unsafe {
+        libc::write(libc::STDERR_FILENO, LINE.as_ptr().cast(), LINE.len());
+        libc::_exit(1)
+    }
 }
 
 fn finish(how: &str, done: bool, exit_by: Instant, on_clean_exit: Option<fn() -> bool>) {

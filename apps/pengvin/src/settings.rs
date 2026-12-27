@@ -54,7 +54,7 @@ pengvin_core::choices!(FastShaders {
 
 pengvin_core::section! {
     pub struct Settings / SettingsLayer as "General" {
-        #[title = "Title folder"]
+        #[title = "Title Folder"]
         #[help = "Requires game_scarlett_master.exe and shaders.rpf."]
         pub game: Option<Place> = None,
     }
@@ -80,10 +80,10 @@ pengvin_core::section! {
         #[title = "Saves"]
         #[help = "Includes in-game menu settings."]
         pub saves: Place = Place::new(paths::data_home().join("saves")),
-        #[title = "Shader cache"]
+        #[title = "Shader Cache"]
         #[help = "Compiled shaders. Rebuilt if deleted."]
         pub cache: Place = Place::new(paths::cache_home()),
-        #[title = "Run logs"]
+        #[title = "Run Logs"]
         #[help = "One log per launch."]
         pub logs: Place = Place::new(paths::state_home().join("runs")),
         #[title = "Components"]
@@ -158,34 +158,37 @@ pengvin_core::section! {
     pub struct Title / TitleLayer {
         #[help = "The Xbox the title runs as: its memory, and its graphics when no preset is chosen. Series S suits GPUs short on VRAM."]
         pub console: Console = Console::SeriesX,
-        #[title = "Skip videos"]
+        #[title = "Skip Videos"]
         #[help = "Skipping more than the intro can leave TVs blank."]
         pub skip_bink: SkipBink = SkipBink::Intro,
         #[title = "Skip Press Play"]
         #[help = "Starts the title automatically when the window has focus."]
         pub skip_press_play: bool = false,
-        #[title = "All add-ons"]
+        #[title = "All Add-Ons"]
         #[help = "Every add-on reads as owned. Off, none does."]
         pub add_ons: bool = true,
-        #[title = "Splash screen"]
+        #[title = "Splash Screen"]
         #[help = "PengVIn's startup screen."]
         pub splash: bool = true,
-        #[title = "PengVIn page in pause menu"]
+        #[title = "PengVIn Page in Pause Menu"]
         #[help = "Adds a PengVIn page to the pause menu, to change display settings while you play."]
         pub menu: bool = true,
-        #[title = "CPU affinity"]
+        #[title = "CPU Affinity"]
         #[help = "Split keeps title threads on separate cores. All cores lets Linux decide."]
         pub affinity: Affinity = Affinity::Split,
+        #[title = "Docked Power"]
+        #[help = "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."]
+        pub docked_power: bool = false,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
         pub fast_simulation: bool = false,
         #[help = "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."]
         pub fast_lighting: bool = false,
-        #[title = "Achievement pop-ups"]
+        #[title = "Achievement Pop-Ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
         pub achievement_popups: bool = true,
-        #[title = "Mods folder"]
+        #[title = "Mods Folder"]
         #[help = "Loads native Linux mods from this folder."]
         pub mods: Option<Place> = Some(Place::new(paths::mods())),
     }
@@ -193,7 +196,7 @@ pengvin_core::section! {
 
 pengvin_core::choices!(DiscordIcon {
     DiscordIcon::Pengvin => "PengVIn",
-    DiscordIcon::Discord => "Discord default",
+    DiscordIcon::Discord => "Discord Default",
     DiscordIcon::Custom => "Custom",
 });
 
@@ -210,22 +213,22 @@ pengvin_core::section! {
         #[title = "Show in Discord"]
         #[help = "Shows the title on your Discord profile while you play. Needs only the Discord app running."]
         pub status: bool = false,
-        #[title = "Show missions"]
+        #[title = "Show Missions"]
         #[help = "The story mission you are in, by name."]
         pub mission: bool = true,
-        #[title = "Show location"]
+        #[title = "Show Location"]
         #[help = "Where you are and how you move, e.g. Driving in Key Lento."]
         pub location: bool = true,
-        #[title = "Show time played"]
+        #[title = "Show Time Played"]
         #[help = "How long this session has run."]
         pub elapsed: bool = true,
         #[title = "Icon"]
         #[help = "Image shown on your Discord profile."]
         pub icon: DiscordIcon = DiscordIcon::Pengvin,
-        #[title = "Custom icon link"]
+        #[title = "Custom Icon Link"]
         #[help = "Direct link to the main image (https://...)."]
         pub custom_icon: Option<String> = None,
-        #[title = "Custom small icon link"]
+        #[title = "Custom Small Icon Link"]
         #[help = "Optional direct link to the small corner badge (https://...)."]
         pub custom_small_icon: Option<String> = None,
     }
@@ -233,40 +236,44 @@ pengvin_core::section! {
 
 pengvin_core::section! {
     pub struct Display / DisplayLayer {
-        #[title = "Output resolution"]
+        #[title = "Output Resolution"]
         #[help = "Default matches the monitor."]
         pub output: Option<Output> = None,
+        #[help = "Off shows the title in a window."]
         pub fullscreen: bool = false,
         #[help = "Display name, e.g. DP-1."]
         pub monitor: Option<Monitor> = None,
-        #[title = "Window system"]
+        #[title = "Window System"]
         #[help = "Auto uses Wayland, but X11 under gamescope, where only X11 windows get HDR. Restart required."]
         pub window_system: WindowSystem = WindowSystem::Auto,
         #[title = "VSync"]
         #[help = "Stops tearing. Adds some input lag."]
         pub vsync: bool = false,
-        #[title = "Refresh-slot pacing"]
+        #[title = "Refresh-Slot Pacing"]
         #[help = "Spaces generated frames across display refreshes."]
         pub refresh_slots: bool = false,
-        #[title = "Frame rate limit"]
+        #[title = "Frame Rate Limit"]
         #[help = "Caps gameplay FPS while pause, map and settings menus use the display refresh rate."]
         pub frame_interval: Interval = Interval::Ms(10.0),
-        #[title = "Low latency"]
+        #[title = "Menu Frame Rate Limit"]
+        #[help = "Uses less power while the pause menu, map or settings are open."]
+        pub menu_frame_rate: MenuFrameRate = MenuFrameRate::Off,
+        #[title = "Low Latency"]
         #[help = "GPU Wait can reduce input lag at the cost of frame rate."]
         pub frame_start: FrameStart = FrameStart::default(),
         #[title = "Frame Warp"]
         #[help = "Makes mouse turns feel more immediate, with some distortion at the edges."]
         pub frame_warp: bool = false,
-        #[title = "Frame latency"]
+        #[title = "Frame Latency"]
         #[help = "2 can raise the frame rate at one frame more input latency."]
         pub frame_latency: FrameLatency = FrameLatency::default(),
-        #[title = "Render scale"]
+        #[title = "Render Scale"]
         #[help = "Overrides quality for built-in TAAU (0.5 to 1.0)."]
         pub render_scale: Option<RenderScale> = None,
         #[title = "Upscaler"]
-        #[help = "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."]
+        #[help = "FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components."]
         pub upscaler: Upscaler = Upscaler::Title,
-        #[title = "Upscaler quality"]
+        #[title = "Upscaler Quality"]
         #[help = "Lower is faster but blurrier."]
         pub upscaler_quality: Fsr4Preset = Fsr4Preset::Quality,
         #[title = "DLSSNR-AMD"]
@@ -275,198 +282,230 @@ pengvin_core::section! {
         #[title = "Model"]
         #[help = "Changes the neural rendering model on the next launch."]
         pub neural_model: NeuralModel = NeuralModel::Small,
+        #[title = "Model Quality"]
+        #[help = "Lower is faster and stays close to the full model."]
+        pub neural_layers: NeuralLayers = NeuralLayers::Quality,
         #[title = "Style"]
-        #[help = "Changes the colour and contrast of the picture."]
+        #[help = "Changes the color and contrast of the picture."]
         pub neural_style: NeuralStyle = NeuralStyle::Standard,
-        #[title = "Style grading"]
-        #[help = "Applies the selected style's colour grade."]
+        #[title = "Style Grading"]
+        #[help = "Applies the selected style's color grade."]
         pub neural_style_grade: bool = true,
-        #[title = "Accelerated grading"]
-        #[help = "Reduces the cost of colour grading."]
+        #[title = "Accelerated Grading"]
+        #[help = "Reduces the cost of color grading."]
         pub neural_grade_acceleration: bool = true,
         #[title = "Intensity"]
         #[help = "Higher values make the effect stronger."]
         pub neural_intensity: NeuralStrength = NeuralStrength::default(),
-        #[title = "Local tone"]
+        #[title = "Local Tone"]
         #[help = "Adjusts the contrast between nearby light and dark areas."]
         pub neural_local_tone: NeuralStrength = NeuralStrength::default(),
-        #[title = "Local detail"]
+        #[title = "Local Detail"]
         #[help = "Adjusts the definition of fine textures."]
         pub neural_local_structure: NeuralStrength = NeuralStrength::default(),
-        #[title = "Detect skin"]
+        #[title = "Detect Skin"]
         #[help = "Lets you adjust skin detail separately."]
         pub neural_automatic_mask: bool = true,
-        #[title = "Match local detail"]
+        #[title = "Match Local Detail"]
         #[help = "Keeps skin detail at the same strength as other textures."]
         pub neural_skin_linked: bool = true,
-        #[title = "Skin detail"]
+        #[title = "Skin Detail"]
         #[help = "Lower values soften skin textures."]
         pub neural_skin_structure: NeuralStrength = NeuralStrength::default(),
-        #[title = "Fixed noise pattern"]
+        #[title = "Fixed Noise Pattern"]
         #[help = "Keeps the grain pattern steady across frames."]
         pub neural_seed_fixed: bool = false,
-        #[title = "Input history"]
+        #[title = "Input History"]
         #[help = "Uses previous frames to stabilise detail."]
         pub neural_pre_history: bool = true,
-        #[title = "16-bit history"]
+        #[title = "16-bit History"]
         #[help = "Uses less video memory for previous frames."]
         pub neural_history_f16: bool = true,
-        #[title = "Frame blending"]
+        #[title = "Frame Blending"]
         #[help = "Higher values reduce flicker but can leave trails in motion."]
         pub neural_history_strength: NeuralHistory = NeuralHistory::default(),
-        #[title = "FSR 4 model"]
+        #[title = "FSR 4 Model"]
         #[help = "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards without FP8."]
         pub fsr4_model: pengvin_hle::modules::fidelityfx::models::Fsr4Model = pengvin_hle::modules::fidelityfx::models::Fsr4Model::Auto,
-        #[title = "FSR sharpness"]
+        #[title = "FSR Sharpness"]
         #[help = "Higher is crisper. Too high adds halos."]
         pub fsr_sharpness: FsrSharpness = FsrSharpness::default(),
-        #[title = "Frame generation"]
+        #[title = "Frame Generation"]
         #[help = "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."]
         pub frame_generation: FrameGeneration = FrameGeneration::Off,
-        #[title = "Pause below 30 base FPS"]
-        #[help = "Resumes above 40 base FPS."]
+        #[title = "Pause Below 30 Base FPS"]
+        #[help = "Resumes above 40 base FPS, or close to your FPS limit when it is lower."]
         pub frame_generation_guard: bool = false,
-        #[title = "XeFG async compute"]
+        #[title = "XeFG Async Compute"]
         #[help = "Can raise the frame rate when the graphics card is the limit."]
         pub xefg_async: bool = true,
-        #[title = "Late-frame catch-up"]
-        #[help = "Shows late generated frames sooner, which can make motion less even."]
+        #[title = "Even Frame Pacing"]
+        #[help = "Spaces generated frames more evenly."]
         pub frame_catch_up: bool = true,
         #[title = "Paced FSR 2×"]
         #[help = "Smoother frame timing at 2×."]
         pub fsr_paced: bool = false,
-        #[title = "Paced FSR compatibility mode"]
+        #[title = "Paced FSR Compatibility Mode"]
         #[help = "Avoids stalls and timeouts, though motion may feel less smooth."]
         pub fsr_graphics_present: bool = false,
-        #[title = "FSR motion artifact reduction"]
+        #[title = "FSR Motion Artifact Reduction"]
         #[help = "Reduces trails around lights and fast-moving edges in SDR FSR 2×."]
         pub fsr_motion: FsrMotion = FsrMotion::Off,
-        #[title = "Generated frame lean"]
+        #[title = "Generated Frame Lean"]
         #[help = "FSR 3x and up: higher shows less ghosting but looks a little less smooth."]
         pub mfg_lean: MfgLean = MfgLean(2),
-        #[title = "Generated frame decisiveness"]
+        #[title = "Generated Frame Decisiveness"]
         #[help = "FSR 3x and up: higher shows fewer doubled edges on moving objects."]
         pub mfg_decisive: MfgDecisive = MfgDecisive(1),
-        #[title = "DLSS preset"]
+        #[title = "DLSS Model Preset"]
         #[help = "M/L: sharpest, slowest. K: balanced. J: less ghosting, more flicker. E/F: fastest, softest."]
         pub dlss_preset: dlss::Preset = dlss::Preset::M,
         #[title = "AMD Ray Regeneration"]
-        #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
+        #[help = "Less noise in reflections, lighting and shadows. Needs a Radeon RX 6000 or newer."]
         pub ray_regeneration: bool = false,
-        #[title = "Full-resolution Ray Regeneration"]
-        #[help = "Slightly finer full-resolution reflections, at a lower frame rate."]
-        pub full_regeneration: bool = false,
+        #[title = "Ray Regeneration Quality"]
+        #[help = "For full-resolution reflections. Higher shows finer detail, at a lower frame rate."]
+        pub regeneration_quality: Fsr4Preset = Fsr4Preset::Performance,
+        #[title = "Realistic Window Glass"]
+        #[help = "Reflections in windows get the waves, haze and smears of real glass."]
+        pub window_glass: bool = false,
+        #[title = "Glass Strength"]
+        #[help = "Higher values make the glass softer, wavier and more smeared."]
+        pub window_glass_strength: GlassStrength = GlassStrength::default(),
+        #[title = "Glass Distance"]
+        #[help = "How many meters away reflected things are when they get the full effect."]
+        pub window_glass_distance: GlassDistance = GlassDistance::default(),
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
-        #[title = "Frames per rendered frame"]
+        #[title = "Multiplier"]
+        #[help = "Shown frames per rendered frame. FSR: 2x only."]
         pub frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
-        #[help = "Also controls the screen colour gradient."]
+        #[help = "Also controls the screen color gradient."]
         pub vignette: bool = true,
-        #[title = "Show advanced"]
+        #[title = "Show Advanced"]
         #[help = "Shows all graphics settings, grouped by category."]
         pub advanced_graphics: bool = false,
-        #[title = "Depth of field"]
-        #[help = "Restart required."]
+        #[title = "Depth of Field"]
+        #[help = "Blurs objects outside the camera's focus."]
         pub depth_of_field: bool = true,
-        #[title = "Heat haze"]
+        #[title = "Heat Haze"]
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
-        #[title = "Colour filter"]
+        #[title = "Water Filter"]
+        #[help = "Less grain in water reflections."]
+        pub water_filter: bool = true,
+        #[title = "Fog Smoothing"]
+        #[help = "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."]
+        pub fog_smoothing: FogSmoothing = FogSmoothing::Filter,
+        #[title = "Color Filter"]
         #[help = "Removes the warm yellow-green tint."]
         pub colour_filter: bool = false,
-        #[title = "Fast shaders"]
+        #[title = "Fast Shaders"]
         #[help = "Auto replaces selected shaders; On uses all compatible replacements."]
         pub fast_shaders: FastShaders = FastShaders::Auto,
         #[title = "MangoHud"]
         #[help = "Linux's own performance overlay. Needs MangoHud installed."]
         pub hud: bool = false,
-        #[title = "MangoHud config"]
+        #[title = "MangoHud Config"]
         #[help = "Optional MangoHud config file."]
         pub hud_config: Option<Place> = None,
-        #[title = "Performance overlay"]
+        #[title = "Performance Overlay"]
         #[help = "More detail at each step. F3 cycles."]
         pub perf_hud: Level = Level::Off,
-        #[title = "Performance overlay corner"]
+        #[title = "Overlay Corner"]
         #[help = "Where the overlay sits."]
         pub perf_hud_corner: Corner = Corner::TopLeft,
-        #[title = "Performance overlay opacity"]
+        #[title = "Overlay Opacity"]
+        #[help = "Not applied with frame generation."]
         pub perf_hud_alpha: Option<f32> = None,
-        #[title = "Performance overlay background opacity"]
-        #[help = "0 to 1. The figures stay as opaque as the overlay."]
+        #[title = "Overlay Background Opacity"]
+        #[help = "The panel behind the figures. Not applied with frame generation."]
         pub perf_hud_background: f32 = 1.0,
-        #[title = "Performance overlay size"]
+        #[title = "Overlay Size"]
         #[help = "Not applied with frame generation."]
         pub perf_hud_scale: f32 = 1.0,
-        #[help = "Lower resolutions use less video memory as textures stream in."]
+        #[help = "Lower settings use less video memory."]
         pub texture_detail: TextureDetail = TextureDetail::Full,
-        #[title = "Load ray tracing"]
-        #[help = "Turn off to save memory and keep ray tracing disabled for the whole session."]
-        pub load_ray_tracing: bool = true,
-        #[title = "Ray tracing"]
+        #[title = "Ray Tracing"]
         #[help = "Minimal turns off most ray-traced effects and can make rooms very dark."]
         pub ray_tracing: RayTracing = RayTracing::On,
-        #[title = "Ray-traced reflections"]
-        #[help = "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."]
+        #[title = "Ray-Traced Reflections"]
+        #[help = "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."]
         pub ray_traced_reflections: bool = true,
-        #[title = "Ray-traced lighting"]
-        #[help = "With Ray tracing on Custom: global illumination, light bouncing off nearby surfaces."]
+        #[title = "Ray-Traced Lighting"]
+        #[help = "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."]
         pub ray_traced_lighting: bool = true,
-        #[title = "Full-resolution reflections"]
+        #[title = "Full-Resolution Reflections"]
         #[help = "Sharper reflections, at a lower frame rate."]
         pub full_reflections: bool = false,
-        #[title = "Radiance cache"]
+        #[title = "Smooth Reflection Shadows"]
+        #[help = "Smoother shadow edges in reflections, at a slightly lower frame rate."]
+        pub smooth_reflection_shadows: bool = false,
+        #[title = "High-Resolution Reflection Shadows"]
+        #[help = "Sharper shadows in reflections, at a slightly lower frame rate."]
+        pub sharp_reflection_shadows: bool = false,
+        #[title = "Radiance Cache"]
         #[help = "Reuses ray-traced light from earlier frames, in lighting and rough reflections."]
         pub radiance_cache: bool = false,
-        #[title = "Ray-traced shadows"]
-        #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
+        #[title = "Realistic Car Paint"]
+        #[help = "Reflections in car paint get the soft, slightly rippled look of real clear coat."]
+        pub car_paint: bool = false,
+        #[title = "Paint Strength"]
+        #[help = "Higher values make reflections in car paint softer and more rippled."]
+        pub car_paint_strength: PaintStrength = PaintStrength::default(),
+        #[title = "Ray-Traced Shadows"]
+        #[help = "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
         pub ray_traced_shadows: bool = true,
-        #[title = "Sharp sun shadows"]
+        #[title = "Sharp Sun Shadows"]
         #[help = "Shows fine detail such as single leaves in sun shadows, at a lower frame rate."]
         pub sharp_sun_shadows: bool = false,
-        #[title = "Small objects"]
-        #[help = "Leaves out small objects: Fewer and Fewest skip ones under two and four times the title's own size."]
+        #[title = "Small Objects"]
+        #[help = "Fewer and Fewest leave out more small objects."]
         pub small_objects: SmallObjects = SmallObjects::Default,
-        #[title = "Tree detail distance"]
+        #[title = "Tree Detail Distance"]
         #[help = "Higher values keep distant trees detailed for longer."]
         pub tree_lod_distance: TreeDistance = TreeDistance::default(),
-        #[title = "HDR"]
-        #[help = "Needs an HDR display. Restart required."]
+        #[title = "HDR Output"]
+        #[help = "Needs an HDR display."]
         pub hdr: bool = false,
-        #[title = "Peak brightness"]
+        #[title = "Peak Brightness"]
         #[help = "100 to 10,000 nits. Unset, the display's own (1,000 when the desktop does not say)."]
         pub hdr_peak: Option<PeakNits> = None,
-        #[title = "Menu and HUD brightness"]
+        #[title = "Menu and HUD Brightness"]
         #[help = "In nits, over HDR. Defaults to the desktop's SDR white, else 203."]
         pub hdr_ui_white: Option<WhiteNits> = None,
-        #[title = "Aspect ratio"]
+        #[title = "Aspect Ratio"]
         #[help = "Which output resolutions are listed."]
         pub aspect_ratio: AspectRatio = AspectRatio::Auto,
         #[title = "Gamma"]
         #[help = "Midtone brightness. 15 is the middle."]
         pub gamma: Option<Gamma> = None,
-        #[title = "Field of view, third person on foot"]
+        #[title = "Third-Person FOV on Foot"]
         #[help = "Horizontal degrees at 16:9."]
         pub fov_third_person_foot: Option<Fov> = None,
-        #[title = "Field of view, third person in vehicles"]
+        #[title = "Third-Person FOV in Vehicles"]
         #[help = "Horizontal degrees at 16:9."]
         pub fov_third_person_vehicle: Option<Fov> = None,
-        #[title = "Field of view, first person on foot"]
+        #[title = "First-Person FOV on Foot"]
         #[help = "Horizontal degrees at 16:9."]
         pub fov_first_person_foot: Option<Fov> = None,
-        #[title = "Field of view, first person in vehicles"]
+        #[title = "First-Person FOV in Vehicles"]
         #[help = "Horizontal degrees at 16:9."]
         pub fov_first_person_vehicle: Option<Fov> = None,
-        #[title = "HUD and minimap size"]
+        #[title = "HUD and Minimap Size"]
         #[help = "Resizes the HUD and minimap."]
         pub hud_scale: HudScale = HudScale::default(),
-        #[title = "HUD placement"]
+        #[title = "HUD Placement"]
         #[help = "Centered keeps the HUD in a 16:9 area on ultrawide screens."]
         pub hud_placement: HudPlacement = HudPlacement::Edges,
-        #[title = "Minimap zoom"]
+        #[title = "Cutscenes"]
+        #[help = "On ultrawide screens, Full Width shows more at the sides, Original adds side bars, and Fill Screen crops the top and bottom."]
+        pub cutscenes: Cutscenes = Cutscenes::default(),
+        #[title = "Minimap Zoom"]
         #[help = "Lower values show more of the map. The default is 5."]
         pub minimap_zoom: MinimapZoom = MinimapZoom::default(),
-        #[title = "Anti-aliasing"]
-        #[help = "Unset, the title's own."]
+        #[title = "Anti-Aliasing"]
+        #[help = "Reduces shimmering along edges."]
         pub anti_aliasing: Option<AntiAliasing> = None,
     }
 }
@@ -529,7 +568,58 @@ menu_choice! {
     #[derive(Deserialize)]
     NeuralModel("display.neural_model", rows) {
         Small: "small_fp8" => "Small FP8",
+        SmallOptimized: "small_fp8_optimized" => "Small FP8 Optimized",
         Silver: "silver_aardwold" => "Silver Aardwold",
+        SilverOptimized: "silver_aardwold_optimized" => "Silver Aardwold Optimized",
+    }
+}
+
+impl NeuralModel {
+    pub fn optimized(self) -> bool {
+        pengvin_gpu::vk::dlssnr::Model::from(self).optimized()
+    }
+
+    pub fn installed(self, models: pengvin_gpu::vk::dlssnr::Models) -> bool {
+        models.has(self.into())
+    }
+
+    /// What runs for this choice with `models` installed.
+    pub fn running(self, models: pengvin_gpu::vk::dlssnr::Models) -> Self {
+        let running = models.closest(self.into());
+        Self::ALL.iter().copied().find(|&model| Some(model.into()) == running).unwrap_or(self)
+    }
+}
+
+impl From<NeuralModel> for pengvin_gpu::vk::dlssnr::Model {
+    fn from(model: NeuralModel) -> Self {
+        match model {
+            NeuralModel::Small => Self::Small,
+            NeuralModel::SmallOptimized => Self::SmallOptimized,
+            NeuralModel::Silver => Self::Silver,
+            NeuralModel::SilverOptimized => Self::SilverOptimized,
+        }
+    }
+}
+
+menu_choice! {
+    /// In the order of `nr::RuntimeConfig::layers`.
+    #[derive(Deserialize)]
+    NeuralLayers("display.neural_layers", rows) {
+        Quality: "quality" => "Quality",
+        Balanced: "balanced" => "Balanced",
+        Performance: "performance" => "Performance",
+        UltraPerformance: "ultra_performance" => "Ultra Performance",
+    }
+}
+
+impl NeuralLayers {
+    pub fn offered(self, models: pengvin_gpu::vk::dlssnr::Models, model: NeuralModel) -> bool {
+        models.offers(model.into(), self as i32)
+    }
+
+    /// What runs for this choice on `model`.
+    pub fn running(self, models: pengvin_gpu::vk::dlssnr::Models, model: NeuralModel) -> Self {
+        Self::at(models.closest_level(model.into(), self as i32))
     }
 }
 
@@ -541,6 +631,30 @@ menu_choice! {
         Cinematic: "cinematic" => "Cinematic",
     }
 }
+
+pengvin_core::bounded!(
+    /// How much windows look like real glass: soft, wavy, hazy and smeared.
+    pub struct GlassStrength(f32) = 0.5,
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0",
+    slider 0.05 ..= 1.0 by 0.05
+);
+
+pengvin_core::bounded!(
+    /// From how many meters on what a window shows gets all of that: 0 for everything.
+    pub struct GlassDistance(f32) = 6.0,
+    meters if (0.0..=50.0).contains(&meters),
+    "a distance from 0 to 50 meters",
+    slider 0.0 ..= 50.0 by 1.0
+);
+
+pengvin_core::bounded!(
+    /// How much car paint looks like real clear coat.
+    pub struct PaintStrength(f32) = 0.5,
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0",
+    slider 0.05 ..= 1.0 by 0.05
+);
 
 pengvin_core::bounded!(
     pub struct NeuralStrength(f32) = 1.0,
@@ -560,7 +674,7 @@ menu_choice! {
     /// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
     #[derive(Deserialize)]
     AspectRatio("display.aspect_ratio", rows) {
-        Auto: "auto" => "Match monitor",
+        Auto: "auto" => "Match Monitor",
         Wide: "16:9" => "16:9",
         Sixteen: "16:10" => "16:10",
         Ultrawide: "21:9" => "21:9",
@@ -653,20 +767,15 @@ impl Display {
     }
 
     pub fn can_regenerate(&self) -> bool {
-        let enabled = match self.ray_tracing {
-            RayTracing::On => true,
-            RayTracing::Custom => self.ray_traced_reflections || self.ray_traced_lighting || self.ray_traced_shadows,
-            RayTracing::Minimal => false,
-        };
-        self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+        self.ray_tracing_mode() != RayTracing::Minimal && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
     }
 
     pub fn traces_reflections(&self) -> bool {
-        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+        self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
     }
 
     pub fn traces_shadows(&self) -> bool {
-        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Shadows.bit() == 0
+        traces_shadows(self.ray_tracing, self.ray_traced())
     }
 
     pub fn traces_full_reflections(&self) -> bool {
@@ -703,16 +812,13 @@ impl Display {
         self.upscaler.fidelityfx(self.upscaler_quality)
     }
 
-    /// Ray tracing as the performance HUD names it: off for the whole run where it is not loaded.
+    /// Ray tracing as the performance HUD names it.
     pub fn ray_tracing_shown(&self) -> (&'static str, &'static str) {
-        if !self.load_ray_tracing {
-            return ("Off", "");
-        }
-        self.ray_tracing.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        self.ray_tracing.shown(self.ray_traced())
     }
 
     pub fn title_gi_off(&self) -> bool {
-        !self.load_ray_tracing || self.ray_tracing.disables_gi(self.ray_traced_lighting)
+        self.ray_tracing.disables_gi(self.ray_traced_lighting)
     }
 
     /// How the performance HUD looks: its opacity, background opacity, size and corner.
@@ -736,14 +842,28 @@ impl Display {
     }
 
     pub fn ray_tracing_parts_off(&self) -> u32 {
-        parts_off(self.ray_tracing, [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        parts_off(self.ray_tracing, self.ray_traced())
     }
+
+    /// Custom's parts, in `Part::ALL`'s order.
+    fn ray_traced(&self) -> [bool; 3] {
+        [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows]
+    }
+
+    /// The mode that runs: see `RayTracing::with_parts`.
+    pub fn ray_tracing_mode(&self) -> RayTracing {
+        self.ray_tracing.with_parts(self.ray_traced())
+    }
+}
+
+pub fn traces_shadows(mode: RayTracing, on: [bool; 3]) -> bool {
+    parts_off(mode, on) & pengvin_gpu::host_rt::parts::Part::Shadows.bit() == 0
 }
 
 /// The `host_rt::parts` switched off: Custom leaves out the ones not picked, Minimal leaves out shadows; `on` is in `Part::ALL`'s order.
 pub fn parts_off(mode: RayTracing, on: [bool; 3]) -> u32 {
     use pengvin_gpu::host_rt::parts::Part;
-    match mode {
+    match mode.with_parts(on) {
         RayTracing::Custom => Part::ALL.iter().zip(on).filter(|(_, on)| !on).map(|(part, _)| part.bit()).sum(),
         RayTracing::Minimal => Part::Shadows.bit(),
         RayTracing::On => 0,
@@ -752,8 +872,9 @@ pub fn parts_off(mode: RayTracing, on: [bool; 3]) -> u32 {
 
 pengvin_core::section! {
     pub struct Audio / AudioLayer {
+        #[help = "Turns off all of the title's sound."]
         pub mute: bool = false,
-        #[title = "DualSense speaker"]
+        #[title = "DualSense Speaker"]
         #[help = "Wired controllers only. When off, sounds play through the main audio output."]
         pub controller_speaker: bool = true,
         #[title = "Speakers"]
@@ -767,6 +888,7 @@ pengvin_core::choices!(ControllerIcons {
     ControllerIcons::Xbox => "Xbox",
     ControllerIcons::PlayStation => "PlayStation",
     ControllerIcons::Nintendo => "Nintendo Switch",
+    ControllerIcons::Steam => "Steam Controller",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +899,7 @@ pub enum ControllerIcons {
     #[serde(rename = "playstation")]
     PlayStation,
     Nintendo,
+    Steam,
 }
 
 impl ControllerIcons {
@@ -787,66 +910,82 @@ impl ControllerIcons {
             Self::Xbox => Icons::Xbox,
             Self::PlayStation => Icons::PlayStation,
             Self::Nintendo => Icons::Nintendo,
+            Self::Steam => Icons::Steam,
         }
     }
 }
 
 pengvin_core::section! {
     pub struct Input / InputLayer {
-        #[title = "Keyboard and mouse"]
+        #[title = "Keyboard and Mouse"]
         #[help = "Off leaves controllers only."]
         pub keyboard_mouse: bool = true,
-        #[title = "Keyboard input for mods"]
+        #[title = "Keyboard Input for Mods"]
         #[help = "Pass keys to the title when keyboard and mouse controls are off."]
         pub keyboard_to_title: bool = false,
-        #[title = "Control layout"]
+        #[title = "Control Layout"]
         pub style: Style = Style::Rdr2,
-        #[title = "Key bindings"]
+        #[title = "Key Bindings"]
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
-        #[title = "Walk and drive in phone apps"]
+        #[title = "Walk and Drive in Phone Apps"]
         #[help = "Off uses WASD and the left stick in mods' apps."]
         pub phone_walk: bool = true,
-        #[title = "Mark moment key"]
+        #[title = "Mark Moment Key"]
         #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
-        pub mark_key: pengvin_runtime::hud::MarkKey = pengvin_runtime::hud::MarkKey::default(),
-        #[title = "Mouse tuning file"]
+        pub mark_key: pengvin_runtime::hud::Hotkey = pengvin_runtime::hud::Hotkey::default(),
+        #[title = "Rotate Phone Key"]
+        #[help = "Turns the phone on its side on the home screen and in apps that allow it; off for no key."]
+        pub rotate_phone_key: pengvin_runtime::hud::Hotkey = pengvin_runtime::phone::ROTATE_KEY,
+        #[title = "Mouse Tuning File"]
         #[help = "Custom curve and dead zone. Unset uses the built-in one."]
         pub mouse_tune: Option<Place> = None,
-        #[title = "Mouse sensitivity"]
+        #[title = "Mouse Sensitivity"]
         #[help = "Camera turn speed."]
         pub mouse_sensitivity: Sensitivity = Sensitivity::default(),
-        #[title = "Aim sensitivity"]
+        #[title = "Aim Sensitivity"]
         #[help = "Turn speed while aiming."]
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
-        #[title = "Mouse capture for mods"]
+        #[title = "Invert Vertical Mouse"]
+        #[help = "Moving the mouse up looks down."]
+        pub mouse_invert_y: bool = false,
+        #[title = "Mouse Capture for Mods"]
         #[help = "Keep the pointer in the window when keyboard and mouse controls are off."]
         pub mouse_capture: bool = false,
-        #[help = "A DualSense's triggers resist and vibrate as the title asks: off, they stay free."]
+        #[help = "DualSense trigger resistance and vibration."]
         pub adaptive_triggers: bool = true,
-        #[title = "Trigger strength"]
+        #[title = "Trigger Strength"]
         #[help = "Set to 0 to release the DualSense triggers."]
         pub trigger_strength: pengvin_game::pad_effects::TriggerStrength = pengvin_game::pad_effects::TriggerStrength::default(),
-        #[title = "Rumble strength"]
+        #[title = "Rumble Strength"]
         #[help = "Set to 0 to turn off rumble."]
         pub rumble_strength: pengvin_hle::settings::RumbleStrength = pengvin_hle::settings::RumbleStrength::default(),
-        #[title = "USB haptics strength"]
+        #[title = "Steam Controller HD Haptics"]
+        #[help = "Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck."]
+        pub steam_haptics: bool = true,
+        #[title = "USB Haptics Strength"]
         #[help = "How strongly a wired DualSense's haptics play."]
         pub haptics_strength: pengvin_game::haptics::HapticsStrength = pengvin_game::haptics::HapticsStrength::default(),
-        #[title = "Light bar color"]
+        #[title = "Light Bar Color"]
         #[help = "Follow the title or choose a fixed light bar color."]
         pub light_bar_color: pengvin_game::pad_effects::LightBarColor = pengvin_game::pad_effects::LightBarColor::default(),
-        #[title = "Light bar level"]
+        #[title = "Light Bar Level"]
         #[help = "Custom uses the Light Bar Brightness slider."]
         pub light_bar_level: pengvin_game::pad_effects::LightBarLevel = pengvin_game::pad_effects::LightBarLevel::default(),
-        #[title = "Light bar brightness"]
+        #[title = "Light Bar Brightness"]
         #[help = "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs."]
         pub light_bar_brightness: pengvin_game::pad_effects::LightBarBrightness = pengvin_game::pad_effects::LightBarBrightness::default(),
-        #[title = "Button icons"]
+        #[title = "Button Icons"]
         #[help = "Auto shows the buttons of the controller in use."]
         pub controller_icons: ControllerIcons = ControllerIcons::Auto,
-        #[title = "Background controller input"]
+        #[title = "Drive with the Left Stick"]
+        #[help = "In land vehicles and boats, up accelerates and down brakes."]
+        pub drive_with_stick: bool = false,
+        #[title = "Background Controller Input"]
         #[help = "Keep the controller active when you switch to another window."]
         pub background_gamepad: bool = false,
+        #[title = "Use Switch Button Labels"]
+        #[help = "On Nintendo controllers, the button that says A accepts and B goes back. Turn it off if your controller has Xbox letters."]
+        pub nintendo_by_label: bool = true,
     }
     sections {
         pub buttons: Buttons,
@@ -879,13 +1018,13 @@ pengvin_core::section! {
         pub view: Button = Button::View,
         #[title = "Menu"]
         pub menu: Button = Button::Menu,
-        #[title = "D-pad up"]
+        #[title = "D-pad Up"]
         pub up: Button = Button::Up,
-        #[title = "D-pad down"]
+        #[title = "D-pad Down"]
         pub down: Button = Button::Down,
-        #[title = "D-pad left"]
+        #[title = "D-pad Left"]
         pub left: Button = Button::Left,
-        #[title = "D-pad right"]
+        #[title = "D-pad Right"]
         pub right: Button = Button::Right,
     }
 }
@@ -928,10 +1067,10 @@ pub fn button_line(title: &str, to: Button, label: &str) -> String {
 
 pengvin_core::section! {
     pub struct Driver / DriverLayer {
-        #[title = "Vulkan driver"]
+        #[title = "Vulkan Driver"]
         #[help = "Auto uses RADV on AMD and picks NVK or the proprietary driver on NVIDIA."]
         pub vulkan: Vulkan = Vulkan::Auto,
-        #[title = "Graphics card"]
+        #[title = "Graphics Card"]
         #[help = "The card to play on, as vendor:device in hex, e.g. 1002:744c."]
         pub gpu: Option<Card> = None,
     }
@@ -941,6 +1080,11 @@ pengvin_core::section! {
 }
 
 impl Driver {
+    /// Whether the player picked the driver, which then is theirs to try.
+    pub fn picked(&self) -> bool {
+        self.vulkan != Vulkan::Auto || self.overrides_icd()
+    }
+
     pub fn overrides_icd(&self) -> bool {
         self.env.keys().any(|key| {
             matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
@@ -959,7 +1103,7 @@ pub enum Vulkan {
 pengvin_core::choices!(open Vulkan {
     Vulkan::Auto => "Auto",
     Vulkan::Radv => "Patched RADV",
-    Vulkan::Host => "NVIDIA driver",
+    Vulkan::Host => "NVIDIA Driver",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,41 +1184,41 @@ impl<'de> Deserialize<'de> for EnvName {
 
 pengvin_core::section! {
     pub struct Run / RunLayer {
-        #[title = "Precompile shaders"]
+        #[title = "Precompile Shaders"]
         #[help = "Builds shaders before play, so the title stutters less."]
         pub precompile: Precompile = Precompile::All,
-        #[title = "Shader cache size"]
+        #[title = "Shader Cache Size"]
         #[help = "Active shaders stay on disk even above this limit."]
         pub shader_cache: Memory = Memory::from_mib(16384),
-        #[title = "Load cached shader objects at startup"]
+        #[title = "Load Cached Shader Objects at Startup"]
         #[help = "Prepare previously used shader objects from stored binaries while the title starts."]
         pub warm_objects: bool = true,
-        #[help = "On RDNA1, spread adjacent descriptor writes across more locks."]
+        #[help = "On RDNA 1, spread adjacent descriptor writes across more locks."]
         pub rdna1_spread_slots: bool = true,
         #[help = "Starts with a smaller streaming reserve and expands it during bursts."]
         pub adaptive_stock: bool = true,
-        #[help = "On RDNA1, calculate mesh alignment and capacity in parallel across draws."]
+        #[help = "On RDNA 1, calculate mesh alignment and capacity in parallel across draws."]
         pub rdna1_parallel_regions: bool = true,
-        #[help = "On RDNA1, test the four child boxes of a ray node without a loop."]
+        #[help = "On RDNA 1, test the four child boxes of a ray node without a loop."]
         pub rdna1_box_unroll: bool = true,
-        #[help = "On RDNA1, sort ray hits using unsigned distance keys."]
+        #[help = "On RDNA 1, sort ray hits using unsigned distance keys."]
         pub rdna1_box_keys: bool = true,
-        #[help = "On RDNA1, reuse mesh draw storage while recording a command list."]
+        #[help = "On RDNA 1, reuse mesh draw storage while recording a command list."]
         pub rdna1_reuse_batches: bool = true,
-        #[help = "On RDNA1, send only changed mesh constants after the first dispatch in a batch."]
+        #[help = "On RDNA 1, send only changed mesh constants after the first dispatch in a batch."]
         pub rdna1_stream_pushes: bool = true,
-        #[help = "On RDNA1, store only the mesh attributes read by the pixel shader."]
+        #[help = "On RDNA 1, store only the mesh attributes read by the pixel shader."]
         pub rdna1_compact_streams: bool = true,
-        #[title = "Keep performance history"]
+        #[title = "Keep Performance History"]
         #[help = "Save the last 60 seconds on exit. Shift+F3 captures another 30 seconds during play."]
         pub performance_history: bool = false,
         #[title = "Reserved RAM"]
         #[help = "Memory reserved for other applications, e.g. 8G."]
         pub keep_free: Memory = Memory::from_mib(8192),
-        #[title = "Reserved RAM while compiling"]
+        #[title = "Reserved RAM While Compiling"]
         #[help = "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."]
         pub compile_keep_free: Memory = Memory::from_mib(2048),
-        #[title = "Swap limit"]
+        #[title = "Swap Limit"]
         #[help = "Maximum swap usage, e.g. 2G."]
         pub swap_max: Memory = Memory::from_mib(2048),
     }
@@ -1098,7 +1242,7 @@ impl TextureDetail {
 }
 
 pengvin_core::choices!(HudPlacement {
-    HudPlacement::Edges => "Screen edges",
+    HudPlacement::Edges => "Screen Edges",
     HudPlacement::Centered => "Centered",
 });
 
@@ -1107,6 +1251,31 @@ pengvin_core::choices!(HudPlacement {
 pub enum HudPlacement {
     Edges,
     Centered,
+}
+
+pengvin_core::choices!(Cutscenes {
+    Cutscenes::FullWidth => "Full Width",
+    Cutscenes::Original => "Original",
+    Cutscenes::Fill => "Fill Screen",
+});
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cutscenes {
+    #[default]
+    FullWidth,
+    Original,
+    Fill,
+}
+
+impl From<Cutscenes> for pengvin_game::ultrawide::CutsceneFrame {
+    fn from(cutscenes: Cutscenes) -> Self {
+        match cutscenes {
+            Cutscenes::FullWidth => Self::FullWidth,
+            Cutscenes::Original => Self::Original,
+            Cutscenes::Fill => Self::Fill,
+        }
+    }
 }
 
 menu_choice! {
@@ -1127,6 +1296,56 @@ impl SmallObjects {
 }
 
 menu_choice! {
+    /// `display.menu_frame_rate`: the most frames a second the pause, map and settings pages draw.
+    #[derive(Deserialize)]
+    MenuFrameRate("display.menu_frame_rate", rows) {
+        Off: "off" => "Off",
+        Sixty: "60" => "60 FPS",
+        Thirty: "30" => "30 FPS",
+    }
+}
+
+impl MenuFrameRate {
+    const FPS: [u32; 3] = [0, 60, 30];
+
+    pub fn apply(self) {
+        pengvin_gpu::pacing::policy().set_menu_limit(Self::FPS[self as usize]);
+    }
+
+    /// What runs now.
+    pub fn running() -> Self {
+        let fps = pengvin_gpu::pacing::policy().menu_limit();
+        Self::at(Self::FPS.iter().position(|&f| f == fps).unwrap_or(0) as i32)
+    }
+}
+
+menu_choice! {
+    /// `display.fog_smoothing`: the title's own fog and smoke, filtered, or filtered and traced for every pixel.
+    #[derive(Deserialize)]
+    FogSmoothing("display.fog_smoothing", rows) {
+        Off: "off" => "Off",
+        Filter: "filter" => "Filter",
+        Full: "full" => "Full",
+    }
+}
+
+impl FogSmoothing {
+    pub fn apply(self) {
+        pengvin_gpu::external::fog::set(self != Self::Off);
+        pengvin_gpu::external::every::set(self == Self::Full);
+    }
+
+    /// What runs now.
+    pub fn running() -> Self {
+        match (pengvin_gpu::external::fog::enabled(), pengvin_gpu::external::every::enabled()) {
+            (false, _) => Self::Off,
+            (true, false) => Self::Filter,
+            (true, true) => Self::Full,
+        }
+    }
+}
+
+menu_choice! {
     /// `display.ray_tracing`: every part, the fewest (lighting and shadows left out), or the parts picked one by one.
     RayTracing("display.ray_tracing", rows) {
         On: "on" => "On",
@@ -1137,6 +1356,11 @@ menu_choice! {
 }
 
 impl RayTracing {
+    /// Minimal is the least there is: Custom with every part off runs as Minimal.
+    pub fn with_parts(self, on: [bool; 3]) -> Self {
+        if self == Self::Custom && on == [false; 3] { Self::Minimal } else { self }
+    }
+
     pub fn disables_gi(self, lighting: bool) -> bool {
         match self {
             Self::On => false,
@@ -1150,7 +1374,7 @@ impl RayTracing {
     /// As the performance HUD shows it: the choice, and under Custom the parts that are traced
     /// (`on` is reflections, lighting, shadows).
     pub fn shown(self, on: [bool; 3]) -> (&'static str, &'static str) {
-        match self {
+        match self.with_parts(on) {
             Self::On => ("On", ""),
             Self::Minimal => ("Minimal", ""),
             Self::Custom => (
@@ -1163,7 +1387,7 @@ impl RayTracing {
                     [true, false, false] => "Refl",
                     [false, true, false] => "Light",
                     [false, false, true] => "Shadow",
-                    [false, false, false] => "None",
+                    [false, false, false] => "",
                 },
             ),
         }
@@ -1216,9 +1440,9 @@ impl FrameGeneration {
 menu_choice! {
     #[derive(Deserialize, clap::ValueEnum)]
     Precompile("run.precompile") {
-        Smart: "smart" => "Start with essential shaders",
-        First: "first" => "Previously used shaders",
-        All: "all" => "All shaders",
+        Smart: "smart" => "Start with Essential Shaders",
+        First: "first" => "Previously Used Shaders",
+        All: "all" => "All Shaders",
         Off: "off" => "Off",
     }
 }
@@ -1326,10 +1550,10 @@ pengvin_core::section! {
         pub console_binds: Vec<String> = Vec::new(),
         #[help = "Logs GPU calls that may be stalled. Disable markers to run a benchmark."]
         pub marks: bool = false,
-        #[title = "Diagnostics tab in the pause menu"]
+        #[title = "Diagnostics Tab in the Pause Menu"]
         #[help = "The tab holds verbose logging, a diagnostics log and About."]
         pub menu_diagnostics: bool = false,
-        #[title = "Pause menu verbose logging"]
+        #[title = "Pause Menu Verbose Logging"]
         #[help = "Logs each pause menu row as it is built and changed."]
         pub menu_verbose: bool = false,
         #[help = "Which cuts are live: all, none, names split by commas, or cycle:FRAMES. Empty leaves out those that have not run in the title yet."]
@@ -1342,16 +1566,23 @@ pengvin_core::section! {
         pub decoded_store_gib: Option<StoreGib> = None,
         #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always."]
         pub portable: Portable = Portable::Off,
-        #[help = "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."]
+        #[title = "Compute Queues"]
+        #[help = "Turning this off can prevent half-second stalls on AMD cards but may lower the frame rate and disable FSR frame generation."]
         pub compute_lanes: bool = true,
+        #[title = "Shared Memory on NVIDIA"]
+        #[help = "Leaves more video memory free on NVIDIA cards, using more system RAM."]
+        pub unified_nvidia: bool = true,
+        #[title = "Ray Tracing Cores on NVIDIA"]
+        #[help = "Traces rays faster on NVIDIA cards. Needs shared memory."]
+        pub rt_cores: bool = true,
         #[help = "Runs the title's own shader code on the card where the driver supports it. Off translates every shader."]
         pub recoded_shaders: bool = true,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
-        #[title = "Small light visibility"]
+        #[title = "Small Light Visibility"]
         #[help = "Keeps tiny lights visible when they are not blocked."]
         pub small_light_occlusion: bool = false,
-        #[title = "Disable PS5 Pro lighting fixes"]
+        #[title = "Disable PS5 Pro Lighting Fixes"]
         #[help = "Restores the previous rendering for the selected lighting pass."]
         pub parity_off: SkipLighting = SkipLighting::None,
         #[help = "Limit streaming workers during simulation to reduce stutter at the cost of slower texture loading."]
@@ -1402,6 +1633,9 @@ pengvin_core::section! {
         pub upscaler_capture_on_measured: bool = false,
         #[help = "Keep frame generation active during benchmark present sampling (diagnostic runs)."]
         pub benchmark_allow_fg: bool = false,
+    }
+    maps {
+        pub gpu: BTreeMap<String, bool>,
     }
     sections {
         pub keys: Keys,
@@ -1489,6 +1723,17 @@ pub struct Resolved {
     pub explicit: BTreeMap<Option<String>, usize>,
 }
 
+/// The title of the setting at `key`, as the launcher and the pause menu show it.
+pub fn title(key: &str) -> &'static str {
+    static TITLES: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+    let titles = TITLES.get_or_init(|| {
+        let mut out = Vec::new();
+        Settings::default().entries("", &Origins::default(), &mut out);
+        out.into_iter().map(|entry| (entry.key, entry.title)).collect()
+    });
+    titles.get(key).map_or("", String::as_str)
+}
+
 impl Resolved {
     pub fn entries(&self) -> Vec<Entry> {
         let mut out = Vec::new();
@@ -1567,13 +1812,39 @@ fn implicit() -> toml_edit::Item {
     toml_edit::Item::Table(table)
 }
 
+static OTHER_VERSIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn accept_other_versions() {
+    OTHER_VERSIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn known_part(table: toml::Table, at: &str, reads: &dyn Fn(toml::Table) -> bool) -> toml::Table {
+    let mut known = toml::Table::new();
+    for (key, value) in table {
+        let alone = |value: toml::Value| reads(toml::Table::from_iter([(key.clone(), value)]));
+        if alone(value.clone()) {
+            known.insert(key, value);
+        } else if let toml::Value::Table(inside) = value {
+            let inside = known_part(inside, &format!("{at}{key}."), &|table| alone(toml::Value::Table(table)));
+            if alone(toml::Value::Table(inside.clone())) {
+                known.insert(key, toml::Value::Table(inside));
+            }
+        } else {
+            tracing::warn!("{at}{key} is not a setting of this version");
+        }
+    }
+    known
+}
+
 fn layer_of(text: &str) -> Result<SettingsLayer, String> {
     toml::from_str(text).or_else(|error: toml::de::Error| {
         let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
             return Err(error.to_string());
         };
         let folded = retired::fold_config(&mut table);
-        if !folded.any {
+        if OTHER_VERSIONS.load(std::sync::atomic::Ordering::Relaxed) {
+            table = known_part(table, "", &|table| toml::Value::Table(table).try_into::<SettingsLayer>().is_ok());
+        } else if !folded.any {
             return Err(error.to_string());
         }
         folded.warn();
@@ -1746,14 +2017,19 @@ pub fn repair(file: &Path, original: &str) -> Result<PathBuf, Failure> {
             return Err("Configuration changed. Reload before trying again.".into());
         }
         let (_, fixed) = repair_line(text).ok_or("Could not isolate a single setting.")?;
-        let saved = tempfile::Builder::new().prefix("config-").suffix(".toml.bak")
-            .tempfile_in(file.parent().ok_or("Missing configuration folder")?).map_err(|e| e.to_string())?;
-        std::io::Write::write_all(&mut saved.as_file(), text.as_bytes()).map_err(|e| e.to_string())?;
-        saved.as_file().sync_all().map_err(|e| e.to_string())?;
-        backup = saved.keep().map_err(|e| e.to_string())?.1;
+        backup = backed_up(file, text)?;
         Ok(fixed)
     })?;
     Ok(backup)
+}
+
+/// Keeps `text`, what `file` held, beside it before an edit that cannot be undone from the launcher.
+fn backed_up(file: &Path, text: &str) -> Result<PathBuf, String> {
+    let saved = tempfile::Builder::new().prefix("config-").suffix(".toml.bak")
+        .tempfile_in(file.parent().ok_or("Missing configuration folder")?).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut saved.as_file(), text.as_bytes()).map_err(|e| e.to_string())?;
+    saved.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(saved.keep().map_err(|e| e.to_string())?.1)
 }
 
 pub fn write(file: &Path, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), Failure> {
@@ -2015,6 +2291,30 @@ fn with_profile(text: &str, name: &str, saves: Option<&Path>) -> Result<String, 
     }
 }
 
+/// Takes profile `name` out of `file`, and gives the backup made of the file first. Only its settings go: its saves
+/// stay on disk, and a profile made again under the same name with its own saves finds them.
+#[cfg(feature = "launcher")]
+pub fn remove_profile(file: &Path, name: &str) -> Result<PathBuf, Failure> {
+    let mut backup = PathBuf::new();
+    rewrite(file, |text| {
+        let without = without_profile(text, name)?;
+        backup = backed_up(file, text)?;
+        Ok(without)
+    })?;
+    Ok(backup)
+}
+
+#[cfg(feature = "launcher")]
+fn without_profile(text: &str, name: &str) -> Result<String, String> {
+    let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+    document
+        .get_mut("profile")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|profiles| profiles.remove(name))
+        .ok_or_else(|| format!("no profile {name}"))?;
+    Ok(document.to_string())
+}
+
 impl Flag {
     /// One run with no mods, built-in ones included: no `title.mods`, over the file and any profile.
     pub fn without_mods() -> Self {
@@ -2091,6 +2391,39 @@ pub fn resolve_run(file: &Path, profile: Option<&str>) -> Result<Resolved, Failu
 pub fn preview(file: Option<&Path>, profile: Option<&str>, edits: &[(&str, Option<&toml::Value>)]) -> Result<Resolved, Failure> {
     resolve_at(file.map_or_else(paths::config_file, Path::to_path_buf), file.is_none(), profile, &[], edits)
         .map(|(resolved, _)| resolved)
+}
+
+/// Resolves what a fresh empty profile named `name` would inherit from `file` before creating it.
+pub(crate) fn preview_new_profile(file: Option<&Path>, name: &str) -> Result<Resolved, Failure> {
+    let path = file.map_or_else(paths::config_file, Path::to_path_buf);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && file.is_none() => None,
+        Err(error) => return Err(Failure::Config(format!("{}: {error}", path.display()))),
+    };
+    let found = text.is_some();
+    let mut base: SettingsLayer = match &text {
+        Some(text) => layer_of(text).map_err(|error| Failure::Config(format!("{}: {error}", path.display())))?,
+        None => SettingsLayer::default(),
+    };
+    let profiles = std::mem::take(&mut base.profile);
+    let mut settings = Settings::default();
+    let mut origins = Origins::default();
+    settings.apply(&base, "", &Source::File, &mut origins);
+    settings.apply_defaults(&origins, settings.driver.gpu);
+    settings.graphics.validate().map_err(Failure::Config)?;
+    Ok(Resolved {
+        settings,
+        origins,
+        file: path,
+        found,
+        profile: Some(name.to_owned()),
+        explicit: std::iter::once((None, Settings::explicit(&base)))
+            .chain(profiles.iter().map(|(k, layer)| (Some(k.clone()), Settings::explicit(layer))))
+            .collect(),
+        base: Some(Box::new(base)),
+        profiles: profiles.into_keys().collect(),
+    })
 }
 
 fn resolve_at(
@@ -2247,10 +2580,24 @@ pub struct Values {
     pub inherited: Vec<Entry>,
 }
 
-/// The graphics preset with none set: the one the title picks for `console`.
+/// The graphics preset the title picks for `console`.
 pub fn console_preset(console: Console) -> pengvin_game::graphics_settings::Preset {
     use pengvin_game::graphics_settings::Preset;
     if console == Console::SeriesS { Preset::SeriesS } else { Preset::SeriesX }
+}
+
+/// The graphics preset with none set: Handheld on a handheld's graphics, else [`console_preset`].
+pub fn default_preset(console: Console, card: Option<Card>) -> pengvin_game::graphics_settings::Preset {
+    use pengvin_game::graphics_settings::Preset;
+    let card = card.or_else(|| {
+        let gpu = Card::for_defaults(None)?;
+        Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
+    });
+    if card.is_some_and(|card| pengvin_gpu::vk::host::MenuFacts::handheld(card.vendor, card.device)) {
+        Preset::Handheld
+    } else {
+        console_preset(console)
+    }
 }
 
 impl Settings {
@@ -2269,7 +2616,7 @@ impl Settings {
 
     fn apply_defaults(&mut self, origins: &Origins, gpu: Option<Card>) {
         if matches!(origins.of("graphics.preset"), Source::Default) {
-            self.graphics.preset = console_preset(self.title.console);
+            self.graphics.preset = default_preset(self.title.console, gpu);
         }
         self.apply_gpu_defaults(origins, gpu);
         if self.graphics.rt_directional_shadows.is_none() && self.sharpens_sun_shadows() {
@@ -2300,9 +2647,6 @@ impl Settings {
                     })
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
-        }
-        if matches!(origins.of("dev.recoded_shaders"), Source::Default) {
-            self.dev.recoded_shaders = !card.is_some_and(|card| MenuFacts::small_rdna3(card.vendor, card.device));
         }
         let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
         let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);
@@ -2361,11 +2705,11 @@ fn session_settings(s: &Settings) -> (pengvin_runtime::settings::Settings, pengv
         frame_interval: s.display.frame_interval,
         hold_watchdog: s.dev.hold_watchdog,
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
-        series_s_ui: s.graphics.preset == pengvin_game::graphics_settings::Preset::SeriesS,
+        series_s_ui: matches!(s.graphics.preset, pengvin_game::graphics_settings::Preset::Handheld | pengvin_game::graphics_settings::Preset::SeriesS),
         first_person: s.title.first_person,
     };
     let runtime = pengvin_runtime::settings::Settings {
-        frame_generation: amd_fg || ngx_fg || s.prepare_xefg() || s.amd_ray_regeneration()
+        frame_generation: amd_fg || ngx_fg || s.prepare_xefg() || s.prepares_ray_regeneration()
             || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.upscaler == Upscaler::Dlss)
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         // A folder with nothing to load keeps the plain run's loader.
@@ -2410,6 +2754,17 @@ impl Settings {
         crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(self, &gpus)
     }
 
+    pub fn supports_ray_regeneration(&self) -> bool {
+        let gpus = crate::run::driver::gpus();
+        crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(self, &gpus)
+    }
+
+    /// Whether Ray Regeneration is loaded: also while it is off, for the pause menu to turn it on.
+    pub fn prepares_ray_regeneration(&self) -> bool {
+        self.amd_ray_regeneration()
+            || self.title.menu && self.supports_ray_regeneration() && crate::setup::Step::RayRegeneration.installed(self)
+    }
+
     pub fn dlss_files(&self, native: bool) -> dlss::Files {
         let mut files = dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction);
         files.native = native;
@@ -2429,6 +2784,9 @@ impl Settings {
     }
 
     pub fn regenerates_raw_reflections(&self) -> bool {
+        if self.title.menu {
+            return self.prepares_ray_regeneration();
+        }
         (self.display.traces_full_reflections() || self.traces_ultra_lighting()) && self.amd_ray_regeneration()
     }
 
@@ -2439,17 +2797,30 @@ impl Settings {
     pub fn sharpens_sun_shadows(&self) -> bool {
         self.display.sharp_sun_shadows
             && self.display.traces_shadows()
-            && self.amd_ray_regeneration()
+            && (self.reconstructs_rays() || self.amd_ray_regeneration())
             && self.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low)
     }
 
     pub fn full_reflections(&self) -> bool {
-        self.display.traces_full_reflections() || self.display.load_ray_tracing && self.reconstructs_rays()
+        self.display.traces_full_reflections()
+            || self.reconstructs_rays() && pengvin_gpu::external::raw::FULL_RAYS.on()
+    }
+
+    pub fn smooths_reflection_shadows(&self) -> bool {
+        self.display.smooth_reflection_shadows && self.display.traces_reflections()
+    }
+
+    /// Whether high-resolution reflection shadows have full reflections to be in.
+    pub fn can_sharpen_reflection_shadows(&self) -> bool {
+        self.display.traces_reflections() && self.full_reflections()
+    }
+
+    pub fn sharpens_reflection_shadows(&self) -> bool {
+        self.display.sharp_reflection_shadows && self.can_sharpen_reflection_shadows()
     }
 
     pub fn raw_reflections(&self) -> bool {
-        self.display.load_ray_tracing
-            && (self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
+        self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
     }
 
     pub fn verified_xess(&self) -> bool {
@@ -2519,18 +2890,21 @@ fn gpu_settings(
         present_limit: s.dev.present_limit,
         kept_mb: s.experiments.kept_mb,
         linear_readback: decided.linear_readback.is_on(),
+        unified_nvidia: s.dev.unified_nvidia,
+        keep_free: s.run.keep_free.mib().saturating_mul(1 << 20),
+        rt_cores: s.dev.rt_cores,
         portable: s.dev.portable,
         compute_lanes: s.dev.compute_lanes,
         affinity: s.title.affinity,
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
         deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
-        ray_tracing: s.display.ray_tracing != RayTracing::Minimal,
+        ray_tracing: s.display.ray_tracing_mode() != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
         fast_lighting: s.title.fast_lighting,
-        vrs_enabled: s.graphics.vrs_enabled.unwrap_or(false),
-        load_ray_tracing: s.display.load_ray_tracing,
+        coarse_shading: s.graphics.coarse_shading.unwrap_or(false),
+        load_ray_tracing: true,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
         {
@@ -2598,22 +2972,40 @@ pub fn install(settings: &Settings, decided: &Decided) {
     install_title(settings, decided, false);
 }
 
+pub(crate) fn switch_host(settings: &Settings, driver: &crate::run::driver::Driver) -> pengvin_core::switch::Host {
+    use pengvin_core::switch::Host;
+    if driver.is_proprietary_nvidia(settings) {
+        Host::Nvidia
+    } else if driver.family == Family::Nvidia {
+        Host::Nvk
+    } else {
+        Host::Other
+    }
+}
+
+pub(crate) fn switched(settings: &Settings, driver: &crate::run::driver::Driver, switch: &pengvin_core::switch::Switch) -> bool {
+    settings.dev.gpu.get(switch.name()).copied().unwrap_or_else(|| switch.starts().on(switch_host(settings, driver)))
+}
+
 pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) {
     let s = settings.clone();
+    let output = match s.display.output {
+        Some(Output::Size(w, h)) => Some((w, h)),
+        _ => None,
+    };
     pengvin_win32::settings::install(pengvin_win32::settings::Settings {
         fullscreen: s.display.fullscreen,
         monitor: s.display.monitor.clone(),
         window_system: s.display.window_system,
-        fixed_output: match s.display.output {
-            Some(Output::Size(w, h)) if measurement => Some((w, h)),
-            _ => None,
-        },
+        fixed_output: output.filter(|_| measurement),
+        output,
     });
     rico::settings::install(rico::settings::Settings {
         keyboard_mouse: s.input.keyboard_mouse,
         style: s.input.style,
         key_binds: s.input.key_binds.clone(),
         mouse_tune: s.input.mouse_tune.clone(),
+        mouse_invert_y: s.input.mouse_invert_y,
         rico: s.dev.rico.clone(),
     });
     let gpus = crate::run::driver::gpus();
@@ -2624,11 +3016,17 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     runtime.frame_generation |= s.live_upscaling() && gpu.ngx.as_ref().is_some_and(|libs| libs.reconstruction);
     pengvin_runtime::settings::install(runtime, title);
     pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
+    pengvin_game::ultrawide::frame_cutscenes(s.display.cutscenes.into());
+    for name in pengvin_core::switch::unknown(&s.dev.gpu) {
+        tracing::warn!("{}{name} is not in this build", pengvin_core::switch::PREFIX);
+    }
+    pengvin_core::switch::install(switch_host(&s, &driver), &s.dev.gpu);
     pengvin_gpu::settings::install(gpu);
     pengvin_gpu::vk::dlssnr::configure(
         s.paths.dlssnr(),
         s.display.neural_rendering,
-        s.display.neural_model == NeuralModel::Silver,
+        s.display.neural_model.into(),
+        s.display.neural_layers as i32,
         s.display.neural_controls(),
     );
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
@@ -2666,17 +3064,21 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     for (from, to) in s.input.buttons.pairs() {
         rico::pad::layout::set(from, to);
     }
+    pengvin_linux::input::steam::grips::set_enabled(s.input.steam_haptics);
     pengvin_game::haptics::set_haptics_strength(s.input.haptics_strength);
     pengvin_game::pad_effects::set_light_bar_color(s.input.light_bar_color);
     pengvin_game::pad_effects::set_light_bar_level(s.input.light_bar_level);
     pengvin_game::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
+    pengvin_linux::input::set_switch_labels(s.input.nintendo_by_label);
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
+    rico::pad::layout::set_stick_drives(s.input.drive_with_stick);
     pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
     pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_runtime::hud::set_mark_key(s.input.mark_key);
     pengvin_runtime::phone::set_walks_in_apps(s.input.phone_walk);
+    pengvin_runtime::phone::set_rotate_key(s.input.rotate_phone_key);
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),

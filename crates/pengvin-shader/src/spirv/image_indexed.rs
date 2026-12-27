@@ -17,10 +17,13 @@ struct DecodedImgHandle {
     num_class: u32,
     is_uav: u32,
     is_cube_array: u32,
+    packed: Option<u32>,
+    heap: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct IndexedImage {
+    joined: bool,
     storage: Option<bool>,
     handle: [u32; 2],
     decoded: DecodedImgHandle,
@@ -31,9 +34,186 @@ pub(super) struct IndexedImage {
     view_min_lod: Option<u32>,
     texels: bool,
     dim: u8,
+    direction: Option<[u32; 3]>,
+    wide: bool,
 }
 
+const HEADER_KIND: u32 = 3;
+const HEADER_SHAPE: u32 = 4;
+const HEADER_LEVELS: u32 = 7;
+const CUBE_ARRAY_SHAPE: u32 = 8;
+
 impl<'a> LoweringCtx<'a> {
+    fn heap_image(&mut self, index: u32) -> DecodedImgHandle {
+        let (zero, one) = (self.b.const_u32(0), self.b.const_u32(1));
+        let (no, yes) = (self.b.const_bool(false), self.b.const_bool(true));
+        DecodedImgHandle {
+            valid: yes,
+            srv_slot: zero,
+            uav_slot: one,
+            atomic_slot: one,
+            num_class: zero,
+            is_uav: no,
+            is_cube_array: no,
+            packed: None,
+            heap: Some(index),
+        }
+    }
+
+    fn lane_image(&mut self, lane: super::mirror::LaneImage) -> u32 {
+        let ty = self.b.ty_u32();
+        let five = self.b.const_u32(5);
+        let table = self.read_sgpr(lane.table);
+        let table = if lane.bytes % 32 == 0 {
+            let table = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[table, five]);
+            let more = self.b.const_u32((lane.bytes >> 5) as u32);
+            if lane.bytes == 0 { table } else { self.b.emit_res(OP_I_ADD, ty, &[table, more]) }
+        } else {
+            let more = self.b.const_u32(lane.bytes as u32);
+            let table = self.b.emit_res(OP_I_ADD, ty, &[table, more]);
+            self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[table, five])
+        };
+        let key = self.read_vgpr(lane.key);
+        let key = if lane.scaled { key } else { self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[key, five]) };
+        self.b.emit_res(OP_I_ADD, ty, &[table, key])
+    }
+
+    fn stamped_index(&mut self, rsrc: Operand) -> u32 {
+        let ty = self.b.ty_u32();
+        let (words, _) = self.read_desc_words::<8>(rsrc, 8);
+        let mut index = self.b.const_u32(0);
+        for (word, from, bits, to) in HEADER_STAMP {
+            let [from, bits, to] = [from, bits, to].map(|n| self.b.const_u32(n));
+            let part = self.b.emit_res(OP_BITFIELD_U_EXTRACT, ty, &[words[word], from, bits]);
+            index = self.b.emit_res(OP_BITFIELD_INSERT, ty, &[index, part, to, bits]);
+        }
+        if !self.opts.target.tunes(crate::lane::SLOT_CHECKS) {
+            return index;
+        }
+        let (bool_ty, zero) = (self.b.ty_bool(), self.b.const_u32(0));
+        let image = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[words[HEADER_MARK], zero]);
+        self.b.select(ty, image, index, zero)
+    }
+
+    fn twin_index(&mut self, index: u32) -> u32 {
+        let ty = self.b.ty_u32();
+        let mut twin = self.b.const_u32(0);
+        for (word, from, bits, to) in HEADER_STAMP {
+            let part = self.heap_field(index, word as u32, from, bits);
+            let [to, bits] = [to, bits].map(|n| self.b.const_u32(n));
+            twin = self.b.emit_res(OP_BITFIELD_INSERT, ty, &[twin, part, to, bits]);
+        }
+        if !self.opts.target.tunes(crate::lane::SLOT_CHECKS) {
+            return twin;
+        }
+        let mark = self.heap_header_word(index, HEADER_MARK as u32);
+        let (bool_ty, zero) = (self.b.ty_bool(), self.b.const_u32(0));
+        let image = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[mark, zero]);
+        self.b.select(ty, image, twin, zero)
+    }
+
+    fn heap_field(&mut self, index: u32, word: u32, from: u32, bits: u32) -> u32 {
+        let ty = self.b.ty_u32();
+        let word = self.heap_header_word(index, word);
+        let (from, bits) = (self.b.const_u32(from), self.b.const_u32(bits));
+        self.b.emit_res(OP_BITFIELD_U_EXTRACT, ty, &[word, from, bits])
+    }
+
+    fn heap_is(&mut self, index: u32, word: u32, from: u32, bits: u32, value: u32) -> u32 {
+        let ty = self.b.ty_bool();
+        let field = self.heap_field(index, word, from, bits);
+        let value = self.b.const_u32(value);
+        self.b.emit_res(OP_I_EQUAL, ty, &[field, value])
+    }
+
+    fn heap_image_desc(&mut self, inst: &Instruction, op: ImageOp, rsrc: Operand, sampler: Option<Operand>, dim: u8, dmask: u8) -> ImageDesc {
+        let u32_ty = self.b.ty_u32();
+        let zero = self.b.const_u32(0);
+        let lane = self.cfg.lane_images.get(&inst.offset).copied();
+        let index = match (lane, rsrc) {
+            (Some(lane), _) => self.lane_image(lane),
+            (None, Operand::Vector { reg, .. }) => self.read_vgpr(reg),
+            (None, Operand::Scalar { code, .. }) if self.mirror.images.contains(&inst.offset) => self.read_sgpr(code),
+            (None, rsrc) => self.stamped_index(rsrc),
+        };
+        let placed = lane.is_some() || matches!(rsrc, Operand::Vector { .. }) || self.mirror.images.contains(&inst.offset);
+        let wide = op == ImageOp::Atomic && inst.name().is_some_and(|name| super::image::wide_atomic(name, dmask));
+        let index = if wide && placed { self.twin_index(index) } else { index };
+        let shadow = matches!(op, ImageOp::Sample(Filter { shadow: true, .. }));
+        let gather_lod = matches!(op, ImageOp::Sample(Filter { gather: true, lod: Lod::Level, .. }));
+        let direction = self.kept_direction(inst.offset);
+        let mut decoded = self.heap_image(index);
+        if dim == 3 && op.sampled() && direction.is_none() {
+            decoded.is_cube_array = self.heap_is(index, HEADER_SHAPE, 22, 4, CUBE_ARRAY_SHAPE);
+        }
+        let base = self.b.const_u32(HEAP_SAMPLER_BASE);
+        let mut texels = false;
+        let fixed = matches!(self.literal_samplers.get(&inst.offset), Some(super::execflow::Sampler::Fixed(_)));
+        let sampler_apart = !fixed && sampler.is_some_and(|at| self.differs(at));
+        let (sampler, sampler_lod) = match (self.literal_samplers.get(&inst.offset), sampler) {
+            (Some(&super::execflow::Sampler::Fixed(literal)), _) => {
+                let lod = sampler_lod_words_from_ssharp(literal).map(|word| self.b.const_u32(word));
+                texels = literal[0] & (1 << 15) != 0;
+                let mut ssharp = literal;
+                if texels {
+                    ssharp[0] &= !(0x7 << 9);
+                    ssharp[1] = 0;
+                    ssharp[2] &= !0x000F_FFFF;
+                    if dim == 3 {
+                        ssharp[0] &= !(1 << 15);
+                    }
+                }
+                let slot = self.intern_indexed_literal_sampler(ssharp, shadow);
+                (self.b.emit_res(OP_I_ADD, u32_ty, &[slot, base]), lod)
+            }
+            (_, Some(at)) => {
+                let proven = self.mirror.sampled.contains(&inst.offset);
+                let ([first, slot, w2, w3], _) = self.read_desc_words::<4>(at, 4);
+                let sampler = if proven && lane.is_none() {
+                    first
+                } else {
+                    let last = self.b.const_u32(HEAP_SAMPLERS - 1);
+                    let slot = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[slot, last]);
+                    let slot = if proven {
+                        slot
+                    } else {
+                        let bool_ty = self.b.ty_bool();
+                        let magic = self.b.const_u32(SAMP_MAGIC);
+                        let ours = self.b.emit_res(OP_I_EQUAL, bool_ty, &[first, magic]);
+                        self.b.select(u32_ty, ours, slot, zero)
+                    };
+                    self.b.emit_res(OP_I_ADD, u32_ty, &[slot, base])
+                };
+                (sampler, [w2, w3])
+            }
+            _ => (base, [zero; 2]),
+        };
+        let view_min_lod = gather_lod.then(|| self.heap_field(index, HEADER_LEVELS, 12, 12));
+        ImageDesc::Indexed(IndexedImage {
+            joined: false,
+            storage: Some(self.table_views.images.get(&inst.offset).copied().unwrap_or_else(|| self.mirror.stored.contains(&inst.offset))),
+            handle: [index, zero],
+            decoded,
+            non_uniform: lane.is_some() || matches!(rsrc, Operand::Vector { .. }) || self.differs(rsrc),
+            sampler,
+            sampler_non_uniform: sampler_apart,
+            sampler_lod,
+            view_min_lod,
+            texels,
+            dim,
+            direction,
+            wide: dmask & 7 == 7,
+        })
+    }
+
+    fn image_handle(&mut self, handle: [u32; 2], srv: bool, uav: bool, class: bool, cube_array: bool) -> DecodedImgHandle {
+        if self.opts.texture_mirror() {
+            self.heap_image(handle[0])
+        } else {
+            self.decode_indexed_image_handle(handle, srv, uav, false, class, cube_array)
+        }
+    }
+
     pub(super) fn indexed_image_desc(
         &mut self,
         inst: &Instruction,
@@ -42,18 +222,36 @@ impl<'a> LoweringCtx<'a> {
         sampler: Option<Operand>,
         dim: u8,
         d16: bool,
+        dmask: u8,
     ) -> ImageDesc {
+        if self.opts.texture_mirror() {
+            return self.heap_image_desc(inst, op, rsrc, sampler, dim, dmask);
+        }
         let zero_u = self.b.const_u32(0);
         let need_atomic = op == ImageOp::Atomic;
         let gather_lod = matches!(op, ImageOp::Sample(Filter { gather: true, lod: Lod::Level, .. }));
-        let t_count = if gather_lod { IMG_MIN_LOD_WORD + 1 } else { 2 };
-        let (t_words, rsrc_is_vgpr) = self.read_desc_words::<{ IMG_MIN_LOD_WORD + 1 }>(rsrc, t_count);
-        let handle = [t_words[0], t_words[1]];
+        let joined = self.opts.target.joined_images && !need_atomic && self.whole_images.contains(&inst.offset);
+        let t_count = if joined {
+            JOINED_WORD + 1
+        } else if gather_lod {
+            IMG_MIN_LOD_WORD + 1
+        } else {
+            2
+        };
+        let (t_words, rsrc_is_vgpr) = self.read_desc_words::<{ JOINED_WORD + 1 }>(rsrc, t_count);
+        let handle = if joined { [t_words[JOINED_WORD], zero_u] } else { [t_words[0], t_words[1]] };
         let is_shadow = matches!(op, ImageOp::Sample(Filter { shadow: true, .. }));
         let is_outlined_op = matches!(op, ImageOp::Size | ImageOp::Load { .. } | ImageOp::Store { .. });
         let need_num_class = op.gather() && !is_shadow || need_atomic || is_outlined_op && d16;
         let need_cube_array = dim == 3 && op.sampled();
-        let img_h = if !is_outlined_op || d16 {
+        let img_h = if joined {
+            let mut img_h = self.joined_handle(handle[0], need_cube_array);
+            if d16 {
+                let class = self.decode_indexed_image_handle([t_words[0], t_words[1]], false, false, false, true, false);
+                img_h.num_class = class.num_class;
+            }
+            img_h
+        } else if !is_outlined_op || d16 {
             self.decode_indexed_image_handle(
                 handle,
                 !need_atomic && !is_outlined_op,
@@ -72,6 +270,8 @@ impl<'a> LoweringCtx<'a> {
                 num_class: zero_u,
                 is_uav: c_false,
                 is_cube_array: c_false,
+                packed: None,
+                heap: None,
             }
         };
 
@@ -94,23 +294,30 @@ impl<'a> LoweringCtx<'a> {
                 )
             } else if let Some(s_op) = sampler {
                 let ([s0, s1, s2, s3], s_is_vgpr) = self.read_desc_words(s_op, 4);
-                (self.decode_indexed_sampler_handle(s0, s1), s_is_vgpr, false, [s2, s3])
+                (self.decode_indexed_sampler_handle(s0, s1), s_is_vgpr || self.differs(s_op), false, [s2, s3])
             } else {
                 (zero_u, false, false, [zero_u; 2])
             };
 
         ImageDesc::Indexed(IndexedImage {
+            joined,
             storage: self.table_views.images.get(&inst.offset).copied(),
             handle,
             decoded: img_h,
-            non_uniform: rsrc_is_vgpr,
+            non_uniform: rsrc_is_vgpr || self.differs(rsrc),
             sampler: samp_slot,
             sampler_non_uniform: samp_non_uniform,
             sampler_lod,
             view_min_lod: gather_lod.then_some(t_words[IMG_MIN_LOD_WORD]),
             texels,
             dim,
+            direction: None,
+            wide: true,
         })
+    }
+
+    fn differs(&self, descriptor: Operand) -> bool {
+        matches!(descriptor, Operand::Scalar { code, .. } if self.apart.touches(usize::from(code), 4))
     }
 
     pub(super) fn indexed_sample(&mut self, bound: &IndexedImage, s: Sample) -> u32 {
@@ -125,7 +332,10 @@ impl<'a> LoweringCtx<'a> {
             other => other,
         };
 
-        let res_u4 = if !is_cube && (s.filter.shadow || !s.filter.gather) {
+        let res_u4 = if let Some([x, y, z]) = bound.direction {
+            let none = [zero_f; 4];
+            self.indexed_emit_sample_typed_val(NUM_F32, SDIM_CUBE, bound, &Sample { coords: [x, y, z, zero_f], ddx: none, ddy: none, ..s })
+        } else if !is_cube && (s.filter.shadow || !s.filter.gather) {
             self.indexed_emit_sample_typed_val(NUM_F32, sdim, bound, &s)
         } else {
             let zero_u4 = self.b.const_null(uvec4_ty);
@@ -225,7 +435,7 @@ impl<'a> LoweringCtx<'a> {
         let uvec4_ty = self.b.ty_uvec4();
         let zero_u = self.b.const_u32(0);
         let raw_x = addr_words.first().copied().unwrap_or(zero_u);
-        let fn_id = self.get_or_emit_indexed_img_resinfo_fn(bound.dim & 7, bound.non_uniform, bound.storage);
+        let fn_id = self.get_or_emit_indexed_img_resinfo_fn(bound.dim & 7, bound.non_uniform, bound.storage, bound.joined);
         self.b.func_call(uvec4_ty, fn_id, &[bound.handle[0], bound.handle[1], raw_x])
     }
 
@@ -234,7 +444,7 @@ impl<'a> LoweringCtx<'a> {
         let vec4_ty = self.b.ty_vec4_f32();
         let ivec4_ty = self.b.ty_ivec4();
         let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
-        let fn_id = self.get_or_emit_indexed_img_load_fn(bound.dim & 7, has_mip, bound.non_uniform, bound.storage);
+        let fn_id = self.get_or_emit_indexed_img_load_fn(bound.dim & 7, has_mip, bound.non_uniform, bound.storage, bound.joined, bound.wide);
         let res_u4 = self
             .b
             .func_call(uvec4_ty, fn_id, &[bound.handle[0], bound.handle[1], coord4, lod_or_sample]);
@@ -248,9 +458,48 @@ impl<'a> LoweringCtx<'a> {
         let void_ty = self.b.ty_void();
         let coord4 = self.b.composite_construct(ivec4_ty, &coord_arr);
         let is_ms = matches!(bound.dim & 7, 6 | 7);
-        let fn_id = self.get_or_emit_indexed_img_store_fn(udim, is_ms, bound.non_uniform);
+        let fn_id = self.get_or_emit_indexed_img_store_fn(udim, is_ms, bound.non_uniform, bound.joined, bound.wide);
         self.b
             .func_call(void_ty, fn_id, &[active, bound.handle[0], bound.handle[1], coord4, sample, data_f4]);
+    }
+
+    pub(super) fn has_wide_atomics(&self) -> bool {
+        self.opts.target.nvk_ir
+            && !self.opts.strip_custom_ext_for_validation
+            && (self.opts.texture_mirror() || self.opts.target.image_handles)
+    }
+
+    pub(super) fn indexed_wide_atomic(
+        &mut self,
+        bound: &IndexedImage,
+        rsrc: Operand,
+        coord_arr: [u32; 4],
+        op_kind: u32,
+        data0: u32,
+        data1: u32,
+    ) -> u32 {
+        const APART: u32 = 1 << 3;
+        const NUMBERED: u32 = 1 << 4;
+        let (word, wide) = (self.b.ty_u32(), self.b.ty_u64());
+        let zero = self.b.const_u64(0);
+        let udim = gfx10_dim_to_udim(bound.dim);
+        let (index, flags) = if let Some(index) = bound.decoded.heap {
+            (index, if bound.non_uniform { APART } else { 0 })
+        } else {
+            let (words, _) = self.read_desc_words::<8>(rsrc, 8);
+            let (flag, none) = (self.b.ty_bool(), self.b.const_u32(0));
+            let [stamp, mask] = [IMAGE_NUMBER_STAMP, IMAGE_NUMBER_MASK].map(|k| self.b.const_u32(k));
+            let number = self.b.emit_res(OP_BITWISE_XOR, word, &[words[IMG_ATOMIC_NUMBER_WORD], stamp]);
+            let image = self.b.emit_res(OP_U_LESS_THAN_EQUAL, flag, &[number, mask]);
+            (self.b.select(word, image, number, none), NUMBERED)
+        };
+        let at = self.indexed_pack_ivec(&coord_arr[..udim_coord_count(udim)]);
+        let old = self.b.temp_var(wide, zero);
+        self.emit_guarded(|ctx| {
+            let value = ctx.heap_atomic(wide, index, at, udim, flags, op_kind, data0, data1);
+            ctx.b.store(old, value);
+        });
+        old
     }
 
     pub(super) fn indexed_atomic(
@@ -268,6 +517,13 @@ impl<'a> LoweringCtx<'a> {
         let udim = gfx10_dim_to_udim(bound.dim);
         let non_null = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[bound.decoded.atomic_slot, zero_u]);
         let res_var = self.b.temp_var(u32_ty, zero_u);
+        if bound.decoded.heap.is_some() {
+            self.emit_guarded(|ctx| {
+                let old = ctx.indexed_emit_uav_atomic_typed(UFAM_R32UI, u32_ty, udim, &bound.decoded, bound.non_uniform, coord_arr, sample, op_kind, data0, data1);
+                ctx.b.store(res_var, old);
+            });
+            return res_var;
+        }
 
         self.emit_guarded(|ctx| {
             let do_lbl = ctx.b.alloc_id();
@@ -296,8 +552,8 @@ impl<'a> LoweringCtx<'a> {
         res_var
     }
 
-    fn get_or_emit_indexed_img_resinfo_fn(&mut self, dim_kind: u8, non_uniform: bool, storage: Option<bool>) -> u32 {
-        let key = (dim_kind, non_uniform, storage);
+    fn get_or_emit_indexed_img_resinfo_fn(&mut self, dim_kind: u8, non_uniform: bool, storage: Option<bool>, joined: bool) -> u32 {
+        let key = (dim_kind, non_uniform, storage, joined);
         if let Some(&fn_id) = self.indexed_img_resinfo_fns.get(&key) {
             return fn_id;
         }
@@ -315,7 +571,14 @@ impl<'a> LoweringCtx<'a> {
         );
 
         let is_cube = dim_kind == 3;
-        let img_h = self.decode_indexed_image_handle([p[0], p[1]], true, true, false, true, is_cube);
+        let mut img_h = if joined {
+            self.joined_handle(p[0], is_cube)
+        } else {
+            self.image_handle([p[0], p[1]], true, true, true, is_cube)
+        };
+        if is_cube && let Some(index) = img_h.heap {
+            img_h.is_cube_array = self.heap_is(index, HEADER_SHAPE, 22, 4, CUBE_ARRAY_SHAPE);
+        }
         let raw_x = p[2];
         let one_f_bits = self.b.const_u32(0x3F80_0000);
         let is_fl = self
@@ -399,10 +662,13 @@ impl<'a> LoweringCtx<'a> {
         has_mip: bool,
         non_uniform: bool,
         storage: Option<bool>,
+        joined: bool,
+        wide: bool,
     ) -> u32 {
         let is_ms = matches!(dim_kind, 6 | 7);
         let storage = if has_mip || is_ms { Some(false) } else { storage };
-        let key = (dim_kind, has_mip, non_uniform, storage);
+        let wide = wide && storage != Some(false);
+        let key = (dim_kind, has_mip, non_uniform, storage, joined || wide);
         if let Some(&fn_id) = self.indexed_img_load_fns.get(&key) {
             return fn_id;
         }
@@ -421,7 +687,11 @@ impl<'a> LoweringCtx<'a> {
 
         let zero_i = self.b.const_i32(0);
         let need_uav = storage != Some(false);
-        let img_h = self.decode_indexed_image_handle([p[0], p[1]], storage != Some(true), need_uav, false, true, false);
+        let img_h = if joined {
+            self.joined_handle(p[0], dim_kind == 3)
+        } else {
+            self.image_handle([p[0], p[1]], storage != Some(true), need_uav, true, false)
+        };
         let fetch_sdim = match dim_kind {
             3 => SDIM_2D_ARRAY,
             _ => gfx10_dim_to_sdim(dim_kind, false),
@@ -452,7 +722,7 @@ impl<'a> LoweringCtx<'a> {
                 res_var,
             );
         } else if storage == Some(true) {
-            self.indexed_emit_uav_read_dispatch(udim, &img_h, non_uniform, coord_arr, zero_i, false, res_var);
+            self.indexed_emit_uav_read_dispatch(udim, &img_h, non_uniform, coord_arr, zero_i, false, wide, res_var);
         } else {
             let uav_lbl = self.b.alloc_id();
             let srv_lbl = self.b.alloc_id();
@@ -469,6 +739,7 @@ impl<'a> LoweringCtx<'a> {
                 coord_arr,
                 zero_i,
                 false,
+                wide,
                 res_var,
             );
             self.b.branch(merge_lbl);
@@ -508,8 +779,8 @@ impl<'a> LoweringCtx<'a> {
         fn_id
     }
 
-    fn get_or_emit_indexed_img_store_fn(&mut self, udim: u32, is_ms: bool, non_uniform: bool) -> u32 {
-        let key = (udim, is_ms, non_uniform);
+    fn get_or_emit_indexed_img_store_fn(&mut self, udim: u32, is_ms: bool, non_uniform: bool, joined: bool, wide: bool) -> u32 {
+        let key = (udim, is_ms, non_uniform, joined || wide);
         if let Some(&fn_id) = self.indexed_img_store_fns.get(&key) {
             return fn_id;
         }
@@ -530,7 +801,11 @@ impl<'a> LoweringCtx<'a> {
 
         let zero_u = self.b.const_u32(0);
         let zero_i = self.b.const_i32(0);
-        let img_h = self.decode_indexed_image_handle([p[1], p[2]], false, true, false, true, false);
+        let img_h = if joined {
+            self.joined_handle(p[1], false)
+        } else {
+            self.image_handle([p[1], p[2]], false, true, true, false)
+        };
         let coord_n = udim_coord_count(udim);
         let mut coord_arr = [zero_i; 4];
         for (i, slot) in coord_arr.iter_mut().take(coord_n).enumerate() {
@@ -548,26 +823,32 @@ impl<'a> LoweringCtx<'a> {
 
         self.b.label(write_lbl);
         self.invalidate_cache();
-        if udim == UDIM_2D_ARRAY {
+        if udim == UDIM_2D_ARRAY && img_h.heap.is_none() {
             // The title fills its lamps' shadow maps with array stores through plain 2D views, and each shape has its
             // own table: the view's slot in the array table is another image.
-            let shape_mask = self.b.const_u32(0xF);
-            let shape = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[p[1], shape_mask]);
-            let sdim_2d = self.b.const_u32(SDIM_2D);
-            let plain = self.b.emit_res(OP_I_EQUAL, bool_ty, &[shape, sdim_2d]);
+            let plain = if joined {
+                let bit = self.b.const_u32(JOINED_PLAIN);
+                let set = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[p[1], bit]);
+                self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[set, zero_u])
+            } else {
+                let shape_mask = self.b.const_u32(0xF);
+                let shape = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[p[1], shape_mask]);
+                let sdim_2d = self.b.const_u32(SDIM_2D);
+                self.b.emit_res(OP_I_EQUAL, bool_ty, &[shape, sdim_2d])
+            };
             let [plain_lbl, array_lbl, merge_lbl] = [(); 3].map(|()| self.b.alloc_id());
             self.b.selection_merge(merge_lbl);
             self.b.branch_cond(plain, plain_lbl, array_lbl);
             for (label, udim) in [(plain_lbl, UDIM_2D), (array_lbl, UDIM_2D_ARRAY)] {
                 self.b.label(label);
                 self.invalidate_cache();
-                self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, p[5]);
+                self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, wide, p[5]);
                 self.b.branch(merge_lbl);
             }
             self.b.label(merge_lbl);
             self.invalidate_cache();
         } else {
-            self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, p[5]);
+            self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, wide, p[5]);
         }
         self.b.branch(done_lbl);
 
@@ -593,15 +874,54 @@ impl<'a> LoweringCtx<'a> {
     pub(super) fn d16_integer_class(&mut self, desc: ImageDesc, d16: bool) -> Option<(u32, u32)> {
         let ImageDesc::Indexed(bound) = desc else { return None };
         d16.then(|| {
-            let class = bound.decoded.num_class;
+            let (class, kinds) = match bound.decoded.heap {
+                Some(index) => (self.heap_field(index, HEADER_KIND, 12, 4), [HEADER_UNSIGNED, HEADER_SIGNED]),
+                None => (bound.decoded.num_class, [NUM_U32, NUM_I32]),
+            };
             let ty = self.b.ty_bool();
-            let unsigned = self.b.const_u32(NUM_U32);
-            let signed = self.b.const_u32(NUM_I32);
+            let [unsigned, signed] = kinds.map(|kind| self.b.const_u32(kind));
             let is_uint = self.b.emit_res(OP_I_EQUAL, ty, &[class, unsigned]);
             let is_sint = self.b.emit_res(OP_I_EQUAL, ty, &[class, signed]);
             let is_int = self.b.emit_res(OP_LOGICAL_OR, ty, &[is_uint, is_sint]);
             (is_int, is_sint)
         })
+    }
+
+    fn joined_handle(&mut self, word: u32, cube: bool) -> DecodedImgHandle {
+        let ty = self.b.ty_u32();
+        let zero = self.b.const_u32(0);
+        let flag = |ctx: &mut Self, bit: u32| {
+            let flag = ctx.b.ty_bool();
+            let bit = ctx.b.const_u32(bit);
+            let set = ctx.b.emit_res(OP_BITWISE_AND, ty, &[word, bit]);
+            ctx.b.emit_res(OP_I_NOT_EQUAL, flag, &[set, zero])
+        };
+        let mask = self.b.const_u32(JOINED_STORAGE_MASK);
+        let below = self.b.const_u32(JOINED_CUBE_ARRAY - 1);
+        DecodedImgHandle {
+            valid: self.b.const_bool(true),
+            srv_slot: if cube { self.b.emit_res(OP_BITWISE_AND, ty, &[word, below]) } else { word },
+            uav_slot: self.b.emit_res(OP_BITWISE_AND, ty, &[word, mask]),
+            atomic_slot: zero,
+            num_class: zero,
+            is_uav: flag(self, JOINED_UAV),
+            is_cube_array: if cube { flag(self, JOINED_CUBE_ARRAY) } else { self.b.const_bool(false) },
+            packed: Some(flag(self, JOINED_PACKED)),
+            heap: None,
+        }
+    }
+
+    fn chosen(&mut self, ty: u32, cond: u32, other: u32, body: impl FnOnce(&mut Self) -> u32) -> u32 {
+        let before = self.b.current_label();
+        let (then, end) = (self.b.alloc_id(), self.b.alloc_id());
+        self.b.selection_merge(end);
+        self.b.branch_cond(cond, then, end);
+        self.b.label(then);
+        let value = body(self);
+        let last = self.b.current_label();
+        self.b.branch(end);
+        self.b.label(end);
+        self.b.phi(ty, &[(value, last), (other, before)])
     }
 
     fn decode_indexed_image_handle(
@@ -685,6 +1005,8 @@ impl<'a> LoweringCtx<'a> {
             num_class,
             is_uav,
             is_cube_array,
+            packed: None,
+            heap: None,
         }
     }
 
@@ -696,6 +1018,9 @@ impl<'a> LoweringCtx<'a> {
         let valid = self.b.emit_res(OP_I_EQUAL, bool_ty, &[s0, magic]);
         let max_s = self.b.const_u32(MAX_SAMPLERS - 1);
         let clamped = self.b.glsl(u32_ty, GLSL_U_MIN, &[s1, max_s]);
+        if self.opts.target.joined_images {
+            return clamped;
+        }
         self.b.select(u32_ty, valid, clamped, zero)
     }
 
@@ -712,7 +1037,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn indexed_classes(&mut self, class: u32, storage: bool, packed: bool, mut emit: impl FnMut(&mut Self, u32)) {
-        let native = self.opts.nvk_constants();
+        let native = self.opts.nvk_constants() || self.opts.target.joined_images;
         if native && !packed {
             emit(self, NUM_F32);
             return;
@@ -751,11 +1076,29 @@ impl<'a> LoweringCtx<'a> {
         image: &DecodedImgHandle,
         non_uniform: bool,
     ) -> (u32, u32) {
+        if let Some(index) = image.heap {
+            let element = self.b.ty_f32();
+            let ty = self.b.heap_image_type(element, sdim, false);
+            return (self.heap_view(ty, index, non_uniform), ty);
+        }
         let slot = image.srv_slot;
         let u32_ty = self.b.ty_u32();
-        let mask = self.b.const_u32(IMG_SLOT_MASK);
-        let slot = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[slot, mask]);
-        let max_srv = self.b.const_u32(sampled_binding_capacity(num_class, sdim) - 1);
+        let slot = if image.packed.is_some() {
+            slot
+        } else {
+            let mask = self.b.const_u32(IMG_SLOT_MASK);
+            self.b.emit_res(OP_BITWISE_AND, u32_ty, &[slot, mask])
+        };
+        let joined = self.opts.target.joined_images && num_class == NUM_F32;
+        let slot = if joined && image.packed.is_none() { self.joined_sampled(slot, image.num_class, sdim) } else { slot };
+        let most = if self.opts.target.flat_images {
+            MAX_SAMPLED_IMAGES
+        } else if joined {
+            joined_sampled_capacity(num_class, sdim)
+        } else {
+            sampled_binding_capacity(num_class, sdim)
+        };
+        let max_srv = self.b.const_u32(most - 1);
         let slot = self.b.glsl(u32_ty, GLSL_U_MIN, &[slot, max_srv]);
         let slot = if self.opts.nvk_constants() {
             self.b.nvk_image_slot(slot, image.num_class, NUM_F32)
@@ -784,7 +1127,39 @@ impl<'a> LoweringCtx<'a> {
         (img, img_ty)
     }
 
+    fn joined_sampled(&mut self, slot: u32, class: u32, sdim: u32) -> u32 {
+        let zero = self.b.const_u32(0);
+        if class == zero || self.opts.target.flat_images {
+            return slot;
+        }
+        let word = self.b.ty_u32();
+        let flag = self.b.ty_bool();
+        let first = [NUM_U32, NUM_I32].into_iter().fold(zero, |first, kind| {
+            let own = self.b.const_u32(joined_sampled_slot(kind, sdim));
+            let kind = self.b.const_u32(kind);
+            let is = self.b.emit_res(OP_I_EQUAL, flag, &[class, kind]);
+            self.b.select(word, is, own, first)
+        });
+        self.b.emit_res(OP_I_ADD, word, &[slot, first])
+    }
+
+    fn heap_view(&mut self, ty: u32, index: u32, non_uniform: bool) -> u32 {
+        let image = self.b.nvk_heap_image(ty, index);
+        if non_uniform {
+            self.b.add_capability(CAP_SHADER_NON_UNIFORM);
+            self.b.decorate(image, DEC_NON_UNIFORM, &[]);
+        }
+        image
+    }
+
     fn indexed_load_sampler(&mut self, slot: u32, non_uniform: bool) -> u32 {
+        if self.opts.texture_mirror() {
+            let sampler = self.b.nvk_heap_sampler(slot);
+            if non_uniform {
+                self.b.decorate(sampler, DEC_NON_UNIFORM, &[]);
+            }
+            return sampler;
+        }
         let u32_ty = self.b.ty_u32();
         let arr_var = self.b.indexed_sampler_array_var();
         let samp_ty = self.b.ty_sampler();
@@ -857,8 +1232,18 @@ impl<'a> LoweringCtx<'a> {
         image: &DecodedImgHandle,
         non_uniform: bool,
     ) -> u32 {
+        if let Some(index) = image.heap {
+            let element = if ufam == UFAM_U32_UNKNOWN { self.b.ty_u32() } else { self.b.ty_f32() };
+            let ty = self.b.heap_image_type(element, udim, true);
+            return self.heap_view(ty, index, non_uniform);
+        }
         let slot = if self.opts.nvk_constants() && ufam == UFAM_F32_UNKNOWN {
             self.b.nvk_image_slot(image.uav_slot, image.num_class, NUM_U32)
+        } else if self.opts.target.joined_images && !self.opts.target.flat_images && ufam == UFAM_F32_UNKNOWN && image.packed.is_none() {
+            let word = self.b.ty_u32();
+            let each = self.b.const_u32(MAX_STORAGE_IMAGES);
+            let first = self.b.emit_res(OP_I_MUL, word, &[image.num_class, each]);
+            self.b.emit_res(OP_I_ADD, word, &[image.uav_slot, first])
         } else {
             image.uav_slot
         };
@@ -980,7 +1365,8 @@ impl<'a> LoweringCtx<'a> {
         let coord_n = sdim_sample_coord_count(sdim);
         let is_cube = matches!(sdim, SDIM_CUBE | SDIM_CUBE_ARRAY);
         let supports_offset = !is_cube;
-        let texel_size = texels.then(|| {
+        let native = bound.decoded.heap.is_some();
+        let texel_size = (texels && !(native && !is_cube)).then(|| {
             self.indexed_normalize_texels(
                 img,
                 sdim,
@@ -1002,7 +1388,7 @@ impl<'a> LoweringCtx<'a> {
         if supports_offset && let Some(off_w) = offset_packed {
             if let Some(packed_const) = self.b.const_u32_val(off_w) {
                 const_off_id = Some(self.indexed_const_offset_ivec(packed_const, spatial));
-            } else if is_gather {
+            } else if is_gather || native {
                 self.b.add_capability(CAP_IMAGE_GATHER_EXTENDED);
                 dyn_off_id = Some(self.indexed_dyn_offset_ivec(off_w, spatial));
             } else {
@@ -1104,6 +1490,9 @@ impl<'a> LoweringCtx<'a> {
             if let Some(co) = const_off_id {
                 op_mask |= IMG_OP_CONST_OFFSET;
                 op_args.push(co);
+            } else if let Some(offset) = dyn_off_id {
+                op_mask |= IMG_OP_OFFSET;
+                op_args.push(offset);
             }
             if has_min_lod && (!explicit || has_grad) {
                 self.b.add_capability(CAP_MIN_LOD);
@@ -1339,6 +1728,19 @@ impl<'a> LoweringCtx<'a> {
         });
     }
 
+    fn storage_kind(&mut self, image: &DecodedImgHandle, wide: bool) -> (u32, bool) {
+        let Some(index) = image.heap else { return (image.num_class, true) };
+        if !wide {
+            return (image.num_class, false);
+        }
+        let (ty, bool_ty) = (self.b.ty_u32(), self.b.ty_bool());
+        let zero = self.b.const_u32(0);
+        let flag = self.heap_field(index, HEADER_PACKED.0 as u32, HEADER_PACKED.1, 1);
+        let packed = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[flag, zero]);
+        let (five, float) = (self.b.const_u32(UAV_B5G5R5A1), self.b.const_u32(NUM_F32));
+        (self.b.select(ty, packed, five, float), true)
+    }
+
     fn pack_b5g5r5a1(&mut self, rgba: u32) -> u32 {
         let f = self.b.ty_f32();
         let u = self.b.ty_u32();
@@ -1393,6 +1795,7 @@ impl<'a> LoweringCtx<'a> {
         coord_arr: [u32; 4],
         sample: u32,
         is_ms: bool,
+        wide: bool,
         res_var: u32,
     ) {
         self.b.add_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
@@ -1402,7 +1805,20 @@ impl<'a> LoweringCtx<'a> {
         let i32_ty = self.b.ty_i32();
         let f32_ty = self.b.ty_f32();
         let uvec4_ty = self.b.ty_uvec4();
-        self.indexed_classes(img_h.num_class, true, true, |ctx, kind| {
+        if let Some(packed) = img_h.packed {
+            let ty = self.b.ty_vec4_f32();
+            let img = self.indexed_load_storage_image(UFAM_F32_UNKNOWN, udim, img_h, non_uniform);
+            let at = self.indexed_pack_ivec(&coord_arr[..coord_n]);
+            let mut ops = vec![img, at];
+            ops.extend(self.b.texel_operands(self.coherent, is_ms.then_some(sample)));
+            let raw = self.b.emit_res(OP_IMAGE_READ, ty, &ops);
+            let raw = self.b.bitcast(uvec4_ty, raw);
+            let value = self.chosen(uvec4_ty, packed, raw, |ctx| ctx.unpack_b5g5r5a1(raw));
+            self.b.store(res_var, value);
+            return;
+        }
+        let (class, packed) = self.storage_kind(img_h, wide);
+        self.indexed_classes(class, true, packed, |ctx, kind| {
             let ufam = match kind {
                 NUM_U32 | UAV_B5G5R5A1 => UFAM_U32_UNKNOWN,
                 NUM_I32 => UFAM_I32_UNKNOWN,
@@ -1416,12 +1832,9 @@ impl<'a> LoweringCtx<'a> {
             let img = ctx.indexed_load_storage_image(ufam, udim, img_h, non_uniform);
             let coord_v = ctx.indexed_pack_ivec(&coord_arr[..coord_n]);
             let ret_ty = ctx.b.ty_vec(ret_elem, 4);
-            let r = if is_ms {
-                ctx.b
-                    .emit_res(OP_IMAGE_READ, ret_ty, &[img, coord_v, IMG_OP_SAMPLE, sample])
-            } else {
-                ctx.b.emit_res(OP_IMAGE_READ, ret_ty, &[img, coord_v])
-            };
+            let mut ops = vec![img, coord_v];
+            ops.extend(ctx.b.texel_operands(ctx.coherent, is_ms.then_some(sample)));
+            let r = ctx.b.emit_res(OP_IMAGE_READ, ret_ty, &ops);
             let r_u4 = if kind == UAV_B5G5R5A1 {
                 ctx.unpack_b5g5r5a1(r)
             } else if ret_ty == uvec4_ty {
@@ -1442,6 +1855,7 @@ impl<'a> LoweringCtx<'a> {
         coord_arr: [u32; 4],
         sample: u32,
         is_ms: bool,
+        wide: bool,
         data_f4: u32,
     ) {
         self.b.add_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
@@ -1449,7 +1863,21 @@ impl<'a> LoweringCtx<'a> {
         let coord_n = udim_coord_count(udim);
         let uvec4_ty = self.b.ty_uvec4();
         let ivec4_ty = self.b.ty_ivec4();
-        self.indexed_classes(img_h.num_class, true, true, |ctx, kind| {
+        if let Some(packed) = img_h.packed {
+            let ty = self.b.ty_vec4_f32();
+            let value = self.chosen(ty, packed, data_f4, |ctx| {
+                let value = ctx.pack_b5g5r5a1(data_f4);
+                ctx.b.bitcast(ty, value)
+            });
+            let img = self.indexed_load_storage_image(UFAM_F32_UNKNOWN, udim, img_h, non_uniform);
+            let at = self.indexed_pack_ivec(&coord_arr[..coord_n]);
+            let mut ops = vec![img, at, value];
+            ops.extend(self.b.texel_operands(self.coherent, is_ms.then_some(sample)));
+            self.b.emit(OP_IMAGE_WRITE, &ops);
+            return;
+        }
+        let (class, packed) = self.storage_kind(img_h, wide);
+        self.indexed_classes(class, true, packed, |ctx, kind| {
             let ufam = match kind {
                 NUM_U32 | UAV_B5G5R5A1 => UFAM_U32_UNKNOWN,
                 NUM_I32 => UFAM_I32_UNKNOWN,
@@ -1463,12 +1891,9 @@ impl<'a> LoweringCtx<'a> {
                 NUM_I32 => ctx.b.bitcast(ivec4_ty, data_f4),
                 _ => data_f4,
             };
-            if is_ms {
-                ctx.b
-                    .emit(OP_IMAGE_WRITE, &[img, coord_v, val, IMG_OP_SAMPLE, sample]);
-            } else {
-                ctx.b.emit(OP_IMAGE_WRITE, &[img, coord_v, val]);
-            }
+            let mut ops = vec![img, coord_v, val];
+            ops.extend(ctx.b.texel_operands(ctx.coherent, is_ms.then_some(sample)));
+            ctx.b.emit(OP_IMAGE_WRITE, &ops);
         });
     }
 
@@ -1503,7 +1928,7 @@ impl<'a> LoweringCtx<'a> {
             UFAM_R32I,
             i32_ty,
             udim,
-            img_h.atomic_slot,
+            img_h,
             non_uniform,
             coord_arr,
             sample_u,
@@ -1521,7 +1946,7 @@ impl<'a> LoweringCtx<'a> {
             UFAM_R32UI,
             u32_ty,
             udim,
-            img_h.atomic_slot,
+            img_h,
             non_uniform,
             coord_arr,
             sample_u,
@@ -1542,7 +1967,7 @@ impl<'a> LoweringCtx<'a> {
         ufam: u32,
         elem_ty: u32,
         udim: u32,
-        atomic_slot: u32,
+        image: &DecodedImgHandle,
         non_uniform: bool,
         coord_arr: [u32; 4],
         sample_u: u32,
@@ -1554,7 +1979,11 @@ impl<'a> LoweringCtx<'a> {
         let f32_ty = self.b.ty_f32();
         let bool_ty = self.b.ty_bool();
         let coord_n = udim_coord_count(udim);
-        let (img_ptr, _) = self.indexed_storage_image_ptr(ufam, udim, atomic_slot, non_uniform);
+        if let Some(index) = image.heap {
+            let coord_v = self.indexed_pack_ivec(&coord_arr[..coord_n]);
+            return self.heap_atomic(u32_ty, index, coord_v, udim, u32::from(non_uniform) << 3, op_kind, data0_u, data1_u);
+        }
+        let (img_ptr, _) = self.indexed_storage_image_ptr(ufam, udim, image.atomic_slot, non_uniform);
         let coord_v = self.indexed_pack_ivec(&coord_arr[..coord_n]);
         let texel_ptr_ty = self.b.ty_ptr(SC_IMAGE, elem_ty);
         let texel_ptr = self
@@ -1640,6 +2069,71 @@ impl<'a> LoweringCtx<'a> {
             _ => OP_ATOMIC_I_ADD,
         };
         self.b.emit_res(spv_op, elem_ty, &[texel_ptr, scope, sem, d0])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heap_atomic(&mut self, ty: u32, index: u32, at: u32, udim: u32, flags: u32, op_kind: u32, value: u32, swap: u32) -> u32 {
+        const COMPARE: u32 = 14;
+        let (dim, array) = match udim {
+            UDIM_1D => (0, 0),
+            UDIM_3D => (2, 0),
+            UDIM_1D_ARRAY => (0, 4),
+            UDIM_2D_ARRAY | UDIM_2DMS_ARRAY => (1, 4),
+            _ => (1, 0),
+        };
+        let shape = dim | array | flags;
+        let op = match op_kind {
+            RAW_DESC_ATOMIC_CMPSWAP => return self.b.nvk_heap_atomic(ty, index, at, shape, COMPARE, swap, Some(value)),
+            RAW_DESC_ATOMIC_FADD | RAW_DESC_ATOMIC_FMIN | RAW_DESC_ATOMIC_FMAX => {
+                return self.heap_float_atomic(op_kind, value, |ctx, next, seen| ctx.b.nvk_heap_atomic(ty, index, at, shape, COMPARE, next, Some(seen)));
+            }
+            RAW_DESC_ATOMIC_SUB => {
+                let value = self.b.emit_res(OP_S_NEGATE, ty, &[value]);
+                return self.b.nvk_heap_atomic(ty, index, at, shape, 0, value, None);
+            }
+            RAW_DESC_ATOMIC_SMIN => 1,
+            RAW_DESC_ATOMIC_UMIN => 2,
+            RAW_DESC_ATOMIC_SMAX => 3,
+            RAW_DESC_ATOMIC_UMAX => 4,
+            RAW_DESC_ATOMIC_AND => 5,
+            RAW_DESC_ATOMIC_OR => 6,
+            RAW_DESC_ATOMIC_XOR => 7,
+            RAW_DESC_ATOMIC_SWAP => 8,
+            _ => 0,
+        };
+        self.b.nvk_heap_atomic(ty, index, at, shape, op, value, None)
+    }
+
+    fn heap_float_atomic(&mut self, op_kind: u32, value: u32, exchange: impl Fn(&mut Self, u32, u32) -> u32) -> u32 {
+        let (ty, float, flag) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
+        let zero = self.b.const_u32(0);
+        let value = self.b.bitcast(float, value);
+        let first = exchange(self, zero, zero);
+        let old = self.b.temp_var(ty, first);
+        let [head, body, next, done] = [0; 4].map(|_| self.b.alloc_id());
+        self.b.branch(head);
+        self.b.label(head);
+        self.b.loop_merge(done, next);
+        self.b.branch(body);
+        self.b.label(body);
+        self.invalidate_cache();
+        let seen = self.b.load(ty, old);
+        let from = self.b.bitcast(float, seen);
+        let made = match op_kind {
+            RAW_DESC_ATOMIC_FMIN => self.b.glsl(float, GLSL_F_MIN, &[from, value]),
+            RAW_DESC_ATOMIC_FMAX => self.b.glsl(float, GLSL_F_MAX, &[from, value]),
+            _ => self.b.emit_res(OP_F_ADD, float, &[from, value]),
+        };
+        let made = self.b.bitcast(ty, made);
+        let held = exchange(self, made, seen);
+        self.b.store(old, held);
+        let same = self.b.emit_res(OP_I_EQUAL, flag, &[held, seen]);
+        self.b.branch_cond(same, done, next);
+        self.b.label(next);
+        self.b.branch(head);
+        self.b.label(done);
+        self.invalidate_cache();
+        self.b.load(ty, old)
     }
 
     #[allow(clippy::too_many_arguments)]

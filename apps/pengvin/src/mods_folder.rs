@@ -58,6 +58,8 @@ pub fn migrate_legacy_setup(
         }
     }
 
+    #[cfg(feature = "launcher")]
+    crate::mod_builds::retire_christmas_default(mods_root);
     seed_state(mods_root, has_legacy_saves, game_configured, prefs);
 
     #[cfg(feature = "launcher")]

@@ -9,11 +9,12 @@ const DEFERRED_TEXTURED_TERRAIN_NORMAL_TINT_MS: [u8; 32] = [
 
 pub(super) fn supported(opts: &ShaderOptions) -> bool {
     let target = &opts.target;
-    target.native_lanes()
-        && target.declares_f32_flush()
-        && target.native_mix_f16
-        && target.turns
-        && target.f2i_sat
+    (target.on_nvk()
+        || target.native_lanes()
+            && target.declares_f32_flush()
+            && target.native_mix_f16
+            && target.turns
+            && target.f2i_sat)
         && opts.wave64
         && opts.vgprs == 128
         && opts.float_mode == 0xc0

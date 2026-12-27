@@ -87,7 +87,7 @@ impl Sampler {
         };
         let card = accounts::refresh_budget();
         (stats.vram_used, stats.vram_total) = (card.vram_used, card.vram_total);
-        stats.evicted = card.evicted_vram;
+        stats.evicted = crate::residency::kept_in_ram(&card);
         if let Some(s) = accounts::sensors(pdev) {
             stats.card_busy_percent = s.busy.and_then(|n| n.try_into().ok());
             stats.card_power_w = s.microwatts.map(|uw| uw as f32 / 1e6);

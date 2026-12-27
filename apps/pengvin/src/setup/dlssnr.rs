@@ -70,6 +70,128 @@ const NEEDS: &[tool::Need] = &[
     ),
 ];
 
+/// Weights that upstream's generator makes for the int4 layers of an optimized model.
+struct Int4 {
+    model: &'static str,
+    sink: bool,
+    weights: &'static str,
+}
+
+const INT4: [Int4; 3] = [
+    Int4 { model: "CC_SMALL_FP8_OPTIMIZED", sink: false, weights: dlssnr::WEIGHTS_SMALL_INT4[0] },
+    Int4 { model: "CC_SMALL_FP8_OPTIMIZED", sink: true, weights: dlssnr::WEIGHTS_SMALL_INT4[1] },
+    Int4 { model: "CC_SILVER_AARDWOLD_OPTIMIZED", sink: false, weights: dlssnr::WEIGHTS_SILVER_INT4 },
+];
+
+/// Whether `file` has the hash in the release's `<name>.sha256`.
+fn matches(file: &Path, sums: &Path) -> Result<bool, Failure> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let sum = sums.join(format!("{name}.sha256"));
+    let known = fs::read_to_string(&sum).at(sum.display())?;
+    Ok(known.split_whitespace().next() == Some(tool::sha256_of(file).at(file.display())?.as_str()))
+}
+
+/// Make the optimized models from the ones extracted from the DLL. 310.8.0 has only Silver Aardwold.
+fn optimize(work: &Path, package: &Path, data: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    let mut made = Vec::new();
+    for (original, optimized) in [
+        (dlssnr::MODEL_SMALL, dlssnr::MODEL_SMALL_OPTIMIZED),
+        (dlssnr::MODEL_SILVER, dlssnr::MODEL_SILVER_OPTIMIZED),
+    ] {
+        let original = data.join(original);
+        if !original.is_file() {
+            continue;
+        }
+        let name = optimized.trim_end_matches(".bin");
+        let from = package.join(name);
+        let output = data.join(optimized);
+        tool::shows(
+            Command::new("python3")
+                .arg("-I")
+                .arg(from.join("delta_weights.py"))
+                .arg("apply")
+                .arg(original)
+                .arg(from.join(format!("{name}.delta")))
+                .arg(&output),
+            reporter,
+        )
+        .map_err(Failure::Build)?;
+        if !matches(&output, &from)? {
+            return Err(Failure::Build(format!("{optimized} does not match the DLSSNR-AMD release")));
+        }
+        made.push(name);
+    }
+
+    let levels = package.join("int4/dlssnr-amd");
+    for level in fs::read_dir(&levels).at(levels.display())? {
+        let level = level.at(levels.display())?;
+        let name = level.file_name();
+        if made.iter().any(|model| name.to_string_lossy().starts_with(&format!("{model}-"))) {
+            fs::rename(level.path(), data.join(&name)).at(data.display())?;
+        }
+    }
+    let generator = work.join("int4-weights");
+    compile(
+        work,
+        &["-DNR_INT4=1", "-Ilinux/src/core", "linux/src/tools/nr_int4_weights.cpp", "linux/src/core/nr_native_plan.cpp"],
+        &generator,
+        reporter,
+    )?;
+    for int4 in INT4.iter().filter(|int4| made.contains(&int4.model)) {
+        let output = data.join(int4.weights);
+        let mut make = Command::new(&generator);
+        make.args(["--network", int4.model]);
+        if int4.sink {
+            make.arg("--sink");
+        }
+        make.arg(data.join(format!("{}.bin", int4.model)))
+            .arg(data.join(format!("{}-ultra", int4.model)))
+            .arg(&output);
+        tool::shows(&mut make, reporter).map_err(Failure::Build)?;
+        // Without these weights the runtime stays at a level that has no int4 layers.
+        if !matches(&output, &package.join("int4"))? {
+            reporter.note(&format!("DLSSNR-AMD: {} does not match the release and is left out", int4.weights));
+            fs::remove_file(&output).at(output.display())?;
+        }
+    }
+    prune(data)
+}
+
+/// The runtime never reads the tables that only the generator needs.
+fn prune(dir: &Path) -> Result<(), Failure> {
+    for entry in fs::read_dir(dir).at(dir.display())? {
+        let entry = entry.at(dir.display())?;
+        let path = entry.path();
+        if entry.file_type().at(path.display())?.is_dir() {
+            prune(&path)?;
+        } else if [".fix.bin", ".mu.bin"].iter().any(|end| path.to_string_lossy().ends_with(end)) {
+            fs::remove_file(&path).at(path.display())?;
+        }
+    }
+    Ok(())
+}
+
+fn compile(work: &Path, args: &[&str], output: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    tool::shows(
+        Command::new("bash")
+            .current_dir(work)
+            .args([
+                "-c",
+                "set -eu; source linux/build/arch/rdna4.sh; exec c++ \"${NR_PRODUCT_DEFINES[@]}\" \"$@\"",
+                "build-dlssnr",
+                "-std=c++17",
+                "-O2",
+                "-DNDEBUG",
+            ])
+            .args(args)
+            .arg("-o")
+            .arg(output)
+            .args(["-lvulkan", "-pthread"]),
+        reporter,
+    )
+    .map_err(Failure::Build)
+}
+
 fn build_stamp(model_hash: &str, bridge: &str) -> String {
     tool::sha256(format!("{model_hash}\n{SOURCE_SHA}\n{RELEASE_SHA}\n{bridge}").as_bytes())
 }
@@ -79,7 +201,8 @@ fn current(dir: &Path, model_hash: Option<&str>) -> bool {
         return false;
     };
     let built_from = |hash: &str| stamp == build_stamp(hash, BRIDGE);
-    dlssnr::installed(dir)
+    // An incomplete installation is made again by the next setup.
+    dlssnr::inspect(dir).is_some_and(|install| install.complete)
         && match model_hash {
             Some(hash) => built_from(hash),
             None => ORIGINALS.iter().any(|(_, original)| built_from(original)),
@@ -238,6 +361,7 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     let root = format!("DLSSNR-AMD-{COMMIT}-{COMMIT}");
     let core = format!("{root}/linux/src/core");
     let license = format!("{root}/LICENSE");
+    let tools = format!("{root}/linux/src/tools");
     let target = format!("{root}/linux/build/arch/rdna4.sh");
     tool::shows(
         Command::new("tar")
@@ -245,63 +369,58 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
             .arg(source)
             .args(["--strip-components=1", "-C"])
             .arg(work.path())
-            .args([core, license, target]),
+            .args([core, tools, license, target]),
         reporter,
     )
     .map_err(Failure::Build)?;
+    let package = work.path().join("package");
+    fs::create_dir(&package).at(package.display())?;
     tool::shows(
         Command::new("tar")
             .arg("-xf")
             .arg(release)
             .arg("-C")
-            .arg(&ready)
-            .args(["./dlssnr-amd/shaders", "./model-tools"]),
+            .arg(&package)
+            .args(["--exclude=./dlssnr-amd/lang", "--exclude=./int4/reshade", "--exclude=./int4/dlssnr-amd/int4"])
+            .args(["./dlssnr-amd", "./model-tools", "./int4", "./CC_SMALL_FP8_OPTIMIZED", "./CC_SILVER_AARDWOLD_OPTIMIZED"]),
         reporter,
     )
     .map_err(Failure::Build)?;
+    let data = ready.join("dlssnr-amd");
+    fs::rename(package.join("dlssnr-amd"), &data).at(data.display())?;
 
     reporter.installing(en("Extracting the DLSSNR-AMD model…"));
     tool::shows(
         Command::new("bash")
-            .arg(ready.join("model-tools/extract_model.sh"))
+            .arg(package.join("model-tools/extract_model.sh"))
             .arg(model)
-            .arg(ready.join("dlssnr-amd")),
+            .arg(&data),
         reporter,
     )
     .map_err(Failure::Build)?;
-    fs::remove_dir_all(ready.join("model-tools")).at(ready.display())?;
+    reporter.installing(en("Preparing the optimized DLSSNR-AMD models…"));
+    optimize(work.path(), &package, &data, reporter)?;
     fs::rename(work.path().join("LICENSE"), ready.join("LICENSE")).at(ready.display())?;
     let bridge = work.path().join("bridge.cpp");
     fs::write(&bridge, BRIDGE).at(bridge.display())?;
     reporter.installing(en("Building the DLSSNR-AMD Vulkan adapter…"));
-    tool::shows(
-        Command::new("bash")
-            .current_dir(work.path())
-            .args([
-                "-c",
-                "set -eu; source linux/build/arch/rdna4.sh; exec c++ \"${NR_PRODUCT_DEFINES[@]}\" \"$@\"",
-                "build-dlssnr",
-                "-std=c++17",
-                "-O2",
-                "-DNDEBUG",
-                "-DNR_NO_MAIN=1",
-                "-Ilinux/src/core",
-                "-fPIC",
-                "-fvisibility=hidden",
-                "-shared",
-                "-Wl,-z,defs",
-            ])
-            .arg(bridge)
-            .args([
-                "linux/src/core/nr_runtime.cpp",
-                "linux/src/core/nr_native_plan.cpp",
-                "-o",
-            ])
-            .arg(ready.join(dlssnr::LIBRARY))
-            .args(["-lvulkan", "-pthread"]),
+    compile(
+        work.path(),
+        &[
+            "-DNR_NO_MAIN=1",
+            "-DNR_INT4=1",
+            "-Ilinux/src/core",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-shared",
+            "-Wl,-z,defs",
+            "bridge.cpp",
+            "linux/src/core/nr_runtime.cpp",
+            "linux/src/core/nr_native_plan.cpp",
+        ],
+        &ready.join(dlssnr::LIBRARY),
         reporter,
-    )
-    .map_err(Failure::Build)?;
+    )?;
     fs::write(ready.join(dlssnr::BUILD_STAMP), build_stamp(&hash, BRIDGE)).at(ready.display())?;
     if !dlssnr::installed(&ready) || crate::run::child::stopped() {
         return Err(Failure::Build(

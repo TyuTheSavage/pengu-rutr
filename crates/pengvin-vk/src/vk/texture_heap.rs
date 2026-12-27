@@ -18,7 +18,7 @@ struct BudgetSample {
     available: Option<u64>,
 }
 
-pub use self::ranges::{BLOCK, Stats};
+pub use self::ranges::{BLOCK, Class, Load, Stats};
 use self::ranges::{Fit, Key, Place, Ranges};
 use super::VkError;
 use super::context::VkContext;
@@ -44,6 +44,7 @@ pub struct TextureHeap {
     ctx: &'static VkContext,
     state: Mutex<State>,
     expansion: [Mutex<()>; KEYS],
+    card_growth: Mutex<()>,
     calls: Arc<DriverCalls>,
     budget_cache: Mutex<Option<BudgetSample>>,
     spilled_blocks: AtomicU64,
@@ -121,11 +122,22 @@ pub struct HeapImage {
     place: Option<Place>,
 }
 
-#[cfg(test)]
 impl HeapImage {
+    #[cfg(test)]
     pub fn own_memory(&self) -> bool {
         self.place.is_none()
     }
+
+    pub fn block(&self) -> Option<usize> {
+        self.place.map(|place| place.block)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveTo {
+    Held,
+    Card { spare: u64 },
+    Ram,
 }
 
 impl TextureHeap {
@@ -139,6 +151,7 @@ impl TextureHeap {
             ctx,
             state: Mutex::new(state),
             expansion: [const { Mutex::new(()) }; KEYS],
+            card_growth: Mutex::new(()),
             calls: Arc::default(),
             budget_cache: Mutex::new(None),
             spilled_blocks: AtomicU64::new(0),
@@ -193,6 +206,18 @@ impl TextureHeap {
         info: &VkImageCreateInfo,
         allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
     ) -> Result<HeapImage, VkError> {
+        self.create_bound(info, |image, requirements| self.bind(image, requirements, allocate))
+    }
+
+    pub fn create_moved(&self, info: &VkImageCreateInfo, to: MoveTo) -> Result<HeapImage, VkError> {
+        self.create_bound(info, |image, requirements| self.bind_moved(image, requirements, to))
+    }
+
+    fn create_bound(
+        &self,
+        info: &VkImageCreateInfo,
+        bind: impl FnOnce(VkImage, VkMemoryRequirements) -> Result<HeapImage, VkError>,
+    ) -> Result<HeapImage, VkError> {
         if info.flags & NOT_PLAIN != 0 {
             return Err(VkError::InvalidArgument(format!(
                 "texture heap: image flags {:#x} ask for sparse or disjoint memory",
@@ -212,7 +237,7 @@ impl TextureHeap {
         VkError::check("vkCreateImage(texture heap)", made)?;
         let mut requirements = VkMemoryRequirements::default();
         unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut requirements) };
-        let bound = self.bind(image, requirements, allocate);
+        let bound = bind(image, requirements);
         if bound.is_err() {
             unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
         }
@@ -243,7 +268,8 @@ impl TextureHeap {
             req,
             card,
             spill,
-            |need| !pool.spill_textures_on_budget || self.card_fits(card, need),
+            pool.spill_textures_on_budget
+                .then_some((&self.card_growth, |need| self.card_fits(card, need))),
             allocate,
             |img, mem, off| unsafe { (ctx.dev.bind_image_memory)(ctx.device, img, mem, off) },
             |mem| self.free(mem),
@@ -259,6 +285,44 @@ impl TextureHeap {
             self.images.fetch_add(1, Ordering::Relaxed);
         }
         bound
+    }
+
+    fn bind_moved(&self, image: VkImage, req: VkMemoryRequirements, to: MoveTo) -> Result<HeapImage, VkError> {
+        let ctx = self.ctx;
+        let card = ctx.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        let spill = ctx.host().pool.spill_types.select(req.memoryTypeBits);
+        let bound = move_into(
+            &self.state,
+            &self.expansion,
+            &self.card_growth,
+            image,
+            req,
+            to,
+            card,
+            spill,
+            |need| card.is_some_and(|card| self.card_fits(card, need)),
+            |size, memory_type, op| self.allocate(size, memory_type, op),
+            |img, mem, off| unsafe { (ctx.dev.bind_image_memory)(ctx.device, img, mem, off) },
+            |mem| self.free(mem),
+        )
+        .unwrap_or(Err(VkError::NoRoom));
+        self.state().update_spill_count(&self.spilled_blocks);
+        if bound.is_ok() {
+            self.images.fetch_add(1, Ordering::Relaxed);
+        }
+        bound
+    }
+
+    pub fn loads(&self) -> Vec<Load> {
+        self.state().ranges.loads().collect()
+    }
+
+    pub fn drain(&self, block: usize, on: bool) {
+        self.state().ranges.drain(block, on);
+    }
+
+    pub fn is_empty(&self, block: usize) -> bool {
+        self.state().ranges.is_empty(block)
     }
 
     #[track_caller]
@@ -519,7 +583,7 @@ fn bind_into(
     req: VkMemoryRequirements,
     card: u32,
     spill: Option<u32>,
-    fits_card: impl FnOnce(u64) -> bool,
+    budget: Option<(&Mutex<()>, impl FnOnce(u64) -> bool)>,
     allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
     bind_memory: impl FnOnce(VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult,
     free: impl FnOnce(VkDeviceMemory),
@@ -533,25 +597,48 @@ fn bind_into(
                 .into(),
         ));
     }
-    let (fit, placed_in) = pack_in(state_lock, card, req);
+    let (mut fit, mut placed_in) = pack_in(state_lock, card, req);
     let mut memory_type = card;
     let mut spilled = false;
-    let initial = if let Some(spill_type) = spill_target(card, fit, req.size, spill, fits_card) {
-        // Before spilling to host RAM, try existing card blocks of any size class so already-owned
-        // card gaps are reused before allocating a fresh host block.
-        if matches!(fit, Fit::NewBlock(_))
-            && let Some((place, mem)) = pack_any_class_in(state_lock, card, req)
-        {
-            Some((Fit::Placed(place), mem))
+    // All size classes and dedicated images share a budget. A per-class
+    // expansion lock alone lets two threads spend the same remaining bytes.
+    // Hold the gate from the budget check through the allocation that
+    // invalidates the cached sample, and release it before binding the image,
+    // spilling to host RAM, or retrying on another memory type.
+    let mut growing = None;
+    let initial = if let Some(spill_type) = spill.filter(|&s| s != card)
+        && let Some((gate, fits)) = budget
+        && growth_need(fit, req.size) != 0
+    {
+        let guard = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(fit, Fit::NewBlock(_)) {
+            (fit, placed_in) = pack_in(state_lock, card, req);
+        }
+        let need = growth_need(fit, req.size);
+        if need == 0 {
+            drop(guard);
+            Some((fit, placed_in))
+        } else if fits(need) {
+            growing = Some(guard);
+            Some((fit, placed_in))
         } else {
-            memory_type = spill_type;
-            spilled = true;
-            None
+            drop(guard);
+            // Before spilling to host RAM, try existing card blocks of any size class so
+            // already-owned card gaps are reused before allocating a fresh host block.
+            if matches!(fit, Fit::NewBlock(_))
+                && let Some((place, mem)) = pack_any_class_in(state_lock, card, req)
+            {
+                Some((Fit::Placed(place), mem))
+            } else {
+                memory_type = spill_type;
+                spilled = true;
+                None
+            }
         }
     } else {
         Some((fit, placed_in))
     };
-    let (memory, place) = match place_for(
+    let first = place_for(
         state_lock,
         expansion,
         req,
@@ -559,7 +646,9 @@ fn bind_into(
         spilled,
         initial,
         &allocate,
-    ) {
+    );
+    drop(growing);
+    let (memory, place) = match first {
         Ok(placed) => placed,
         Err(
             first_err @ VkError::Vulkan(
@@ -616,6 +705,80 @@ fn bind_into(
     Ok(made)
 }
 
+#[expect(clippy::too_many_arguments, reason = "dependency-injected like bind_into")]
+fn move_into(
+    state_lock: &Mutex<State>,
+    expansion: &[Mutex<()>; KEYS],
+    card_growth: &Mutex<()>,
+    image: VkImage,
+    req: VkMemoryRequirements,
+    to: MoveTo,
+    card: Option<u32>,
+    spill: Option<u32>,
+    fits_card: impl FnOnce(u64) -> bool,
+    allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
+    bind_memory: impl FnOnce(VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult,
+    free: impl FnOnce(VkDeviceMemory),
+) -> Option<Result<HeapImage, VkError>> {
+    if req.size == 0 {
+        return None;
+    }
+    let (memory_type, spilled, placed) = match to {
+        MoveTo::Held => {
+            let card = card?;
+            let mut state = lock_state(state_lock);
+            let place = state.ranges.pack_held(card, req.size, req.alignment)?;
+            (card, false, Ok((state.slots[place.block].memory, Some(place))))
+        }
+        MoveTo::Card { spare } => {
+            let card = card?;
+            let (mut fit, mut placed_in) = pack_in(state_lock, card, req);
+            let mut growing = None;
+            if growth_need(fit, req.size) != 0 {
+                let guard = card_growth.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(fit, Fit::NewBlock(_)) {
+                    (fit, placed_in) = pack_in(state_lock, card, req);
+                }
+                let need = growth_need(fit, req.size);
+                if need != 0 {
+                    if !fits_card(need + spare) {
+                        return None;
+                    }
+                    growing = Some(guard);
+                }
+            }
+            let placed = place_for(
+                state_lock,
+                expansion,
+                req,
+                card,
+                false,
+                Some((fit, placed_in)),
+                &allocate,
+            );
+            drop(growing);
+            (card, false, placed)
+        }
+        MoveTo::Ram => {
+            let spill = spill.filter(|&spill| Some(spill) != card)?;
+            (spill, true, place_for(state_lock, expansion, req, spill, true, None, &allocate))
+        }
+    };
+    let (memory, place) = match placed {
+        Ok(placed) => placed,
+        Err(VkError::Vulkan(_, VK_ERROR_OUT_OF_DEVICE_MEMORY)) => return None,
+        Err(why) => return Some(Err(why)),
+    };
+    let offset = place.map_or(0, |p| p.offset);
+    let res = bind_memory(image, memory, offset);
+    let made = HeapImage { image, memory, offset, requirements: req, memory_type, spilled, place };
+    if res != VK_SUCCESS {
+        give_back_into(state_lock, &made, free);
+        return Some(Err(VkError::Vulkan("vkBindImageMemory(texture heap)", res)));
+    }
+    Some(Ok(made))
+}
+
 fn give_back_into(state_lock: &Mutex<State>, image: &HeapImage, free: impl FnOnce(VkDeviceMemory)) {
     if let Some(place) = image.place {
         let mut state = lock_state(state_lock);
@@ -670,23 +833,12 @@ fn trim_spilled_into(
     }
 }
 
-fn spill_target(
-    card: u32,
-    fit: Fit,
-    size: u64,
-    spill: Option<u32>,
-    fits_card: impl FnOnce(u64) -> bool,
-) -> Option<u32> {
-    let need = match fit {
+fn growth_need(fit: Fit, size: u64) -> u64 {
+    match fit {
         Fit::Placed(_) => 0,
         Fit::NewBlock(_) => BLOCK,
         Fit::Own => size,
-    };
-    if need == 0 {
-        return None;
     }
-    let spill_type = spill.filter(|&s| s != card)?;
-    (!fits_card(need)).then_some(spill_type)
 }
 
 #[cfg(test)]

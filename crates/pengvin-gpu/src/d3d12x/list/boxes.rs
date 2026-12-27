@@ -286,8 +286,9 @@ impl CommandList {
         }
         self.dirty_stages.mark(dirty);
         self.quad_hidden = 0;
+        let in_twin = self.dsv.is_some_and(|dsv| dsv.tested_in_twin);
         self.select_read_depth(
-            || vk.ctx.extensions.maintenance8 && pso.tests_equal_depth_only(),
+            || if in_twin { pso.leaves_stencil() } else { vk.ctx.extensions.maintenance8 && pso.tests_equal_depth_only() },
             textures::read_depth,
         );
         if !self.resolve_with_depth(|list| list.resolve_graphics(pso, topology, false, false, true)) {

@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use super::{FixedState, GraphicsPrograms, HwStage, PipelineState, Staging, Targets, u32_at};
+use super::{CodeBlob, FixedState, GraphicsPrograms, HwStage, PipelineState, StageInputs, Staging, Targets, u32_at};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::d3d12x) enum Leaves {
@@ -33,7 +33,7 @@ impl Depth {
     }
 }
 
-fn colors(state: &FixedState, programs: &GraphicsPrograms) -> Option<u32> {
+fn colors(state: &FixedState, programs: &[(HwStage, CodeBlob, StageInputs)]) -> Option<u32> {
     const TARGET: usize = 40;
     const WRITES: usize = 36;
     let Some((_, _, pixel)) = programs.iter().find(|(stage, ..)| *stage == HwStage::Ps) else { return Some(0) };
@@ -75,6 +75,26 @@ fn leaves(state: &FixedState, stencil: bool) -> Leaves {
     }
 }
 
+pub(super) fn colors_the_nearest(state: &FixedState, programs: &[(HwStage, CodeBlob, StageInputs)], targets: &Targets) -> Option<bool> {
+    const ALWAYS: u32 = 8;
+    let word = |at| u32_at(&state.depth, at);
+    if state.depth_bounds || word(0) == 0 || word(4) == 0 || colors(state, programs).is_none_or(|colors| colors == 0) {
+        return None;
+    }
+    let front = [state.depth[16], state.depth[17]];
+    let back = state.stencil_back_masks.unwrap_or(front);
+    let stencil_holds = targets.stencil == 0
+        || word(12) == 0
+        || word(32) == ALWAYS && word(48) == ALWAYS
+        || (front[0] | back[0]) & (front[1] | back[1]) == 0;
+    match word(8) {
+        _ if !stencil_holds => None,
+        4 => Some(false),
+        7 => Some(true),
+        _ => None,
+    }
+}
+
 impl PipelineState {
     pub(in crate::d3d12x) fn leaves(&self, targets: &Targets) -> Leaves {
         let written = match targets.count {
@@ -99,7 +119,7 @@ impl PipelineState {
 
 impl Staging<'_> {
     pub(super) fn takes_table(&self) -> bool {
-        self.staged.iter().all(|stage| stage.recodes() && stage.knows_row())
+        self.staged.iter().all(super::Linked::takes_row)
     }
 }
 

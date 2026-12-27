@@ -125,7 +125,11 @@ impl Slot {
         {
             let (active, hint) = (*active, *hint);
             match data.and_then(|data| self.evaluate(u, frame, raw, hint, Some(&data))) {
-                Ok(()) => return Ok(active),
+                Ok(()) => {
+                    // Super Resolution only covers the frames without guides.
+                    self.live[0] = None;
+                    return Ok(active);
+                }
                 Err(why) => {
                     tracing::warn!(%why, "Native DLSS RR failed, using Super Resolution");
                     self.ray = None;

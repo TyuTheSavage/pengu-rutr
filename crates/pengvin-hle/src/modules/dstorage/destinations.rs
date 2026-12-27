@@ -15,6 +15,11 @@ static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 static LIVE: Mutex<Option<HashMap<u64, Range<usize>>>> = Mutex::new(None);
 
 static PAGER: OnceLock<Arc<PagerAllocations>> = OnceLock::new();
+static ON_LANDING: OnceLock<fn(usize, usize)> = OnceLock::new();
+
+pub fn on_pager_landing(tell: fn(usize, usize)) {
+    let _ = ON_LANDING.set(tell);
+}
 
 /// Address leases inside the registered pager arena: held, and refused (the range is in no live
 /// hand-out whole, or the arena is sealed; the request then fails).
@@ -53,7 +58,11 @@ pub(super) fn landed(at: usize, len: usize) {
     if let Some(pager) = PAGER.get()
         && let Some(end) = at.checked_add(len)
     {
-        pager.landed(at..end);
+        if pager.landed(at..end)
+            && let Some(tell) = ON_LANDING.get()
+        {
+            tell(at, len);
+        }
     }
 }
 

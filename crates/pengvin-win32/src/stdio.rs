@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn ftello(f: File) -> i64;
     fn setvbuf(f: File, buf: *mut c_char, mode: c_int, size: usize) -> c_int;
     fn ferror(f: File) -> c_int;
+    fn fwrite(p: *const c_void, size: usize, n: usize, f: File) -> usize;
     fn flockfile(f: File);
     fn funlockfile(f: File);
 }
@@ -33,7 +34,6 @@ crate::crt::host_calls! {
     fgetc(f: File) -> c_int;
     fputc(c: c_int, f: File) -> c_int;
     fputs(s: *const c_char, f: File) -> c_int;
-    fwrite(p: *const c_void, size: usize, n: usize, f: File) -> usize;
     rewind(f: File);
     ungetc(c: c_int, f: File) -> c_int;
 }
@@ -147,6 +147,13 @@ pub(crate) unsafe extern "win64" fn win_fread(p: *mut c_void, size: usize, n: us
     let _opened = pengvin_linux::mem::dirty::open(p as usize, size.saturating_mul(n));
     // SAFETY: as above, with the caller's buffer.
     unsafe { fread(p, size, n, file) }
+}
+
+pub(crate) unsafe extern "win64" fn win_fwrite(p: *const c_void, size: usize, n: usize, file: File) -> usize {
+    // glibc has the kernel read a large request straight from the caller's memory.
+    let _kept = pengvin_linux::mem::far::kept(p as usize, size.saturating_mul(n));
+    // SAFETY: as above, with the caller's buffer.
+    unsafe { fwrite(p, size, n, file) }
 }
 
 pub(crate) unsafe extern "win64" fn win_fseek(file: File, offset: c_int, whence: c_int) -> c_int {
@@ -315,6 +322,7 @@ pub(crate) unsafe extern "win64" fn _write(fd: c_int, buf: *const c_void, count:
     if let Some(answer) = settled(fd, buf, count) {
         return answer;
     }
+    let _kept = pengvin_linux::mem::far::kept(buf as usize, count as usize);
     let mut done = 0usize;
     while done < count as usize {
         // SAFETY: the caller's `count` bytes, from `done` on.
@@ -415,13 +423,14 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
     resolve_exports! { name;
         __acrt_iob_func, _get_stream_buffer_pointers, _fseeki64, _ftelli64, _read, _write, _close,
         _lseeki64, _lock_file, _unlock_file, __p__commode, _set_fmode, _get_fmode,
-        fflush, fputs, fwrite, rewind, ungetc;
+        fflush, fputs, rewind, ungetc;
         "fclose" => win_fclose as *const () as usize,
         "fgetc" | "getc" => fgetc as *const () as usize,
         "fgetwc" | "getwc" => win_fgetwc as *const () as usize,
         "fputc" | "putc" => fputc as *const () as usize,
         "fputwc" | "putwc" => win_fputwc as *const () as usize,
         "fread" => win_fread as *const () as usize,
+        "fwrite" => win_fwrite as *const () as usize,
         "fseek" => win_fseek as *const () as usize,
         "ftell" => win_ftell as *const () as usize,
         "fgetpos" => win_fgetpos as *const () as usize,

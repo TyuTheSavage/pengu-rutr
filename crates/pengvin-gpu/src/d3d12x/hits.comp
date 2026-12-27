@@ -1,0 +1,238 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+const uint GROUP = 256u;
+const uint WARPS = GROUP / 32u;
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint at[];
+};
+
+struct Row {
+    uint user[32];
+    uint variant;
+    uint together;
+    uvec2 arguments;
+    uint constants;
+    uint materials;
+    uint lists;
+    uint counts;
+    uint table;
+    uint shader;
+    uint rest[22];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows {
+    Row at[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Starts {
+    uvec3 spare;
+    uint total;
+    uint at[];
+};
+
+struct Bin {
+    uint start;
+    uint row;
+    uint line;
+    uint own;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Bins {
+    Bin at[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Sums {
+    uint at[];
+};
+
+struct Span {
+    uvec4 groups;
+    uvec4 entries;
+    uvec4 rows;
+    uvec4 rest;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Spans {
+    Span at[];
+};
+
+layout(push_constant, std430) uniform Stretch {
+    Rows rows;
+    Starts starts;
+    Bins bins;
+    Sums sums;
+    Spans spans;
+    uint64_t title;
+    uint row_count;
+    uint span_count;
+} pc;
+
+uint lane() {
+    return gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+}
+
+#ifdef HIT_ROWS
+
+shared uint held[HIT_MOST_ROWS];
+shared uint blocks[HIT_MOST_ROWS / 32u];
+shared uint total;
+
+uint lines(uint row) {
+    uvec2 at = pc.rows.at[row].arguments;
+    Words arguments = Words(packUint2x32(at));
+    uvec3 groups = uvec3(arguments.at[0], arguments.at[1], arguments.at[2]);
+    return any(equal(groups, uvec3(0u))) ? 0u : min(groups.y, HIT_MOST_BINS);
+}
+
+void main() {
+    uint own = lane();
+    for (uint k = own; k < HIT_MOST_ROWS; k += GROUP)
+        held[k] = k < pc.row_count ? lines(k) : 0u;
+    barrier();
+    for (uint b = gl_SubgroupID; b < HIT_MOST_ROWS / 32u; b += WARPS) {
+        uint k = b * 32u + gl_SubgroupInvocationID;
+        uint n = held[k];
+        uint before = subgroupExclusiveAdd(n);
+        held[k] = before;
+        if (gl_SubgroupInvocationID == 31u) blocks[b] = before + n;
+    }
+    barrier();
+    if (own == 0u) {
+        uint sum = 0u;
+        for (uint b = 0u; b < HIT_MOST_ROWS / 32u; ++b) {
+            uint n = blocks[b];
+            blocks[b] = sum;
+            sum += n;
+        }
+        total = min(sum, HIT_MOST_BINS);
+        pc.starts.total = total;
+        pc.starts.at[pc.row_count] = total;
+    }
+    barrier();
+    for (uint k = own; k < pc.row_count; k += GROUP)
+        pc.starts.at[k] = min(held[k] + blocks[k / 32u], total);
+}
+
+#endif
+
+#ifdef HIT_BINS
+
+shared uint warps[WARPS];
+
+uint word(uint64_t va) {
+    if (va < 4096ul || (va >> 37) != 0ul) return 0u;
+    return Words(pc.title + (va & ~3ul)).at[0];
+}
+
+uvec4 view(uint table, uint offset) {
+    uint64_t at = uint64_t(table & ~3u) + offset;
+    if (at < 4096ul) return uvec4(0u);
+    Words words = Words(pc.title + at);
+    return uvec4(words.at[0], words.at[1], words.at[2], words.at[3]);
+}
+
+uint64_t base(uvec4 d) {
+    return packUint2x32(uvec2(d.x, d.y & 0xffffu));
+}
+
+uint typed(uvec4 d, uint i) {
+    if (i >= d.z) return 0u;
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint size = stride == 0u ? 4u : stride;
+    uint64_t at = base(d) + uint64_t(i) * size;
+    uint bits = word(at);
+    if (size >= 4u) return bits;
+    return bitfieldExtract(bits, int(uint(at) & 3u) * 8, int(size) * 8);
+}
+
+uint rays(uint row, uint line) {
+    uint table = pc.rows.at[row].user[pc.rows.at[row].table];
+    uint shader = pc.rows.at[row].user[pc.rows.at[row].shader];
+    uint materials = word(base(view(table, pc.rows.at[row].constants)) + pc.rows.at[row].materials);
+    uint material = typed(view(table, pc.rows.at[row].lists), shader * materials + line);
+    uint count = typed(view(table, pc.rows.at[row].counts), material);
+    uint wide = Words(packUint2x32(pc.rows.at[row].arguments)).at[0];
+    return min(count, min(wide, 0x07ffffffu) * 32u);
+}
+
+void main() {
+    uint own = lane();
+    uint bin = gl_WorkGroupID.x * GROUP + own;
+    uint total = pc.starts.total;
+    if (gl_WorkGroupID.x * GROUP >= total) return;
+    uint count = 0u;
+    uint row = 0u;
+    uint line = 0u;
+    if (bin < total) {
+        uint left = pc.row_count;
+        while (left > 1u) {
+            uint middle = left / 2u;
+            if (pc.starts.at[row + middle] <= bin) {
+                row += middle;
+                left -= middle;
+            } else {
+                left = middle;
+            }
+        }
+        line = bin - pc.starts.at[row];
+        uint rest = pc.rows.at[row].together - 1u;
+        count = (rays(row, line) + rest) & ~rest;
+    }
+    uint before = subgroupExclusiveAdd(count);
+    if (gl_SubgroupInvocationID == 31u) warps[gl_SubgroupID] = before + count;
+    barrier();
+    for (uint w = 0u; w < gl_SubgroupID; ++w) before += warps[w];
+    if (bin < total) {
+        pc.bins.at[bin].row = row;
+        pc.bins.at[bin].line = line;
+        pc.bins.at[bin].own = before;
+    }
+    if (own == GROUP - 1u) pc.sums.at[gl_WorkGroupID.x] = before + count;
+}
+
+#endif
+
+#ifdef HIT_SPANS
+
+shared uint warps[WARPS];
+shared uint prefix[GROUP];
+shared uint whole;
+
+uint first(uint bin, uint total) {
+    return bin < total ? prefix[bin / GROUP] + pc.bins.at[bin].own : whole;
+}
+
+void main() {
+    uint own = lane();
+    uint total = pc.starts.total;
+    uint groups = (total + GROUP - 1u) / GROUP;
+    if (gl_WorkGroupID.x >= max(groups, 1u)) return;
+    uint n = own < groups ? pc.sums.at[own] : 0u;
+    uint before = subgroupExclusiveAdd(n);
+    if (gl_SubgroupInvocationID == 31u) warps[gl_SubgroupID] = before + n;
+    barrier();
+    for (uint w = 0u; w < gl_SubgroupID; ++w) before += warps[w];
+    prefix[own] = before;
+    if (own == GROUP - 1u) whole = before + n;
+    barrier();
+    uint bin = gl_WorkGroupID.x * GROUP + own;
+    if (bin < total) pc.bins.at[bin].start = prefix[gl_WorkGroupID.x] + pc.bins.at[bin].own;
+    if (gl_WorkGroupID.x != 0u || own >= pc.span_count) return;
+    uvec4 rows = pc.spans.at[own].rows;
+    uint low = pc.starts.at[rows.x];
+    uint high = pc.starts.at[rows.x + rows.y];
+    uint from = first(low, total);
+    uint count = first(high, total) - from;
+    uint wide = (count + 31u) / 32u;
+    pc.spans.at[own].entries = uvec4(from, count, low, high - low);
+    pc.spans.at[own].groups = uvec4(min(wide, HIT_WIDEST), (wide + HIT_WIDEST - 1u) / HIT_WIDEST, 1u, 0u);
+}
+
+#endif

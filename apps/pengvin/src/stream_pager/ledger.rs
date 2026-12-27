@@ -299,6 +299,13 @@ impl Ledger {
         self.records.get_mut(&placement.at).filter(|r| r.generation == placement.generation)
     }
 
+    pub(super) fn returned(&mut self, range: Range<usize>) {
+        for at in overlapping(&self.records, |r| r.len, range) {
+            let record = self.records.get_mut(&at).unwrap();
+            record.copied |= record.family != PlaceFamily::HostOnly;
+        }
+    }
+
     /// The parts of `range` that live chunks with a card copy of the title's bytes hold.
     pub(super) fn copied_parts(&self, range: Range<usize>) -> Vec<Range<usize>> {
         let mut parts: Vec<Range<usize>> = overlapping(&self.records, |r| r.len, range.clone())

@@ -23,12 +23,16 @@ use pengvin_game::hooks::PlaceFamily;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+pengvin_core::switch!(TOLD_LANDINGS = "dev.gpu.told_landings", Nvk, Live,
+    "Sends the card what is loaded from disk into a streamed model it already copied.");
+
 /// The backing's block.
 const GRAIN: usize = super::backing::GRAIN;
 
 /// Writes told ([`written`]) and their bytes, and staged writes a release dropped.
 static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The pieces of `[at, at + len)` split at the `grain`-sized blocks of a window based at `base`.
 fn pieces(at: usize, len: usize, base: usize, grain: usize) -> Vec<Range<usize>> {
     let end = at + len;
@@ -110,6 +114,21 @@ pub(super) fn place(placement: ledger::Placement, site: usize) {
     });
 }
 
+pub(super) fn bind_live(a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind {
+    use pengvin_gpu::pager_vram::{BLOCK, Bind, bind_live, reserve};
+    let card = match reserve() {
+        Ok(card) => card,
+        Err(why) => return why,
+    };
+    ledger::ledger(|l| {
+        let bound = unsafe { bind_live(card, a, b) };
+        if bound == Bind::Bound {
+            l.returned(a..a + BLOCK);
+        }
+        bound
+    })
+}
+
 /// What a title write of `[at_a, at_a + len)` stages: each part a live placed chunk with a card
 /// copy holds there, as `(window-B address, window-A part)`. Nothing with card memory off, nor
 /// outside window A.
@@ -153,6 +172,30 @@ pub(crate) fn written(at_a: usize, len: usize) -> u64 {
         }
         unplaced_written(l, w, vram, at_a, len)
     })
+}
+
+pub(super) fn landed(at: usize, len: usize) {
+    if !TOLD_LANDINGS.on() {
+        return;
+    }
+    let Some(w) = ledger::windows().filter(|w| len != 0 && w.overlaps_a(at, len)) else {
+        return;
+    };
+    ledger::ledger(|l| {
+        for (b, part) in to_stage(l, w, ledger::switches().vram, at, len) {
+            let bytes = unsafe { std::slice::from_raw_parts(part.start as *const u8, part.len()) };
+            LANDED[0].fetch_add(1, Relaxed);
+            LANDED[1].fetch_add(pengvin_gpu::pager_vram::stage(b, bytes), Relaxed);
+        }
+    });
+}
+
+pub(crate) fn late_landings() -> [u64; 2] {
+    LANDED.each_ref().map(|n| n.load(Relaxed))
+}
+
+pub(crate) fn title_lock_times() -> [u64; 3] {
+    super::held::title_times()
 }
 
 /// A chunk with a card copy was released (its record taken out): its copies waiting and not sent
@@ -205,9 +248,9 @@ pub(super) struct Sample {
     /// External allocations: chunks announced to the allocation, handed out in RAM by the map
     /// allocation and by the tiny one, announced and not allocated next
     /// ([`super::external::counts`]).
-    /// Texture dictionaries' physical chunks the same way, and the bytes of each store's handed
-    /// out in RAM (`[external, txd]`).
-    external: [[u64; 5]; 2],
+    /// Texture dictionaries' and BVH stores' physical chunks the same way, and the bytes of each
+    /// store's handed out in RAM (`[external, txd, bvh, bvh2]`).
+    external: [[u64; 5]; 4],
 }
 
 pub(super) fn sample(tally: &Tally, unplaced: (u64, u64), blocks: Blocks) -> Sample {
@@ -283,7 +326,7 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         .join(",");
     format!(
         "stats: pager_vram blocks=cpu:{},placed:{},range:{} partial_regions=cpu:{},placed:{},range:{} \
-         vram_blocks={} slabs={} slab_mib={} pressure={:?} budget_skips={} prefault_faults={} prefault_ms={} \
+         vram_blocks={} slabs={} slab_mib={} pressure={:?} starved={} waiting_mib={} cold_waiting_mib={} budget_skips={} prefault_faults={} prefault_ms={} \
          bound={} free={} retiring={} binds={} unbinds={} bind_failed={} unbind_failed={} mixed={} \
          no_memory={} refused={} stuck={} copies=placement:{},post_fixup:{},late:{} copy_mib={} \
          placed=card:{},cpu:{} placed_mib=card:{},cpu:{} \
@@ -298,6 +341,8 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
          external_asked={} external_in_ram={} external_in_ram_tiny={} \
          external_dropped={} \
          txd_asked={} txd_in_ram={} txd_in_ram_tiny={} txd_in_ram_mib={} txd_dropped={} \
+         bvh_asked={} bvh_in_ram={} bvh_in_ram_tiny={} bvh_in_ram_mib={} bvh_dropped={} \
+         bvh2_asked={} bvh2_in_ram={} bvh2_in_ram_tiny={} bvh2_in_ram_mib={} bvh2_dropped={} \
          staged={} staged_kib={} staged_now={} \
          cancelled={} uploads={} upload_mib={} upload_failed={} reuse_waits={} fenced={} \
          unretired={} stale_vram={} maps_unread={} \
@@ -315,6 +360,9 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         c.slabs,
         mib(c.slab_bytes),
         c.pressure,
+        c.starved,
+        mib(c.waiting_bytes),
+        mib(c.cold_waiting_bytes),
         c.budget_skips,
         c.prefault_faults,
         c.prefault_us / 1000,
@@ -378,6 +426,16 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         s.external[1][2],
         mib(s.external[1][4]),
         s.external[1][3],
+        s.external[2][0],
+        s.external[2][1],
+        s.external[2][2],
+        mib(s.external[2][4]),
+        s.external[2][3],
+        s.external[3][0],
+        s.external[3][1],
+        s.external[3][2],
+        mib(s.external[3][4]),
+        s.external[3][3],
         c.staged,
         kib(c.staged_bytes),
         c.pending,

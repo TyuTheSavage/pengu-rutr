@@ -2,6 +2,7 @@
 use ash::vk;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
@@ -15,7 +16,19 @@ use super::provider::{ArenaMemory, Driver, Provider};
 
 mod neural;
 
-fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysicalDevice) -> bool {
+pengvin_core::switch!(
+    CARD_UPLOADS = "dev.gpu.card_uploads", Always, Launch,
+    "Writes our small tables of each frame straight to the card's memory, not to RAM read over PCIe."
+);
+
+pengvin_core::switch!(
+    LARGE_PAGES = "dev.gpu.large_pages", Nvidia, Launch,
+    "Puts buffers of 2 MiB and more in 2 MiB pages of the card's memory."
+);
+
+const IMAGE_NUMBERS: &CStr = c"VK_NVX_image_view_handle";
+
+fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysicalDevice, nvk: bool) -> bool {
     let Some(query) = (unsafe {
         lib.load_instance_fn::<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
             instance, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
@@ -35,13 +48,18 @@ fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysic
     if unsafe { query(physical, &mut count, supported.as_mut_ptr()) } != VK_SUCCESS {
         return false;
     }
-    supported.iter().take(count as usize).any(|p| {
-        [p.MSize, p.NSize, p.KSize] == [16; 3]
+    let shape = |size: [u32; 3]| supported.iter().take(count as usize).any(|p| {
+        [p.MSize, p.NSize, p.KSize] == size
             && [p.AType, p.BType] == [VK_COMPONENT_TYPE_SINT8_KHR; 2]
             && [p.CType, p.ResultType] == [VK_COMPONENT_TYPE_SINT32_KHR; 2]
             && p.saturatingAccumulation == VK_FALSE
             && p.scope == VK_SCOPE_SUBGROUP_KHR
-    })
+    });
+    if nvk {
+        shape([16, 8, 32]) && shape([16, 8, 16])
+    } else {
+        shape([16; 3])
+    }
 }
 
 fn missing_feature(
@@ -93,6 +111,7 @@ pub struct VkExtensions {
     pub calibrated_timestamps: bool,
     /// VK_AMD_anti_lag is enabled: whenever the card offers it, so the menu can switch Anti-Lag 2 while the title runs.
     pub anti_lag: bool,
+    pub low_latency: bool,
     pub surface_capabilities2: bool,
     pub surface: bool,
     pub hdr_metadata: bool,
@@ -101,6 +120,7 @@ pub struct VkExtensions {
     pub external_semaphore: bool,
     pub device_address_commands: bool,
     pub generated_compute: bool,
+    pub draw_selection: bool,
     pub buffer_marker: bool,
     pub unified_image_layouts: bool,
     pub fragment_shader_barycentric: bool,
@@ -108,7 +128,11 @@ pub struct VkExtensions {
     pub shader_stencil_export: bool,
     pub compute_derivative_groups: [bool; 2],
     pub image_view_min_lod: bool,
+    /// Descriptors carry the card's own numbers of their image and sampler.
+    pub image_numbers: bool,
+    pub descriptor_heap: bool,
     pub conservative_rasterization: bool,
+    pub fill_rectangle: bool,
     pub fragment_shading_rate: bool,
     pub image_alignment_4k: bool,
     pub shader_module_identifier: bool,
@@ -121,6 +145,7 @@ pub struct VkExtensions {
     /// FP8 matrices the driver lowers to FP16: enough for frame generation, too slow for everything else.
     pub fp8_emulated: bool,
     pub dlssnr: bool,
+    pub pipeline_binary: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
     pub dlss_basic: bool,
@@ -273,8 +298,16 @@ impl Subgroups {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TexelOffsets {
+    pub bytes: u64,
+    pub by_texel: bool,
+}
+
 pub struct DescriptorIndexing {
+    pub texel_offsets: [TexelOffsets; 2],
     pub texel_buffers: bool,
+    pub cells: bool,
     pub missing: Vec<&'static str>,
     pub limits: vk::PhysicalDeviceDescriptorIndexingProperties<'static>,
 }
@@ -317,9 +350,9 @@ impl UmCaps {
     pub fn read(answer: UnifiedMemoryFacts) -> Result<Self, VkError> {
         match answer {
             UnifiedMemoryFacts::NoCall => Ok(Self::NONE),
-            UnifiedMemoryFacts::OtherAbi { driver } => Err(VkError::Unsupported(format!(
-                "the card driver answers unified-memory ABI {driver}, this build speaks {VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN}: \
-                 build RADV from this tree's patches/mesa.patch (#1191)"
+            UnifiedMemoryFacts::OtherAbi { driver } => Err(VkError::OtherDriver(format!(
+                "the graphics driver is from another PengVIn version (unified-memory ABI {driver}, this build speaks {VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN}): \
+                 a driver chosen in the settings has to be built again from this version's patches/mesa.patch"
             ))),
             UnifiedMemoryFacts::Facts(f) => Ok(Self {
                 abi: Some(f.abiVersion),
@@ -401,6 +434,7 @@ pub struct VkContext {
     pub descriptor_indexing: DescriptorIndexing,
     pub scratch_alignment: u64,
     pub host_query_reset: bool,
+    pub pipeline_statistics_query: bool,
     pub(super) probe_clock: Option<&'static std::ffi::CStr>,
     pub storage_int16: bool,
     pub geometry_shader: bool,
@@ -408,10 +442,13 @@ pub struct VkContext {
     pub task_shader: bool,
     pub shader_binary_uuid: [u8; 16],
     pub shader_binary_version: u32,
+    pub shader_capacity: [u32; 4],
     pub sampler_filter_minmax: bool,
     pub filter_minmax_image_component_mapping: bool,
 
     queues: Vec<(VkQueue, VkQueueHandle)>,
+    /// The graphics queue's, from the first time submissions may be cut ([`super::cuts`]).
+    backlog: std::sync::OnceLock<Option<std::sync::Mutex<super::cuts::Backlog>>>,
     graphics_queue: VkQueueHandle,
     compute_queue: VkQueueHandle,
     transfer_queue: VkQueueHandle,
@@ -921,9 +958,30 @@ impl VkContext {
         })
     }
 
-    pub fn shader_identity() -> Result<(u32, u32, [u8; 16], u32), VkError> {
+    fn shader_capacity(
+        props: &VkPhysicalDeviceProperties,
+        memory: &VkPhysicalDeviceMemoryProperties,
+        sm: &vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV<'_>,
+    ) -> [u32; 4] {
+        [
+            sm.shader_sm_count,
+            sm.shader_warps_per_sm,
+            props.limits.max_compute_shared_memory_size,
+            (super::host::Host::local_vram_mib(memory) >> 10) as u32,
+        ]
+    }
+
+    pub fn shader_identity() -> Result<(u32, u32, [u8; 16], u32, [u32; 4]), VkError> {
         let selected = Self::select()?;
         let mut binary = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
+        let mut sm = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+        if selected.card.props.vendor_id == pengvin_core::gpu::NVIDIA
+            && extensions("vkEnumerateDeviceExtensionProperties", |count, out| unsafe {
+                (selected.inst.enumerate_device_extension_properties)(selected.card.device, std::ptr::null(), count, out)
+            })?.contains_key("VK_NV_shader_sm_builtins")
+        {
+            binary.p_next = (&raw mut sm).cast();
+        }
         let mut info = VkPhysicalDeviceProperties2 {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             pNext: (&raw mut binary).cast(),
@@ -937,6 +995,7 @@ impl VkContext {
             info.properties.device_id,
             binary.shader_binary_uuid,
             binary.shader_binary_version,
+            Self::shader_capacity(&info.properties, &selected.card.memory, &sm),
         ))
     }
 
@@ -973,9 +1032,6 @@ impl VkContext {
         let want_rq = want_as && avail_dev_exts.contains_key("VK_KHR_ray_query");
         let want_pos_fetch =
             want_as && avail_dev_exts.contains_key("VK_KHR_ray_tracing_position_fetch");
-        let want_rt_cull = want_rq
-            && avail_dev_exts.contains_key("VK_KHR_pipeline_library")
-            && avail_dev_exts.contains_key("VK_KHR_ray_tracing_pipeline");
 
         let has_pci_bus_info = avail_dev_exts.contains_key("VK_EXT_pci_bus_info");
         let nvidia = props.vendor_id == pengvin_core::gpu::NVIDIA;
@@ -989,7 +1045,10 @@ impl VkContext {
                 }
             };
         }
-        let generated = nvidia && avail_dev_exts.contains_key("VK_EXT_device_generated_commands");
+        let heap_exts = nvidia && super::heap::DESCRIPTOR_HEAP.on()
+            && super::heap::EXTENSIONS.iter().all(|name| avail_dev_exts.contains_key(name.to_str().unwrap_or_default()));
+        let generated = nvidia && !heap_exts && !super::generated::PLAIN_INDIRECT.on()
+            && avail_dev_exts.contains_key("VK_EXT_device_generated_commands");
         query!(generated_props, super::generated::Properties::new(), generated);
         query!(maintenance4, vk::PhysicalDeviceMaintenance4Properties::default());
         query!(pci_props, vk::PhysicalDevicePCIBusInfoPropertiesEXT::default(), has_pci_bus_info);
@@ -1007,8 +1066,13 @@ impl VkContext {
         query!(device_id, vk::PhysicalDeviceIDProperties::default());
         query!(driver_props, vk::PhysicalDeviceDriverProperties::default());
         query!(indexing_props, vk::PhysicalDeviceDescriptorIndexingProperties::default());
+        query!(texel_props, vk::PhysicalDeviceTexelBufferAlignmentProperties::default(), nvidia);
         query!(subgroup, vk::PhysicalDeviceSubgroupProperties::default(), nvidia);
         query!(subgroup_size_props, vk::PhysicalDeviceSubgroupSizeControlProperties::default());
+        let trail = super::warps::asked();
+        let sm_properties = avail_dev_exts.contains_key("VK_NV_shader_sm_builtins");
+        let warp_ids = trail && sm_properties;
+        query!(sm_props, vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default(), sm_properties);
         let mut props2 = VkPhysicalDeviceProperties2 {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             pNext: next_ptr,
@@ -1016,6 +1080,10 @@ impl VkContext {
         };
         unsafe { (inst.get_physical_device_properties2)(physical_device, &mut props2) };
         let driver_id = driver_props.driver_id.as_raw() as u32;
+        let want_rt_cull = want_rq
+            && (driver_id == VK_DRIVER_ID_MESA_NVK
+                || avail_dev_exts.contains_key("VK_KHR_pipeline_library")
+                    && avail_dev_exts.contains_key("VK_KHR_ray_tracing_pipeline"));
         let (driver_name, version) = driver_version(driver_props.driver_id, props.driver_version);
         if let Some(observe) = super::OPENED.get()
             && let Some(adapter) = card.adapter()
@@ -1034,6 +1102,8 @@ impl VkContext {
             avail_dev_exts.contains_key("VK_EXT_conditional_rendering"));
         query!(q_unified, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR),
             avail_dev_exts.contains_key("VK_KHR_unified_image_layouts"));
+        query!(q_placed, vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_map_memory_placed"));
         query!(q_min_lod, vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default(),
             avail_dev_exts.contains_key("VK_EXT_image_view_min_lod"));
         query!(q_align, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_FEATURES_MESA),
@@ -1055,7 +1125,7 @@ impl VkContext {
             && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_FRAGMENT_BIT != 0
             && subgroup.supported_operations.as_raw() & pixel_ops == pixel_ops;
         let rdna3_mesh = quad.mesh_multi_draw
-            && (MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
+            && (MenuFacts::rdna3(props.vendor_id, props.device_id)
                 || props.vendor_id == pengvin_core::gpu::AMD && MenuFacts::discrete_rdna2(props.device_id));
         let quad_exts = (pixel_packets || rdna3_mesh)
             && avail_dev_exts.contains_key("VK_KHR_shader_quad_control")
@@ -1075,6 +1145,8 @@ impl VkContext {
         query!(q_workgroup, vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default(), neural);
         query!(q_robustness, vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default(),
             neural && (robustness || api_version >= VK_API_VERSION_1_4));
+        query!(q_binary, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR),
+            neural && super::dlssnr::needs_pipeline_binary() && avail_dev_exts.contains_key("VK_KHR_pipeline_binary"));
         // Enabling float8 for the presenter must not change the upscaler's network selection.
         let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
         let fp8_exts = float8 && crate::upscaler::fp8_wanted();
@@ -1082,10 +1154,17 @@ impl VkContext {
         // RDNA 3 has no FP8: when RADV lists it, it is emulated.
         let fp8_emulated = fp8_exts
             && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna == super::host::Rdna::Rdna3;
-        let fsr_matrix = has_matrix && driver_id == VK_DRIVER_ID_MESA_RADV
+        let warp_matrix = nvidia && driver_id == VK_DRIVER_ID_MESA_NVK
+            && subgroup.subgroup_size == 32
+            && subgroup_size_props.min_subgroup_size == 32
+            && subgroup_size_props.max_subgroup_size == 32
+            && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_COMPUTE_BIT != 0
+            && subgroup.supported_operations.as_raw() & VK_SUBGROUP_FEATURE_SHUFFLE_BIT != 0;
+        let wave_matrix = driver_id == VK_DRIVER_ID_MESA_RADV
             && props.driver_version == vk_make_api_version(0, 26, 3, 1)
-            && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
-            && fsr_int8_matrix(&lib, instance, physical_device);
+            && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id);
+        let fsr_matrix = has_matrix && (wave_matrix || warp_matrix)
+            && fsr_int8_matrix(&lib, instance, physical_device, warp_matrix);
         let coop_ext = fsr_matrix || request_float8 || (dlss && has_matrix);
         query!(q_coop, vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default(), coop_ext);
         query!(q_float8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT),
@@ -1136,6 +1215,9 @@ impl VkContext {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
             ..Default::default()
         }, present_timing_exts);
+        let zero_memory_ext = avail_dev_exts.contains_key("VK_EXT_zero_initialize_device_memory");
+        query!(q_zero_memory, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT),
+            zero_memory_ext);
         let anti_lag_exts = avail_dev_exts.contains_key("VK_AMD_anti_lag");
         query!(q_anti_lag, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD),
             anti_lag_exts);
@@ -1145,7 +1227,12 @@ impl VkContext {
             avail_dev_exts.contains_key("VK_KHR_maintenance8"));
         query!(q_fault, vk::PhysicalDeviceFaultFeaturesEXT::default(),
             avail_dev_exts.contains_key("VK_EXT_device_fault"));
+        query!(q_sm, vk::PhysicalDeviceShaderSMBuiltinsFeaturesNV::default(), warp_ids);
+        query!(q_diagnostics, vk::PhysicalDeviceDiagnosticsConfigFeaturesNV::default(),
+            trail && avail_dev_exts.contains_key("VK_NV_device_diagnostics_config"));
         query!(q_generated, VkExtensionFeatures::new(1_000_572_000), generated);
+        query!(q_heap, VkExtensionFeatures::new(super::heap::HEAP_FEATURES), heap_exts);
+        query!(q_bank, VkExtensionFeatures::new(super::heap::BANK_FEATURES), heap_exts);
         query!(q_maint5, vk::PhysicalDeviceMaintenance5FeaturesKHR::default(),
             avail_dev_exts.contains_key("VK_KHR_maintenance5"));
         query!(q_mesh, vk::PhysicalDeviceMeshShaderFeaturesEXT::default(),
@@ -1249,6 +1336,12 @@ impl VkContext {
                 en_vk12.shader_storage_texel_buffer_array_dynamic_indexing = q_vk12.shader_storage_texel_buffer_array_dynamic_indexing;
                 en_vk12.shader_storage_texel_buffer_array_non_uniform_indexing = q_vk12.shader_storage_texel_buffer_array_non_uniform_indexing;
             }
+            if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY {
+                en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing = q_vk12.shader_uniform_texel_buffer_array_dynamic_indexing;
+                en_vk12.shader_storage_texel_buffer_array_dynamic_indexing = q_vk12.shader_storage_texel_buffer_array_dynamic_indexing;
+                en_vk12.descriptor_binding_uniform_texel_buffer_update_after_bind = q_vk12.descriptor_binding_uniform_texel_buffer_update_after_bind;
+                en_vk12.descriptor_binding_storage_texel_buffer_update_after_bind = q_vk12.descriptor_binding_storage_texel_buffer_update_after_bind;
+            }
             en_vk12.descriptor_binding_sampled_image_update_after_bind =
                 q_vk12.descriptor_binding_sampled_image_update_after_bind;
             en_vk12.descriptor_binding_storage_image_update_after_bind =
@@ -1266,23 +1359,33 @@ impl VkContext {
         }
 
         let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
-        // The card reads the title's heaps in the host window from RAM it imports.
-        let holes: Vec<(u64, u64)> = if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+        let may_import = super::host::imports_title_memory(driver_id);
+        let imports = may_import
             && avail_dev_exts.contains_key("VK_EXT_external_memory_host")
-            && imports_host_memory(&lib, instance, &inst, physical_device, want_as && q_as.acceleration_structure != 0)
-        {
+            && imports_host_memory(&lib, instance, &inst, physical_device, want_as && q_as.acceleration_structure != 0);
+        let asked = crate::settings::settings().unified_nvidia;
+        let shared = asked && imports && arena_wanted;
+        if asked && !shared && may_import {
+            tracing::info!("dev.unified_nvidia is off here: it needs sparse buffers and imports of RAM");
+        }
+        // The card reads the heaps in the host window from imported RAM; shared mode reads everything so, with no hole.
+        let holes: Vec<(u64, u64)> = if imports && !shared {
             let hole = crate::um::HOST_HOLE;
             vec![(hole.start as u64, hole.end as u64)]
         } else {
             Vec::new()
         };
-        if !holes.is_empty() {
+        if imports {
             enabled_dev_exts.push(c"VK_EXT_external_memory_host".as_ptr());
         }
         if pengvin_probe::attached() && avail_dev_exts.contains_key("VK_KHR_performance_query") {
             enabled_dev_exts.push(c"VK_KHR_performance_query".as_ptr());
         }
         let mut exts = VkExtensions {
+            draw_selection: nvidia && en_features.multi_draw_indirect != 0 && en_vk12.draw_indirect_count != 0
+                && subgroup_size_props.min_subgroup_size == 32 && subgroup_size_props.max_subgroup_size == 32
+                && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_COMPUTE_BIT != 0
+                && subgroup.supported_operations.as_raw() & VK_SUBGROUP_FEATURE_BALLOT_BIT != 0,
             surface: has_surface,
             surface_capabilities2,
             ..Default::default()
@@ -1292,7 +1395,9 @@ impl VkContext {
         q_mesh.primitive_fragment_shading_rate_mesh_shader = VK_FALSE;
         q_unified.second = VK_FALSE;
         q_maint8.second = VK_FALSE;
-        q_fault.device_fault_vendor_binary = VK_FALSE;
+        if !trail {
+            q_fault.device_fault_vendor_binary = VK_FALSE;
+        }
         q_present_id2.second = VK_FALSE;
         q_present_timing.presentAtRelativeTime = VK_FALSE;
         q_anti_lag.second = VK_FALSE;
@@ -1303,6 +1408,7 @@ impl VkContext {
             ..Default::default()
         };
         let mut en_rt_cull = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR {
+            ray_tracing_pipeline: if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY { q_rt_pipe.ray_tracing_pipeline } else { 0 },
             ray_traversal_primitive_culling: q_rt_pipe.ray_traversal_primitive_culling,
             ..Default::default()
         };
@@ -1410,6 +1516,11 @@ impl VkContext {
             exts.memory_priority = true;
             chain_en!(q_mem_priority);
         }
+        if zero_memory_ext && q_zero_memory.enabled != 0 {
+            enabled_dev_exts.push(c"VK_EXT_zero_initialize_device_memory".as_ptr());
+            pengvin_win32::vk_thunk::ZEROES_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
+            chain_en!(q_zero_memory);
+        }
         if avail_dev_exts.contains_key("VK_KHR_maintenance8") && q_maint8.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_maintenance8".as_ptr());
             exts.maintenance8 = true;
@@ -1425,11 +1536,31 @@ impl VkContext {
             exts.image_view_min_lod = true;
             chain_en!(q_min_lod);
         }
+        if super::heap::DESCRIPTOR_HEAP.on() {
+            exts.descriptor_heap = heap_exts && driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+                && q_heap.enabled != 0 && q_bank.enabled != 0;
+            if exts.descriptor_heap {
+                enabled_dev_exts.extend(super::heap::EXTENSIONS.iter().map(|name| name.as_ptr()));
+                q_heap.second = 0;
+                chain_en!(q_heap);
+                chain_en!(q_bank);
+            } else {
+                tracing::warn!("dev.gpu.descriptor_heap stays off: it needs NVIDIA's driver, VK_EXT_descriptor_heap and VK_NV_push_constant_bank");
+            }
+        }
+        if driver_id == VK_DRIVER_ID_MESA_NVK && exts.descriptor_buffer && avail_dev_exts.contains_key("VK_NVX_image_view_handle") {
+            enabled_dev_exts.push(IMAGE_NUMBERS.as_ptr());
+            exts.image_numbers = true;
+        }
         if avail_dev_exts.contains_key("VK_EXT_conservative_rasterization") {
             enabled_dev_exts.push(c"VK_EXT_conservative_rasterization".as_ptr());
             exts.conservative_rasterization = true;
         }
-        let want_vrs = crate::settings::settings().vrs_enabled
+        if avail_dev_exts.contains_key("VK_NV_fill_rectangle") {
+            enabled_dev_exts.push(c"VK_NV_fill_rectangle".as_ptr());
+            exts.fill_rectangle = true;
+        }
+        let want_vrs = crate::settings::settings().coarse_shading
             || crate::settings::settings().fast_lighting;
         let mut en_vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
             .pipeline_fragment_shading_rate(true);
@@ -1509,6 +1640,11 @@ impl VkContext {
                 }
                 chain_en!(q_robustness);
             }
+            if q_binary.enabled != 0 && exts.maintenance5 {
+                enabled_dev_exts.push(c"VK_KHR_pipeline_binary".as_ptr());
+                exts.pipeline_binary = true;
+                chain_en!(q_binary);
+            }
             exts.dlssnr = true;
         }
         if want_as && q_as.acceleration_structure != 0 {
@@ -1526,12 +1662,13 @@ impl VkContext {
                 exts.ray_tracing_position_fetch = true;
                 chain_en!(q_pos_fetch);
             }
-            if want_rt_cull && q_rq.ray_query != 0 && q_rt_pipe.ray_traversal_primitive_culling != 0 {
+            exts.ray_traversal_primitive_culling =
+                want_rt_cull && q_rq.ray_query != 0 && q_rt_pipe.ray_traversal_primitive_culling != 0;
+            if exts.ray_traversal_primitive_culling && driver_id != VK_DRIVER_ID_MESA_NVK {
                 enabled_dev_exts.push(c"VK_KHR_pipeline_library".as_ptr());
                 enabled_dev_exts.push(c"VK_KHR_ray_tracing_pipeline".as_ptr());
-                exts.ray_traversal_primitive_culling = true;
-                // Only request rayTraversalPrimitiveCulling (for SkipAABBsKHR on ray queries);
-                // leave rayTracingPipeline disabled so the driver does not allocate RT pipeline state.
+                // RADV takes rayTraversalPrimitiveCulling (for SkipAABBsKHR on ray queries) without
+                // rayTracingPipeline, which would have it allocate RT pipeline state.
                 chain_en!(en_rt_cull);
             }
         }
@@ -1596,8 +1733,39 @@ impl VkContext {
             exts.anti_lag = true;
             chain_en!(q_anti_lag);
         }
+        if exts.present_wait && super::reflex::LOW_LATENCY.on() && avail_dev_exts.contains_key("VK_NV_low_latency2") {
+            enabled_dev_exts.push(c"VK_NV_low_latency2".as_ptr());
+            exts.low_latency = true;
+        }
+        let trail_card = (q_sm.shader_sm_builtins != 0).then_some(super::warps::Card {
+            sms: sm_props.shader_sm_count,
+            warps: sm_props.shader_warps_per_sm,
+        });
+        if trail_card.is_some() {
+            enabled_dev_exts.push(c"VK_NV_shader_sm_builtins".as_ptr());
+            chain_en!(q_sm);
+        }
+        let mut diagnostics = vk::DeviceDiagnosticsConfigCreateInfoNV::default().flags(
+            vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_SHADER_ERROR_REPORTING
+                | vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_RESOURCE_TRACKING
+                | vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_AUTOMATIC_CHECKPOINTS,
+        );
+        if q_diagnostics.diagnostics_config != 0 {
+            enabled_dev_exts.push(c"VK_NV_device_diagnostics_config".as_ptr());
+            chain_en!(q_diagnostics);
+            diagnostics.p_next = feat_next;
+            feat_next = (&raw mut diagnostics).cast();
+        }
         if api_version < VK_API_VERSION_1_4 && avail_dev_exts.contains_key("VK_KHR_map_memory2") {
             enabled_dev_exts.push(c"VK_KHR_map_memory2".as_ptr());
+        }
+        let placed = shared && q_placed.memory_map_placed != 0;
+        if placed {
+            enabled_dev_exts.push(c"VK_EXT_map_memory_placed".as_ptr());
+            q_placed.memory_map_range_placed = VK_FALSE;
+            chain_en!(q_placed);
+        } else if shared {
+            tracing::info!("title memory stays in RAM: the driver cannot map card memory at an address of ours");
         }
         {
             if avail_dev_exts.contains_key("VK_KHR_external_memory_fd") {
@@ -1645,6 +1813,7 @@ impl VkContext {
             props.device_id,
             &device_name,
             arena_wanted,
+            shared,
             compute_lanes,
         );
         let queue_families = queue_families(physical_device, &inst);
@@ -1690,7 +1859,9 @@ impl VkContext {
         let (device, keep_sr) = loop {
             let attempt = attempts.next().unwrap();
             enabled_dev_exts.truncate(base_device_count);
-            enabled_dev_exts.extend(attempt.names.iter().map(|name| name.as_ptr()));
+            enabled_dev_exts.extend(
+                attempt.names.iter().filter(|&&name| !exts.image_numbers || name != IMAGE_NUMBERS).map(|name| name.as_ptr()),
+            );
             dev_info.enabledExtensionCount = enabled_dev_exts.len() as u32;
             dev_info.ppEnabledExtensionNames = enabled_dev_exts.as_ptr();
             let mut device = 0;
@@ -1723,8 +1894,13 @@ impl VkContext {
             .then(|| unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkGetDeviceMemoryOpaqueCaptureAddress") })
             .flatten();
         crate::footprint::intercept(&mut dev, memory_address);
+        if exts.descriptor_heap {
+            super::heap::intercept(&mut dev);
+        }
         let pending_device = Pending(device, dev.destroy_device);
         let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
+        exts.image_numbers &= um_caps.shader_module & 0xffff >= pengvin_shader::NUMBERED_VERSION
+            && dev.get_image_view_handle_nvx.is_some() && dev.get_descriptor_ext.is_some();
         crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
 
         let mut queue_handles: Vec<((u32, u32), VkQueueHandle)> = Vec::new();
@@ -1782,6 +1958,9 @@ impl VkContext {
             dev.destroy_sampler,
             &desc_buf_props,
             props.limits.max_sampler_anisotropy,
+            (driver_id == VK_DRIVER_ID_MESA_NVK)
+                .then(|| super::native_heap::NativeHeap::load(inst.get_device_proc_addr, device))
+                .flatten(),
         );
         let sparse_images_missing = super::sparse_image::sparse_images_missing(
             q_features2.features.sparse_binding != 0,
@@ -1790,8 +1969,7 @@ impl VkContext {
         );
         let sparse_images = sparse_images_missing.is_none();
 
-        let rdna1 = um_caps.features.is_some_and(|f| f.gfx_version == super::host::GFX10_1);
-        let format_support = super::image::FormatSupport::probe(&inst, physical_device, rdna1);
+        let format_support = super::image::FormatSupport::probe(&inst, physical_device);
         super::image::set_format_support(format_support);
         if let Some(features) = &mut um_caps.features {
             features.quad_mask = unsafe { (inst.get_device_proc_addr)(device, c"vkCmdSetQuadMaskPENGVIN".as_ptr()) }.is_some();
@@ -1816,6 +1994,16 @@ impl VkContext {
             let f: PFN_vkGetDeviceFaultInfoEXT = unsafe { std::mem::transmute(f) };
             let _ = DEVICE_FAULT.set((device, f, um_caps.smem_shadow_bit));
             tracing::info!("device fault: VK_EXT_device_fault on, a device loss logs what the driver says about it");
+        }
+
+        if driver_id == VK_DRIVER_ID_MESA_NVK
+            && let Some(describe) = unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkDescribeAddressPENGVIN") }
+        {
+            let _ = DESCRIBE.set((device, describe));
+            if let Some(watch) = unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkWatchAddressesPENGVIN") } {
+                let _ = ADDRESS_WATCH.set((device, watch));
+                connect_address_watch();
+            }
         }
 
         let shared_families = shared_family_list(
@@ -1877,12 +2065,18 @@ impl VkContext {
                     acceleration_structure: exts.acceleration_structure,
                     capture_replay: en_vk12.buffer_device_address_capture_replay != 0,
                     holes: &holes,
+                    shared,
+                    home_type: (placed && exts.external_memory).then(|| crate::um::card_memory_vk(&memory_properties)).flatten(),
                 },
                 arena::SPAN,
             )
             .and_then(|arena| {
                 if arena.buffers().cut() {
                     crate::um::heaps_from_host();
+                }
+                if shared {
+                    crate::um::share_ram();
+                    return Ok(ArenaMemory::new(arena, None));
                 }
                 let on = feed::On {
                     device,
@@ -1949,7 +2143,7 @@ impl VkContext {
         let ngx = ngx.and_then(|sr| sr.init(instance, physical_device, device, lib.get_instance_proc_addr, inst.get_device_proc_addr));
         std::mem::forget(pending_device);
         std::mem::forget(pending_instance);
-        Ok(Self {
+        let ctx = Self {
             ngx,
             lib,
             instance,
@@ -2002,6 +2196,15 @@ impl VkContext {
                 && mesh_shader_props.max_mesh_work_group_total_count >= pengvin_shader::spirv::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
             max_task_lds: mesh_shader_props.max_task_shared_memory_size,
             descriptor_indexing: DescriptorIndexing {
+                texel_offsets: [
+                    (texel_props.uniform_texel_buffer_offset_alignment_bytes, texel_props.uniform_texel_buffer_offset_single_texel_alignment),
+                    (texel_props.storage_texel_buffer_offset_alignment_bytes, texel_props.storage_texel_buffer_offset_single_texel_alignment),
+                ]
+                .map(|(bytes, by_texel)| TexelOffsets { bytes: bytes.max(1), by_texel: by_texel != 0 }),
+                cells: en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing != 0
+                    && en_vk12.shader_storage_texel_buffer_array_dynamic_indexing != 0
+                    && en_vk12.descriptor_binding_uniform_texel_buffer_update_after_bind != 0
+                    && en_vk12.descriptor_binding_storage_texel_buffer_update_after_bind != 0,
                 texel_buffers: en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing != 0
                     && en_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing != 0
                     && en_vk12.shader_storage_texel_buffer_array_dynamic_indexing != 0
@@ -2028,6 +2231,7 @@ impl VkContext {
             },
             scratch_alignment: u64::from(as_props.min_acceleration_structure_scratch_offset_alignment).max(256),
             host_query_reset: en_vk12.host_query_reset != 0,
+            pipeline_statistics_query: en_features.pipeline_statistics_query != 0,
             probe_clock,
             storage_int16: en_features.shader_int16 != 0 && en_vk11.storage_buffer16_bit_access != 0,
             geometry_shader: en_features.geometry_shader != 0,
@@ -2035,12 +2239,14 @@ impl VkContext {
             task_shader: exts.mesh_shader && q_mesh.task_shader != 0,
             shader_binary_uuid: shader_object_props.shader_binary_uuid,
             shader_binary_version: shader_object_props.shader_binary_version,
+            shader_capacity: Self::shader_capacity(&props, &memory_properties, &sm_props),
             sampler_filter_minmax: en_vk12.sampler_filter_minmax != 0,
             filter_minmax_image_component_mapping: minmax_props.filter_minmax_image_component_mapping != 0,
             shared_families,
             sparse_queue,
             title_provider,
             arena_facts,
+            backlog: std::sync::OnceLock::new(),
             queues: queue_handles.into_iter().map(|(_, handle)| {
                 let raw = *handle.lock();
                 (raw, handle)
@@ -2060,7 +2266,31 @@ impl VkContext {
             host: OnceLock::new(),
             um_caps,
             portable,
-        })
+        };
+        if nvidia && sm_properties {
+            type Topology = unsafe extern "system" fn(VkDevice) -> u32;
+            let topology = if driver_id == VK_DRIVER_ID_MESA_NVK {
+                unsafe {
+                    load_device_fn::<Topology>(ctx.inst.get_device_proc_addr, ctx.device, c"vkGetNvkTopologyPENGVIN")
+                        .map_or(0, |read| read(ctx.device))
+                }
+            } else {
+                0
+            };
+            let shared = ctx.properties.limits.max_compute_shared_memory_size;
+            let block_kib = topology >> 16;
+            pengvin_core::gpu::nvidia::install(pengvin_core::gpu::nvidia::Device {
+                pci_id: ctx.properties.device_id,
+                shader_model: topology & 255,
+                gpcs: Some((topology >> 8) & 255),
+                sms: sm_props.shader_sm_count,
+                warps_per_sm: sm_props.shader_warps_per_sm,
+                shared_per_block: if block_kib == 0 { shared } else { shared.min(block_kib << 10) },
+                vram_bytes: super::host::Host::local_vram_mib(&ctx.memory_properties) << 20,
+            });
+        }
+        super::warps::start(&ctx, trail_card);
+        Ok(ctx)
     }
 
 
@@ -2119,6 +2349,12 @@ impl VkContext {
         self.pipeline_cache
     }
 
+    pub(super) fn heap_fn<T: Copy>(&self, name: &'static CStr) -> Result<T, VkError> {
+        // SAFETY: `T` is the function type `name` has in the Vulkan headers.
+        unsafe { load_device_fn(self.inst.get_device_proc_addr, self.device, name) }
+            .ok_or_else(|| VkError::Loader(format!("missing Vulkan device function {name:?}")))
+    }
+
     pub(super) fn sampler(&self, info: &VkSamplerCreateInfo) -> Result<Sampler<'_>, VkError> {
         let mut raw = VK_NULL_HANDLE;
         VkError::check("vkCreateSampler", unsafe {
@@ -2128,6 +2364,8 @@ impl VkContext {
     }
 
     pub(super) fn shader(&self, spirv: &[u32]) -> Result<ShaderModule<'_>, VkError> {
+        let followed = super::warps::of_ours(self.device, spirv);
+        let spirv = followed.as_deref().unwrap_or(spirv);
         let module_info = VkShaderModuleCreateInfo {
             sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -2197,6 +2435,16 @@ impl VkContext {
         self.queues.iter().find(|(q, _)| *q == raw).map(|(_, queue)| queue)
     }
 
+    pub(super) fn backlog(&self) -> Option<&std::sync::Mutex<super::cuts::Backlog>> {
+        self.backlog.get_or_init(|| super::cuts::Backlog::new(self)).as_ref()
+    }
+
+    /// The backlog, once submissions may be cut.
+    pub(super) fn with_backlog<R: Default>(&self, f: impl FnOnce(&mut super::cuts::Backlog) -> R) -> R {
+        let backlog = self.backlog.get().and_then(Option::as_ref);
+        backlog.map_or_else(R::default, |b| f(&mut b.lock().unwrap_or_else(|e| e.into_inner())))
+    }
+
     pub(super) fn wait_device(&self) -> VkResult {
         let _queues: Vec<_> = self.queues.iter().map(|(_, h)| h.lock()).collect();
         unsafe { (self.dev.device_wait_idle)(self.device) }
@@ -2241,6 +2489,7 @@ impl VkContext {
 
     pub fn destroy_semaphore(&self, sem: VkSemaphore) {
         if sem != VK_NULL_HANDLE {
+            super::sent::forget(sem);
             unsafe { (self.dev.destroy_semaphore)(self.device, sem, std::ptr::null()) };
         }
     }
@@ -2278,7 +2527,10 @@ impl VkContext {
             (self.dev.wait_semaphores)(self.device, &info, ns)
         });
         match res {
-            VK_SUCCESS => Ok(true),
+            VK_SUCCESS => {
+                super::sent::observed(sem, value);
+                Ok(true)
+            }
             VK_TIMEOUT => Ok(false),
             other => Err(VkError::Vulkan("vkWaitSemaphores", other)),
         }
@@ -2300,6 +2552,7 @@ impl VkContext {
         let mut val = 0u64;
         let res = unsafe { (self.dev.get_semaphore_counter_value)(self.device, sem, &mut val) };
         VkError::check("vkGetSemaphoreCounterValue", res)?;
+        super::sent::observed(sem, val);
         Ok(val)
     }
 
@@ -2343,7 +2596,7 @@ impl VkContext {
     }
 
     pub fn heap_headroom(&self, heap: u32) -> u64 {
-        self.host().pool.headroom(heap)
+        crate::residency::headroom(self.host().pool.headroom(heap))
     }
 
     pub fn local_vram_mib(&self) -> u64 {
@@ -2356,6 +2609,12 @@ impl VkContext {
             return false;
         };
         self.residency(kind.heapIndex).is_none_or(|room| room.available() >= bytes)
+    }
+
+    /// How much of `bytes` the heap of `memory_type` has no room for; 0 where its budget is not known.
+    pub fn device_local_shortage(&self, memory_type: u32, bytes: u64) -> u64 {
+        let heap = self.memory_properties.memoryTypes.get(memory_type as usize).map(|kind| kind.heapIndex);
+        heap.and_then(|heap| self.residency(heap)).map_or(0, |room| bytes.saturating_sub(room.available()))
     }
 
     pub fn find_memory_type(
@@ -2416,10 +2675,12 @@ impl VkContext {
         let families: &[u32] = if shared { &self.shared_families } else { &[] };
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let card = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if self.host().provider.shows_device_memory
+        if CARD_UPLOADS.on()
+            && self.host().provider.shows_device_memory
             && let Some(kind) = self.find_memory_type(u32::MAX, card, 0)
             && self.device_local_fits(kind, size)
             && let Ok(buffer) = self.create_buffer_families(size, usage, card, true, families, 1 << kind)
+            && !buffer.mapped.is_null()
         {
             return Ok(buffer);
         }
@@ -2484,9 +2745,16 @@ impl VkContext {
             )));
         };
 
+        // NVIDIA's driver asks its kernel module for 64 KiB pages unless one resource has the memory to itself.
+        let alone = vk::MemoryDedicatedAllocateInfo::default().buffer(vk::Handle::from_raw(buffer));
+        let large = LARGE_PAGES.on()
+            && self.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && memory_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
+            && reqs.size >= 2 << 20;
+        let next = if large { (&raw const alone).cast() } else { std::ptr::null() };
         let alloc_flags = VkMemoryAllocateFlagsInfo {
             sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-            pNext: std::ptr::null(),
+            pNext: next,
             flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
             deviceMask: 0,
         };
@@ -2495,7 +2763,7 @@ impl VkContext {
             pNext: if bda {
                 (&raw const alloc_flags).cast()
             } else {
-                std::ptr::null()
+                next
             },
             allocationSize: reqs.size,
             memoryTypeIndex: mem_type,
@@ -2584,6 +2852,10 @@ impl VkContext {
         }
     }
 
+    pub fn on_cpu(&self) -> bool {
+        self.device_name.contains("llvmpipe")
+    }
+
     pub fn declare_identity_space(
         &self,
         base_addr: usize,
@@ -2664,15 +2936,9 @@ impl VkContext {
         self.um_tag(memory, VkUmTagRADV { offset: 0, size: 0, pAddress: address, aliasSize: size, protection, unmap: 1, ppData: std::ptr::null_mut() })
     }
 
-    pub fn radeon_8060s(&self) -> bool {
-        let host = self.host();
+    pub fn gfx11_5(&self) -> bool {
         self.driver_id == VK_DRIVER_ID_MESA_RADV
             && self.um_caps.features.is_some_and(|f| f.gfx_version == 0x0b05)
-            && host.card.vendor == pengvin_core::gpu::AMD && host.card.device == 0x1586
-            && host.amdgpu_info.is_some_and(|info| {
-                info.device_id == host.card.device && info.family == 0x96 && (0xc0..0xd0).contains(&info.external_rev)
-            })
-            && self.device_name.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("8060S"))
     }
 
     pub fn host(&self) -> &super::host::Host {
@@ -2704,6 +2970,8 @@ impl VkContext {
             acceleration_structure: self.extensions.acceleration_structure,
             capture_replay: false,
             holes: &[],
+            shared: false,
+            home_type: None,
         })
     }
 
@@ -2827,7 +3095,11 @@ impl VkContext {
 impl Drop for VkContext {
     fn drop(&mut self) {
         let _ = unsafe { (self.dev.device_wait_idle)(self.device) };
+        super::warps::end(self);
         drop(self.ngx.take());
+        if let Some(Some(backlog)) = self.backlog.take() {
+            self.destroy_semaphore(backlog.into_inner().unwrap_or_else(|e| e.into_inner()).semaphore());
+        }
         self.descriptors.destroy_all();
         if let Ok(Provider::Arena(memory)) = &self.title_provider {
             unsafe { memory.destroy() };
@@ -3040,7 +3312,7 @@ fn plan_from_families(
         .ok_or_else(|| VkError::Unsupported("physical device has no graphics queue family".into()))?
         as u32;
 
-    let dedicated_compute = if facts.extra_groups_costly {
+    let dedicated_compute = if facts.compute_queues == 0 {
         None
     } else {
         families.iter().position(|f| {
@@ -3062,11 +3334,7 @@ fn plan_from_families(
     let graphics = (gfx_family, 0);
     let compute = match dedicated_compute {
         Some(f) => {
-            let cap = if facts.single_active_compute_queue {
-                if framegen_present_wanted { 2 } else { 1 }
-            } else {
-                MAX_FAMILY_QUEUES
-            };
+            let cap = if facts.single_active_compute_queue { 1 + u32::from(framegen_present_wanted) } else { facts.compute_queues };
             family_counts.push((f as u32, families[f].queueCount.min(cap)));
             (f as u32, 0)
         }
@@ -3320,20 +3588,79 @@ static DRIVER_CUTS: &[(pengvin_core::cuts::Cut, &str)] = &[
 static DEVICE_FAULT: OnceLock<(VkDevice, PFN_vkGetDeviceFaultInfoEXT, u64)> = OnceLock::new();
 
 pub fn fault_window(reported: u64, precision: u64) -> (u64, u64) {
-    // RADV sign-extends 48-bit GPUVM fault addresses (e.g. `0xffff_8003_...`), while
-    // `vkGetBufferDeviceAddress` and our tracked spans store zero-extended 48-bit VAs.
-    let reported = if reported >> 47 == 0x1_ffff {
-        reported & ((1u64 << 48) - 1)
-    } else {
-        reported
-    };
     let mask = precision.max(1).next_power_of_two() - 1;
     let start = reported & !mask;
     (start, (reported | mask) - start + 1)
 }
 
-pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -> Vec<(usize, u64, u64)> {
+fn keep_fault(binary: &[u8]) {
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let path = crate::settings::settings().cache.join(format!("gpu-fault-{when}.nv-gpudmp"));
+    match std::fs::write(&path, binary) {
+        Ok(()) => tracing::error!(path = %path.display(), bytes = binary.len(), "device fault: the driver's own report is kept"),
+        Err(why) => tracing::error!(%why, path = %path.display(), "device fault: the driver's own report could not be kept"),
+    }
+}
+
+static ON_FAULT: OnceLock<fn(&str)> = OnceLock::new();
+static ON_LOST: OnceLock<fn()> = OnceLock::new();
+static DESCRIBE: OnceLock<(VkDevice, Describe)> = OnceLock::new();
+
+type Describe = unsafe extern "system" fn(VkDevice, u64, *mut c_char, usize) -> usize;
+type Watch = unsafe extern "system" fn(VkDevice, i32);
+
+static ADDRESS_WATCH: OnceLock<(VkDevice, Watch)> = OnceLock::new();
+static ADDRESS_NOTES: OnceLock<std::fs::File> = OnceLock::new();
+
+pub fn watch_addresses(notes: std::fs::File) {
+    let _ = ADDRESS_NOTES.set(notes);
+    connect_address_watch();
+}
+
+fn connect_address_watch() {
+    use std::os::fd::AsRawFd;
+    if let (Some(&(device, watch)), Some(file)) = (ADDRESS_WATCH.get(), ADDRESS_NOTES.get()) {
+        unsafe { watch(device, file.as_raw_fd()) };
+    }
+}
+
+type Faults = (Vec<(u32, u64)>, Vec<(u64, u64)>);
+
+static TOLD_FAULTS: std::sync::Mutex<Faults> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+pub fn told_faults() -> Faults {
+    std::mem::take(&mut *TOLD_FAULTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub fn on_lost(then: fn()) {
+    let _ = ON_LOST.set(then);
+}
+
+pub fn describe_address(at: u64) -> Option<String> {
+    let &(device, describe) = DESCRIBE.get()?;
+    let mut said = vec![0u8; 4096];
+    let len = unsafe { describe(device, at, said.as_mut_ptr().cast(), said.len()) };
+    said.truncate(len.min(4096));
+    Some(String::from_utf8_lossy(&said).trim_end().to_owned())
+}
+
+pub fn on_fault(tell: fn(&str)) {
+    let _ = ON_FAULT.set(tell);
+}
+
+/// Each address to look up: the driver's index for it, the address, its precision, and the alias it was decoded
+/// from when it is not the reported address itself.
+pub type FaultLookup = (usize, u64, u64, Option<pengvin_core::diagnostics::gpu::Alias>);
+
+/// Tells `note` whether each page of the title the card faulted on was mapped for it.
+pub fn report_device_fault(
+    facts: &mut pengvin_core::diagnostics::gpu::Vulkan,
+    note: impl Fn(String),
+) -> Vec<FaultLookup> {
     use pengvin_core::diagnostics::gpu;
+    if let Some(lost) = ON_LOST.get() {
+        lost();
+    }
     let Some(&(device, get, shadow_mask)) = DEVICE_FAULT.get() else {
         tracing::warn!("device fault: VK_EXT_device_fault is not enabled, nothing to ask the driver");
         facts.device_fault = gpu::DeviceFault::Unsupported;
@@ -3380,6 +3707,23 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
         facts.addresses_reported = counts.addressInfoCount;
         facts.vendor_records = counts.vendorInfoCount;
         facts.vendor_binary = counts.vendorBinarySize != 0;
+        let mut instructions: Vec<u64> = addresses
+            .iter()
+            .take(counts.addressInfoCount as usize)
+            .filter(|a| gpu::Access::of(a.addressType).is_instruction())
+            .map(|a| a.reportedAddress)
+            .collect();
+        instructions.sort_unstable();
+        instructions.dedup();
+        instructions.truncate(gpu::INSTRUCTIONS);
+        let lowest = instructions.first().copied().unwrap_or_default();
+        facts.instruction_offsets = instructions.into_iter().map(|at| at - lowest).collect();
+    }
+    if res >= 0 {
+        *TOLD_FAULTS.lock().unwrap_or_else(|e| e.into_inner()) = (
+            addresses.iter().take(counts.addressInfoCount as usize).take(16).map(|a| (a.addressType, a.reportedAddress)).collect(),
+            vendors.iter().take(counts.vendorInfoCount as usize).take(16).map(|v| (v.vendorFaultCode, v.vendorFaultData)).collect(),
+        );
     }
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
     tracing::error!(
@@ -3414,7 +3758,7 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
             tracing::error!(
                 address = format_args!("{:#x}", a.reportedAddress),
                 precision = a.addressPrecision,
-                "device fault: if this was a scalar load, possible {} of {:#x}+{:#x}, {}; looking up the reported address",
+                "device fault: if this was a scalar load, possible {} of {:#x}+{:#x}, {}; looking up the reported address and that one",
                 t.kind.text(),
                 t.start,
                 t.len,
@@ -3427,7 +3771,21 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
                 gpu::Access::ReadInvalid | gpu::Access::WriteInvalid | gpu::Access::ExecuteInvalid
             )
         {
-            named.push((index, a.reportedAddress, a.addressPrecision));
+            named.extend(
+                super::smem_shadow::lookups(a.reportedAddress, a.addressPrecision, rewrite)
+                    .into_iter()
+                    .map(|(at, precision, alias)| (index, at, precision, alias)),
+            );
+            let page = rewrite.map_or(fault_window(a.reportedAddress, a.addressPrecision).0, |t| t.start) as usize;
+            if let Some(mapped) = crate::um::card_mapped(page) {
+                tracing::error!(
+                    address = format_args!("{page:#x}"),
+                    now = %crate::um::tell_now(page),
+                    "device fault: what the title's memory shows there"
+                );
+                let mapped = if mapped { "mapped" } else { "not mapped" };
+                note(format!("GPU lost at {page:#x}: {mapped} for the GPU"));
+            }
         }
     }
     for v in vendors.iter().take(counts.vendorInfoCount as usize) {
@@ -3437,6 +3795,38 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
             description = %text(&v.description),
             "device fault: a vendor record"
         );
+    }
+    if let Some(tell) = ON_FAULT.get() {
+        let mut said = format!("the driver on the loss: {}", text(&info.description));
+        for a in addresses.iter().take(counts.addressInfoCount as usize) {
+            let _ = write!(
+                said,
+                "\nthe driver on the loss: {} at {:#x}, precision {:#x}",
+                gpu::Access::of(a.addressType).text(),
+                a.reportedAddress,
+                a.addressPrecision
+            );
+        }
+        for v in vendors.iter().take(counts.vendorInfoCount as usize) {
+            let _ = write!(
+                said,
+                "\nthe driver on the loss: {} {:#x} {:#x}",
+                text(&v.description),
+                v.vendorFaultCode,
+                v.vendorFaultData
+            );
+        }
+        let windows: Vec<_> = named.iter().filter(|&&(_, addr, _, _)| addr != 0)
+            .map(|&(_, addr, precision, _)| fault_window(addr, precision)).collect();
+        for line in super::warps::matching_windows(&windows) {
+            let _ = write!(said, "\n{line}");
+        }
+        tell(&said);
+    }
+    if res >= 0 && counts.vendorBinarySize != 0 {
+        let bytes = (counts.vendorBinarySize as usize).min(binary.capacity());
+        unsafe { binary.set_len(bytes) };
+        keep_fault(&binary);
     }
     named
 }

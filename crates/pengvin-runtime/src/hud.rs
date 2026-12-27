@@ -78,20 +78,20 @@ pub fn status() -> pengvin_gpu::hud::Status {
 }
 
 static ON_MARK: OnceLock<fn()> = OnceLock::new();
-static MARK_KEY: AtomicU32 = AtomicU32::new(MarkKey::OFF.packed());
+static MARK_KEY: AtomicU32 = AtomicU32::new(Hotkey::OFF.packed());
 
 const NAMED_KEYS: [(&str, u8); 6] =
     [("Insert", 0x2d), ("Delete", 0x2e), ("Home", 0x24), ("End", 0x23), ("PageUp", 0x21), ("PageDown", 0x22)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MarkKey {
+pub struct Hotkey {
     ctrl: bool,
     shift: bool,
     alt: bool,
     key: u8,
 }
 
-impl MarkKey {
+impl Hotkey {
     const OFF: Self = Self { ctrl: false, shift: false, alt: false, key: 0 };
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -119,26 +119,48 @@ impl MarkKey {
         Ok(mark)
     }
 
+    pub const fn letter(key: u8) -> Self {
+        Self { key, ..Self::OFF }
+    }
+
+    pub fn key(self) -> u8 {
+        self.key
+    }
+
     pub fn bound(self) -> bool {
         self.key != 0
     }
 
-    const fn packed(self) -> u32 {
+    /// Ctrl, Shift and Alt, as `down` has them.
+    fn modifiers(down: &[u8]) -> [bool; 3] {
+        [[0x11, 0xa2, 0xa3], [0x10, 0xa0, 0xa1], [0x12, 0xa4, 0xa5]]
+            .map(|keys| down.iter().any(|key| keys.contains(key)))
+    }
+
+    /// Whether it is among the keys `down`, whatever else is held with it.
+    pub fn among(self, down: &[u8]) -> bool {
+        let wanted = [self.ctrl, self.shift, self.alt];
+        self.bound()
+            && down.contains(&self.key)
+            && wanted.into_iter().zip(Self::modifiers(down)).all(|(wanted, held)| held || !wanted)
+    }
+
+    pub(crate) const fn packed(self) -> u32 {
         self.key as u32 | (self.ctrl as u32) << 8 | (self.shift as u32) << 9 | (self.alt as u32) << 10
     }
 
-    const fn unpacked(bits: u32) -> Self {
+    pub(crate) const fn unpacked(bits: u32) -> Self {
         Self { ctrl: bits & (1 << 8) != 0, shift: bits & (1 << 9) != 0, alt: bits & (1 << 10) != 0, key: bits as u8 }
     }
 }
 
-impl Default for MarkKey {
+impl Default for Hotkey {
     fn default() -> Self {
         Self::OFF
     }
 }
 
-impl std::fmt::Display for MarkKey {
+impl std::fmt::Display for Hotkey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if !self.bound() {
             return f.write_str("off");
@@ -156,20 +178,20 @@ impl std::fmt::Display for MarkKey {
     }
 }
 
-impl serde::Serialize for MarkKey {
+impl serde::Serialize for Hotkey {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
     }
 }
 
-impl<'de> serde::Deserialize<'de> for MarkKey {
+impl<'de> serde::Deserialize<'de> for Hotkey {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = <String as serde::Deserialize>::deserialize(deserializer)?;
         Self::parse(&text).map_err(serde::de::Error::custom)
     }
 }
 
-pengvin_core::text!(MarkKey);
+pengvin_core::text!(Hotkey);
 
 fn key_code(name: &str) -> Option<u8> {
     match name.to_ascii_uppercase().as_bytes() {
@@ -186,12 +208,12 @@ pub fn on_mark(mark: fn()) {
     let _ = ON_MARK.set(mark);
 }
 
-pub fn set_mark_key(key: MarkKey) {
+pub fn set_mark_key(key: Hotkey) {
     MARK_KEY.store(key.packed(), Ordering::Relaxed);
 }
 
-pub fn mark_key() -> MarkKey {
-    MarkKey::unpacked(MARK_KEY.load(Ordering::Relaxed))
+pub fn mark_key() -> Hotkey {
+    Hotkey::unpacked(MARK_KEY.load(Ordering::Relaxed))
 }
 
 pub fn poll_keys(down: &[u8]) {
@@ -222,10 +244,7 @@ fn poll(down: &[u8], keep: Option<fn(Level)>) {
         tracing::info!(toggles = n, "Frame generation capture hotkey (Shift+F9)");
     }
     let mark = mark_key();
-    let held = |keys: [u8; 3]| down.iter().any(|key| keys.contains(key));
-    let mark_down = mark.bound()
-        && down.contains(&mark.key)
-        && (mark.ctrl, mark.shift, mark.alt) == (held([0x11, 0xa2, 0xa3]), shift, held([0x12, 0xa4, 0xa5]));
+    let mark_down = mark.among(down) && [mark.ctrl, mark.shift, mark.alt] == Hotkey::modifiers(down);
     if !MARK_WAS_DOWN.swap(mark_down, Ordering::Relaxed)
         && mark_down
         && let Some(mark) = ON_MARK.get()

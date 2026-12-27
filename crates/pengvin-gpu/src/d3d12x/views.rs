@@ -17,6 +17,7 @@ pub(crate) use crate::d3d12x::descriptors::{
 const BUFFER: u32 = 1;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
+const UNORDERED: u32 = 4;
 
 pub(crate) const DEFAULT_MAPPING: u32 = 0x1688;
 
@@ -243,7 +244,7 @@ fn publish_image(
         let alias = atomic_key.filter(|&alias| alias != key);
         for _ in 0..3 {
             let got = textures::with_view(resource, key, alias, want_urgent, |native, view, alias_view| {
-                let cache = matches!(vk.descriptors, descriptors::DescriptorBackend::Native(_));
+                let cache = vk.descriptors.native().is_some();
                 if cache && let Some(prepared) = view.native.get() {
                     return Some(*prepared);
                 }
@@ -258,6 +259,9 @@ fn publish_image(
                 break;
             };
             if let Some(prepared) = prepared {
+                if samples == 1 && (uav || res.flags & UNORDERED != 0) {
+                    super::frame::fuse::shown(&prepared.words.slot, &key, res);
+                }
                 let committed = commit_view_descriptor(handle, address, prepared, || {
                     if let Some(job) = urgent.take() {
                         super::sync::enqueue_urgent(job, Some((handle, prepared.words.slot)));
@@ -560,6 +564,9 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
             if available < 16 {
                 slot::publish_null_slot(handle);
             } else {
+                if va & 15 != 0 {
+                    descriptors::native::tell_unusual_view(descriptors::native::Unusual::ConstantStep, va, &[lo, hi, size]);
+                }
                 slot::publish_cbv_slot(handle, va, u64::from(size).min(available & !15) as u32);
             }
         }

@@ -5,10 +5,13 @@ const MAP_CREATE: i32 = 0;
 const MAP_LOOKUP: i32 = 1;
 const MAP_UPDATE: i32 = 2;
 const PROG_LOAD: i32 = 5;
+const TRACE_OPEN: i32 = 17;
 const BTF_LOAD: i32 = 18;
 const MAP_FREEZE: i32 = 22;
 const LINK_CREATE: i32 = 28;
+const TRACING_PROGRAM: u32 = 26;
 const STRUCT_OPS_PROGRAM: u32 = 27;
+const TRACEPOINT: u32 = 23;
 const STRUCT_OPS_ATTACH: u32 = 44;
 const LOG: usize = 1 << 20;
 
@@ -99,17 +102,26 @@ pub fn freeze(map: &OwnedFd) -> Result<()> {
     unsafe { Attr::new().fd(0, map).call(MAP_FREEZE).map(drop) }
 }
 
-pub fn program(name: &str, code: &[u64], operations: u32, member: u32, sleeps: bool) -> std::result::Result<OwnedFd, String> {
+pub enum Hook {
+    Operation { of: u32, member: u32, sleeps: bool },
+    Tracepoint(u32),
+}
+
+pub fn program(name: &str, code: &[u64], hook: &Hook) -> std::result::Result<OwnedFd, String> {
+    let (kind, attach, of, flags) = match *hook {
+        Hook::Operation { of, member, sleeps } => (STRUCT_OPS_PROGRAM, member, of, if sleeps { 1 << 4 } else { 0 }),
+        Hook::Tracepoint(of) => (TRACING_PROGRAM, TRACEPOINT, of, 0),
+    };
     let plain = || {
         Attr::new()
-            .word(0, STRUCT_OPS_PROGRAM)
+            .word(0, kind)
             .word(4, code.len() as u32)
             .pointer(8, code.as_ptr())
             .pointer(16, c"GPL".as_ptr())
-            .word(44, if sleeps { 1 << 4 } else { 0 })
+            .word(44, flags)
             .name(48, name)
-            .word(68, member)
-            .word(108, operations)
+            .word(68, attach)
+            .word(108, of)
     };
     let refused = match unsafe { plain().open(PROG_LOAD) } {
         Ok(program) => return Ok(program),
@@ -122,6 +134,10 @@ pub fn program(name: &str, code: &[u64], operations: u32, member: u32, sleeps: b
     let log = String::from_utf8_lossy(&log[..log.iter().position(|&byte| byte == 0).unwrap_or(0)]).into_owned();
     let last: Vec<&str> = log.lines().rev().take(12).collect();
     Err(format!("the kernel refused {name}: {refused}\n{}", last.into_iter().rev().collect::<Vec<_>>().join("\n")))
+}
+
+pub fn trace(program: &OwnedFd) -> Result<OwnedFd> {
+    unsafe { Attr::new().fd(8, program).open(TRACE_OPEN) }
 }
 
 pub fn attach(operations: &OwnedFd) -> Result<OwnedFd> {

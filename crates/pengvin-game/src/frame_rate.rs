@@ -12,9 +12,13 @@ impl Default for Interval {
     }
 }
 
+impl Interval {
+    pub const UNCAPPED: &str = pengvin_core::config::en("Uncapped");
+}
+
 pengvin_core::choices!(open Interval {
-    Interval::Title => "Title default",
-    Interval::Ms(0.0) => "Uncapped",
+    Interval::Title => pengvin_core::config::TITLE_DEFAULT,
+    Interval::Ms(0.0) => Interval::UNCAPPED,
     Interval::Ms(10.0) => "10 ms",
 });
 

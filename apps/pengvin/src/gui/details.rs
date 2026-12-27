@@ -66,6 +66,7 @@ impl Default for Graph {
 pub struct RunDetails {
     pub rush_hour: Option<pengvin_core::measurement::rush_hour::Breakdown>,
     pub measurements: Measurements,
+    pub shown_fps: Option<f64>,
     pub graph: Graph,
     pub work: Vec<Fact>,
     pub system: Vec<Fact>,
@@ -86,6 +87,7 @@ pub fn parse(export: &Value) -> RunDetails {
     RunDetails {
         rush_hour: export.pointer("/diagnosis/rush_hour").and_then(|v| serde_json::from_value(v.clone()).ok()),
         measurements,
+        shown_fps: shown_fps(&export["shown"]).filter(|_| export["evidence"]["provenance"]["frame_generation"] == true),
         graph,
         work: measured_work(export),
         system: system(export),
@@ -186,6 +188,11 @@ fn measurements_and_graph(export: &Value) -> (Measurements, Graph) {
         measurements_from_summary(&export["statistics"]),
         Graph::default(),
     )
+}
+
+/// The average with the generated frames counted, from an export's `shown` figures.
+pub(super) fn shown_fps(shown: &Value) -> Option<f64> {
+    shown["mean_fps"].as_f64().filter(|fps| *fps > 0.0)
 }
 
 /// The summary fields an export publishes, for reports whose evidence carries no usable events.
@@ -296,12 +303,19 @@ fn graph(
 
 fn system(export: &Value) -> Vec<Fact> {
     let provenance = &export["evidence"]["provenance"];
-    vec![
+    let mut facts = vec![
         fact("CPU", provenance["cpu"].as_str()),
         fact("GPU", provenance["gpu"].as_str()),
         fact(en("Driver"), provenance["driver"].as_str()),
-        fact(en("Kernel"), provenance["kernel_release"].as_str()),
-    ]
+    ];
+    if provenance["radv_current"] == Value::Bool(false) {
+        facts.push(Fact {
+            label: en("Driver build"),
+            value: en("Not this version's build").into(),
+        });
+    }
+    facts.push(fact(en("Kernel"), provenance["kernel_release"].as_str()));
+    facts
 }
 
 pub(super) fn upscaler(value: &str) -> String {

@@ -2,9 +2,26 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(push_constant, std430) uniform Root { uint word[64]; } root;
+
+#ifdef PENGVIN_NVK
+#include "nvk.glsl"
+#define View uint
+#define Table uint
+#define Desc Constants
+layout(constant_id = 0) const uint wrapped = 0u;
+layout(constant_id = 1) const uint clamped = 0u;
+#define tap(flags, view, state, uv, aux, dx, dy, offset) sampleBase2(view, state, (uv).xy)
+#define writeVolume(flags, view, coord, lod, value) write3F(view, (coord).xyz, value)
+#define wordAt(flags, desc, offset, scalarOffset, index, base) constant1(desc, scalarOffset)
+#define pairAt(flags, desc, offset, scalarOffset, index, base) constant2(desc, scalarOffset)
+#define rowAt(flags, desc, offset, scalarOffset, index, base) constantRow(desc, scalarOffset)
+#define imageAt(table, offset) tableImage(table, offset)
+#else
+#define Desc uvec4
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
 
 #define View spirv_type(id = 23, uint, 8)
@@ -29,12 +46,16 @@ View imageAt(Table table, int offset) {
     return viewOf(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 
+#define wrapped linear
+#define clamped uvec4(0x92u, linear.yzw)
+#endif
+
 vec4 weather(View view, vec2 uv) {
-    return clamp(tap(0x11u, view, linear, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0), 0.0, 1.0);
+    return clamp(tap(0x11u, view, wrapped, vec4(uv, 0, 0), vec4(0), vec4(0), vec4(0), 0), 0.0, 1.0);
 }
 
 vec4 density(View lut, float x, float h) {
-    return tap(0x11u, lut, uvec4(0x92u, linear.yzw), vec4(x, h, 0, 0), vec4(0), vec4(0), vec4(0), 0);
+    return tap(0x11u, lut, clamped, vec4(x, h, 0, 0), vec4(0), vec4(0), vec4(0), 0);
 }
 
 float profile(View lut, vec4 field, float height, int layer) {
@@ -66,11 +87,15 @@ float filtered(View lut, View map, vec4 center, vec2 uv, vec3 stepSize, float ra
     return value;
 }
 
-float radius(uvec4 params, uint offset) {
+float radius(Desc params, uint offset) {
     return uintBitsToFloat(wordAt(0x80009u, params, 0, offset, 0, 0));
 }
 
 void main() {
+#ifdef PENGVIN_NVK
+    uint scene = root.word[4], pass = root.word[5];
+    Constants cb = constantsOf(tableRow(scene, 3232u));
+#else
     Table scene = Table(uint64_t(root.word[4] & ~3u));
     Table pass = Table(uint64_t(root.word[5] & ~3u));
     uvec4 cb = scene.data[3232 / 16];
@@ -78,6 +103,7 @@ void main() {
     cb = uvec4(cb.x, cb.y & 0x3fffffffu, cb.z, 0x31016facu);
 #else
     cb = uvec4(cb.x, cb.y & 0x3fffffffu, cb.z, 0x30016facu);
+#endif
 #endif
     vec3 inv = 1.0 / vec3(rowAt(0x80009u, cb, 0, 2272, 0, 0).yzw);
     vec2 shear = uintBitsToFloat(pairAt(0x80009u, cb, 0, 2840, 0, 0));

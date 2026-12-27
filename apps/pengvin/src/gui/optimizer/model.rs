@@ -33,7 +33,9 @@ pub fn current(source: &crate::settings::Resolved) -> Current {
         .map(|(key, value)| (key.to_owned(), value))
         .collect();
     for entry in source.entries() {
-        if (entry.key.starts_with("graphics.") || entry.key.starts_with("display."))
+        if (entry.key.starts_with("graphics.")
+            || entry.key.starts_with("display.")
+            || entry.key == "title.fast_simulation")
             && let Some(v) = entry.value
         {
             values.insert(entry.key, v);
@@ -404,7 +406,7 @@ impl Search {
                             detail: 0.,
                         };
                         // Only compare the current profile when all locks allow it.
-                        // Auto may list an explicit size in place of Match monitor.
+                        // Auto may list an explicit size in place of Match Monitor.
                         let saved = s.display.output.unwrap_or(Output::Monitor);
                         if upscaler == s.display.upscaler
                             && quality == s.display.upscaler_quality
@@ -419,11 +421,8 @@ impl Search {
                                 ..base
                             });
                         }
-                        let budget = base.texture_budget(machine, s.display.load_ray_tracing);
+                        let budget = base.texture_budget(machine);
                         for level in 0..=10 {
-                            if !s.display.load_ray_tracing && matches!(level, 4 | 6 | 9) {
-                                continue;
-                            }
                             let mut candidate = Candidate {
                                 level,
                                 textures: Textures::new(budget, level),
@@ -641,7 +640,7 @@ impl Candidate {
     // with streaming. Coarse allowances, not a byte count of the title's heaps.
     // A 16 GB card at 4K with upscaling and FG can keep nearby textures on
     // Ultra without requesting the same detail across the entire city.
-    fn texture_budget(self, machine: &Machine, rt: bool) -> u64 {
+    fn texture_budget(self, machine: &Machine) -> u64 {
         if machine.gpu.integrated {
             return 0;
         }
@@ -652,7 +651,7 @@ impl Candidate {
         let reserved = u64::from(large_output)
             + u64::from(large_render)
             + u64::from(generated && large_output)
-            + u64::from(rt);
+            + 1;
         machine.gpu.local_vram_mib.saturating_sub(reserved * 1024)
     }
 
@@ -672,15 +671,14 @@ impl Candidate {
         let scale = (pixels(self.render) / pixels(self.size)).sqrt();
         let native = (pixels(self.size) / pixels(machine.monitor)).min(1.).sqrt();
         let level = self.level;
-        let rt = s.display.load_ray_tracing;
         let (mut cost, mut detail) = (0., 0.);
-        for (threshold, time, benefit) in upgrades(rt) {
+        for (threshold, time, benefit) in UPGRADES {
             if level >= threshold {
                 cost += time;
                 detail += benefit;
             }
         }
-        if rt && machine.regeneration && s.display.ray_regeneration && level >= 9 {
+        if machine.regeneration && s.display.ray_regeneration && level >= 9 {
             // Same city route and settings at 4K FSR 4 Balanced, XeFG 3×:
             // 33.20 rendered FPS without regeneration and 31.12 with it.
             cost += 2.01;
@@ -739,35 +737,36 @@ impl Candidate {
             set("display.frame_generation", value(&self.generation));
         }
         let level = self.level;
-        if s.display.load_ray_tracing {
-            // Avoid the full-resolution raw reflection path. A 4K FSR 4
-            // Balanced run with AMD Ray Regeneration lost the GPU device.
-            if level < 9 || s.display.ray_regeneration {
-                set("display.full_reflections", false.into());
-            }
-            if level < 9 || !machine.regeneration {
-                set("display.ray_regeneration", false.into());
-            }
-            set("display.ray_tracing", "custom".into());
-            set("display.ray_traced_reflections", (level >= 6).into());
-            set("display.ray_traced_lighting", (level >= 4).into());
-            set("display.ray_traced_shadows", (level >= 9).into());
-            if level >= 4 {
-                set(
-                    "graphics.global_illumination_quality",
-                    if level >= 8 { "high" } else { "medium" }.into(),
-                );
-                set(
-                    "graphics.bvh_quality",
-                    if level >= 6 { "high" } else { "low" }.into(),
-                );
-            }
-            if level >= 9 {
-                set("graphics.rt_local_shadows", "medium".into());
-                set("graphics.rt_directional_shadows", "high".into());
-            }
+        // Avoid the full-resolution raw reflection path. A 4K FSR 4
+        // Balanced run with AMD Ray Regeneration lost the GPU device.
+        if level < 9 || s.display.ray_regeneration {
+            set("display.full_reflections", false.into());
         }
-        let budget = self.texture_budget(machine, s.display.load_ray_tracing);
+        if level < 9 || !machine.regeneration {
+            set("display.ray_regeneration", false.into());
+        }
+        // Minimal, saved as `off`, is the least there is.
+        set("display.ray_tracing", if level >= 4 { "custom" } else { "off" }.into());
+        if level >= 4 {
+            set("display.ray_traced_reflections", (level >= 6).into());
+            set("display.ray_traced_lighting", true.into());
+            set("display.ray_traced_shadows", (level >= 9).into());
+        }
+        if level >= 4 {
+            set(
+                "graphics.global_illumination_quality",
+                if level >= 8 { "high" } else { "medium" }.into(),
+            );
+            set(
+                "graphics.bvh_quality",
+                if level >= 6 { "high" } else { "low" }.into(),
+            );
+        }
+        if level >= 9 {
+            set("graphics.rt_local_shadows", "medium".into());
+            set("graphics.rt_directional_shadows", "high".into());
+        }
+        let budget = self.texture_budget(machine);
         let Textures {
             quality: textures,
             streaming,
@@ -797,6 +796,9 @@ impl Candidate {
             }
         };
         let wide = level >= 9 && budget >= 9_000 && machine.threads >= 8;
+        if level < 2 {
+            set("title.fast_simulation", true.into());
+        }
         set(
             "display.small_objects",
             if level < 2 { "fewer" } else { "default" }.into(),
@@ -905,18 +907,15 @@ const FOG: f64 = 0.18;
 // matched daylight and rainy views showed the largest differences in shaded
 // storefronts and glass, much smaller differences in distant detail and fog.
 // (First enabled level, extra milliseconds, relative visual benefit.)
-fn upgrades(rt: bool) -> [(u8, f64, f64); 10] {
-    let tracing = if rt { 1.0 } else { 0.0 };
-    [
-        (1, 0.35, 5.),                                     // Terrain, trees, particles and hair
-        (2, DISTANCE + 0.28, 5.5),                         // Objects, grass and vehicles
-        (3, SUN / 2. + 0.03, 3.),                          // Medium shadow maps
-        (4, LIGHTING * tracing, 10. * tracing),            // Includes indirect lighting
-        (5, FOG / 2. + 0.16, 2.),                          // Volumetric light and textures
-        (6, (REFLECTIONS + 0.12) * tracing, 4. * tracing), // Includes scene detail
-        (7, SUN / 2. + 0.15, 1.5),                         // Grass and high sun shadows
-        (8, 0.86, 1.6),                                    // Fine detail
-        (9, 0.95 * tracing, 1.4 * tracing),                // Ray-traced shadows
-        (10, FOG / 2. + 0.88, 0.55),                       // Extended distance and high fog
-    ]
-}
+const UPGRADES: [(u8, f64, f64); 10] = [
+    (1, 0.35, 5.),               // Terrain, trees, particles and hair
+    (2, DISTANCE + 0.28, 5.5),   // Objects, grass and vehicles
+    (3, SUN / 2. + 0.03, 3.),    // Medium shadow maps
+    (4, LIGHTING, 10.),          // Includes indirect lighting
+    (5, FOG / 2. + 0.16, 2.),    // Volumetric light and textures
+    (6, REFLECTIONS + 0.12, 4.), // Includes scene detail
+    (7, SUN / 2. + 0.15, 1.5),   // Grass and high sun shadows
+    (8, 0.86, 1.6),              // Fine detail
+    (9, 0.95, 1.4),              // Ray-traced shadows
+    (10, FOG / 2. + 0.88, 0.55), // Extended distance and high fog
+];

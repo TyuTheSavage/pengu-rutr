@@ -10,9 +10,10 @@ use pengvin_game::graphics_settings::Graphics;
 use pengvin_game::resolution::{Output, Upscaler};
 use pengvin_gpu::vk::dlssnr;
 use pengvin_gpu::settings::FrameStart;
+use pengvin_gpu::external::rr;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralHistory, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralHistory, NeuralLayers, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
 use pengvin_game::{haptics, pad_effects};
 use crate::tree_lod;
 pub use crate::tree_lod::scale as tree_lod_distance;
@@ -145,6 +146,7 @@ static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(tru
 /// The Small Objects row: an index into `SmallObjects::ALL`.
 static SMALL_OBJECTS_ROW: AtomicI32 = AtomicI32::new(0);
 static NEURAL_MODEL: AtomicI32 = AtomicI32::new(0);
+static NEURAL_LAYERS: AtomicI32 = AtomicI32::new(0);
 static HDR_MODE: AtomicI32 = AtomicI32::new(0);
 
 static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(false);
@@ -217,8 +219,8 @@ fn graphics_changed(detail: i32, mode: i32, parts: [bool; 3], small: i32) -> boo
         || output_unconfirmed()
         || detail != boot.texture_detail()
         || small != boot.small_objects()
-        || (display.load_ray_tracing && (mode != display.ray_tracing
-            || crate::settings::parts_off(mode, parts) != display.ray_tracing_parts_off()))
+        || mode != display.ray_tracing
+        || crate::settings::parts_off(mode, parts) != display.ray_tracing_parts_off()
 }
 
 /// Changes to the shared settings not yet written to config.toml: a value, or None to remove the key.
@@ -267,6 +269,9 @@ fn output_rows() -> &'static Labelled<Option<Output>> {
     output_rows_at(aspect_ratio())
 }
 
+static RAY_REGENERATION: AtomicBool = AtomicBool::new(false);
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
 static SEEDED: std::sync::Once = std::sync::Once::new();
 
 /// The shared settings as the run resolved them, once.
@@ -285,10 +290,16 @@ pub(super) fn seed() {
         FG_BACKEND.store(display.frame_generation as i32, Ordering::SeqCst);
         FG_MODE.store(of.frame_gen_mode(), Ordering::SeqCst);
         NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
+        NEURAL_LAYERS.store(of.neural_layers(), Ordering::SeqCst);
         HDR_MODE.store(of.hdr_mode(), Ordering::SeqCst);
-        FRAME_START.store(display.frame_start as i32, Ordering::SeqCst);
+        FRAME_START.store(shared::frame_start_row(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
+        pengvin_gpu::external::water::set(of.water_filter());
+        FogSmoothing::at(of.fog_smoothing()).apply();
+        MenuFrameRate::at(of.menu_frame_rate()).apply();
+        RAY_REGENERATION.store(of.ray_regeneration(), Ordering::SeqCst);
+        FULL_REFLECTIONS.store(display.full_reflections, Ordering::SeqCst);
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
         ADVANCED_GRAPHICS.store(of.advanced_graphics(), Ordering::SeqCst);
         let boot = Applied {
@@ -440,7 +451,7 @@ fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
             FrameStart::PresentTimed => Start::PresentTimed,
             FrameStart::GpuTimed => Start::GpuTimed,
             FrameStart::GpuWait => Start::GpuWait,
-            FrameStart::AntiLag => Start::AntiLag,
+            FrameStart::AntiLag | FrameStart::Reflex => Start::AntiLag,
         },
         ray_tracing: match ray_tracing_mode() {
             crate::settings::RayTracing::On => RayTracing::On,
@@ -553,6 +564,7 @@ static LIVE_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 pub(super) fn output_applied(w: u32, h: u32) {
     LIVE_OUTPUT.store(u64::from(w) << 32 | u64::from(h), Ordering::Release);
+    pengvin_win32::window::set_picture(w, h);
     publish_performance_settings();
 }
 
@@ -640,7 +652,7 @@ fn set_gamma(v: f32, write: Write) {
     change(GAMMA);
     write.save(shared::GAMMA, crate::settings::Gamma::new(v as u32).ok());
 }
-/// The FOV row of `cam`: horizontal degrees at 16:9, 0 = "Game default" (nothing written).
+/// The FOV row of `cam`: horizontal degrees at 16:9, 0 = "Title Default" (nothing written).
 pub fn fov_degrees(cam: Cam) -> u32 { FOV_DEGREES[cam as usize].load(Ordering::Relaxed) }
 fn set_fov_degrees(cam: Cam, deg: u32, write: Write) {
     let deg = write.adjust(deg, gameplay_fov::snap_degrees);
@@ -746,6 +758,9 @@ pub fn dlss_preset() -> i32 {
     let (sr, rr) = dlss_selection();
     model_index(sr, rr)
 }
+
+/// Whether the row `v` picks Ray Reconstruction.
+pub fn dlss_reconstructs(v: i32) -> bool { dlss_rows().rows.value(v).ray() }
 
 pub fn dlss_last() -> i32 { dlss_rows().rows.last() }
 pub fn dlss_label(v: i32) -> Option<&'static [u8]> { dlss_rows().labels.get(v as usize).copied() }
@@ -875,15 +890,18 @@ fn set_frame_gen_backend(v: i32, write: Write) {
     }
 }
 pub fn frame_gen_backend_name(v: i32) -> &'static str {
-    match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", 4 => "XeFG", 5 => "Apex NR", _ => "Off" }
+    FrameGeneration::at(v).label()
 }
 
 fn available_frame_start(row: i32) -> i32 {
     if row > frame_start_last() { FrameStart::PresentTimed as i32 } else { row.max(0) }
 }
 pub fn frame_start() -> i32 { available_frame_start(FRAME_START.load(Ordering::Relaxed)) }
-/// The row's last choice: AMD Anti-Lag 2 only on a card that offers it.
-pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered()) }
+/// The row's last choice: AMD Anti-Lag 2 or NVIDIA Reflex only on a card that offers it.
+pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered() || pengvin_gpu::reflex_offered()) }
+pub fn frame_start_label(row: usize) -> Option<&'static [u8]> {
+    FrameStart::MENU.get(shared::frame_start_of(row as i32) as usize).copied()
+}
 /// Saved to config.toml and applied from the title's next frame on.
 fn set_frame_start(v: i32, write: Write) {
     let c = available_frame_start(v);
@@ -1001,6 +1019,9 @@ live! {
     NEURAL_MODEL: neural_model, set_neural_model,
         i32, NEURAL_MODEL.load(Ordering::Relaxed), |v| NeuralModel::ALL.get(v as usize).copied(),
         |v| NEURAL_MODEL.store(v as i32, Ordering::SeqCst);
+    NEURAL_LAYERS: neural_layers, set_neural_layers,
+        i32, NEURAL_LAYERS.load(Ordering::Relaxed), |v| NeuralLayers::ALL.get(v as usize).copied(),
+        |v| NEURAL_LAYERS.store(v as i32, Ordering::SeqCst);
     NEURAL_STYLE: neural_style, set_neural_style,
         i32, dlssnr::controls().style as i32, |v| NeuralStyle::ALL.get(v as usize).copied(),
         |v| dlssnr::edit_controls(|c| c.style = v as u32);
@@ -1042,6 +1063,37 @@ live! {
         |v| dlssnr::edit_controls(|c| c.history_f16 = v);
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
+    RAY_REGENERATION: ray_regeneration, set_ray_regeneration,
+        bool, RAY_REGENERATION.load(Ordering::Relaxed), Some, |v| {
+            RAY_REGENERATION.store(v, Ordering::SeqCst);
+            apply_regeneration();
+        };
+    REGENERATION_QUALITY: regeneration_quality, set_regeneration_quality,
+        i32, shared::running_quality(rr::filters_at), |v| Some(shared::quality_of(v)), |v: pengvin_game::resolution::Fsr4Preset| rr::filter_scale(v.scale());
+    FULL_REFLECTIONS: full_reflections, set_full_reflections,
+        bool, FULL_REFLECTIONS.load(Ordering::Relaxed), Some, |v| {
+            // The title makes the pictures of its reflections anew, as for another upscaler.
+            if FULL_REFLECTIONS.swap(v, Ordering::SeqCst) != v { super::ultrawide::ask_upscaler(); }
+        };
+    WINDOW_GLASS: window_glass, set_window_glass,
+        bool, rr::glass().on, Some, |v| rr::edit_glass(|glass| glass.on = v);
+    WINDOW_GLASS_STRENGTH: window_glass_strength, set_window_glass_strength,
+        f32 as crate::settings::GlassStrength, rr::glass().strength, |v| crate::settings::GlassStrength::new(v).ok(),
+        |v: crate::settings::GlassStrength| rr::edit_glass(|glass| glass.strength = v.get());
+    WINDOW_GLASS_DISTANCE: window_glass_distance, set_window_glass_distance,
+        f32 as crate::settings::GlassDistance, rr::glass().meters, |v| crate::settings::GlassDistance::new(v).ok(),
+        |v: crate::settings::GlassDistance| rr::edit_glass(|glass| glass.meters = v.get());
+    WATER_FILTER: water_filter, set_water_filter,
+        bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
+    CAR_PAINT: car_paint, set_car_paint,
+        bool, rr::paint().on, Some, |v| rr::edit_paint(|paint| paint.on = v);
+    CAR_PAINT_STRENGTH: car_paint_strength, set_car_paint_strength,
+        f32 as crate::settings::PaintStrength, rr::paint().strength, |v| crate::settings::PaintStrength::new(v).ok(),
+        |v: crate::settings::PaintStrength| rr::edit_paint(|paint| paint.strength = v.get());
+    FOG_SMOOTHING: fog_smoothing, set_fog_smoothing,
+        i32, FogSmoothing::running() as i32, |v| Some(FogSmoothing::at(v)), FogSmoothing::apply;
+    MENU_FRAME_RATE: menu_frame_rate, set_menu_frame_rate,
+        i32, MenuFrameRate::running() as i32, |v| Some(MenuFrameRate::at(v)), MenuFrameRate::apply;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
     XEFG_ASYNC: xefg_async, set_xefg_async,
@@ -1062,6 +1114,8 @@ live! {
     RUMBLE_STRENGTH: rumble_strength, set_rumble_strength,
         f32 as pengvin_hle::settings::RumbleStrength, pengvin_hle::modules::rumble_strength().get(), |v| pengvin_hle::settings::RumbleStrength::new(v).ok(),
         pengvin_hle::modules::set_rumble_strength;
+    STEAM_HAPTICS: steam_haptics, set_steam_haptics,
+        bool, pengvin_linux::input::steam::grips::enabled(), Some, pengvin_linux::input::steam::grips::set_enabled;
     HAPTICS_STRENGTH: haptics_strength, set_haptics_strength,
         f32 as haptics::HapticsStrength, haptics::haptics_strength().get(), |v| haptics::HapticsStrength::new(v).ok(),
         haptics::set_haptics_strength;
@@ -1174,11 +1228,15 @@ fn set_motion_blur_scale(v: f32, write: Write) {
 pub fn sensitivity(which: usize) -> f32 {
     f32::from_bits(SENSITIVITY_BITS[which].load(Ordering::Relaxed))
 }
-/// On the slider's 1% grid; written to config.toml for the next launch.
+/// On the slider's 1% grid.
 fn set_sensitivity(which: usize, v: f32, write: Write) {
     let snapped = write.adjust(v, |v| on(v, SENSITIVITY_STEPS));
     SENSITIVITY_BITS[which].store(snapped.to_bits(), Ordering::SeqCst);
-    write.save(SENSITIVITY_KEYS[which], pengvin_hle::settings::Sensitivity::new(snapped).ok());
+    let value = pengvin_hle::settings::Sensitivity::new(snapped).ok();
+    if let Some(value) = value {
+        [pengvin_hle::modules::set_mouse_sensitivity, pengvin_hle::modules::set_aim_sensitivity][which](value);
+    }
+    write.save(SENSITIVITY_KEYS[which], value);
 }
 pub fn mouse_sensitivity() -> f32 { sensitivity(0) }
 fn set_mouse_sensitivity(v: f32, write: Write) { set_sensitivity(0, v, write) }
@@ -1215,16 +1273,52 @@ pub fn small_objects_scale() -> f32 { SmallObjects::at(small_objects()).scale() 
 
 fn apply_ray_tracing() {
     let mode = ray_tracing_mode();
-    pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Minimal);
-    pengvin_gpu::hud::set_ray_tracing(mode.shown([0, 1, 2].map(ray_traced)));
-    pengvin_gpu::host_rt::parts::set_parts_off(crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)));
+    let mut on = [0, 1, 2].map(ray_traced);
+    let mut off = crate::settings::parts_off(mode, on);
+    let launched = shadows_at_launch();
+    if let Some(traced) = launched {
+        let shadows = pengvin_gpu::host_rt::parts::Part::Shadows.bit();
+        off = if traced { off & !shadows } else { off | shadows };
+        on[2] = traced;
+    }
+    // Minimal's rays only see what is near the camera, too little for the title's shadows.
+    pengvin_gpu::host_rt::set_ray_tracing(mode.with_parts(on) != crate::settings::RayTracing::Minimal || launched == Some(true));
+    pengvin_gpu::hud::set_ray_tracing(mode.shown(on));
+    pengvin_gpu::host_rt::parts::set_parts_off(off);
     super::engine::mark_engine_dirty(GI);
+    apply_regeneration();
+    super::ultrawide::ask_reflections();
 }
 
-/// Whether the title's own global illumination goes off: with ray tracing Off, or Custom with Lighting off. Its
+/// Runs Ray Regeneration while it is picked, something is ray traced and Ray Reconstruction does not do its work.
+pub(super) fn apply_regeneration() {
+    if !rr::attached() {
+        return;
+    }
+    use pengvin_gpu::host_rt::parts::Part;
+    const ALL: u32 = Part::Reflections.bit() | Part::Lighting.bit() | Part::Shadows.bit();
+    let mode = ray_tracing_mode();
+    let traced = pengvin_gpu::host_rt::ray_tracing_loaded() && mode != RayTracing::Minimal
+        && crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)) != ALL;
+    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
+    // A pick that waits for the next launch changes nothing yet.
+    let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
+    let reconstructed = super::gpu_caps::upscaler(running) == Upscaler::Dlss && reconstruction.active().is_some();
+    rr::switch(ray_regeneration() && traced && !reconstructed);
+}
+
+/// Whether shadows are traced for the whole run, where the title's own shadows are: it picks between them and its shadow
+/// maps at launch, and rays that miss would leave nothing in shade. None where a switch applies at once.
+pub fn shadows_at_launch() -> Option<bool> {
+    let boot = crate::settings::get();
+    let own = boot.rt_shadow_passes();
+    (own.sun || own.local || own.distant).then(|| boot.display.traces_shadows())
+}
+
+/// Whether the title's own global illumination goes off: with ray tracing on Minimal, or Custom with Lighting off. Its
 /// rays missing alone is not enough: a miss reads the sky, which lights the scene all the same.
 pub fn title_gi_off() -> bool {
-    !pengvin_gpu::host_rt::ray_tracing_loaded() || ray_tracing_mode().disables_gi(ray_traced(1))
+    ray_tracing_mode().disables_gi(ray_traced(1))
 }
 
 pub fn hdr_mode() -> i32 { HDR_MODE.load(Ordering::Relaxed).clamp(0, 2) }

@@ -12,11 +12,11 @@ use std::sync::OnceLock;
 
 use pengvin_probe::{Mutex, MutexGuard};
 
+use super::cuda::{self, Architecture};
 use super::ffi::{
     PFN_vkGetDeviceProcAddr, PFN_vkGetInstanceProcAddr, VK_DRIVER_ID_MESA_NVK,
     VK_DRIVER_ID_NVIDIA_PROPRIETARY, VkBuffer, VkCommandBuffer, VkDevice, VkExtensionProperties,
     VkFormat, VkImage, VkImageSubresourceRange, VkImageView, VkInstance, VkPhysicalDevice,
-    load_device_fn,
 };
 
 #[cfg(test)]
@@ -377,25 +377,6 @@ fn extension_names(
     Ok(feature())
 }
 
-/// `nvmlDeviceArchitecture_t` of the chip NVK names in the device's name, "NVIDIA GeForce RTX 4070 (NVK AD103)".
-fn architecture(device_name: &str) -> Option<u32> {
-    let (_, chip) = device_name.rsplit_once("NVK ")?;
-    [("TU", 6), ("GA", 7), ("AD", 8), ("GB", 10)]
-        .into_iter()
-        .find_map(|(family, number)| chip.starts_with(family).then_some(number))
-}
-
-/// Why NVK cannot run the DLSS kernels, from its `vkGetNvkCudaVersionPENGVIN`.
-///
-/// Without the function NVK drops some of the kernels and runs others on unset constants.
-fn missing_from_nvk(cuda_version: Option<u32>) -> Option<&'static str> {
-    match cuda_version {
-        None => Some("Native DLSS needs a newer NVK. Run pengvin setup mesa"),
-        Some(0) => Some("NVK can't run native DLSS on this card yet"),
-        Some(_) => None,
-    }
-}
-
 /// The `pengvin-nvml` crate's library, which tells NGX about the card on NVK.
 struct Nvml {
     set_uuid: unsafe extern "C" fn(*const u8),
@@ -417,9 +398,9 @@ impl Nvml {
     }
 
     fn describe(&self, device_name: &str, uuid: &[u8; 16]) -> Result<(), String> {
-        let architecture = architecture(device_name)
+        let architecture = Architecture::of_nvk(device_name)
             .ok_or_else(|| format!("{device_name} has no DLSS kernels"))?;
-        (self.set_architecture)(architecture);
+        (self.set_architecture)(architecture.nvml());
         // SAFETY: 16 bytes.
         unsafe { (self.set_uuid)(uuid.as_ptr()) };
         Ok(())
@@ -441,6 +422,7 @@ pub(super) struct Discovery {
     folder: Vec<u32>,
     data: Vec<u32>,
     names: Vec<CString>,
+    device_name: String,
 }
 
 fn wide(path: &Path) -> Result<Vec<u32>, String> {
@@ -467,6 +449,7 @@ impl Discovery {
                 nvml,
                 data: wide(&data)?,
                 names: Vec::new(),
+                device_name: String::new(),
             };
             sr.extensions(None, available, enabled)?;
             enabled.extend(sr.names.iter().map(|name| name.as_ptr()));
@@ -494,6 +477,7 @@ impl Discovery {
         if let Some(nvml) = &self.nvml {
             optional(nvml.describe(device_name, uuid))?;
         }
+        self.device_name = device_name.to_owned();
         optional(self.extensions(Some((instance, physical)), available, enabled))?;
         Some(self)
     }
@@ -635,15 +619,11 @@ impl Discovery {
         gdpa: PFN_vkGetDeviceProcAddr,
     ) -> Option<Device> {
         let api = self.api;
-        type Version = unsafe extern "system" fn(VkDevice) -> u32;
-        if self.nvml.is_some() {
-            let version = unsafe { load_device_fn::<Version>(gdpa, device, c"vkGetNvkCudaVersionPENGVIN") }
-                .map(|version| unsafe { version(device) });
-            if let Some(missing) = missing_from_nvk(version) {
-                tracing::warn!("{missing}");
-                return None;
-            }
-        }
+        let (gipa, gdpa) = if self.nvml.is_some() {
+            optional(cuda::through_nvk((gipa, gdpa), device, &self.device_name))?
+        } else {
+            (gipa, gdpa)
+        };
         let result = self.with_info(SUPER_SAMPLING, |info| unsafe {
             let _lock = lock();
             (api.init)(
@@ -722,7 +702,6 @@ pub enum Quality {
     Balanced = 1,
     Quality = 2,
     UltraPerformance = 3,
-    UltraQuality = 4,
     Dlaa = 5,
 }
 
@@ -734,7 +713,6 @@ impl Quality {
                 Self::Balanced => c"RayReconstruction.Hint.Render.Preset.Balanced",
                 Self::Quality => c"RayReconstruction.Hint.Render.Preset.Quality",
                 Self::UltraPerformance => c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                Self::UltraQuality => c"RayReconstruction.Hint.Render.Preset.UltraQuality",
                 Self::Dlaa => c"RayReconstruction.Hint.Render.Preset.DLAA",
             };
         }
@@ -743,7 +721,6 @@ impl Quality {
             Self::Balanced => c"DLSS.Hint.Render.Preset.Balanced",
             Self::Quality => c"DLSS.Hint.Render.Preset.Quality",
             Self::UltraPerformance => c"DLSS.Hint.Render.Preset.UltraPerformance",
-            Self::UltraQuality => c"DLSS.Hint.Render.Preset.UltraQuality",
             Self::Dlaa => c"DLSS.Hint.Render.Preset.DLAA",
         }
     }

@@ -31,26 +31,26 @@ pub(crate) enum SunWalk {
 }
 
 /// Bytes of the program's first table: the V#s of the palette and of the material records.
-const PALETTE: u32 = 0xc0;
-const RECORDS: u32 = 0x100;
+pub(crate) const PALETTE: u32 = 0xc0;
+pub(crate) const RECORDS: u32 = 0x100;
 
 /// Bytes of a material record.
-const FLAGS: u32 = 0;
-const CHOICE: u32 = 4;
-const INDICES: u32 = 12;
-const VERTICES: u32 = 16;
-const TEXTURE: u32 = 52;
-const LAYERS: u32 = 56;
-const UV_SCALE_OFFSET: [u32; 4] = [68, 72, 76, 80];
-const THRESHOLD: u32 = 84;
+pub(crate) const FLAGS: u32 = 0;
+pub(crate) const CHOICE: u32 = 4;
+pub(crate) const INDICES: u32 = 12;
+pub(crate) const VERTICES: u32 = 16;
+pub(crate) const TEXTURE: u32 = 52;
+pub(crate) const LAYERS: u32 = 56;
+pub(crate) const UV_SCALE_OFFSET: [u32; 4] = [68, 72, 76, 80];
+pub(crate) const THRESHOLD: u32 = 84;
 
 /// Bytes of a vertex buffer: its streams' descriptions and the scale of its packed UVs.
-const LAYER_STREAM: u32 = 4;
-const UV_STREAMS: [u32; 2] = [12, 16];
-const UV_SCALE: u32 = 124;
+pub(crate) const LAYER_STREAM: u32 = 4;
+pub(crate) const UV_STREAMS: [u32; 2] = [12, 16];
+pub(crate) const UV_SCALE: u32 = 124;
 
 /// Wrap, bilinear, linear mip.
-const SAMPLER: [u32; 4] = [0, 0x00c0_0000, 0x1850_0000, 0];
+pub(crate) const SAMPLER: [u32; 4] = [0, 0x00c0_0000, 0x1850_0000, 0];
 /// The offsets of the image instructions made here start past the end of any program.
 const MADE: usize = 0x4000_0000;
 /// The VGPRs they take, saved around them: T# (8), S# (4), u, v, lod, results (2).
@@ -66,13 +66,13 @@ const WINDOW: u32 = 8;
 
 /// The two rows of constants the cone's width is made of, at bytes 0xb0 and 0xc0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Row {
+pub(crate) enum Row {
     Base,
     Blend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConeRead {
+pub(crate) enum ConeRead {
     /// `lerp(s[x + 1], s[x], v[f])` of a row.
     Lerp { row: Row, f: u8, x: u8 },
     /// The blend of the base toward the second row's lerp by `v[g]`.
@@ -217,22 +217,27 @@ pub(crate) struct SunTrace {
     reads: HashMap<usize, ConeRead>,
     vars: Option<Vars>,
     made: usize,
+    full: bool,
+}
+
+/// `None` for a program that does not compute the cone in full wherever it starts to.
+pub(crate) fn cone_reads<'i>(insts: impl IntoIterator<Item = &'i Instruction>, wave64: bool) -> Option<HashMap<usize, ConeRead>> {
+    let mut matcher = Matcher::default();
+    let reads: HashMap<_, _> = insts
+        .into_iter()
+        .filter_map(|inst| Some((inst.offset, matcher.feed(inst.name()?, &inst.fields(wave64))?)))
+        .collect();
+    let count = |is: fn(&ConeRead) -> bool| reads.values().filter(|read| is(read)).count();
+    let bases = count(|read| matches!(read, ConeRead::Lerp { row: Row::Base, .. }));
+    let whole = bases > 0
+        && bases == count(|read| matches!(read, ConeRead::Lerp { row: Row::Blend, .. }))
+        && bases == count(|read| matches!(read, ConeRead::Blend { .. }));
+    whole.then_some(reads)
 }
 
 impl SunTrace {
-    /// `None` for a program that does not compute the cone in full wherever it starts to.
-    pub(super) fn of<'i>(insts: impl IntoIterator<Item = &'i Instruction>, wave64: bool) -> Option<Self> {
-        let mut matcher = Matcher::default();
-        let reads: HashMap<_, _> = insts
-            .into_iter()
-            .filter_map(|inst| Some((inst.offset, matcher.feed(inst.name()?, &inst.fields(wave64))?)))
-            .collect();
-        let count = |is: fn(&ConeRead) -> bool| reads.values().filter(|read| is(read)).count();
-        let bases = count(|read| matches!(read, ConeRead::Lerp { row: Row::Base, .. }));
-        let whole = bases > 0
-            && bases == count(|read| matches!(read, ConeRead::Lerp { row: Row::Blend, .. }))
-            && bases == count(|read| matches!(read, ConeRead::Blend { .. }));
-        whole.then_some(Self { reads, vars: None, made: 0 })
+    pub(super) fn of<'i>(insts: impl IntoIterator<Item = &'i Instruction>, wave64: bool, full: bool) -> Option<Self> {
+        cone_reads(insts, wave64).map(|reads| Self { reads, vars: None, made: 0, full })
     }
 }
 
@@ -373,8 +378,8 @@ impl LoweringCtx<'_> {
             ctx.sun_when(tested, |ctx| {
                 let [indices, vertices] = [INDICES, VERTICES].map(|at| {
                     let slot = ctx.sun_word(records, record, at);
-                    let words = ctx.sun_heap_words(heap, slot, 4);
-                    ctx.sun_view(&words)
+                    let at = ctx.sun_slot(heap, slot);
+                    ctx.sun_view_at(at)
                 });
                 let mut corners = ctx.sun_corners(indices, primitive);
                 let choice = ctx.sun_word(records, record, CHOICE);
@@ -468,17 +473,26 @@ impl LoweringCtx<'_> {
     fn sun_table_view(&mut self, table: u32, at: u32) -> View {
         let (wide, at) = (self.b.ty_u64(), self.b.const_u64(u64::from(at)));
         let at = self.b.emit_res(OP_I_ADD, wide, &[table, at]);
+        self.sun_view_at(at)
+    }
+
+    fn sun_view_at(&mut self, at: u32) -> View {
+        let at = if self.opts.buffer_mirror() {
+            let (wide, header) = (self.b.ty_u64(), self.b.const_u64(16));
+            self.b.emit_res(OP_I_ADD, wide, &[at, header])
+        } else {
+            at
+        };
         let words = self.load_words(at, 4, true);
         self.sun_view(&words)
     }
 
-    /// The descriptor in the heap's slot of 32 bytes.
-    fn sun_heap_words(&mut self, heap: u32, slot: u32, count: usize) -> Vec<u32> {
+    /// The address of the heap's slot of 32 bytes.
+    fn sun_slot(&mut self, heap: u32, slot: u32) -> u32 {
         let wide = self.b.ty_u64();
         let at = self.sun_with(OP_SHIFT_LEFT_LOGICAL, slot, 5);
         let at = self.b.emit_res(OP_U_CONVERT, wide, &[at]);
-        let at = self.b.emit_res(OP_I_ADD, wide, &[heap, at]);
-        self.load_words(at, count, true)
+        self.b.emit_res(OP_I_ADD, wide, &[heap, at])
     }
 
     fn sun_record(&mut self, records: View, geometry: u32, contribution: u32) -> u32 {
@@ -602,7 +616,15 @@ impl LoweringCtx<'_> {
     /// Puts the texture of a heap slot where the image instructions made here read it.
     fn sun_bind(&mut self, heap: u32, slot: u32) {
         let slot = self.sun_bits(slot, 0, 0x07ff_ffff);
-        for (reg, word) in (T..).zip(self.sun_heap_words(heap, slot, 8)) {
+        let at = self.sun_slot(heap, slot);
+        if self.opts.texture_mirror() {
+            let uint = self.b.ty_u32();
+            let low = self.b.emit_res(OP_U_CONVERT, uint, &[at]);
+            let place = self.sun_with(OP_SHIFT_RIGHT_LOGICAL, low, 5);
+            self.write_vgpr(T, place);
+            return;
+        }
+        for (reg, word) in (T..).zip(self.load_words(at, 8, true)) {
             self.write_vgpr(reg, word);
         }
     }
@@ -620,6 +642,9 @@ impl LoweringCtx<'_> {
 
     /// The level for the bound texture: the cone's at distance `t`, but never under 64 texels a side.
     fn sun_lod(&mut self, width: u32, t: u32) -> Result<u32, SpirvError> {
+        if self.sun.as_ref().is_some_and(|sun| sun.full) {
+            return Ok(self.b.const_f32(0.0));
+        }
         let (uint, float) = (self.b.ty_u32(), self.b.ty_f32());
         let zero = self.b.const_u32(0);
         self.write_vgpr(L, zero);

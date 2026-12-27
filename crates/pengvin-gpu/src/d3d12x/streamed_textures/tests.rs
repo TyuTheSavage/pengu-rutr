@@ -179,7 +179,7 @@ fn eight_storage_workers_land_every_read_and_leave_consistent_state() {
                     assert_eq!(into.0, upload);
                     assert!(uploaded.insert(upload));
                 }
-                Op::Shows { handle, first, texture } => {
+                Op::Shows { handle, first, texture, queued: _ } => {
                     assert!(uploaded.remove(&texture.0));
                     shows.push((handle, first, texture.0));
                 }

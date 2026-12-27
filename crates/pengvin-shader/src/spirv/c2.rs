@@ -4,7 +4,7 @@ use super::builder::Builder;
 use super::ops::*;
 use crate::gfx10::Operand;
 
-const DESCRIPTOR: u32 = 40;
+pub(crate) const DESCRIPTOR: u32 = 40;
 const _: () = assert!(DESCRIPTOR > super::LIVE_PROBE_ADDRESS + 1 && DESCRIPTOR + 8 <= 64);
 
 pub const SUN_BIAS_WORD: u32 = DESCRIPTOR + 8;
@@ -15,8 +15,13 @@ pub const SUN_INSET: f32 = 0.01;
 const CASTER_MARGIN: f32 = 0.11;
 const _: () = assert!(CASTER_MARGIN > SUN_INSET + 0.009);
 
-const INSET_WORD: u32 = SUN_BIAS_WORD + 1;
+pub(crate) const INSET_WORD: u32 = SUN_BIAS_WORD + 1;
 const _: () = assert!(INSET_WORD < 50);
+
+pub(crate) const MASK_EDGE: [f32; 2] = [f32::from_bits(0x4185_5556), -7.0];
+pub(crate) const FOUR_REGIONS: [u32; 2] = [4, 0x81fe];
+pub(crate) const OUTER_BYTES: u32 = 3 * 4;
+pub(crate) const TILE_ROWS: [f32; 2] = [0.5, 0.75];
 
 // The tile classifiers and resolves must agree on when the distant mask
 // is needed. The mask starts at the edge of C0..C2 even when C3 extends
@@ -42,19 +47,21 @@ fn mask_site(at: u32) -> Option<(u32, u8)> {
     })
 }
 
+pub(crate) fn mask_register(code: &[u8], at: u32) -> Option<u8> {
+    // Reject unrelated sites before hashing the complete shader.
+    let (id, reg) = mask_site(at)?;
+    (super::program_id(code) == id).then_some(reg)
+}
+
 pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u32, add: bool) -> u32 {
     if !ctx.opts.long_sun_depth || ctx.opts.stage != super::ShaderStage::Compute
         || ctx.opts.harness.is_some() || ctx.opts.variants.is_some()
     {
         return original;
     }
-    // Reject unrelated sites before hashing the complete shader.
-    let Some((id, reg)) = mask_site(ctx.at) else {
+    let Some(reg) = mask_register(&ctx.plan.program, ctx.at) else {
         return original;
     };
-    if super::program_id(&ctx.plan.program) != id {
-        return original;
-    }
     let bits = ctx.read_vgpr(reg);
     let b = &mut ctx.b;
     let float = b.ty_f32();
@@ -62,8 +69,7 @@ pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u3
     if add {
         // First pixel of a pair shares (edge * scale - 7) with the atlas.
         // Recreate only the addend of its saturating +1 mask instruction.
-        let scale = b.const_f32(f32::from_bits(0x4185_5556));
-        let offset = b.const_f32(-7.0);
+        let [scale, offset] = MASK_EDGE.map(|k| b.const_f32(k));
         let scaled = b.emit_res(OP_F_MUL, float, &[edge, scale]);
         edge = b.emit_res(OP_F_ADD, float, &[scaled, offset]);
     }
@@ -100,7 +106,7 @@ fn selector(id: u32, at: u32) -> Option<[u8; 3]> {
     }
 }
 
-pub(super) fn edge_registers(code: &[u8], at: u32) -> Option<[u8; 3]> {
+pub(crate) fn edge_registers(code: &[u8], at: u32) -> Option<[u8; 3]> {
     selector(super::program_id(code), at)
 }
 
@@ -150,11 +156,11 @@ pub fn sun_caster_program(id: u32) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Containment {
+pub(crate) struct Containment {
     pub count: u8,
     pub flags: u8,
     pub radius: u8,
-    shrink: f32,
+    pub shrink: f32,
 }
 
 fn containment(id: u32, at: usize) -> Option<Containment> {
@@ -176,7 +182,7 @@ fn containment(id: u32, at: usize) -> Option<Containment> {
     })
 }
 
-pub(super) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
+pub(crate) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
     if !matches!(
         (code.len(), at),
         (37_184, 0x2cbc | 0x2ccc | 0x2cd4) | (17_088, 0x2c20 | 0x2c30 | 0x2c38)
@@ -207,8 +213,7 @@ impl Containment {
         let bits = b.load(uint, at);
         let expected = b.const_u32(SUN_INSET.to_bits());
         let enabled = b.emit_res(OP_I_EQUAL, boolean, &[bits, expected]);
-        let four = b.const_u32(4);
-        let known = b.const_u32(0x81fe);
+        let [four, known] = FOUR_REGIONS.map(|k| b.const_u32(k));
         let regions = b.emit_res(OP_I_EQUAL, boolean, &[count, four]);
         let mode = b.emit_res(OP_I_EQUAL, boolean, &[flags, known]);
         let view = b.emit_res(OP_LOGICAL_AND, boolean, &[regions, mode]);
@@ -241,7 +246,7 @@ fn bias_site(id: u32, at: usize, offset: u16) -> bool {
     )
 }
 
-pub(super) fn bias_load(code: &[u8], at: usize, offset: u16) -> bool {
+pub(crate) fn bias_load(code: &[u8], at: usize, offset: u16) -> bool {
     matches!(offset, 272 | 288 | 304) && bias_site(super::program_id(code), at, offset)
 }
 
@@ -252,7 +257,7 @@ pub(super) fn receiver_bias(b: &mut Builder, byte_index: u32, value: u32) -> u32
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
-    let outer = b.const_u32(3 * 4);
+    let outer = b.const_u32(OUTER_BYTES);
     let is_outer = b.emit_res(OP_I_EQUAL, boolean, &[byte_index, outer]);
     let factor = depth_factor(b);
     let input = b.bitcast(float, value);
@@ -287,7 +292,7 @@ fn center_register(id: u32, offset: usize) -> Option<u8> {
     }
 }
 
-pub(super) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<u8> {
+pub(crate) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<u8> {
     let Operand::Scalar {
         code: base,
         dwords: 8,
@@ -324,8 +329,7 @@ pub(super) fn sample(
     let armed = b.emit_res(OP_I_NOT_EQUAL, boolean, &[first, zero]);
     // Route the entire kernel by the receiver, even when a tap crosses a tile border.
     let [x, y] = center.map(|v| b.bitcast(float, v));
-    let start = b.const_f32(0.5);
-    let end = b.const_f32(0.75);
+    let [start, end] = TILE_ROWS.map(|k| b.const_f32(k));
     let lo = b.emit_res(OP_F_ORD_GREATER_THAN_EQUAL, boolean, &[y, start]);
     let hi = b.emit_res(OP_F_ORD_LESS_THAN, boolean, &[y, end]);
     let inside = b.emit_res(OP_LOGICAL_AND, boolean, &[lo, hi]);

@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer View { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Turned { uint words[]; };
+layout(push_constant) uniform Push {
+    uvec2 view;
+    uvec2 turned;
+    uint words;
+    uint turns;
+};
+
+// Words of the view that say which of four frames this is: for the pixel, and for where along it a ray starts.
+const uint PIXEL = 0x180 / 4, START = 0x4b0 / 4;
+// Those with the size of a point of the fog.
+const uint POINT = 0x1b0 / 4;
+
+// The title's view of this frame, which the card itself fills in, a few of those frames on.
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+    if (at >= words) return;
+    uint word = View(view).words[at];
+    if (turns == 0) {
+        if (at == POINT || at == POINT + 1) word = 0;
+    } else if (at == PIXEL || at == START) word = floatBitsToUint(float((uint(uintBitsToFloat(word)) + turns) & 3u));
+    Turned(turned).words[at] = word;
+}

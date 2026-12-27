@@ -125,20 +125,18 @@ Surface surfaceAt(ivec2 q) {
 vec3 rayOf(ivec2 q) { return viewRay((vec2(q) + 0.5) / vec2(imageSize(reflection))); }
 
 // The title's own light at a pixel, without the exposure it has in it already. Along an edge it leaves some empty.
-vec4 lit(ivec2 q, float k, float scale) {
+vec4 lit(vec3 color, float k, float scale) {
 #ifdef PANE
     return vec4(0.0);
 #else
-    vec3 color = texelFetch(title, q, 0).rgb;
     return any(isnan(color)) || any(isinf(color)) || color == vec3(0.0) ? vec4(0.0) : vec4(holdDown(color / scale, k), 1.0);
 #endif
 }
 
 #ifdef WHOLE
 // The title leaves the light of a ray in the place of its own.
-vec4 brought(ivec2 q, uint ray, float k) {
+vec4 brought(vec3 color, uint ray, float k) {
     if (ray == NONE || (ray & UNTRACED) != 0u) return vec4(0.0);
-    vec3 color = texelFetch(title, q, 0).rgb;
     return any(isnan(color)) || any(isinf(color)) ? vec4(0.0) : vec4(holdDown(max(color, vec3(0.0)), k), 1.0);
 }
 #endif
@@ -152,20 +150,23 @@ Near load(ivec2 p, float k, float scale) {
     if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, textureSize(cleanDepth, 0)))) return none;
     float z = texelFetch(cleanDepth, p, 0).x;
     uint ray = texelFetch(rays, p, 0).x;
+    vec3 guide = texelFetch(normals, p, 0).xyz, clean = texelFetch(filtered, p, 0).rgb;
+#ifndef PANE
+    vec3 raw = texelFetch(noisy, p, 0).rgb;
+#endif
     ivec2 q = p * 2 + ivec2(uvec2(ray >> 24, ray >> 25) & 1u);
 #ifndef PANE
     // Too far from any ray for the filter, but the title has light of its own.
     if (z <= 0.0 && ray == NONE) {
         Surface top = surfaceAt(q);
-        return top.inverse > 0.0 ? nearOf(vec4(0.0), top.normal, top.roughness, rayOf(q) * top.z, lit(q, k, scale)) : none;
+        return top.inverse > 0.0 ? nearOf(vec4(0.0), top.normal, top.roughness, rayOf(q) * top.z, lit(texelFetch(title, q, 0).rgb, k, scale)) : none;
     }
 #endif
     if (z <= 0.0) return none;
-    vec3 guide = texelFetch(normals, p, 0).xyz;
-    vec4 color = vec4(texelFetch(filtered, p, 0).rgb, 1.0);
+    vec4 color = vec4(clean, 1.0);
 #ifndef PANE
     // A mirror keeps its own rays, which the filter would blur.
-    color.rgb = mix(color.rgb, texelFetch(noisy, p, 0).rgb, mirror(guide.z));
+    color.rgb = mix(color.rgb, raw, mirror(guide.z));
 #endif
     if ((ray & UNTRACED) == 0u) color.a = float(2u + (ray >> 24 & 3u));
     if (any(lessThan(color.rgb, vec3(0.0))) || any(isinf(color.rgb)) || any(isnan(color.rgb)) || color.rgb == vec3(0.0)) color = vec4(0.0);
@@ -173,7 +174,7 @@ Near load(ivec2 p, float k, float scale) {
     float hit = texelFetch(hits, p, 0).x;
     vec4 own = vec4((ray & UNTRACED) != 0u ? 0.0 : hit > 0.0 && hit < FAR ? 1.0 / max(hit, 0.01) : 1.0 / FAR);
 #else
-    vec4 own = ray == NONE ? lit(q, k, scale) : vec4(0.0);
+    vec4 own = ray == NONE ? lit(texelFetch(title, q, 0).rgb, k, scale) : vec4(0.0);
 #endif
     return nearOf(color, direction(guide.xy), guide.z, rayOf(q) * z, own);
 }
@@ -191,26 +192,38 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
     vec3 rays[4];
     float facing[4], least[4], costs[COUNT][4];
     vec4 clear[4];
+    bool mirrors = false;
     [[unroll]] for (int i = 0; i < 4; ++i) {
         rays[i] = rayOf(p * 2 + ivec2(i & 1, i >> 1));
         facing[i] = dot(tops[i].normal, rays[i]);
         least[i] = NOTHING;
         clear[i] = vec4(0.0);
+        mirrors = mirrors || clears[i].share > 0.0;
     }
     [[unroll]] for (int n = 0; n < COUNT; ++n) {
         ivec2 to = ivec2(n % WIDTH, n / WIDTH) - SPAN;
         int at = middle + to.y * SIDE + to.x;
-        vec4 plane = planes[at], place = places[at], color = colors[at];
-        uint spot = uint(color.a) - 2u;
-        vec2 beside = vec2(spot & 1u, spot >> 1) * 0.5 - 0.25;
+        vec4 plane = planes[at], place = places[at];
         [[unroll]] for (int i = 0; i < 4; ++i) {
             vec2 away = vec2(to) - (vec2(i & 1, i >> 1) * 0.5 - 0.25);
             // Seen edge on, a surface has what is far behind it in its plane too.
             float level = max(abs(dot(tops[i].normal, place.xyz) * tops[i].inverse - facing[i]), abs(plane.w * tops[i].inverse - dot(plane.xyz, rays[i]))) * 200.0;
             float unlike = max(1.0 - dot(tops[i].normal, plane.xyz), 0.0) * 400.0 + abs(tops[i].roughness - place.w) * 20.0;
-            costs[n][i] = dot(away, away) + level + unlike;
-            if (color.a > 1.0) clear[i] += vec4(color.rgb, 1.0) * exp2(-SHARP * dot(away + beside, away + beside) - NARROW * (level + unlike));
-            least[i] = min(least[i], costs[n][i]);
+            costs[n][i] = level + unlike;
+            least[i] = min(least[i], costs[n][i] + dot(away, away));
+        }
+    }
+    // Only a mirror shows the rays of its own place.
+    if (mirrors) {
+        [[unroll]] for (int n = 0; n < COUNT; ++n) {
+            ivec2 to = ivec2(n % WIDTH, n / WIDTH) - SPAN;
+            vec4 color = colors[middle + to.y * SIDE + to.x];
+            uint spot = uint(color.a) - 2u;
+            vec2 beside = vec2(spot & 1u, spot >> 1) * 0.5 - 0.25;
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                vec2 away = vec2(to) - (vec2(i & 1, i >> 1) * 0.5 - 0.25) + beside;
+                clear[i] += vec4(color.rgb, 1.0) * (color.a > 1.0 ? exp2(-SHARP * dot(away, away) - NARROW * costs[n][i]) : 0.0);
+            }
         }
     }
     // What the rays around show, for the last frames to be held to.
@@ -297,7 +310,8 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
         vec4 light = owns[at];
 #endif
         [[unroll]] for (int i = 0; i < 4; ++i) {
-            float weight = exp2(scales[i] * costs[n][i]);
+            vec2 away = vec2(n % WIDTH - SPAN, n / WIDTH - SPAN) - (vec2(i & 1, i >> 1) * 0.5 - 0.25);
+            float weight = exp2(scales[i] * (costs[n][i] + dot(away, away)));
             sums[i] += color * weight;
 #ifndef PANE
             own[i] += light * weight;
@@ -317,11 +331,11 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
 vec3 wentItself(ivec2 p, vec3 normal, out vec2 less) {
     less = vec2(0.0);
     float z = texelFetch(cleanDepth, p, 0).x;
-    if (z <= 0.0) return vec3(0.0);
     uint ray = texelFetch(rays, p, 0).x;
+    vec4 surface = texelFetch(surfaced, p, 0);
+    if (z <= 0.0) return vec3(0.0);
     ivec2 q = p * 2 + ivec2(uvec2(ray >> 24, ray >> 25) & 1u);
     vec2 size = vec2(textureSize(before, 0)), uv = (vec2(q) + 0.5) / size;
-    vec4 surface = texelFetch(surfaced, p, 0);
 #ifdef PANE
     vec2 moved = surface.xy;
 #else
@@ -389,9 +403,10 @@ void main() {
         [[unroll]] for (int i = 0; i < 4; ++i) {
             ivec2 q = p * 2 + ivec2(i & 1, i >> 1);
             Surface top = surfaceAt(q);
-            vec3 color = lit(q, k, scale).rgb;
+            vec3 color = lit(texelFetch(title, q, 0).rgb, k, scale).rgb;
+            vec2 moved = texelFetch(motion, q, 0).xy;
             if (top.inverse > 0.0) {
-                vec2 moved = texelFetch(motion, q, 0).xy, uv = (vec2(q) + 0.5) / vec2(textureSize(before, 0));
+                vec2 uv = (vec2(q) + 0.5) / vec2(textureSize(before, 0));
                 color = steadied(q, top.z, color, k, moved, last(q, moved), Clear(0.0, 1.0), top.roughness, vec3(1e9), vec3(0.0), 0.0, 0.0, earlier(sight(uv) * top.z).z);
             }
             color = letGo(color, k);
@@ -412,14 +427,6 @@ void main() {
     barrier();
     if (any(greaterThanEqual(p, size))) return;
     int middle = (own.y + BOX) * SIDE + own.x + BOX;
-    // Far from any ray the filter does not run, and close to there its history has gaps.
-#ifdef PANE
-    float share = 1.0;
-#elif defined(WHOLE)
-    float share = min(tracedAround(p, texelFetch(cleanDepth, p, 0).x) * ENOUGH, 1.0);
-#else
-    float share = closed(size, 1u) ? 0.0 : min(tracedAround(p, texelFetch(cleanDepth, p, 0).x) * ENOUGH, 1.0);
-#endif
     bool none = texelFetch(rays, p, 0).x == NONE;
     Surface tops[4];
     vec2 moved[4];
@@ -429,6 +436,14 @@ void main() {
         tops[i] = surfaceAt(q);
         moved[i] = texelFetch(motion, q, 0).xy;
     }
+    // Far from any ray the filter does not run, and close to there its history has gaps.
+#ifdef PANE
+    float share = 1.0;
+#elif defined(WHOLE)
+    float share = min(tracedAround(p, texelFetch(cleanDepth, p, 0).x, 1.0 / ENOUGH) * ENOUGH, 1.0);
+#else
+    float share = closed(size, 1u) ? 0.0 : min(tracedAround(p, texelFetch(cleanDepth, p, 0).x, 1.0 / ENOUGH) * ENOUGH, 1.0);
+#endif
     Clear clears[4];
     [[unroll]] for (int i = 0; i < 4; ++i) clears[i] = Clear(mirror(tops[i].roughness), 1.0);
     vec3 low, high;
@@ -480,11 +495,18 @@ void main() {
     [[unroll]] for (int i = 0; i < 4; ++i) {
         ivec2 q = p * 2 + ivec2(i & 1, i >> 1);
         Surface top = tops[i];
+        // Read only here: with the texels of all four pixels held at once, fewer waves fit.
+        vec4 olds[4] = last(q, moved[i]);
+#ifdef PANE
+        vec3 plain = vec3(0.0);
+#else
+        vec3 plain = texelFetch(title, q, 0).rgb;
+#endif
 #ifdef WHOLE
         none = each[i] == NONE;
         // A mirror shows its own ray as it is, and what is unlike all around it has nothing else.
         if (clears[i].share > 0.0 || found[i].a == 0.0) {
-            vec4 traced = brought(q, each[i], k);
+            vec4 traced = brought(plain, each[i], k);
             if (traced.a > 0.0) {
                 // Of a few glossy pixels on a rougher surface one bright ray is a white spot.
                 traced.rgb = mix(min(traced.rgb, max(high, found[i].rgb)), traced.rgb, among[i]);
@@ -493,7 +515,7 @@ void main() {
             }
         }
 #endif
-        vec4 mine = none ? lit(q, k, scale) : vec4(0.0);
+        vec4 mine = none ? lit(plain, k, scale) : vec4(0.0);
 #ifdef WHOLE
         // Here it leaves none empty: black is a color like others.
         if (none) mine.a = 1.0;
@@ -507,8 +529,7 @@ void main() {
             light.a *= share;
 #endif
             color = mine.a > 0.0 ? mix(color, light.rgb, light.a) : light.rgb;
-            // Read only here: with the texels of all four pixels held at once, fewer waves fit.
-            color = steadied(q, top.z, color, k, moved[i], last(q, moved[i]), clears[i], top.roughness, low, high, curves[i], followed[i], thens[i]);
+            color = steadied(q, top.z, color, k, moved[i], olds, clears[i], top.roughness, low, high, curves[i], followed[i], thens[i]);
         }
         // Kept as it is without the exposure, which moves: held down for another one it would come out far too bright.
         color = letGo(color, k);

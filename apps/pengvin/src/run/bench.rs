@@ -98,6 +98,12 @@ impl Verdict {
                 Message::RouteLost { why } => Some(Self::Lost { why: why.clone() }),
                 _ => None,
             })
+            .or_else(|| {
+                said.iter().rev().find_map(|message| match message {
+                    Message::CardStopped { at } => Some(Self::Lost { why: at.clone() }),
+                    _ => None,
+                })
+            })
             .unwrap_or(Self::Unfinished)
     }
 

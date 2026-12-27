@@ -1,5 +1,5 @@
 use crate::vk::ffi::{
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
     VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
@@ -12,6 +12,10 @@ pub(super) enum Usage {
     Scratch,
     Readback,
     Values,
+    Order,
+    Told,
+    Rows,
+    Bins,
 }
 
 pub(super) struct Pool {
@@ -90,7 +94,20 @@ impl Pool {
         if matches!(self.usage, Usage::Scratch) {
             return ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false).ok();
         }
-        let addressed = matches!(self.usage, Usage::Values);
+        if matches!(self.usage, Usage::Order | Usage::Told | Usage::Rows | Usage::Bins) {
+            usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        }
+        if matches!(self.usage, Usage::Rows | Usage::Bins) {
+            usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        }
+        if matches!(self.usage, Usage::Rows) {
+            return ctx.create_fed_buffer(size, usage, true).ok().filter(|b| !b.mapped.is_null() && b.device_address != 0);
+        }
+        if matches!(self.usage, Usage::Order | Usage::Bins) {
+            return ctx.create_shared_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true).ok()
+                .filter(|b| b.device_address != 0);
+        }
+        let addressed = matches!(self.usage, Usage::Values | Usage::Told);
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         ctx.create_buffer(size, usage, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, addressed)
             .or_else(|_| ctx.create_buffer(size, usage, host, addressed))

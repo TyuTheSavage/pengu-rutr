@@ -21,7 +21,15 @@ mod hdr;
 pub const LIBRARY: &str = "libpengvin-dlssnr.so";
 pub const RELEASE: &str = "0.1.1-alpha-hotfix";
 pub const MODEL_SMALL: &str = "CC_SMALL_FP8.bin";
+pub const MODEL_SMALL_OPTIMIZED: &str = "CC_SMALL_FP8_OPTIMIZED.bin";
 pub const MODEL_SILVER: &str = "CC_SILVER_AARDWOLD.bin";
+pub const MODEL_SILVER_OPTIMIZED: &str = "CC_SILVER_AARDWOLD_OPTIMIZED.bin";
+/// The second one is for the layers that only Ultra Performance runs in int4.
+pub const WEIGHTS_SMALL_INT4: [&str; 2] = [
+    "CC_SMALL_FP8_OPTIMIZED_INT4.bin",
+    "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin",
+];
+pub const WEIGHTS_SILVER_INT4: &str = "CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin";
 
 // Setup writes this stamp only for adapters with the v2 controls export.
 pub const BUILD_STAMP: &str = "build-v2.sha256";
@@ -76,9 +84,63 @@ pub fn edit_controls(edit: impl FnOnce(&mut Controls)) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Models {
+pub enum Model {
+    Small,
+    SmallOptimized,
+    Silver,
+    SilverOptimized,
+}
+
+impl Model {
+    fn other(self) -> Self {
+        match self {
+            Self::Small => Self::Silver,
+            Self::SmallOptimized => Self::SilverOptimized,
+            Self::Silver => Self::Small,
+            Self::SilverOptimized => Self::SmallOptimized,
+        }
+    }
+
+    fn original(self) -> Self {
+        match self {
+            Self::Small | Self::SmallOptimized => Self::Small,
+            Self::Silver | Self::SilverOptimized => Self::Silver,
+        }
+    }
+
+    pub fn optimized(self) -> bool {
+        self != self.original()
+    }
+
+    /// `nr::RuntimeConfig::network`.
+    fn network(self) -> i32 {
+        match self {
+            Self::Silver => 0,
+            Self::Small => 1,
+            Self::SmallOptimized => 2,
+            Self::SilverOptimized => 3,
+        }
+    }
+
+    /// The levels of `nr::RuntimeConfig::layers` that differ for this model: those without int4
+    /// layers, then those with them.
+    fn levels(self) -> (&'static [i32], &'static [i32]) {
+        match self {
+            Self::Small | Self::Silver => (&[0], &[]),
+            Self::SmallOptimized => (&[0, 2], &[3]),
+            Self::SilverOptimized => (&[0], &[1, 2, 3]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Models {
     small: bool,
+    small_optimized: bool,
+    small_int4: bool,
     silver: bool,
+    silver_optimized: bool,
+    silver_int4: bool,
 }
 
 impl Models {
@@ -91,25 +153,74 @@ impl Models {
         };
         Self {
             small: has(MODEL_SMALL, 113_917_248),
+            small_optimized: has(MODEL_SMALL_OPTIMIZED, 113_959_767),
+            small_int4: WEIGHTS_SMALL_INT4
+                .iter()
+                .all(|name| data.join(name).is_file()),
             silver: has(MODEL_SILVER, 147_756_560),
+            silver_optimized: has(MODEL_SILVER_OPTIMIZED, 147_841_371),
+            silver_int4: data.join(WEIGHTS_SILVER_INT4).is_file(),
         }
     }
 
-    fn network(self, prefer_silver: bool) -> Option<i32> {
-        match (self.small, self.silver) {
-            (false, false) => None,
-            (false, true) => Some(0),
-            (true, true) if prefer_silver => Some(0),
-            _ => Some(1),
+    pub fn has(self, model: Model) -> bool {
+        match model {
+            Model::Small => self.small,
+            Model::SmallOptimized => self.small_optimized,
+            Model::Silver => self.silver,
+            Model::SilverOptimized => self.silver_optimized,
         }
+    }
+
+    fn has_int4(self, model: Model) -> bool {
+        match model {
+            Model::Small | Model::Silver => false,
+            Model::SmallOptimized => self.small_int4,
+            Model::SilverOptimized => self.silver_int4,
+        }
+    }
+
+    /// The model that runs for `wanted`: another optimized one before a full one.
+    pub fn closest(self, wanted: Model) -> Option<Model> {
+        [
+            wanted,
+            wanted.other(),
+            wanted.original(),
+            wanted.other().original(),
+        ]
+        .into_iter()
+        .find(|&model| self.has(model))
+    }
+
+    pub fn offers(self, model: Model, level: i32) -> bool {
+        let (plain, int4) = model.levels();
+        plain.contains(&level) || self.has_int4(model) && int4.contains(&level)
+    }
+
+    /// The level that runs for `wanted`: the nearest one above it that this model has.
+    pub fn closest_level(self, model: Model, wanted: i32) -> i32 {
+        (0..=wanted)
+            .rev()
+            .find(|&level| self.offers(model, level))
+            .unwrap_or(0)
+    }
+
+    /// Every full model has its optimized version, with the weights of its int4 layers.
+    fn complete(self) -> bool {
+        self.small == self.small_optimized
+            && self.small == self.small_int4
+            && self.silver == self.silver_optimized
+            && self.silver == self.silver_int4
     }
 }
 
 pub struct Installation {
     root: PathBuf,
-    network: i32,
-    pub selectable: bool,
+    model: Model,
+    layers: i32,
+    pub models: Models,
     pub adjustable: bool,
+    pub complete: bool,
 }
 
 static INSTALLATION: OnceLock<Installation> = OnceLock::new();
@@ -117,29 +228,42 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The installed adapter takes the title's motion vectors.
 static TAKES_MOTION: AtomicBool = AtomicBool::new(false);
 
-fn installation(root: &Path, prefer_silver: bool) -> Option<Installation> {
+fn installation(root: &Path, wanted: Model, layers: i32) -> Option<Installation> {
     if !root.join(LIBRARY).is_file() || !root.join("dlssnr-amd/shaders/temporal").is_dir() {
         return None;
     }
     let models = Models::installed(root);
+    let model = models.closest(wanted)?;
     Some(Installation {
         root: root.into(),
-        network: models.network(prefer_silver)?,
-        selectable: models.small && models.silver,
+        model,
+        layers: models.closest_level(model, layers),
+        models,
         adjustable: root.join(BUILD_STAMP).is_file(),
+        complete: models.complete(),
     })
 }
 
 pub fn inspect(root: &Path) -> Option<Installation> {
-    installation(root, false)
+    installation(root, Model::Small, 0)
 }
 
 pub fn installed(root: &Path) -> bool {
     inspect(root).is_some()
 }
 
-pub fn configure(root: PathBuf, enabled: bool, prefer_silver: bool, controls: Controls) {
-    if let Some(install) = installation(&root, prefer_silver) {
+pub fn configure(root: PathBuf, enabled: bool, model: Model, layers: i32, controls: Controls) {
+    if let Some(install) = installation(&root, model, layers) {
+        if enabled && install.model != model {
+            tracing::warn!(wanted = ?model, running = ?install.model, "DLSSNR-AMD model is not installed");
+        }
+        if enabled && install.layers != layers && install.model.optimized() {
+            tracing::info!(
+                wanted = layers,
+                running = install.layers,
+                "DLSSNR-AMD: this model has no such level"
+            );
+        }
         let _ = INSTALLATION.set(install);
     } else if enabled {
         tracing::warn!("DLSSNR-AMD is not installed");
@@ -157,8 +281,20 @@ pub fn adjustable() -> bool {
     INSTALLATION.get().is_some_and(|install| install.adjustable)
 }
 
-pub fn selectable() -> bool {
-    INSTALLATION.get().is_some_and(|install| install.selectable)
+pub fn models() -> Option<Models> {
+    INSTALLATION.get().map(|install| install.models)
+}
+
+pub fn complete() -> bool {
+    INSTALLATION.get().is_some_and(|install| install.complete)
+}
+
+/// The chosen level rewrites its pipelines through `VK_KHR_pipeline_binary`.
+pub(super) fn needs_pipeline_binary() -> bool {
+    INSTALLATION.get().is_some_and(|install| {
+        let (_, int4) = install.model.levels();
+        int4.contains(&install.layers)
+    })
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -203,6 +339,24 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     VkFormat,
+    i32,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
+type LayeredCreate = unsafe extern "C" fn(
+    VkInstance,
+    VkPhysicalDevice,
+    VkDevice,
+    VkQueue,
+    u32,
+    *const c_void,
+    LockQueue,
+    UnlockQueue,
+    *const c_char,
+    u32,
+    u32,
+    VkFormat,
+    i32,
     i32,
     *mut c_char,
     usize,
@@ -487,6 +641,12 @@ impl Runtime {
         let root = &install.root;
         let library = Library::open(root)?;
         // SAFETY: the versioned exports use the signatures in bridge.cpp.
+        let layered = unsafe {
+            library
+                .symbol(c"pengvin_dlssnr_create_v2")
+                .map(|create| std::mem::transmute::<*mut c_void, LayeredCreate>(create.as_ptr()))
+        };
+        // SAFETY: as above.
         let (create, record, destroy): (Create, Record, Destroy) = unsafe {
             (
                 std::mem::transmute(library.symbol(c"pengvin_dlssnr_create_v1")?.as_ptr()),
@@ -517,29 +677,70 @@ impl Runtime {
         let queue = ctx.graphics_queue();
         let mut error = [0; 512];
         let handle = *queue.lock();
+        let context = std::ptr::from_ref(queue).cast();
+        let (width, height) = (extent.width, extent.height);
+        let network = install.model.network();
+        let layers = if needs_pipeline_binary() && !ctx.extensions.pipeline_binary {
+            let (plain, _) = install.model.levels();
+            let layers = *plain.last().unwrap_or(&0);
+            tracing::warn!(
+                wanted = install.layers,
+                layers,
+                "DLSSNR-AMD: no VK_KHR_pipeline_binary for the int4 layers"
+            );
+            layers
+        } else {
+            install.layers
+        };
+        let (why, room) = (error.as_mut_ptr(), error.len());
         // SAFETY: the constructor borrows this global queue and takes its host lock for each upload submit.
         let inner = unsafe {
-            create(
-                ctx.instance,
-                ctx.physical_device,
-                ctx.device,
-                handle,
-                queue.family(),
-                std::ptr::from_ref(queue).cast(),
-                lock_queue,
-                unlock_queue,
-                path.as_ptr(),
-                extent.width,
-                extent.height,
-                format,
-                install.network,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            match layered {
+                Ok(create) => create(
+                    ctx.instance,
+                    ctx.physical_device,
+                    ctx.device,
+                    handle,
+                    queue.family(),
+                    context,
+                    lock_queue,
+                    unlock_queue,
+                    path.as_ptr(),
+                    width,
+                    height,
+                    format,
+                    network,
+                    layers,
+                    why,
+                    room,
+                ),
+                Err(_) => create(
+                    ctx.instance,
+                    ctx.physical_device,
+                    ctx.device,
+                    handle,
+                    queue.family(),
+                    context,
+                    lock_queue,
+                    unlock_queue,
+                    path.as_ptr(),
+                    width,
+                    height,
+                    format,
+                    network,
+                    why,
+                    room,
+                ),
+            }
         };
         let inner = NonNull::new(inner).ok_or_else(|| message(&error))?;
         TAKES_MOTION.store(matches!(record, Record::Motion(_)), Ordering::Release);
-        tracing::info!(extent = ?(extent.width, extent.height), "DLSSNR-AMD initialized");
+        tracing::info!(
+            extent = ?(extent.width, extent.height),
+            model = ?install.model,
+            layers,
+            "DLSSNR-AMD initialized"
+        );
         Ok(Self {
             _library: library,
             inner,

@@ -31,7 +31,7 @@ impl LoweringCtx<'_> {
         then_body: &Region,
         else_body: Option<&Region>,
     ) -> Option<Vec<usize>> {
-        if self.wave64 || !self.b.project_masks || self.cfg.uses_dynamic_vgprs || self.lane_gate.is_some() {
+        if self.wave64 || !self.b.project_masks || self.cfg.uses_dynamic_vgprs || self.lane_gate.is_some() || self.rq.is_active() {
             return None;
         }
         let (exit, mut arm) = guarded_arm(&self.cfg.blocks[header], then_body, else_body)?;

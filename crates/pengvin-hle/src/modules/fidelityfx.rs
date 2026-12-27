@@ -37,6 +37,7 @@ const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
+const JITTER_PHASES: u64 = 0x1_0004;
 const GPU_MEMORY_USAGE_V2: u64 = 0x1_0009;
 const UPSCALE_VERSION: u64 = 0x1_000b;
 const UPSCALER_API_VERSION: u32 = 0x0100_1002;
@@ -685,7 +686,7 @@ fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<Stri
     let fsr4 = name.starts_with("4.");
     if fsr4 {
         once!(warn, version = name, ?offered, fp8 = device.fp8,
-            "FidelityFX: AMD's upscaler DLL runs FSR 4 on PengVIn's device, experimentally: hair and skin glitter, as under every upscaler on this path (the colour PengVIn renders for it holds NaN and overflowed values, issue #40)");
+            "FidelityFX: AMD's upscaler DLL runs FSR 4 on PengVIn's device, experimentally: the colour PengVIn renders for it holds NaN and overflowed values, which are repaired first (issue #40)");
     } else if !fsr3 {
         once!(warn, version = name, ?offered, fp8 = device.fp8,
             "FidelityFX: AMD's upscaler DLL offers no FSR 4 for PengVIn's device; it runs this version");
@@ -849,6 +850,17 @@ fn device_context() -> *mut c_void {
     *CONTEXT.get_or_init(|| Box::into_raw(made) as usize) as *mut c_void
 }
 
+fn more_phases(asked: i32) -> i32 {
+    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    let (upscaler, _, (_, reconstruction)) = selected();
+    let reconstructs = upscaler == Upscaler::Dlss && reconstruction.active().is_some();
+    let phases = pengvin_gpu::external::raw::jitter_phases(asked, reconstructs);
+    if LAST.swap(phases, AtomicOrdering::Relaxed) != phases {
+        tracing::info!(asked, phases, "camera places in a pixel");
+    }
+    phases
+}
+
 extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = host() else {
         return NO_PROVIDER;
@@ -862,7 +874,12 @@ extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 
     });
     let Some(at) = device_at else {
         // SAFETY: the title's context and description.
-        return unsafe { provider_call(host.query, context, desc) };
+        let code = unsafe { provider_call(host.query, context, desc) };
+        // SAFETY: the description of that kind, whose count the provider has just written.
+        if let Some(q) = unsafe { desc.cast::<xess::PhaseCount>().as_ref() }.filter(|q| code == 0 && q.header.kind == JITTER_PHASES && !q.count.is_null()) {
+            unsafe { *q.count = more_phases(*q.count) };
+        }
+        return code;
     };
     // SAFETY: the device pointer inside the title's description, put back after the call.
     unsafe {
@@ -966,8 +983,8 @@ impl Session {
             (files.preset, files.reconstruction) = models;
             let mode = match quality {
                 Fsr4Preset::NativeAA => dlss::Quality::Dlaa,
-                Fsr4Preset::UltraQuality => dlss::Quality::UltraQuality,
-                Fsr4Preset::Quality => dlss::Quality::Quality,
+                // NGX refuses its own UltraQuality. Quality takes the larger render size.
+                Fsr4Preset::UltraQuality | Fsr4Preset::Quality => dlss::Quality::Quality,
                 Fsr4Preset::Balanced => dlss::Quality::Balanced,
                 Fsr4Preset::Performance => dlss::Quality::Performance,
                 Fsr4Preset::UltraPerformance => dlss::Quality::UltraPerformance,
@@ -975,7 +992,10 @@ impl Session {
             match dlss::Upscaler::new(&files, Some(mode), description.flags, render, description.max_output) {
                 Ok(engine) => self.dlss = Some(engine),
                 Err(why) if self.dlss.is_some() => tracing::warn!(%why, "DLSS model unavailable, keeping the previous model"),
-                Err(why) => tracing::error!(%why, "DLSS unavailable, using FidelityFX"),
+                Err(why) => {
+                    tracing::error!(%why, "DLSS unavailable, using FidelityFX");
+                    say_fsr_took_over(["DLSS couldn't start. FSR is used now.", "Reinstall DLSS in the launcher and restart."]);
+                }
             }
         }
         if matches!(backend, Upscaler::Fsr3 | Upscaler::Fsr4)
@@ -987,6 +1007,12 @@ impl Session {
             }
         }
     }
+}
+
+/// Tells the player once a run, in two messages because each is cut off after one line.
+fn say_fsr_took_over(lines: [&str; 2]) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| lines.into_iter().for_each(|line| pengvin_runtime::mods::notice(line, 15_000)));
 }
 
 extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -1110,6 +1136,11 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                     }
                     Err(why) => {
                         tracing::error!(why, n, "DLSS: could not record an upscaling; AMD's upscaler runs this context from here on");
+                        say_fsr_took_over(if pengvin_gpu::refresh_budget().vram_low() {
+                            ["Card memory is almost full. FSR replaces DLSS.", "Lower the settings and restart."]
+                        } else {
+                            ["DLSS stopped. FSR is used now.", "Restart. If it happens again, reinstall DLSS."]
+                        });
                         *dlss = None;
                     }
                 }

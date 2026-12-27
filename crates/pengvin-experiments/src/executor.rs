@@ -175,7 +175,7 @@ impl Checkpoint {
     }
 }
 pub(super) struct Build {
-    pub(super) radv: Option<crate::radv::Artifact>,
+    pub(super) mesa: Option<crate::mesa::Artifact>,
     pub(super) binary: PathBuf,
     hash: String,
     revision: String,
@@ -188,7 +188,7 @@ impl Build {
         regular(&path.join("revision"), 40)?.read_to_string(&mut revision)?;
         ensure!(model::hex(&revision, 40), "invalid local build revision");
         Ok(Self {
-            radv: None,
+            mesa: None,
             binary,
             hash,
             revision,
@@ -388,9 +388,9 @@ impl Executor {
                 let config = self.profile.benchmark_config(exp, &settings)?;
                 let driver = exp
                     .settings
-                    .radv
+                    .mesa
                     .as_ref()
-                    .map_or_else(String::new, |r| r.key(i));
+                    .map_or_else(String::new, |r| r.build_key(i));
                 Ok(model::digest(&serde_json::to_vec(&(
                     &self.device,
                     driver,
@@ -466,8 +466,8 @@ impl Executor {
         storage::folder(&folder)?;
         let cached = folder.join(content);
         *failure = Some(Failure::Build);
-        let driver = input.experiment.settings.radv.as_ref();
-        let mut radv = driver.and_then(|p| p.cached(which));
+        let driver = input.experiment.settings.mesa.as_ref();
+        let mut mesa = driver.and_then(|p| p.cached(which));
         let mut existing = Build::read(&cached).ok().filter(|build| {
             build.revision == *content
                 && fs::read_to_string(cached.join("checksum")).is_ok_and(|text| text == build.hash)
@@ -476,10 +476,10 @@ impl Executor {
             let _ = File::open(&build.binary)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         }
-        if (driver.is_none() || radv.is_some())
+        if (driver.is_none() || mesa.is_some())
             && let Some(mut build) = existing.take()
         {
-            build.radv = radv;
+            build.mesa = mesa;
             return Ok(build);
         }
         *failure = Some(Failure::Source);
@@ -495,7 +495,7 @@ impl Executor {
         let scratch = tempfile::tempdir_in(storage::cache())
             .context(SourceIssue("Could not create a temporary build folder"))?;
         let work = scratch.path();
-        source::unpack(work, base, delta, &bytes)
+        source::unpack(work, base, delta, &bytes, input.experiment.min_protocol)
             .context(SourceIssue("Could not unpack the source changes"))?;
         let extract = sandbox::extract(work, self.profile.compile_keep_free)
             .context(SourceIssue("Could not prepare the source sandbox"))?;
@@ -506,19 +506,19 @@ impl Executor {
             "The extracted source did not pass verification",
         ))?;
         if let Some(plan) = driver
-            && radv.is_none()
+            && mesa.is_none()
         {
             *failure = Some(Failure::Driver);
             progress(Stage::BuildingDriver, which + 1, builds.len(), None);
             let started = Instant::now();
-            radv = Some(
+            mesa = Some(
                 plan.build(which, &self.profile, &work.join("src"), cancel)
                     .await?,
             );
-            times.record("radv", millis(started));
+            times.record("driver", millis(started));
         }
         if let Some(mut build) = existing {
-            build.radv = radv;
+            build.mesa = mesa;
             scratch.close()?;
             return Ok(build);
         }
@@ -562,7 +562,7 @@ impl Executor {
         scratch.close()?;
         times.record("build", millis(started));
         let mut build = Build::read(&cached)?;
-        build.radv = radv;
+        build.mesa = mesa;
         Ok(build)
     }
     pub async fn execute(
@@ -711,8 +711,8 @@ impl Executor {
                 .await?;
             builds.insert(index, build);
         }
-        if let Some(plan) = &exp.settings.radv {
-            crate::radv::prune(plan);
+        if let Some(plan) = &exp.settings.mesa {
+            crate::mesa::prune(plan);
         }
         self.prune(
             &snapshots
@@ -844,7 +844,7 @@ impl Executor {
                     .filter(|&i| hints[i] == hints[v])
                     .find_map(|i| caches.get(&i))
                     .map(|path| path.join("PengVIn"))
-                    .or_else(|| build.radv.is_none().then(|| self.profile.shader_cache.clone()));
+                    .or_else(|| build.mesa.is_none().then(|| self.profile.shader_cache.clone()));
                 let cache = store
                     .select(&key, &build.revision, seed, self.profile.mesa.is_none(), cancel)
                     .await?;
@@ -1204,7 +1204,7 @@ impl<'a> Runner<'a> {
         Preparation {
             variant: self.variant,
             snapshot: self.exp.plan.variants[self.variant].build.content.clone(),
-            radv_binary: build.radv.as_ref().map(|r| r.digest.clone()),
+            driver_binary: build.mesa.as_ref().map(|r| r.digest.clone()),
             ..Default::default()
         }
     }
@@ -1345,7 +1345,7 @@ impl<'a> Runner<'a> {
                 {
                     let config = self.setup();
                     let mut id = format!("{}:{digest}", self.first);
-                    if let Some(driver) = &build.radv {
+                    if let Some(driver) = &build.mesa {
                         id.push_str(&driver.digest);
                     }
                     if config.precompile_off() {

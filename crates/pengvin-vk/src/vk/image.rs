@@ -229,16 +229,22 @@ pub const fn raw_uint_storage_format(element_bytes: u32) -> VkFormat {
 pub const D16_S8_REQUIRED_FEATURES: VkFlags =
     VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 
+pengvin_core::switch!(
+    WIDE_4BIT_TARGETS = "dev.gpu.wide_4bit_targets", NvidiaAndNvk, Launch,
+    "Keeps 4-bit targets as 8-bit images. Off draws them aside and packs them after each pass."
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatSupport {
     pub d16_unorm_s8_uint: bool,
-    /// The card renders to the shared-exponent format; GFX10.1 only samples it.
+    /// The card renders to the shared-exponent format; GFX10.1 and NVIDIA Turing only sample it.
     pub e5b9g9r9_color: bool,
+    pub b4g4r4a4_color: bool,
 }
 
 impl Default for FormatSupport {
     fn default() -> Self {
-        Self { d16_unorm_s8_uint: true, e5b9g9r9_color: true }
+        Self { d16_unorm_s8_uint: true, e5b9g9r9_color: true, b4g4r4a4_color: true }
     }
 }
 
@@ -248,6 +254,7 @@ impl FormatSupport {
             d16_unorm_s8_uint: (d16_s8_optimal_features & D16_S8_REQUIRED_FEATURES)
                 == D16_S8_REQUIRED_FEATURES,
             e5b9g9r9_color: true,
+            b4g4r4a4_color: true,
         }
     }
 
@@ -256,30 +263,35 @@ impl FormatSupport {
         Self { e5b9g9r9_color: optimal_features & NEEDED == NEEDED, ..self }
     }
 
-    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice, rdna1: bool) -> Self {
+    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice) -> Self {
         let optimal = |format| {
             let mut props = VkFormatProperties::default();
             unsafe { (inst.get_physical_device_format_properties)(physical_device, format, &mut props) };
             props.optimalTilingFeatures
         };
-        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT));
-        if rdna1 { support.with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) } else { support }
+        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT))
+            .with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32));
+        let drawn = || renders_and_blends(optimal(VK_FORMAT_A4R4G4B4_UNORM_PACK16), 0, false);
+        Self { b4g4r4a4_color: !WIDE_4BIT_TARGETS.on() || drawn(), ..support }
     }
 }
 
 static D16_S8_SUPPORTED: AtomicBool = AtomicBool::new(true);
 static E5B9G9R9_COLOR_SUPPORTED: AtomicBool = AtomicBool::new(true);
+static B4G4R4A4_COLOR_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 pub fn format_support() -> FormatSupport {
     FormatSupport {
         d16_unorm_s8_uint: D16_S8_SUPPORTED.load(Ordering::Relaxed),
         e5b9g9r9_color: E5B9G9R9_COLOR_SUPPORTED.load(Ordering::Relaxed),
+        b4g4r4a4_color: B4G4R4A4_COLOR_SUPPORTED.load(Ordering::Relaxed),
     }
 }
 
 pub fn set_format_support(support: FormatSupport) {
     D16_S8_SUPPORTED.store(support.d16_unorm_s8_uint, Ordering::Relaxed);
     E5B9G9R9_COLOR_SUPPORTED.store(support.e5b9g9r9_color, Ordering::Relaxed);
+    B4G4R4A4_COLOR_SUPPORTED.store(support.b4g4r4a4_color, Ordering::Relaxed);
 }
 
 pub fn dxgi_format_info(dxgi: u32) -> Option<FormatInfo> {
@@ -460,6 +472,7 @@ pub fn resource_format(dxgi: u32, flags: u32) -> u32 {
 pub fn resource_format_for(dxgi: u32, flags: u32, support: FormatSupport) -> u32 {
     match (dxgi, depth_family(dxgi)) {
         (67, _) if flags & 0x5 != 0 && !support.e5b9g9r9_color => 26,
+        (115, _) if flags & 0x5 == 0x1 && !support.b4g4r4a4_color => 28,
         (_, Some(depth)) if flags & 0x2 != 0 => depth,
         (65, _) if flags & 0x1 == 0 => 61,
         _ => dxgi,
@@ -467,7 +480,11 @@ pub fn resource_format_for(dxgi: u32, flags: u32, support: FormatSupport) -> u32
 }
 
 pub fn rtv_vk_format_for(dxgi: u32, support: FormatSupport) -> Option<VkFormat> {
-    let written = if dxgi == 67 && !support.e5b9g9r9_color { 26 } else { dxgi };
+    let written = match dxgi {
+        67 if !support.e5b9g9r9_color => 26,
+        115 if !support.b4g4r4a4_color => 28,
+        _ => dxgi,
+    };
     dxgi_to_vk_format_for(written, support)
 }
 
@@ -513,6 +530,33 @@ fn format_features(ctx: &VkContext, format: VkFormat) -> (VkFlags, VkFlags) {
         let mut props = VkFormatProperties::default();
         unsafe { (ctx.inst.get_physical_device_format_properties)(ctx.physical_device, format, &mut props) };
         (props.optimalTilingFeatures, props.linearTilingFeatures)
+    })
+}
+
+pub fn copied_on_compute(ctx: &VkContext, format: VkFormat) -> VkFlags {
+    static ASPECTS: Mutex<Option<HashMap<VkFormat, VkFlags>>> = Mutex::new(None);
+    let mut cache = ASPECTS.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.get_or_insert_with(HashMap::new).entry(format).or_insert_with(|| {
+        let mut wide = VkFormatProperties3 {
+            sType: VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+            pNext: std::ptr::null_mut(),
+            linearTilingFeatures: 0,
+            optimalTilingFeatures: 0,
+            bufferFeatures: 0,
+        };
+        let mut props = VkFormatProperties2 {
+            sType: VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+            pNext: (&raw mut wide).cast(),
+            formatProperties: VkFormatProperties::default(),
+        };
+        unsafe { (ctx.inst.get_physical_device_format_properties2)(ctx.physical_device, format, &mut props) };
+        [
+            (VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT, VK_IMAGE_ASPECT_DEPTH_BIT),
+            (VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT, VK_IMAGE_ASPECT_STENCIL_BIT),
+        ]
+        .into_iter()
+        .filter(|(feature, _)| wide.optimalTilingFeatures & feature != 0)
+        .fold(0, |aspects, (_, aspect)| aspects | aspect)
     })
 }
 
@@ -763,8 +807,9 @@ pub struct NativeImage {
     pub dsv_view: Option<VkImageView>,
 
     storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
-    retile_views: Box<[std::sync::atomic::AtomicU64]>,
+    retile_views: Mutex<Option<std::sync::Arc<RetileViews>>>,
     paged: Option<Paged>,
+    share: Option<super::shared_targets::Share>,
     pub(crate) generated_hud: std::sync::OnceLock<Mutex<super::compose::floating::Generated>>,
     urgent_init_pending: std::sync::atomic::AtomicBool,
 }
@@ -1445,7 +1490,10 @@ impl Unbound<'static> {
     fn allocate(self, group: Option<VkMemoryRequirements>) -> Result<NativeImage, VkError> {
         let usage = spill_use(&self.desc, &self.params);
         let card = group.is_none() && targets_on_card(self.ctx, &self.desc, &self.params);
-        let mut allocation = if card && let Some(a) = super::memory::allocate_card_only(self.ctx, &self.reqs, usage) {
+        let alone = group.is_none() && self.params.flags & VK_IMAGE_CREATE_ALIAS_BIT == 0;
+        let mut allocation = if alone && let Some(a) = super::memory::allocate_alone(self.ctx, self.image, &self.reqs, usage) {
+            a
+        } else if card && let Some(a) = super::memory::allocate_card_only(self.ctx, &self.reqs, usage) {
             a
         } else {
             super::memory::allocate(self.ctx, group.as_ref().unwrap_or(&self.reqs), usage)?
@@ -1541,6 +1589,9 @@ impl NativeImage {
                 // indexed image atomics need an unsigned view of R32_FLOAT.
                 flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
                 view_formats = [VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT];
+                view_format_count = 2;
+            } else if desc.dxgi_format == 16 && allow_storage && flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT != 0 {
+                view_formats = [VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT];
                 view_format_count = 2;
             } else if needs_unrestricted_mutability(desc.dxgi_format)
                 || (desc.dxgi_format == 86 && allow_storage)
@@ -1670,6 +1721,18 @@ impl NativeImage {
         image.allocate(None)
     }
 
+    pub fn create_sharing(ctx: &'static VkContext, desc: NativeImageDesc, va: u64, member: super::shared_targets::Member) -> Result<Option<Self>, VkError> {
+        let info = Self::format(desc.dxgi_format)?;
+        let params = Self::compute_create_params(&desc, info, false);
+        let image = Unbound::create(ctx, desc, info, params, false, "vkCreateImage(shared)")?;
+        let Some(share) = super::shared_targets::place(ctx, super::shared_targets::Wanted { va, needs: image.reqs, member }) else {
+            return Ok(None);
+        };
+        let mut made = image.bind(share.memory, share.offset, None, "vkBindImageMemory(shared)")?;
+        made.share = Some(share);
+        Ok(Some(made))
+    }
+
     pub fn create_held_aliased_min(
         ctx: &'static VkContext,
         desc: NativeImageDesc,
@@ -1694,10 +1757,14 @@ impl NativeImage {
         ctx: &'static VkContext,
         desc: NativeImageDesc,
         heap: &super::texture_heap::TextureHeap,
+        to: Option<super::texture_heap::MoveTo>,
     ) -> Result<(Self, super::texture_heap::HeapImage), VkError> {
         let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(&desc, info, false);
-        let mut placed = Self::with_image_create_info(ctx, &desc, info, &params, std::ptr::null(), |ci| heap.create(ci))?;
+        let mut placed = Self::with_image_create_info(ctx, &desc, info, &params, std::ptr::null(), |ci| match to {
+            Some(to) => heap.create_moved(ci, to),
+            None => heap.create(ci),
+        })?;
         let (image, memory, offset, size) = (placed.image, placed.memory, placed.offset, placed.requirements.size);
         match Self::finish_init(ctx, image, memory, offset, size, None, desc, info, params) {
             Ok(made) => Ok((made, placed)),
@@ -1906,10 +1973,9 @@ impl NativeImage {
             stencil_view: None,
             dsv_view: None,
             storage_views: Mutex::new(HashMap::new()),
-            retile_views: (0..desc.mip_levels.max(1))
-                .map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE))
-                .collect(),
+            retile_views: Mutex::new(None),
             paged: None,
+            share: None,
             generated_hud: Default::default(),
             urgent_init_pending: std::sync::atomic::AtomicBool::new(false),
         };
@@ -1945,7 +2011,11 @@ impl NativeImage {
     }
 
     pub fn owns_memory(&self) -> bool {
-        self.allocation.is_some() || self.paged.is_some()
+        self.allocation.is_some() || self.paged.is_some() || self.share.is_some()
+    }
+
+    pub fn shares_memory(&self) -> bool {
+        self.share.is_some()
     }
 
     pub fn set_returning(&self, on: bool) {
@@ -2415,8 +2485,24 @@ impl NativeImage {
         self.desc.mip_element_extent(mip, self.format_info.block_dim)
     }
 
+    pub fn hold_retile_views(&self) -> std::sync::Arc<RetileViews> {
+        let mut views = self.retile_views.lock().unwrap_or_else(|e| e.into_inner());
+        views.get_or_insert_with(|| std::sync::Arc::new(RetileViews::new(self.ctx, self.desc.mip_levels))).clone()
+    }
+
+    /// destroys the views with the last hold: each takes a place in the driver's table, and RTX 50 cards run out.
+    pub fn release_retile_views(&self, held: std::sync::Arc<RetileViews>) {
+        let mut views = self.retile_views.lock().unwrap_or_else(|e| e.into_inner());
+        drop(held);
+        if views.as_ref().is_some_and(|views| std::sync::Arc::strong_count(views) == 1) {
+            *views = None;
+        }
+    }
+
+    /// the view lives until the last hold of [`Self::hold_retile_views`] goes, or as long as the image if nobody holds.
     pub fn storage_view_for_retile(&self, mip: u32) -> Result<VkImageView, VkError> {
-        let Some(slot) = self.retile_views.get(mip as usize) else {
+        let views = self.hold_retile_views();
+        let Some(slot) = views.views.get(mip as usize) else {
             return Err(VkError::InvalidArgument(format!(
                 "mip {mip} out of range (mips={})",
                 self.desc.mip_levels
@@ -2592,6 +2678,28 @@ impl NativeImage {
     }
 }
 
+/// one storage view for each level, made when a retile first writes it.
+pub struct RetileViews {
+    ctx: &'static VkContext,
+    views: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl RetileViews {
+    fn new(ctx: &'static VkContext, levels: u32) -> Self {
+        let views = (0..levels.max(1)).map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE)).collect();
+        Self { ctx, views }
+    }
+}
+
+impl Drop for RetileViews {
+    fn drop(&mut self) {
+        for view in self.views.iter_mut().map(|view| *view.get_mut()).filter(|&view| view != VK_NULL_HANDLE) {
+            // SAFETY: a view made here; whoever recorded with it held it until the card was done.
+            unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
+        }
+    }
+}
+
 impl Drop for NativeImage {
     fn drop(&mut self) {
         let dev = &self.ctx.dev;
@@ -2604,12 +2712,8 @@ impl Drop for NativeImage {
             }
         }
         drop(cache);
-        for slot in &self.retile_views {
-            let view = slot.swap(VK_NULL_HANDLE, std::sync::atomic::Ordering::Relaxed);
-            if view != VK_NULL_HANDLE {
-                unsafe { (dev.destroy_image_view)(device, view, std::ptr::null()) };
-            }
-        }
+        // the views go before the image they are of.
+        *self.retile_views.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
 
         let views = [Some(self.default_view), self.depth_view, self.stencil_view, self.dsv_view];
         for (i, &view) in views.iter().enumerate() {

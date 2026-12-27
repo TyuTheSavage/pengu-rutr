@@ -3,8 +3,8 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=789ee140fe5e85ee299466309e2036eb356c01b4
-unstable_base=b7f124cf2bfee86f58c4b97aa61f66bf65aa0993
+stable_base=7bf05fe29c859a3594d4ae17f5a37a956298c413
+unstable_base=3404cf7022384c06ad797795dfcdfcc56ce9f857
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -230,7 +230,11 @@ sync_release() {
   # A stopped node refuses at once.
   local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
   local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
-  if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
+  if [[ $sources == true ]]; then
+    limit=45 give_up=0 peers=(--max-replicas 3)
+  elif [[ ${1:-} == retry ]]; then
+    limit=15 give_up=0 peers=(--max-replicas 3)
+  fi
   until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
     if ((SECONDS - asked < 5)); then
       start_node || stop "Start Radicle with '$rad_shown node start'."
@@ -245,9 +249,7 @@ sync_release() {
       ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
     done
   fi
-  if [[ ${1:-} == retry ]]; then
-    peers=(--max-replicas 3)
-  elif [[ $nid != "$seed" ]] &&
+  if [[ ${1:-} != retry && $nid != "$seed" ]] &&
     connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
     [[ $connection == ✓* ]]; then
     peers=(--seed "$seed")
@@ -436,8 +438,19 @@ install_release() {
   stop "The new version did not start." 40
 }
 
+fetch_crates() {
+  local command=(cargo fetch --locked --target x86_64-unknown-linux-gnu)
+  (cd "$build" && "${command[@]}" --offline) >/dev/null 2>&1 && return
+  step "Downloading what the build needs"
+  (cd "$build" && "${command[@]}") >&2 && return
+  step "Downloading again, one file at a time"
+  (cd "$build" && CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60 "${command[@]}") >&2 ||
+    stop "Could not download what the build needs. Check your connection and try again." 20
+}
+
 build_release() {
   progress build
+  fetch_crates
   step "Building PengVIn"
   local jobs=() count
   if [[ $installer == true && -z ${CARGO_BUILD_JOBS:-} ]]; then
@@ -606,7 +619,7 @@ main() {
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then
-      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%b' "$release" -- ||
+      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%B' "$release" -- ||
         stop "Cannot read the $branch history." 30
     fi
     return

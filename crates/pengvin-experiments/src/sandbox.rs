@@ -28,6 +28,8 @@ pub struct Profile {
     pub install_profile: InstallProfile,
     pub gpu: Option<[u32; 2]>,
     pub mesa: Option<Driver>,
+    /// Whether this PC has what building that driver takes, apart from Mesa's source.
+    pub builds_mesa: bool,
     pub game: PathBuf,
     pub shader_cache: PathBuf,
     pub deps: PathBuf,
@@ -41,16 +43,19 @@ pub struct Profile {
 impl Profile {
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
         let study = &experiment.settings;
-        if let Some(plan) = &study.radv {
+        if let Some(plan) = &study.mesa {
             ensure!(
-                crate::radv::available(self)
-                    && plan.recipe == crate::radv::recipe()
-                    && plan.upstream == pengvin_core::mesa::COMMIT,
+                self.mesa == Some(plan.driver),
+                "This experiment requires {}.",
+                plan.driver.name()
+            );
+            ensure!(
+                plan.supported(self),
                 "This experiment needs the local Mesa checkout and build tools."
             );
         }
         if let Some(driver) = self.mesa {
-            self.mesa_manifest(driver, study.radv.is_some())?;
+            self.mesa_manifest(driver, study.mesa.is_some())?;
         }
         for settings in experiment.configs() {
             let config = self.benchmark_config(experiment, &settings)?;
@@ -59,18 +64,14 @@ impl Profile {
         Ok(())
     }
     fn mesa_manifest(&self, driver: Driver, custom: bool) -> Result<serde_json::Value> {
-        let (label, library) = match driver {
-            Driver::Radv => ("RADV", "libvulkan_radeon.so"),
-            Driver::Nvk => ("NVK", "libvulkan_nouveau.so"),
-        };
+        let (label, library) = (driver.name(), driver.library());
         let path = self.deps.join(driver.icd());
         let repair = || format!("Patched {label} needs repair");
         let bytes = fs::read(&path).with_context(|| format!("Patched {label} is not installed"))?;
         let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).with_context(repair)?;
         let name = manifest["ICD"]["library_path"].as_str().with_context(repair)?;
         if custom {
-            ensure!(driver == Driver::Radv, "This experiment requires RADV.");
-            manifest["ICD"]["library_path"] = "/libvulkan_radeon.so".into();
+            manifest["ICD"]["library_path"] = format!("/{library}").into();
         } else {
             let root = self.deps.canonicalize()?;
             let install = root.join(driver.install_dir());
@@ -95,16 +96,16 @@ impl Profile {
         &self,
         cmd: &mut Command,
         work: &Path,
-        radv: Option<&crate::radv::Artifact>,
+        built: Option<&crate::mesa::Artifact>,
     ) -> Result<()> {
         bind(cmd, "--ro-bind-try", &self.deps, "/deps");
         if let Some(driver) = self.mesa {
-            let manifest = self.mesa_manifest(driver, radv.is_some())?;
+            let manifest = self.mesa_manifest(driver, built.is_some())?;
             let local = work.join("mesa.json");
             fs::write(&local, serde_json::to_vec(&manifest)?)?;
             bind(cmd, "--ro-bind", local, Path::new("/deps").join(driver.icd()));
-            if let Some(artifact) = radv {
-                bind(cmd, "--ro-bind", &artifact.binary, "/libvulkan_radeon.so");
+            if let Some(artifact) = built {
+                bind(cmd, "--ro-bind", &artifact.binary, format!("/{}", driver.library()));
             }
         }
         Ok(())
@@ -126,6 +127,10 @@ fn nix_paths(key: &str, leaf: &str) -> Vec<PathBuf> {
     std::env::split_paths(&std::env::var_os(key).unwrap_or_default())
         .filter(|p| p.starts_with("/nix/store") && p.ends_with(leaf) && p.components().count() == 5)
         .collect()
+}
+
+pub(crate) fn on_path(tool: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|bin| bin.join(tool)).find(|path| path.is_file())
 }
 
 fn bwrap(mut cmd: Command) -> Command {
@@ -196,7 +201,7 @@ fn bwrap(mut cmd: Command) -> Command {
     cmd
 }
 
-fn channel() -> Result<String> {
+pub(crate) fn channel() -> Result<String> {
     let toolchain: toml::Table = toml::from_str(include_str!("../../../rust-toolchain.toml"))?;
     Ok(toolchain["toolchain"]["channel"]
         .as_str()
@@ -215,6 +220,24 @@ fn nix_rust() -> Option<PathBuf> {
     })
 }
 
+/// Put the pinned Rust toolchain at `/tools`, where there is one besides the system's. Returns the one from Nix.
+fn bind_rust(cmd: &mut Command, channel: &str) -> Option<PathBuf> {
+    if let Some(root) = nix_rust() {
+        bind(cmd, "--symlink", &root, "/tools");
+        return Some(root);
+    }
+    let rustup = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| storage::home().join(".rustup"));
+    let toolchain = rustup
+        .join("toolchains")
+        .join(format!("{channel}-x86_64-unknown-linux-gnu"));
+    if toolchain.is_dir() {
+        bind(cmd, "--ro-bind", toolchain, "/tools");
+    }
+    None
+}
+
 fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<(Command, u64)> {
     let (mut cmd, limit) = limited(reserve, 0, false)?;
     cmd.args(ENVIRONMENT).args([
@@ -228,8 +251,7 @@ fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<(C
     if let Some(build) = build {
         bind(&mut cmd, "--bind", build, "/build");
     }
-    if let Some(root) = nix_rust() {
-        bind(&mut cmd, "--symlink", &root, "/tools");
+    if let Some(root) = bind_rust(&mut cmd, channel) {
         bind(
             &mut cmd,
             "--ro-bind",
@@ -237,15 +259,6 @@ fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<(C
             "/build/cargo/config.toml",
         );
         return Ok((cmd, limit));
-    }
-    let rustup = std::env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| storage::home().join(".rustup"));
-    let toolchain = rustup
-        .join("toolchains")
-        .join(format!("{channel}-x86_64-unknown-linux-gnu"));
-    if toolchain.is_dir() {
-        bind(&mut cmd, "--ro-bind", toolchain, "/tools");
     }
     if build.is_some() {
         let cargo = std::env::var_os("CARGO_HOME")
@@ -376,7 +389,8 @@ pub fn extract(view: &Path, reserve: u64) -> Result<Command> {
     Ok(cmd)
 }
 
-pub fn radv(
+pub fn mesa(
+    driver: Driver,
     root: &Path,
     archive: &Path,
     patch: &Path,
@@ -388,19 +402,36 @@ pub fn radv(
     bind(&mut cmd, "--ro-bind", archive, "/mesa.tar");
     bind(&mut cmd, "--ro-bind", patch, "/mesa.patch");
     bind(&mut cmd, "--bind", root, "/work");
+    if driver == Driver::Nvk {
+        bind_rust(&mut cmd, &channel()?);
+        // Cargo installs these outside the system's folders.
+        for tool in ["bindgen", "cbindgen"] {
+            if let Some(path) = on_path(tool) {
+                bind(&mut cmd, "--ro-bind", path, format!("/mesa-tools/{tool}"));
+            }
+        }
+    }
+    let downloads = profile.deps.join("mesa/subprojects/packagecache");
+    bind(&mut cmd, "--ro-bind-try", downloads, "/packagecache");
     let jobs = build_jobs(limit, 4);
     cmd.args(ENVIRONMENT).args(["--chdir","/work","--","sh","-ec",r#"
-export PATH="/venv/bin:$PATH"
+export PATH="/venv/bin:/mesa-tools:$PATH"
 mkdir source
 cd source
 tar -xf /mesa.tar
 git apply --no-index --whitespace=nowarn /mesa.patch
+if [ -d /packagecache ]; then
+    cp -r /packagecache subprojects/
+fi
 jobs="$1"
-shift
-/venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix=/deps/mesa-inst "$@"
-ninja -C /work/build -j "$jobs" src/amd/vulkan/libvulkan_radeon.so
-strip --strip-debug -o /work/libvulkan_radeon.so /work/build/src/amd/vulkan/libvulkan_radeon.so
-"#,"radv",&jobs]).args(pengvin_core::mesa::Driver::Radv.meson(&key[..40])).stdout(Stdio::piped());
+install="$2"
+target="$3"
+library="$4"
+shift 4
+/venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix="/deps/$install" "$@"
+ninja -C /work/build -j "$jobs" "$target"
+strip --strip-debug -o "/work/$library" "/work/build/$target"
+"#,driver.id(),&jobs,driver.install_dir(),driver.target(),driver.library()]).args(driver.meson(&key[..40])).stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -536,6 +567,16 @@ pub fn benchmark(
         "/run/opengl-driver",
         "/run/opengl-driver",
     );
+    // NVIDIA's DLSS core only takes libraries whose signature leads to one of the system's certificates.
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ] {
+        bind(&mut cmd, "--ro-bind-try", path, path);
+    }
     for item in fs::read_dir("/dev")?.flatten() {
         let name = item.file_name();
         if name == "dri" || (profile.mesa.is_none() && name.to_string_lossy().starts_with("nvidia")) {
@@ -548,7 +589,7 @@ pub fn benchmark(
         profile.game.canonicalize()?,
         "/title",
     );
-    profile.mount_deps(&mut cmd, work, build.radv.as_ref())?;
+    profile.mount_deps(&mut cmd, work, build.mesa.as_ref())?;
     bind(&mut cmd, "--ro-bind", &build.binary, "/pengvin");
     bind(
         &mut cmd,

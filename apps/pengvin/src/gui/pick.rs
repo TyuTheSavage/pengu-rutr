@@ -11,7 +11,7 @@ use pengvin_gui::slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel
 use pengvin_gui::{Ink, PickWindow, SaveRow};
 
 /// Its input is one line per playthrough (`P<TAB>name`, `A<TAB>name` for the active one) and per save
-/// (`S<TAB>playthrough<TAB>key<TAB>title<TAB>detail`): a long library is past what one argument can hold.
+/// (`S<TAB>playthrough<TAB>key<TAB>title<TAB>detail`), and `B<TAB>position` when Nintendo buttons go by place: a long library is past what one argument can hold.
 #[derive(clap::Args)]
 pub struct Args {}
 
@@ -42,6 +42,7 @@ fn parse(listing: &str) -> (Vec<String>, usize, Vec<Save>) {
                 let row = SaveRow { title: title.into(), detail: detail.into() };
                 saves.push(Save { playthrough, slot: slot.to_owned(), row });
             }
+            (Some("B"), Some("position")) => pengvin_linux::input::set_switch_labels(false),
             _ => {}
         }
     }
@@ -111,7 +112,8 @@ fn pads(
         let start = std::time::Instant::now();
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             let connected: Vec<_> =
-                pads.connected(false).into_iter().filter(|(id, _)| pads.is_readable(*id)).collect();
+                pads.connected(false).into_iter().filter(|(id, _)| pads.is_readable(*id))
+                    .map(|(id, state)| (id, pads.by_label(id, state))).collect();
             let actions = input.poll(start.elapsed(), &connected);
             if !actions.is_empty()
                 && weak.upgrade_in_event_loop(move |ui| actions.into_iter().for_each(|a| steer(&ui, a))).is_err()

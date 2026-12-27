@@ -9,7 +9,7 @@ use pengvin_core::paths;
 use pengvin_gui::locale::en;
 use serde::Deserialize;
 
-use super::details;
+use super::{details, said};
 
 /// A shareable benchmark export in the data folder, named by its run ID.
 pub(super) struct Export {
@@ -235,10 +235,12 @@ pub(super) fn copy_export(source: &Path, destination: &Path) -> Result<(), Strin
     crate::benchmark::export::copy_saved(source, run_id, destination)
 }
 
-/// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`.
-pub(super) fn run(config: Option<&Path>, profile: Option<&str>, mode: crate::benchmark::cli::Mode, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
+/// Runs the checkout's benchmark on `profile`, its events (and the title's output) on `reporter`. Only a performance
+/// run keeps frame generation (`allow_fg`): a recorded frame is the title's own work.
+pub(super) fn run(config: Option<&Path>, profile: Option<&str>, mode: crate::benchmark::cli::Mode, allow_fg: bool, reporter: &crate::run::Reporter) -> Result<std::process::ExitCode, String> {
     let mut cli = crate::benchmark::cli::from_gui(config, profile)?;
     cli.mode = mode;
+    cli.allow_fg = allow_fg && mode == crate::benchmark::cli::Mode::Performance;
     crate::benchmark::cli::run_with(cli, reporter).map_err(|error| error.to_string())
 }
 
@@ -251,9 +253,9 @@ pub(super) fn when(modified: SystemTime) -> String {
 /// (fps, when).
 pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
     let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
-    let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset;
+    let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
-    let preset = details::upscaler(&latest.preset);
+    let preset = latest.setup();
     let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     Some(((latest.fps?, latest.low, latest.when.as_str(), setup), best))
 }
@@ -267,6 +269,11 @@ pub(super) struct Row {
     pub output: String,
     pub fps: Option<f64>,
     pub low: Option<f64>,
+    /// Whether frame generation ran. Part of the setup: the real frames are slower, so such a run is never the best
+    /// of the runs without it.
+    pub generated: bool,
+    /// The average with the generated frames counted, for a run that kept frame generation on.
+    pub shown: Option<f64>,
     pub delta: Option<f64>,
     pub baseline: String,
     pub problem: String,
@@ -274,10 +281,19 @@ pub(super) struct Row {
     pub replay: bool,
 }
 
+impl Row {
+    /// The upscaler and whether frame generation ran, in the window's language.
+    pub fn setup(&self) -> String {
+        let generated = if self.generated { said(en("Frame gen"), &[]) } else { String::new() };
+        [details::upscaler(&self.preset), generated].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
+}
+
 #[derive(Deserialize)]
 struct Header {
     evidence: Evidence,
     statistics: Option<serde_json::Value>,
+    shown: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -373,6 +389,10 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
             let p = header.evidence.provenance;
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
             if let Some(upscaler) = &p.upscaler { row.preset = upscaler.clone(); }
+            if p.frame_generation == Some(true) {
+                row.generated = true;
+                row.shown = header.shown.as_ref().and_then(details::shown_fps);
+            }
             let measured = header.statistics.as_ref().map(details::measurements_from_summary)
                 .or_else(|| details::read(&path).ok().map(|report| report.measurements));
             if let Some(measured) = measured {

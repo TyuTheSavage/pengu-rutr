@@ -1,0 +1,59 @@
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index b3c7b1e..b578219 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -352,6 +352,16 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 			getparam->value = atomic64_read(&uvmm->reused_bytes);
+ 		break;
+ 	}
++	case NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2: {
++		struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
++
++		if (!uvmm || drm->client.device.info.family < NV_DEVICE_INFO_V0_TURING)
++			return -EINVAL;
++		if (getparam->value == 1)
++			WRITE_ONCE(uvmm->wants_ram_in_l2, true);
++		getparam->value = READ_ONCE(uvmm->wants_ram_in_l2);
++		break;
++	}
+ 	case NOUVEAU_GETPARAM_PENGVIN_UNMAPS:
+ 		getparam->value = nouveau_uvmm_unmaps(cli, getparam->value);
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index afbc308..9551374 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -305,7 +305,8 @@ nouveau_uvma_map_at(struct nouveau_uvma *uvma, struct nouveau_mem *mem,
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 offset = uvma->va.gem.offset;
+ 	u64 range = uvma->va.va.range;
+-	const bool cached = READ_ONCE(nouveau_ram_in_l2) &&
++	const bool cached = (READ_ONCE(nouveau_ram_in_l2) ||
++			     READ_ONCE(to_uvmm(uvma)->wants_ram_in_l2)) &&
+ 			    nouveau_gem_object(uvma->va.gem.obj)->migratable;
+ 	u8 mapped_shift = uvma->mapped_shift;
+ 	int ret = -EINVAL;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index 6272436..1bbb8d6 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -18,6 +18,7 @@ struct nouveau_uvmm {
+ 	unsigned int home_late;
+ 	bool placements;
+ 	bool ram_in_l2;
++	bool wants_ram_in_l2;
+ 	bool late_unmaps;
+ 	bool bound;
+ 	u64 zero_end;
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index a53cbf8..4f69457 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -86,6 +86,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE 0x50564704
+ #define NOUVEAU_GETPARAM_PENGVIN_PREEMPTS_GROUPS 0x50564708
+ #define NOUVEAU_GETPARAM_PENGVIN_STRAYS 0x50564709
++#define NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2 0x5056470a
+ #define NOUVEAU_GEM_PLACE_MAX 32
+ 
+ struct drm_nouveau_getparam {

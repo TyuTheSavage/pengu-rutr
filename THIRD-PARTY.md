@@ -507,6 +507,18 @@ translator in the same archives (`spv_mem_impl.h`, `load_guarded_u32`;
 `spv_mem_io.cpp`, `buf_load_partial_n`; `spv_mem_format.cpp`). No code
 is copied. Used with Hufflez's permission.
 
+## Vodka
+
+`crates/pengvin-vk/src/vk/shared_targets.rs` (render targets of the title's transient pool put over each other in
+card memory only where the title has them share a physical page, by no more than the bytes they have in common; the
+floating point formats kept apart; the first aligned start clear of everything placed) follows
+`crates/larp-gpu/src/poolheap.rs` of Vodka by skuza-oss (revision `da4549a`,
+GPL-3.0-or-later), and the forks that file names.
+
+Modified for PengVIn (2026-12-22): Vulkan images in blocks of 128 MiB, laid out in the order of the title's pages and
+planned again once it has made more targets; no tiled resources; the pages come from our unified memory's views; the
+full barrier and the transition from the undefined layout are recorded at the title's own barrier.
+
 ## PS5 Pro graphics preset (Hufflez's Linux build)
 
 From the same archives, with the title's bytes, globals and parser tables found there (no code copied):
@@ -539,6 +551,15 @@ The license text is the SIL Open Font License 1.1 reproduced above under
 
 Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 
+## Noto Sans CJK SC
+
+The main HUD atlas in `crates/pengvin-canvas/src/font.bin` also contains six glyphs
+(运行基准测试) rasterised from Noto Sans CJK SC Regular
+(<https://fonts.google.com/noto/specimen/Noto+Sans+SC>). The SIL Open Font License 1.1
+reproduced above under "Cal Sans" applies to these glyphs.
+
+© 2014-2021 Adobe (http://www.adobe.com/).
+
 ## Inter and JetBrains Mono
 
 `pengvin gui` embeds the Inter typeface (<https://github.com/rsms/inter>, release 4.1) and JetBrains Mono
@@ -567,6 +588,14 @@ Copyright (C) Valve Corporation
 ## DLSSNR-AMD
 
 Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
+
+## lobo claus
+
+His voice in `mods/lobo-claus/sounds/` is made by `mods/lobo-claus/model/voice.py` from the two recordings in
+`mods/lobo-claus/model/birds/`: [Penguin Sounds](https://opengameart.org/content/penguin-sounds) by AntumDeluge, from a
+recording by Bidone, dedicated to the public domain (CC0). He dances to "Jingle Bells" (James Lord Pierpont, 1857),
+which is in the public domain. `mods/lobo-claus/model/prop.py` writes his props in
+the format that vicerpf by 0x000NULL (MIT) describes; none of its code is used.
 
 ## Spotify Radio
 

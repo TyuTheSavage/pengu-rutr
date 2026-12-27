@@ -324,12 +324,14 @@ impl ControllerWorker {
                         .connected(false)
                         .into_iter()
                         .filter(|(id, _)| pads.is_readable(*id))
+                        .map(|(id, state)| (id, pads.by_label(id, state)))
                         .collect();
                     let actions = input.poll(start.elapsed(), &connected);
                     let family = match input.hint_device(&connected) {
                         None => ControllerFamily::Disconnected,
                         Some(id) if pads.is_sony(id) => ControllerFamily::PlayStation,
                         Some(id) if pads.is_nintendo(id) => ControllerFamily::Nintendo,
+                        Some(id) if pads.is_steam(id) => ControllerFamily::Steam,
                         _ => ControllerFamily::Xbox,
                     };
                     if shown_family != Some(family) || !actions.is_empty() {

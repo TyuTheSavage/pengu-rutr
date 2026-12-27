@@ -7,18 +7,22 @@ pub const CHILD_CULL: u32 = 0x0d9e_b586;
 pub const CHILD_SLOTS: u32 = 65536;
 pub const CHILD_PROBES: u32 = 6;
 pub const CHILD_HASH: [u32; 4] = [0x9e37_79b9, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2d];
-const ROOT: usize = 0x21c;
-const COVERED: usize = 0x3658;
+pub(crate) const ROOT: usize = 0x21c;
+pub(crate) const KEY: [u8; 4] = [7, 11, 15, 0];
+pub(crate) const PRIMARY: usize = 0x34d0;
+pub(crate) const COVERED: usize = 0x3658;
 // Immediately after the near ramp and before the far fade and the
 // branch that removes the mesh when billboard weight reaches one.
-const RAMP: usize = 0x37ec;
-const WEIGHT: usize = 0x3830;
+pub(crate) const RAMP: usize = 0x37ec;
+pub(crate) const WEIGHT: usize = 0x3830;
+pub(crate) const SECONDARY: usize = 0x70f0;
+pub(crate) const ENTRY_BYTES: u32 = 20;
 
 pub fn child_cull(id: u32, code: &[u8]) -> bool {
     id == CHILD_CULL
         && code.len() == 37184
-        && code[0x34d0..0x34d4] == 0x7c06_0280u32.to_le_bytes()
-        && code[0x70f0..0x70f4] == 0x7d24_0680u32.to_le_bytes()
+        && code[PRIMARY..PRIMARY + 4] == 0x7c06_0280u32.to_le_bytes()
+        && code[SECONDARY..SECONDARY + 4] == 0x7d24_0680u32.to_le_bytes()
         && code[ROOT..ROOT + 4] == 0x1e04_2102u32.to_le_bytes()
         && code[COVERED..COVERED + 4] == 0x7d24_0c80u32.to_le_bytes()
         && code[RAMP..RAMP + 4] == 0x100c_1106u32.to_le_bytes()
@@ -29,7 +33,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
     match ctx.at as usize {
         // After the primary level is snapped, before the weight test.
         // s18 is the last local slot. s101 is the raw second width.
-        0x34d0 => {
+        PRIMARY => {
             let last = ctx.read_sgpr(18);
             let width = ctx.read_sgpr(101);
             let current = ctx.read_vgpr(3);
@@ -54,7 +58,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
         }
         // The secondary dispatch switches on the source slot and writes
         // source + 1. Route only the complement of LOD0 to the final mesh.
-        0x70f0 => {
+        SECONDARY => {
             let Some(dst) = ctx.child_secondary else { return };
             let current = ctx.read_vgpr(3);
             let b = &mut ctx.b;
@@ -71,7 +75,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
             ctx.write_vgpr(3, source);
         }
         ROOT => {
-            let values = [7, 11, 15, 0].map(|i| ctx.read_vgpr(i));
+            let values = KEY.map(|i| ctx.read_vgpr(i));
             let b = &mut ctx.b;
             let uint = b.ty_u32();
             let zero = b.const_u32(0);
@@ -146,7 +150,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
             let first = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, uint, &[hash, shift]);
             let step = b.emit_res(OP_BITWISE_OR, uint, &[hash, one]);
             let mask = b.const_u32(CHILD_SLOTS - 1);
-            let stride = b.const_u32(20);
+            let stride = b.const_u32(ENTRY_BYTES);
             let eight = b.const_u32(8);
             let byte = b.const_u32(255);
             let base = ctx.pack_u64(lo, hi);
@@ -197,7 +201,7 @@ pub(super) fn fade(ctx: &mut LoweringCtx<'_>) {
                 let d2 = b.bitcast(float, squared);
                 let d = b.glsl(float, GLSL_SQRT, &[d2]);
                 let cutoff = b.bitcast(float, payload);
-                let width = b.const_f32(20.);
+                let width = b.const_f32(super::tree::SPAN);
                 let start = b.emit_res(OP_F_SUB, float, &[cutoff, width]);
                 let delta = b.emit_res(OP_F_SUB, float, &[d, start]);
                 let t = b.emit_res(OP_F_DIV, float, &[delta, width]);

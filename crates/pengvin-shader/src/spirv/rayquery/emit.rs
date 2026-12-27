@@ -2,7 +2,7 @@
 use super::super::cfg::{CfgPlan, Cond, Region, Terminator};
 use super::super::lower::LoweringCtx;
 use super::super::ops::*;
-use super::super::SpirvError;
+use super::super::{LIVING_TOPS, SpirvError};
 use super::*;
 
 const SEQUENTIAL_WALK: &str = "pengvin.sequential_walk";
@@ -14,7 +14,7 @@ fn slot(slots: &mut Vec<Option<u32>>, at: usize) -> &mut Option<u32> {
     &mut slots[at]
 }
 
-fn cb_exec_within_entry(cb: &Callback, wave64: bool) -> bool {
+pub(super) fn cb_exec_within_entry(cb: &Callback, wave64: bool) -> bool {
     use crate::gfx10::effects::{self, Sgprs};
     let is_exec = |op: &Operand| match *op {
         Operand::Scalar { code: 126, dwords } => dwords == if wave64 { 2 } else { 1 },
@@ -67,9 +67,7 @@ fn cb_exec_within_entry(cb: &Callback, wave64: bool) -> bool {
         }
         let written = e.sgpr.write.minus(Sgprs::EXEC);
         let produces_sub = match &fields {
-            Fields::Valu(v)
-                if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") =>
-            {
+            Fields::Valu(v) if name.starts_with("v_cmp_") => {
                 match v.dst {
                     Some(Operand::Scalar { code, dwords })
                         if dwords == if wave64 { 2 } else { 1 }
@@ -475,6 +473,20 @@ impl<'a> LoweringCtx<'a> {
             }
         }
         let c0 = self.b.const_u32(0);
+        if self.opts.ray_lanes() {
+            let mut reads = Vec::with_capacity(kinds.len());
+            for kind in kinds {
+                let vars = self.rq_merged_attr_vars(qidx, kind);
+                for &v in &vars {
+                    self.b.store(v, c0);
+                }
+                reads.push((kind, vars));
+            }
+            if !reads.is_empty() {
+                self.emit_rq_attrs_from_handle(qidx, false, &reads);
+            }
+            return;
+        }
         for kind in kinds {
             let vars = self.rq_merged_attr_vars(qidx, kind);
             for &v in &vars {
@@ -542,6 +554,31 @@ impl<'a> LoweringCtx<'a> {
     fn rq_top_level_structure(&mut self, host_tlas_bda: u32) -> u32 {
         let accel_ty = self.b.ty_acceleration_structure();
         self.b.emit_res(OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, accel_ty, &[host_tlas_bda])
+    }
+
+    /// The structure recorded at the title's address, and whether the host's list says it still lives.
+    fn rq_recorded_top(&mut self, title: u32, list: u64) -> (u32, u32) {
+        let (u32_ty, u64_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_u64(), self.b.ty_bool());
+        // Nothing writes a record or the list while a program that traces runs.
+        let fixed = if self.opts.ray_lanes() { READ_ONLY_BLOCK } else { 0 };
+        let recorded = self.title_ptr(title, u64_ty, 8, 8 | fixed);
+        let address = self.b.load_aligned(u64_ty, recorded, 8);
+        let c8 = self.b.const_u64(8);
+        let row_at = self.b.emit_res(OP_I_ADD, u64_ty, &[title, c8]);
+        let row = self.title_ptr(row_at, u32_ty, 4, 4 | fixed);
+        let row = self.b.load_aligned(u32_ty, row, 4);
+        let last = self.b.const_u32(LIVING_TOPS - 1);
+        let row = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[row, last]);
+        let row = self.b.emit_res(OP_U_CONVERT, u64_ty, &[row]);
+        let offset = self.b.emit_res(OP_I_MUL, u64_ty, &[row, c8]);
+        let list = self.b.const_u64(list);
+        let at = self.b.emit_res(OP_I_ADD, u64_ty, &[list, offset]);
+        let living = self.title_ptr(at, u64_ty, 8, 8 | fixed);
+        let living = self.b.load_aligned(u64_ty, living, 8);
+        let same = self.b.emit_res(OP_I_EQUAL, bool_ty, &[living, address]);
+        let zero = self.b.const_u64(0);
+        let some = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[address, zero]);
+        (address, self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[same, some]))
     }
 
     fn rq_local(&mut self, ty: u32, init: u32, value: u32) -> u32 {
@@ -676,11 +713,24 @@ impl<'a> LoweringCtx<'a> {
 
         let tmax_u32 = self.rq_read_input(q.tmax_src);
         let tmax_f32 = self.b.bitcast(f32_ty, tmax_u32);
-        let tmin_f32 = match q.tmin {
-            TMin::Zero => self.b.const_f32(0.0),
+        // The console only compares each hit's distance with the ray's bounds, so it takes any. A host's query may be
+        // given no negative or NaN bound and no lower one past the upper: a negative lower bound lets every hit through,
+        // as 0 does, and with the others the ray misses. As bits, a negative or NaN bound is past infinity.
+        let infinity = self.b.const_u32(f32::INFINITY.to_bits());
+        let tmax_fits = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[tmax_u32, infinity]);
+        let (tmin_f32, bounds_fit) = match q.tmin {
+            TMin::Zero => (self.b.const_f32(0.0), tmax_fits),
             TMin::Reg(r) => {
-                let u = self.rq_read_reg(r);
-                self.b.bitcast(f32_ty, u)
+                let bits = self.rq_read_reg(r);
+                let magnitude = self.b.const_u32(0x7FFF_FFFF);
+                let magnitude = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, magnitude]);
+                let number = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[magnitude, infinity]);
+                let negative = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[bits, c0]);
+                let clamped = self.b.select(u32_ty, negative, c0, bits);
+                let ordered = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[clamped, tmax_u32]);
+                let fits = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[number, ordered]);
+                let fits = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[fits, tmax_fits]);
+                (self.b.bitcast(f32_ty, clamped), fits)
             }
         };
         let ray_tmax_f32 = if let Some(cap_bits) = self.opts.rq_tmax_cap {
@@ -715,14 +765,11 @@ impl<'a> LoweringCtx<'a> {
             const_ray_flags |= ray_flag::SKIP_AABBS;
         }
         let force_opaque = self.opts.rq_force_opaque
-            && !matches!(
+            && matches!(
                 q.callback.as_ref().map(|cb| cb.commit_decision),
-                Some(CommitDecision::Never)
+                None | Some(CommitDecision::Always)
             );
         if force_opaque {
-            // Compile-time constant FORCE_OPAQUE lets drivers constant-fold traversal flags and
-            // dead-code-eliminate candidate alpha-test loops. Never apply to walks whose callback
-            // intentionally commits nothing (CommitDecision::Never).
             const_ray_flags = (const_ray_flags
                 & !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE))
                 | ray_flag::FORCE_OPAQUE;
@@ -730,6 +777,14 @@ impl<'a> LoweringCtx<'a> {
         let nearest_needed = q.live_outs.iter().any(|&(_, kind)| kind == LiveOutKind::CommittedRayT);
         if nearest_needed {
             const_ray_flags &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        } else if (self.opts.rq_living_tops.is_some() && self.rq.any_hit_answers(qidx))
+            || (self.opts.target.tunes(12) && self.rq.stops_at_hit(qidx, self.wave64))
+        {
+            const_ray_flags |= ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
+        if self.opts.target.ray_triangles {
+            self.b.add_capability(CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR);
+            const_ray_flags |= ray_flag::SKIP_AABBS;
         }
         let const_flags = self.b.const_u32(const_ray_flags);
         let ray_flags = if let Some(df_reg) = q.dyn_ray_flags {
@@ -783,8 +838,19 @@ impl<'a> LoweringCtx<'a> {
                 .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, m_bit]);
         }
 
-        let (host_tlas_bda, has_valid_tlas) = self.title_va_checked(console_tlas_va, 256);
-        if let Some(counter_va) = self.opts.rq_null_tlas_counter {
+        let force_miss = self.opts.rq_null_tlas_counter == Some(0);
+        let (mut host_tlas_bda, mut has_valid_tlas) = if force_miss {
+            (self.b.const_u64(0), c_false)
+        } else {
+            self.title_va_checked(console_tlas_va, 256)
+        };
+        let named = has_valid_tlas;
+        if let Some(list) = self.opts.rq_living_tops.filter(|_| !force_miss) {
+            let living;
+            (host_tlas_bda, living) = self.rq_recorded_top(console_tlas_va, list);
+            has_valid_tlas = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[named, living]);
+        }
+        if let Some(counter_va) = self.opts.rq_null_tlas_counter.filter(|&va| va != 0) {
             let not_valid = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[has_valid_tlas]);
             let null_active = self
                 .b
@@ -794,7 +860,11 @@ impl<'a> LoweringCtx<'a> {
             self.b.selection_merge(after_cnt);
             self.b.branch_cond(null_active, cnt_lbl, after_cnt);
             self.b.label(cnt_lbl);
-            let at = self.b.const_u64(counter_va);
+            let mut at = self.b.const_u64(counter_va);
+            if self.opts.rq_living_tops.is_some() {
+                let dead = self.b.const_u64(counter_va + 4);
+                at = self.b.select(u64_ty, named, dead, at);
+            }
             let word = self.title_word(at);
             let scope = self.b.const_u32(SCOPE_DEVICE);
             let order = self.b.const_u32(MEM_SEM_NONE);
@@ -804,7 +874,7 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
         }
         // After the null count: a part switched off is not a title fault.
-        let has_valid_tlas = match self.opts.rq_part_off {
+        let has_valid_tlas = match self.opts.rq_part_off.filter(|_| !force_miss) {
             Some((word_va, bit)) => {
                 let at = self.b.const_u64(word_va);
                 let word = self.title_word(at);
@@ -816,6 +886,14 @@ impl<'a> LoweringCtx<'a> {
             }
             None => has_valid_tlas,
         };
+        let has_valid_tlas = if self.opts.target.tunes(12) {
+            let visible = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cull_mask, c0]);
+            self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[has_valid_tlas, visible])
+        } else {
+            has_valid_tlas
+        };
+        // As with no structure, the query is not begun and the ray misses.
+        let has_valid_tlas = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[has_valid_tlas, bounds_fit]);
         let can_trace = self
             .b
             .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, has_valid_tlas]);
@@ -1028,7 +1106,11 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(chk_tri_lbl);
             let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-            let is_tri = self.rq_is_triangle(rq_var, c_cand, RQ_CANDIDATE_TRIANGLE);
+            let is_tri = if self.opts.target.ray_triangles {
+                c_true
+            } else {
+                self.rq_is_triangle(rq_var, c_cand, RQ_CANDIDATE_TRIANGLE)
+            };
             self.b.store(cand_is_tri_var, is_tri);
             self.b.branch(after_chk_tri);
 
@@ -1039,7 +1121,12 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
 
             let lane_more_now = self.b.load(bool_ty, lane_more_var);
-            let (any_more, _, _) = self.rq_any_lane(lane_more_now)?;
+            let apart = self.opts.ray_lanes() && !self.w64.active() && q.lanes_stand_alone();
+            let any_more = if apart { lane_more_now } else { self.rq_any_lane(lane_more_now)?.0 };
+            let limit = self.ray_limit(None);
+            let (within, turn) = self.within_limit(any_more, limit);
+            self.report_ended_loop(any_more, turn.as_ref());
+            let any_more = within;
             let stay_lbl = self.b.alloc_id();
             self.b.selection_merge(stay_lbl);
             self.b.branch_cond(any_more, stay_lbl, loop_merge);
@@ -1048,7 +1135,8 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
 
             let cand_tri_now = self.b.load(bool_ty, cand_is_tri_var);
-            let (any_cb, cb_lo, cb_hi) = self.rq_any_lane(cand_tri_now)?;
+            let (any_cb, mut cb_lo, mut cb_hi) =
+                if apart { (cand_tri_now, c0, c0) } else { self.rq_any_lane(cand_tri_now)? };
             let run_cb_lbl = self.b.alloc_id();
             let after_cb = self.b.alloc_id();
             self.b.selection_merge(after_cb);
@@ -1056,6 +1144,9 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(run_cb_lbl);
             self.invalidate_cache();
+            if apart {
+                (cb_lo, cb_hi) = self.rq_wave_ballot(c_true)?;
+            }
             self.write_sgpr(126, cb_lo);
             if self.wave64 {
                 self.write_sgpr(127, cb_hi);
@@ -1330,11 +1421,14 @@ impl<'a> LoweringCtx<'a> {
             let more = self
                 .b
                 .emit_res(OP_RAY_QUERY_PROCEED_KHR, bool_ty, &[rq_var]);
+            let limit = self.ray_limit(None);
+            let (within, turn) = self.within_limit(more, limit);
             self.b.loop_merge(p_merge, p_cont);
-            self.b.branch_cond(more, p_cont, p_merge);
+            self.b.branch_cond(within, p_cont, p_merge);
             self.b.label(p_cont);
             self.b.branch(p_hdr);
             self.b.label(p_merge);
+            self.report_ended_loop(more, turn.as_ref());
             self.b.branch(after_trace);
 
             self.b.label(after_trace);
@@ -1619,8 +1713,10 @@ impl<'a> LoweringCtx<'a> {
         let keep = self
             .b
             .emit_res(OP_U_LESS_THAN, bool_ty, &[cur_pc, n_blocks_c]);
+        let limit = self.ray_limit(Some((&sub.cfg, 0)));
+        let (within, turn) = self.within_limit(keep, limit);
         self.b.loop_merge(loop_merge, loop_cont);
-        self.b.branch_cond(keep, loop_body, loop_merge);
+        self.b.branch_cond(within, loop_body, loop_merge);
 
         self.b.label(loop_body);
         let sw_merge = self.b.alloc_id();
@@ -1675,6 +1771,7 @@ impl<'a> LoweringCtx<'a> {
 
         self.b.label(loop_merge);
         self.invalidate_cache();
+        self.report_ended_loop(keep, turn.as_ref());
         Ok(())
     }
 
@@ -1771,8 +1868,15 @@ impl<'a> LoweringCtx<'a> {
                 self.b.branch(hdr);
                 self.b.label(hdr);
                 self.invalidate_cache();
-                self.b.loop_merge(merge, cont);
-                self.b.branch(entry);
+                let limit = self.ray_limit(super::super::wave64::region_entry_block(body).map(|b| (&sub.cfg, b)));
+                if let Some(limit) = limit {
+                    self.cap_structured_loop(limit, body, [entry, merge, cont]);
+                    self.callback_leave(on_var);
+                    self.b.branch(merge);
+                } else {
+                    self.b.loop_merge(merge, cont);
+                    self.b.branch(entry);
+                }
                 self.b.label(entry);
                 self.invalidate_cache();
                 self.loops.push((merge, cont, false));
@@ -1791,6 +1895,9 @@ impl<'a> LoweringCtx<'a> {
                 if broke {
                     self.callback_join(joined)?;
                     Ok(false)
+                } else if limit.is_some() {
+                    self.b.branch(cb_done);
+                    Ok(true)
                 } else {
                     self.b.unreachable();
                     Ok(true)
@@ -1983,13 +2090,13 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
-    fn emit_rq_attr_from_handle(
-        &mut self,
-        qidx: usize,
-        candidate: bool,
-        kind: AttrKind,
-        out_vars: &[u32],
-    ) {
+    fn emit_rq_attr_from_handle(&mut self, qidx: usize, candidate: bool, kind: AttrKind, out_vars: &[u32]) {
+        let mut vars = [0; 4];
+        vars[..out_vars.len()].copy_from_slice(out_vars);
+        self.emit_rq_attrs_from_handle(qidx, candidate, &[(kind, vars)]);
+    }
+
+    fn emit_rq_attrs_from_handle(&mut self, qidx: usize, candidate: bool, reads: &[(AttrKind, [u32; 4])]) {
         let rq_var = self.rq_var(qidx);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -2011,7 +2118,7 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(hit_lbl);
             self.invalidate_cache();
-            self.emit_rq_attr_getter(rq_var, inter, kind, out_vars);
+            self.emit_rq_attr_getters(rq_var, inter, reads);
             self.b.branch(merge_lbl);
             self.b.label(merge_lbl);
             self.invalidate_cache();
@@ -2041,7 +2148,7 @@ impl<'a> LoweringCtx<'a> {
 
         self.b.label(hit_lbl);
         self.invalidate_cache();
-        self.emit_rq_attr_getter(rq_var, inter, kind, out_vars);
+        self.emit_rq_attr_getters(rq_var, inter, reads);
         self.b.branch(merge_lbl);
         self.b.label(merge_lbl);
         self.b.branch(outer_merge);
@@ -2055,12 +2162,22 @@ impl<'a> LoweringCtx<'a> {
         self.b.store(out, v);
     }
 
+    fn emit_rq_attr_getters(&mut self, rq_var: u32, inter: u32, reads: &[(AttrKind, [u32; 4])]) {
+        let (mut matrix, mut corners) = (None, None);
+        for (kind, out_vars) in reads {
+            let out_vars: Vec<u32> = out_vars.iter().copied().filter(|&var| var != 0).collect();
+            self.emit_rq_attr_getter(rq_var, inter, *kind, &out_vars, (&mut matrix, &mut corners));
+        }
+    }
+
+    /// `matrix` and `corners` are the ones already read in this block.
     fn emit_rq_attr_getter(
         &mut self,
         rq_var: u32,
         inter: u32,
         kind: AttrKind,
         out_vars: &[u32],
+        (matrix, corners): (&mut Option<u32>, &mut Option<u32>),
     ) {
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
@@ -2101,11 +2218,9 @@ impl<'a> LoweringCtx<'a> {
             ),
             AttrKind::ObjToWorldRow(row) => {
                 let mat_ty = self.b.ty_mat4x3_f32();
-                let o2w = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
-                    mat_ty,
-                    &[rq_var, inter],
-                );
+                let o2w = *matrix.get_or_insert_with(|| {
+                    self.b.emit_res(OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR, mat_ty, &[rq_var, inter])
+                });
                 let r = u32::from(row.min(2));
                 for (col, &var) in out_vars.iter().enumerate().take(4) {
                     let f = self.b.composite_extract_chain(f32_ty, o2w, &[col as u32, r]);
@@ -2117,11 +2232,13 @@ impl<'a> LoweringCtx<'a> {
                 self.rq_enable_position_fetch();
                 let vec3_ty = self.b.ty_vec(f32_ty, 3);
                 let arr3_ty = self.b.ty_array(vec3_ty, 3);
-                let verts = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_TRIANGLE_VERTEX_POSITIONS_KHR,
-                    arr3_ty,
-                    &[rq_var, inter],
-                );
+                let verts = *corners.get_or_insert_with(|| {
+                    self.b.emit_res(
+                        OP_RAY_QUERY_GET_INTERSECTION_TRIANGLE_VERTEX_POSITIONS_KHR,
+                        arr3_ty,
+                        &[rq_var, inter],
+                    )
+                });
                 let v = u32::from(vidx.min(2));
                 for (comp, &var) in out_vars.iter().enumerate().take(3) {
                     let f = self.b.composite_extract_chain(f32_ty, verts, &[v, comp as u32]);

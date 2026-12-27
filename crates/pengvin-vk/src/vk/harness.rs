@@ -13,6 +13,7 @@ use super::VkError;
 pub struct Runner {
     ctx: &'static VkContext,
     layout: PipelineLayout<'static>,
+    on_cpu: pengvin_probe::Mutex<std::collections::HashMap<VkDeviceMemory, usize>>,
 }
 
 pub struct Native(Compute);
@@ -51,7 +52,7 @@ impl Runner {
     pub fn with_set_layouts(ctx: &'static VkContext, sets: &[VkDescriptorSetLayout]) -> Result<Self, VkError> {
         let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_COMPUTE_BIT, offset: 0, size: 256 };
         let layout = ctx.pipeline_layout(sets, &[range])?;
-        Ok(Self { ctx, layout })
+        Ok(Self { ctx, layout, on_cpu: Default::default() })
     }
 
     pub fn context(&self) -> &'static VkContext {
@@ -318,16 +319,28 @@ impl Runner {
     }
 
     pub fn unplace(&self, at: u64, len: usize) -> Result<(), VkError> {
+        if self.ctx.on_cpu() {
+            return match unsafe { libc::munmap(at as *mut c_void, len) } {
+                0 => Ok(()),
+                _ => Err(VkError::InvalidArgument(format!("munmap at {at:#x}: {}", std::io::Error::last_os_error()))),
+            };
+        }
         let anchor = self.ctx.um_anchor()?;
         self.ctx.alias_unmap(anchor, at as *mut c_void, len as u64, 0)?;
         self.ctx.alias_bind(None, 0, len as u64, at as *mut c_void)
     }
 
     pub fn declare(&self, space: (u64, u64)) -> Result<(), VkError> {
+        if self.ctx.on_cpu() {
+            return Ok(());
+        }
         self.ctx.declare_identity_space(space.0 as usize, (space.1 - space.0) as usize, false).map(|_| ())
     }
 
     pub fn declare_with_bvh64(&self, space: (u64, u64)) -> Result<bool, VkError> {
+        if self.ctx.on_cpu() {
+            return Ok(false);
+        }
         self.ctx.declare_identity_space(space.0 as usize, (space.1 - space.0) as usize, true)
     }
 
@@ -355,10 +368,27 @@ impl Runner {
         VkError::check("vkAllocateMemory(harness)", unsafe {
             (ctx.dev.allocate_memory)(ctx.device, &info, std::ptr::null(), &mut memory)
         })?;
+        if ctx.on_cpu() {
+            let mut mapped = std::ptr::null_mut();
+            VkError::check("vkMapMemory(harness)", unsafe {
+                (ctx.dev.map_memory)(ctx.device, memory, 0, VK_WHOLE_SIZE, 0, &mut mapped)
+            })?;
+            self.on_cpu.lock().unwrap().insert(memory, mapped as usize);
+        }
         Ok(memory)
     }
 
     fn show(&self, memory: VkDeviceMemory, offset: u64, len: usize, at: u64) -> Result<(), VkError> {
+        if let Some(&mapped) = self.on_cpu.lock().unwrap().get(&memory) {
+            let again = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+            let from = (mapped + offset as usize) as *mut c_void;
+            let shown = unsafe { libc::mremap(from, 0, len.next_multiple_of(4096), again, at as *mut c_void) };
+            return if shown as u64 == at {
+                Ok(())
+            } else {
+                Err(VkError::InvalidArgument(format!("memory at {at:#x}: {}", std::io::Error::last_os_error())))
+            };
+        }
         let out = self.ctx.alias_map(memory, offset, len as u64, at as *mut c_void, 0, VK_MEMORY_ALIAS_READ_WRITE_RADV)?;
         if out as u64 != at {
             return Err(VkError::InvalidArgument(format!("memory asked at {at:#x} landed at {:#x}", out as u64)));

@@ -281,7 +281,12 @@ pub fn save_enabled_override(root: &Path, mod_id: &str, enabled: bool) -> Result
 
 /// Whether `<root>/.pengvin/state.toml` switches `mod_id` on, whether or not the mod is in `<root>`.
 pub fn switched_on(root: &Path, mod_id: &str) -> bool {
-    load_state(root).enabled.get(mod_id).copied().unwrap_or(false)
+    switch(root, mod_id).unwrap_or(false)
+}
+
+/// What `<root>/.pengvin/state.toml` says of `mod_id`, whether or not the mod is in `<root>`.
+pub fn switch(root: &Path, mod_id: &str) -> Option<bool> {
+    load_state(root).enabled.get(mod_id).copied()
 }
 
 impl StateFile {

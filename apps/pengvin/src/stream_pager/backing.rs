@@ -37,6 +37,10 @@ pub(crate) const GRAIN: usize = 2 << 20;
 
 pub(crate) trait Views {
     fn pool(&mut self, len: usize) -> Option<u32>;
+    /// A block's pool whose one memory is the card's, while the card has room for it.
+    fn card_block(&mut self) -> Option<u32>;
+    /// Whether a block's pool got its one memory on the card.
+    fn lives_on_card(&self, pool: u32) -> bool;
     fn shared_streaming_pool(&mut self, _len: usize) -> Option<u32> {
         None
     }
@@ -64,8 +68,15 @@ pub(crate) trait Views {
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
     /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
+    fn bind_live(&mut self, a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind;
     /// Shows the card the block's RAM again at `b`; false when the card memory would not go.
     fn unbind_vram(&mut self, b: usize) -> bool;
+    fn unbind_many(&mut self, blocks: &[usize]) -> Vec<bool> {
+        blocks.iter().map(|&b| self.unbind_vram(b)).collect()
+    }
+    fn shows_whole(&self) -> bool {
+        false
+    }
     /// Window-B addresses of bound blocks in the slab chosen for evacuation under `Pressure::Drain`.
     fn drain_vram_blocks(&self) -> Vec<usize> {
         Vec::new()
@@ -79,6 +90,25 @@ pub(crate) struct UnifiedMemory;
 /// maps its store for the CPU, which on the title's thread under its pager lock held the other
 /// title threads (bench 20261209-235023: 81 ms of each 100 ms of hitch frames).
 static STOCK: std::sync::Mutex<[Vec<u32>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+/// Blocks in card memory made ahead the same way, where the card's blocks live there.
+static CARD_STOCK: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+const CARD_AHEAD: usize = 32;
+
+/// Bytes the card is short of for the blocks made ahead. While it is, idle blocks there are given back
+/// and none are made ahead.
+pub(super) fn card_shortage() -> usize {
+    um::card_home_shortage((CARD_AHEAD * GRAIN) as u64) as usize
+}
+
+pub(super) fn stray_limit() -> usize {
+    const AT_ONCE: usize = 8;
+    if um::home_fits((AT_ONCE * GRAIN) as u64) { AT_ONCE } else { 0 }
+}
+
+fn make_card_block() -> Option<u32> {
+    um::pool(GRAIN as u64, true, true, um::Origin::TitlePages).map(|(id, _)| id)
+}
+
 /// Pools taken from the stock, and made on the spot because it was empty.
 static STOCK_TAKEN: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -174,6 +204,14 @@ impl StockPlan {
                 }
             }
         }
+        let ready = CARD_STOCK.lock().unwrap_or_else(|e| e.into_inner()).len();
+        for _ in ready..if um::shared() { CARD_AHEAD } else { 0 } {
+            if card_shortage() != 0 {
+                break;
+            }
+            let Some(id) = make_card_block() else { break };
+            CARD_STOCK.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        }
         if self.previous_blocks.is_some() || (self.adaptive && extra_blocks != 0 && !integrated && available > blocks) {
             self.previous_blocks = Some(available);
         }
@@ -252,6 +290,15 @@ impl Views for UnifiedMemory {
         um::pool(len as u64, false, true, um::Origin::TitlePages).map(|(id, _)| id)
     }
 
+    fn card_block(&mut self) -> Option<u32> {
+        let ready = CARD_STOCK.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        ready.or_else(make_card_block)
+    }
+
+    fn lives_on_card(&self, pool: u32) -> bool {
+        um::lives_on_card(pool)
+    }
+
     /// The CPU's view is mapped at once; the card's is staged for the next queue point (the
     /// title's next submission binds it before its work runs), as the stock pager's page-mapping
     /// copies were applied by our queue and not on the title's thread under its pager lock.
@@ -260,6 +307,9 @@ impl Views for UnifiedMemory {
     }
 
     fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        if um::joins_binds() {
+            return self.show(pool, offset, at, len);
+        }
         um::show_pages_later(pool, offset as u64, len, at)
     }
 
@@ -311,24 +361,40 @@ impl Views for UnifiedMemory {
         pengvin_gpu::pager_vram::bind(b)
     }
 
+    fn bind_live(&mut self, a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind {
+        super::vram::bind_live(a, b)
+    }
+
     fn unbind_vram(&mut self, b: usize) -> bool {
-        match pengvin_gpu::pager_vram::unbind(b) {
-            pengvin_gpu::pager_vram::Unbound::Restored => true,
-            pengvin_gpu::pager_vram::Unbound::Refused => false,
-            pengvin_gpu::pager_vram::Unbound::NotBound => {
-                // The backing's account and the card memory's disagree: the card shows RAM there,
-                // which is what an unbind wants, but a bind was lost somewhere.
-                tracing::error!(
-                    b = format_args!("{b:#x}"),
-                    "stream pager: a block marked in card memory had none bound"
-                );
-                true
-            }
-        }
+        shows_ram(b, pengvin_gpu::pager_vram::unbind(b))
+    }
+
+    fn unbind_many(&mut self, blocks: &[usize]) -> Vec<bool> {
+        blocks.iter().zip(pengvin_gpu::pager_vram::unbind_all(blocks)).map(|(&b, unbound)| shows_ram(b, unbound)).collect()
+    }
+
+    fn shows_whole(&self) -> bool {
+        um::shows_whole_blocks()
     }
 
     fn drain_vram_blocks(&self) -> Vec<usize> {
         pengvin_gpu::pager_vram::drain_slab_blocks()
+    }
+}
+
+fn shows_ram(b: usize, unbound: pengvin_gpu::pager_vram::Unbound) -> bool {
+    match unbound {
+        pengvin_gpu::pager_vram::Unbound::Restored => true,
+        pengvin_gpu::pager_vram::Unbound::Refused => false,
+        pengvin_gpu::pager_vram::Unbound::NotBound => {
+            // The backing's account and the card memory's disagree: the card shows RAM there,
+            // which is what an unbind wants, but a bind was lost somewhere.
+            tracing::error!(
+                b = format_args!("{b:#x}"),
+                "stream pager: a block marked in card memory had none bound"
+            );
+            true
+        }
     }
 }
 
@@ -354,6 +420,8 @@ struct PagePool {
 #[derive(Clone, Copy, Debug)]
 struct Block {
     pool: Option<u32>,
+    /// The pool's one memory is the card's.
+    homed: bool,
     shared_streaming: bool,
     /// 64 KiB pages of live extents in it.
     live: u32,
@@ -411,6 +479,8 @@ pub(crate) struct ProviderBacking<V = UnifiedMemory> {
     /// Placed chunks' blocks are bound to card memory at B.
     vram: bool,
     cpu_in_ram: bool,
+    /// Blocks for the card are card memory, at A and B alike.
+    homed: bool,
     /// When the driver last refused a bind ([`VRAM_BIND_PAUSE`]).
     bind_refused: Option<Instant>,
     counts: BackingCounts,
@@ -521,6 +591,7 @@ impl<V: Views> ProviderBacking<V> {
             reserve_next: false,
             vram: false,
             cpu_in_ram: false,
+            homed: false,
             bind_refused: None,
             counts: BackingCounts::default(),
             retiring: std::sync::Arc::default(),
@@ -662,7 +733,12 @@ impl<V: Views> ProviderBacking<V> {
             None
         } else {
             self.counts.calls += 1;
-            let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
+            let made = if len == GRAIN && self.wants_home(kind) {
+                self.views.card_block()
+            } else {
+                shared.or_else(|| self.views.pool(len))
+            };
+            let Some(pool) = made else {
                 self.counts.refused_pools += 1;
                 return false;
             };
@@ -674,6 +750,7 @@ impl<V: Views> ProviderBacking<V> {
             index,
             Block {
                 pool,
+                homed: self.homed && pool.is_some_and(|pool| self.views.lives_on_card(pool)),
                 shared_streaming: shared.is_some(),
                 live: 0,
                 idle_since: self.clock,
@@ -708,9 +785,19 @@ impl<V: Views> ProviderBacking<V> {
         self.cpu_in_ram && kind == Kind::Cpu
     }
 
+    /// Makes the card's blocks in card memory from now on: only before any block is made.
+    pub(crate) fn home_on_card(&mut self) -> bool {
+        self.homed = self.blocks.is_empty();
+        self.homed
+    }
+
+    fn wants_home(&self, kind: Kind) -> bool {
+        self.homed && kind != Kind::Cpu
+    }
+
     /// The kind the pages a reserved range maps are backed as: a range's.
     fn reserved_kind(&self) -> Kind {
-        if self.vram { Kind::Range } else { Kind::Gpu }
+        if self.vram || self.homed { Kind::Range } else { Kind::Gpu }
     }
 
     /// Whether a block holding chunks of `kind` is in card memory.
@@ -731,7 +818,8 @@ impl<V: Views> ProviderBacking<V> {
         let range = self.block_range(index);
         let paused = self.bind_refused.is_some_and(|at| at.elapsed() < VRAM_BIND_PAUSE);
         let bind = if range.len() == GRAIN && !paused {
-            self.views.bind_vram(self.twin(range.start))
+            let b = self.twin(range.start);
+            if self.blocks[&index].live == 0 { self.views.bind_vram(b) } else { self.views.bind_live(range.start, b) }
         } else {
             Bind::NoMemory
         };
@@ -786,49 +874,71 @@ impl<V: Views> ProviderBacking<V> {
             .map(|(&index, _)| index)
             .take(most)
             .collect();
-        let mut done = 0;
-        for index in idle {
-            done += usize::from(self.reclaim(index));
-        }
+        let mut done = self.reclaim(&idle);
         // Under Drain, once no empty blocks remain, evacuate the bound live blocks of the
         // sparsest slab back to RAM so `release_free_slabs` can actually return VRAM to the driver.
         if pressure == Pressure::Drain && done < most {
-            for b in self.views.drain_vram_blocks() {
-                if done >= most {
-                    break;
-                }
-                if b < self.card.start || b >= self.card.end || !(b - self.card.start).is_multiple_of(GRAIN) {
-                    continue;
-                }
-                let index = (b - self.card.start) / GRAIN;
-                let Some(block) = self.blocks.get(&index) else {
-                    continue;
-                };
-                if block.vram && !block.stuck {
-                    done += usize::from(self.reclaim(index));
-                }
-            }
+            let sparse: Vec<usize> = self
+                .views
+                .drain_vram_blocks()
+                .into_iter()
+                .filter(|b| self.card.contains(b) && (b - self.card.start).is_multiple_of(GRAIN))
+                .map(|b| (b - self.card.start) / GRAIN)
+                .filter(|index| self.blocks.get(index).is_some_and(|block| block.vram && !block.stuck))
+                .take(most - done)
+                .collect();
+            done += self.reclaim(&sparse);
         }
         done
     }
 
-    fn reclaim(&mut self, index: usize) -> bool {
-        if !self.unbind_block(index) {
-            return false;
+    fn in_ram(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.blocks.iter().filter(|&(&index, block)| {
+            self.wants_vram(block.kind)
+                && block.live != 0
+                && block.pool.is_some()
+                && block.shown == u32::MAX
+                && !(block.vram || block.stuck || block.shared_streaming)
+                && self.block_range(index).len() == GRAIN
+        }).map(|(&index, block)| (index, block.live))
+    }
+
+    pub(crate) fn blocks_in_ram(&self) -> usize {
+        self.in_ram().count()
+    }
+
+    pub(crate) fn return_block(&mut self) -> bool {
+        let fullest = self.in_ram().max_by_key(|&(_, live)| live);
+        fullest.is_some_and(|(index, _)| self.bind_block(index))
+    }
+
+    fn reclaim(&mut self, indices: &[usize]) -> usize {
+        let blocks: Vec<usize> = indices.iter().map(|index| self.card.start + index * GRAIN).collect();
+        let unbound = self.views.unbind_many(&blocks);
+        let mut done = 0;
+        for (&index, unbound) in indices.iter().zip(unbound) {
+            if self.unbound(index, unbound) {
+                self.blocks.get_mut(&index).unwrap().reclaimed = true;
+                self.counts.vram_reclaimed += 1;
+                done += 1;
+            }
         }
-        self.blocks.get_mut(&index).unwrap().reclaimed = true;
-        self.counts.vram_reclaimed += 1;
-        true
+        done
     }
 
     /// Shows the card block `index`'s RAM again. A block whose card memory would not go is stuck:
     /// the RAM may still be shown there at a later flush of the card's binds, so what the card
     /// reads there is not known, and the card memory is kept out of use.
     fn unbind_block(&mut self, index: usize) -> bool {
+        let unbound = self.views.unbind_vram(self.card.start + index * GRAIN);
+        self.unbound(index, unbound)
+    }
+
+    fn unbound(&mut self, index: usize, unbound: bool) -> bool {
         let at = self.block_range(index).start;
         let block = self.blocks.get_mut(&index).unwrap();
         self.counts.calls += 1;
-        if !self.views.unbind_vram(self.card.start + (at - self.cpu.start)) {
+        if !unbound {
             block.stuck = true;
             self.counts.vram_unbind_failed += 1;
             tracing::error!(
@@ -847,6 +957,22 @@ impl<V: Views> ProviderBacking<V> {
     /// memory that RAM chunks now use is unbound. Blocks wanting card memory are bound after
     /// their show.
     fn ready_memory(&mut self, blocks: Range<usize>, kind: Kind) -> bool {
+        if self.homed {
+            for index in blocks {
+                let at = self.block_range(index).start;
+                let Some(&Block { live: 0, idle_since, kind: held, .. }) = self.blocks.get(&index) else {
+                    continue;
+                };
+                if self.wants_home(held) != self.wants_home(kind) {
+                    // It is made again in the other memory.
+                    self.trim(Victim::Block(index, idle_since));
+                } else if held != kind {
+                    self.blocks.get_mut(&index).unwrap().kind = kind;
+                    mem::far::read_through(at, GRAIN, kind == Kind::Gpu);
+                }
+            }
+            return true;
+        }
         if !self.vram && !self.cpu_in_ram {
             return true;
         }
@@ -942,6 +1068,10 @@ impl<V: Views> ProviderBacking<V> {
             if !shown {
                 return false;
             }
+            // The card only reads placed chunks, or the title never looks at what it writes there.
+            if self.homed && self.blocks[&index].kind == Kind::Gpu {
+                mem::far::read_through(at, len, true);
+            }
             let bits = if pages == 32 {
                 u32::MAX
             } else {
@@ -993,7 +1123,9 @@ impl<V: Views> ProviderBacking<V> {
                 self.handed_again(page, bytes);
             }
             // A block in card memory is bound whole: shown whole first.
-            let whole = want_vram || self.wants_ram(kind);
+            let whole = want_vram
+                || self.wants_ram(kind)
+                || self.views.shows_whole() && self.pages.range(range.clone()).next().is_none();
             let (show_from, show_to) = if whole { (range.start, range.end) } else { (from, to) };
             if !self.show_part(index, show_from, show_to) {
                 return false;
@@ -1322,12 +1454,14 @@ impl<V: Views> ProviderBacking<V> {
         self.cap = cap.max(GRAIN);
     }
 
-    pub(crate) fn cold_blocks(&self, limit: usize, ram_short: bool) -> Vec<Victim> {
+    /// Up to `limit` blocks never used or long unused (or any idle block when `urgent`), whose
+    /// memory is the card's (`on_card`) or RAM.
+    pub(crate) fn cold_blocks(&self, limit: usize, on_card: bool, ram_short: bool, urgent: bool) -> Vec<Victim> {
         let now = Instant::now();
         let mut idle: Vec<_> = self.blocks.iter()
             .filter(|(_, b)| {
-                b.live == 0 && !b.stuck && (ram_short || b.pool.is_some())
-                    && (!b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
+                b.live == 0 && !b.stuck && b.homed == on_card && (ram_short || b.pool.is_some())
+                    && (urgent || !b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
             })
             .collect();
         if idle.len() > limit {
@@ -1339,6 +1473,20 @@ impl<V: Views> ProviderBacking<V> {
             idle.truncate(limit);
         }
         idle.into_iter().map(|(&index, b)| Victim::Block(index, b.idle_since)).collect()
+    }
+
+    pub(crate) fn strays(&self, limit: usize) -> Vec<Victim> {
+        if !self.homed {
+            return Vec::new();
+        }
+        self.blocks
+            .iter()
+            .filter(|&(&index, b)| {
+                b.live == 0 && !b.stuck && !b.homed && self.wants_home(b.kind) && self.block_range(index).len() == GRAIN
+            })
+            .take(limit)
+            .map(|(&index, b)| Victim::Block(index, b.idle_since))
+            .collect()
     }
 
     /// Up to `n` idle pools (blocks no live page uses, page pools not mapped), idle longest
@@ -1903,6 +2051,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         pools: Vec<u32>,
+        /// The pools made in card memory.
+        on_card: Vec<u32>,
         shown: BTreeMap<usize, (u32, usize)>,
         next: u32,
         refuse_pool: bool,
@@ -1946,6 +2096,16 @@ mod tests {
             self.next += 1;
             self.pools.push(self.next);
             Some(self.next)
+        }
+
+        fn card_block(&mut self) -> Option<u32> {
+            let pool = self.pool(GRAIN);
+            self.on_card.extend(pool);
+            pool
+        }
+
+        fn lives_on_card(&self, pool: u32) -> bool {
+            self.on_card.contains(&pool)
         }
 
         fn show(&mut self, pool: u32, _: usize, at: usize, len: usize) -> bool {
@@ -1992,6 +2152,10 @@ mod tests {
             self.vram_calls.push((true, b));
             assert!(self.bound.insert(b));
             Bind::Bound
+        }
+
+        fn bind_live(&mut self, _a: usize, b: usize) -> Bind {
+            self.bind_vram(b)
         }
 
         fn unbind_vram(&mut self, b: usize) -> bool {

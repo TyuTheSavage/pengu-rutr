@@ -1,4 +1,5 @@
 import { Ink, Locale, GraphicsHelp, ImpactLabel, Modal, Action, ActionKind, Caption, IconButton, ScrollView, SectionTitle, Select, Slider, TextField, Segmented } from "kit.slint";
+import { LogPane } from "log.slint";
 
 export struct SetupChoice { key: string, label: string, options: [string], selected: int, enabled: bool }
 export struct GraphicsChange { key: string, label: string, before: string, after: string }
@@ -172,6 +173,10 @@ export component OptimizerModal inherits Modal {
     in property <bool> stopping;
     in property <bool> force-available;
     in property <string> status;
+    in property <string> output;
+    in property <int> output-source;
+    property <bool> show-log;
+    changed running => { root.show-log = false; }
     in property <int> cancel;
     callback stop();
     callback force-stop();
@@ -208,7 +213,10 @@ export component OptimizerModal inherits Modal {
                 }
                 if !Optimizer.reviewing: Setup {}
                 if !Optimizer.reviewing: Rectangle { vertical-stretch: 1; }
-                if Optimizer.reviewing: Review {}
+                if Optimizer.reviewing && !root.show-log: Review {}
+                if root.show-log: LogPane {
+                    vertical-stretch: 1; name: Locale.t("Benchmark log"); text: root.output; source: root.output-source;
+                }
                 if Optimizer.note != "": Text { text: Locale.t(Optimizer.note); color: Ink.warn-text; font-size: Ink.label-size; wrap: word-wrap; }
                 if !Optimizer.reviewing: HorizontalLayout {
                     alignment: end; spacing: Ink.space-2;
@@ -221,6 +229,10 @@ export component OptimizerModal inherits Modal {
                         horizontal-stretch: 1; spacing: Ink.space-1;
                         SectionTitle { text: Locale.t(Optimizer.progress); }
                         Caption { text: Locale.t(root.status); }
+                    }
+                    if root.output != "": Action {
+                        kind: ActionKind.quiet; icon: "terminal"; label: root.show-log ? Locale.t("Hide log") : Locale.t("Show log");
+                        activate => { root.show-log = !root.show-log; }
                     }
                     Action {
                         label: root.force-available ? Locale.t("Force quit") : root.stopping ? Locale.t("Stopping…") : Locale.t("Stop");

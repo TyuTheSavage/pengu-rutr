@@ -57,6 +57,7 @@ impl Sampler {
                 FrameStart::GpuTimed if vk::anti_lag::pacer_active() => "GPU-Timed",
                 FrameStart::GpuWait if vk::anti_lag::pacer_active() => "GPU Wait",
                 FrameStart::AntiLag => "Anti-Lag 2",
+                FrameStart::Reflex => "Reflex",
                 FrameStart::PresentTimed | FrameStart::GpuTimed | FrameStart::GpuWait => "Present-timed",
             }
             .to_owned(),

@@ -11,7 +11,18 @@ enum Tag {
     User(u8),
     Zero,
     View { slot: u16, word: u8 },
+    Derived { slot: u16, part: Part },
     Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Stride,
+    Step,
+    Bytes,
+    High,
+    Modes,
+    Raw,
 }
 
 #[derive(Default)]
@@ -19,6 +30,17 @@ pub(crate) struct TableCbvPlan {
     pub slot_count: usize,
     pub desc_loads: HashMap<usize, usize>,
     pub buffer_loads: HashMap<usize, usize>,
+}
+
+impl TableCbvPlan {
+    pub(super) fn leave<T>(&mut self, sites: &HashMap<usize, T>) {
+        if sites.is_empty() {
+            return;
+        }
+        self.buffer_loads.retain(|at, _| !sites.contains_key(at));
+        let used: HashSet<usize> = self.buffer_loads.values().copied().collect();
+        self.desc_loads.retain(|_, slot| used.contains(slot));
+    }
 }
 
 fn kill_operand(st: &mut [Tag; 106], op: &Operand) {
@@ -167,7 +189,41 @@ fn proven_slot(st: &[Tag; 106], rsrc: u8) -> Option<u16> {
     Some(slot)
 }
 
+fn derived(st: &[Tag; 106], name: &str, src: &[Operand]) -> Option<Tag> {
+    let [a, b] = src else { return None };
+    let tag = |op: &Operand| match *op {
+        Operand::Scalar { code, dwords: 1 } => st.get(usize::from(code)).copied(),
+        _ => None,
+    };
+    let (slot, part) = match (name, tag(a), tag(b), *a, *b) {
+        ("s_bfe_u32", Some(Tag::View { slot, word: 1 }), _, _, Operand::Literal(0x000e_0010)) => (slot, Part::Stride),
+        ("s_max_u32", Some(Tag::Derived { slot, part: Part::Stride }), _, _, Operand::Const(129)) => (slot, Part::Step),
+        ("s_mul_i32", Some(Tag::View { slot, word: 2 }), Some(Tag::Derived { slot: other, part: Part::Step }), ..)
+        | ("s_mul_i32", Some(Tag::Derived { slot: other, part: Part::Step }), Some(Tag::View { slot, word: 2 }), ..)
+            if slot == other => (slot, Part::Bytes),
+        ("s_and_b32", Some(Tag::View { slot, word: 1 }), _, _, Operand::Literal(0xc000_ffff))
+        | ("s_and_b32", _, Some(Tag::View { slot, word: 1 }), Operand::Literal(0xc000_ffff), _) => (slot, Part::High),
+        ("s_and_b32", Some(Tag::View { slot, word: 3 }), _, _, Operand::Literal(0xcfff_ffff))
+        | ("s_and_b32", _, Some(Tag::View { slot, word: 3 }), Operand::Literal(0xcfff_ffff), _) => (slot, Part::Modes),
+        ("s_or_b32", Some(Tag::Derived { slot, part: Part::Modes }), _, _, Operand::Literal(0x3000_0000))
+        | ("s_or_b32", _, Some(Tag::Derived { slot, part: Part::Modes }), Operand::Literal(0x3000_0000), _) => (slot, Part::Raw),
+        _ => return None,
+    };
+    Some(Tag::Derived { slot, part })
+}
+
+fn derived_slot(st: &[Tag; 106], rsrc: u8) -> Option<u16> {
+    let r = usize::from(rsrc);
+    let &[Tag::View { slot, word: 0 }, high, bytes, raw] = st.get(r..r + 4)? else { return None };
+    let part = |tag, part| tag == Tag::Derived { slot, part };
+    (part(high, Part::High) && part(bytes, Part::Bytes) && part(raw, Part::Raw)).then_some(slot)
+}
+
 fn entry_tags(opts: &ShaderOptions, first_user_sgpr: u8) -> [Tag; 106] {
+    user_sgprs(opts, first_user_sgpr).map(|user| user.map_or(Tag::Unknown, Tag::User))
+}
+
+pub(super) fn user_sgprs(opts: &ShaderOptions, first_user_sgpr: u8) -> [Option<u8>; 106] {
     let user_cnt = if matches!(
         opts.stage,
         ShaderStage::Compute | ShaderStage::Amplification
@@ -179,7 +235,7 @@ fn entry_tags(opts: &ShaderOptions, first_user_sgpr: u8) -> [Tag; 106] {
     };
     let count = u32::from(user_cnt).min(64u32.saturating_sub(opts.user_sgpr_base)) as u8;
 
-    let mut entry = [Tag::Unknown; 106];
+    let mut entry = [None; 106];
     for s in 0..count {
         let reg = first_user_sgpr.saturating_add(s);
         if opts.stage == ShaderStage::Amplification
@@ -191,11 +247,16 @@ fn entry_tags(opts: &ShaderOptions, first_user_sgpr: u8) -> [Tag; 106] {
             continue;
         }
         if usize::from(reg) < entry.len() {
-            entry[usize::from(reg)] = Tag::User(s);
+            entry[usize::from(reg)] = Some(s);
         }
     }
 
     entry
+}
+
+pub fn root_views(used: &[UsedResource]) -> Vec<UsedResource> {
+    let samplers = used.iter().copied().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Sampler && u.dwords == 4);
+    table_views(used).into_iter().chain(samplers).collect()
 }
 
 pub fn table_views(used: &[UsedResource]) -> Vec<UsedResource> {
@@ -229,20 +290,78 @@ impl View {
 
 #[derive(Clone, Copy)]
 pub(super) struct Binding {
+    pub slot: u16,
     pub view: View,
     pub immutable: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TableLoad {
+    pub at: usize,
+    pub user_data: u8,
+    pub first: u32,
+    pub dwords: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Source {
+    pub kind: Option<ResourceType>,
+    pub stride: u32,
+    pub raw: bool,
+    pub immutable: bool,
+}
+
+impl Source {
+    pub(super) fn constant(self) -> bool {
+        self.kind == Some(ResourceType::Cbv)
+    }
+
+    pub(super) fn base_align(self, offset: u32) -> u32 {
+        match self.stride {
+            _ if self.constant() => 16,
+            0 => offset.min(4),
+            1 => 4,
+            stride => 1 << stride.trailing_zeros().min(2),
+        }
+    }
+
+    pub(super) fn length_step(self) -> u32 {
+        match self.stride {
+            _ if self.constant() => 16,
+            0 => 1,
+            1 => 4,
+            stride => stride,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Views {
+    pub tables: Vec<TableLoad>,
     pub buffers: HashMap<usize, Binding>,
+    pub sources: HashMap<usize, Source>,
+    pub low_pointers: HashSet<usize>,
+    pub table_pointers: HashSet<usize>,
     pub images: HashMap<usize, bool>,
 }
 
 pub(super) fn views(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Views {
     let mut out = Views::default();
-    if !opts.nvk_views() || cfg.blocks.is_empty() || opts.table_views.len() >= usize::from(u16::MAX) {
+    if !opts.knows_views() || cfg.blocks.is_empty() || opts.table_views.len() >= usize::from(u16::MAX) {
         return out;
+    }
+    let resource = |slot: u16| opts.table_views.get(usize::from(slot));
+    let mut anonymous = HashMap::new();
+    if opts.null_window() {
+        let loads = cfg.blocks.iter().flat_map(|block| &block.insts)
+            .filter(|inst| matches!(inst.name(), Some("s_load_dwordx4" | "s_load_dwordx8" | "s_load_dwordx16")));
+        for (index, inst) in loads.enumerate() {
+            if let Ok(slot) = u16::try_from(opts.table_views.len() + 2 * index)
+                && slot < u16::MAX - 2
+            {
+                anonymous.insert(inst.offset, slot);
+            }
+        }
     }
     let mut slots = HashMap::new();
     for (index, u) in opts.table_views.iter().enumerate() {
@@ -250,6 +369,7 @@ pub(super) fn views(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Views {
             .and_modify(|slot| *slot = u16::MAX)
             .or_insert(index as u16);
     }
+    let tables: HashSet<u8> = opts.table_views.iter().map(|u| u.user_data).collect();
     slots.retain(|_, slot| *slot != u16::MAX);
     let advance = |state: &mut [Tag; 106], inst: &Instruction| {
         let fields = inst.fields(opts.wave64);
@@ -269,11 +389,27 @@ pub(super) fn views(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Views {
         {
             for (i, word) in dst.iter_mut().enumerate() {
                 let offset = offset as u32 / 4 + (i & !7) as u32;
-                *word = match slots.get(&(ud, offset)) {
-                    Some(&slot) if opts.table_views[slot as usize].dwords == 8 => Tag::View { slot, word: (i % 8) as u8 },
+                *word = match (slots.get(&(ud, offset)), anonymous.get(&inst.offset)) {
+                    (Some(&slot), _) if opts.table_views[slot as usize].dwords == 8 => Tag::View { slot, word: (i % 8) as u8 },
+                    (None, Some(&slot)) => Tag::View { slot: slot + (i / 8) as u16, word: (i % 8) as u8 },
                     _ => Tag::Unknown,
                 };
             }
+        } else if let Fields::Smem { data: Some(Operand::Scalar { code, dwords }), base: Operand::Scalar { code: base, .. }, offset, soffset, .. } = fields
+            && let Some(&slot) = anonymous.get(&inst.offset)
+            && let Some(&[Tag::User(ud), Tag::Zero]) = state.get(usize::from(base)..usize::from(base) + 2)
+            && (dwords > 4 || offset < 0 || offset % 4 != 0
+                || !matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+                || !slots.contains_key(&(ud, offset as u32 / 4)))
+            && let Some(dst) = state.get_mut(usize::from(code)..usize::from(code) + usize::from(dwords))
+        {
+            for (i, word) in dst.iter_mut().enumerate() {
+                *word = Tag::View { slot: slot + (i / 8) as u16, word: (i % 8) as u8 };
+            }
+        } else if let Fields::Sop { dst: Some(Operand::Scalar { code, dwords: 1 }), src, .. } = &fields
+            && let Some(dst) = state.get(usize::from(*code)).and_then(|_| derived(state, name, src))
+        {
+            state[usize::from(*code)] = dst;
         } else if name == "s_mov_b32" || name == "s_mov_b64" || name == "s_load_dwordx4" && !matches!(
             fields, Fields::Smem { offset, .. } if opts.pixel_offsets.and_then(|o| o.shift(inst, offset)).is_some()
         ) {
@@ -299,20 +435,68 @@ pub(super) fn views(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Views {
                     if name.starts_with("buffer_load_") || opts.target.texel_windows && name.starts_with("buffer_store_format_") => Some(rsrc),
                 Fields::Image { rsrc: Operand::Scalar { code, dwords }, .. } => {
                     if let Some(slot) = proven_slot(&state, code)
-                        && opts.table_views[slot as usize].dwords == 8
+                        && let Some(resource) = resource(slot)
+                        && resource.dwords == 8
                         && (4..dwords).all(|word| state.get(code as usize + word as usize) == Some(&Tag::View { slot, word }))
                     {
-                        out.images.insert(inst.offset, opts.table_views[slot as usize].kind == ResourceType::Uav);
+                        out.images.insert(inst.offset, resource.kind == ResourceType::Uav);
+                    }
+                    None
+                }
+                Fields::Smem {
+                    data: Some(Operand::Scalar { dwords, .. }),
+                    base: Operand::Scalar { code, .. },
+                    offset,
+                    soffset: Operand::Scalar { code: NULL, .. } | Operand::Const(128),
+                    ..
+                } if name.starts_with("s_load_dword") && offset >= 0 && offset % 4 == 0 => {
+                    if let Some(&[Tag::User(user_data), Tag::Zero]) = state.get(usize::from(code)..usize::from(code) + 2)
+                        && tables.contains(&user_data)
+                    {
+                        out.tables.push(TableLoad { at: inst.offset, user_data, first: offset as u32 / 4, dwords });
                     }
                     None
                 }
                 _ => None,
             };
+            match inst.fields(opts.wave64) {
+                Fields::Smem { base: Operand::Scalar { code, dwords: 2 }, .. }
+                    if name.starts_with("s_load_dword") && state.get(usize::from(code) + 1) == Some(&Tag::Zero) =>
+                {
+                    out.low_pointers.insert(inst.offset);
+                    if matches!(state[usize::from(code)], Tag::User(_)) {
+                        out.table_pointers.insert(inst.offset);
+                    }
+                }
+                Fields::Smem { base: Operand::Scalar { code, dwords: 4 }, .. }
+                | Fields::Buffer { rsrc: Operand::Scalar { code, .. }, .. } => {
+                    let whole = proven_slot(&state, code);
+                    let slot = whole.or_else(|| derived_slot(&state, code));
+                    let raw = whole.is_none();
+                    let source = match slot.map(resource) {
+                        Some(Some(resource)) if resource.dwords == 4 => Some(Source {
+                            kind: Some(resource.kind),
+                            stride: resource.stride,
+                            raw: raw || resource.stride == 1,
+                            immutable: resource.kind != ResourceType::Uav && match inst.fields(opts.wave64) {
+                                Fields::Buffer { cache, .. } | Fields::Smem { cache, .. } => cache == Default::default(),
+                                _ => false,
+                            },
+                        }),
+                        Some(None) => Some(Source { kind: None, stride: 0, raw, immutable: false }),
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        out.sources.insert(inst.offset, source);
+                    }
+                }
+                _ => {}
+            }
             if let Some(Operand::Scalar { code, dwords: 4 }) = rsrc
                 && let Some(slot) = proven_slot(&state, code)
-                && opts.table_views[slot as usize].dwords == 4
+                && let Some(&resource) = resource(slot)
+                && resource.dwords == 4
             {
-                let resource = opts.table_views[usize::from(slot)];
                 if name.starts_with("buffer_store_") && resource.kind != ResourceType::Uav {
                     advance(&mut state, inst);
                     continue;
@@ -331,7 +515,7 @@ pub(super) fn views(cfg: &Cfg, opts: &ShaderOptions, first: u8) -> Views {
                 };
                 let immutable = resource.kind != ResourceType::Uav
                     && matches!(inst.fields(opts.wave64), Fields::Buffer { cache, .. } if cache == Default::default());
-                out.buffers.insert(inst.offset, Binding { view, immutable });
+                out.buffers.insert(inst.offset, Binding { slot, view, immutable });
             }
             advance(&mut state, inst);
         }

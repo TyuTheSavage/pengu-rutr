@@ -116,6 +116,33 @@ fn split(list: Vec<(usize, usize, Vec<Inst>)>, first: usize) -> Result<Pieces, R
     Ok(Pieces { starts, insts, jump, fall })
 }
 
+/// Puts a run the program jumps out to and straight back from where it runs, without the two jumps: at its address
+/// the jump back would be taken for a loop.
+fn straighten(pieces: &mut Pieces) {
+    loop {
+        let always = |b: usize| !pieces.fall[b] && pieces.jump[b].is_some();
+        let detour = (0..pieces.starts.len()).find_map(|from| {
+            let run = pieces.jump[from].filter(|&run| always(from) && run > from + 1)?;
+            let back = always(run) && pieces.jump[run] == Some(from + 1);
+            let entered = pieces.jump.iter().filter(|to| **to == Some(run)).count();
+            (back && !pieces.fall[run - 1] && entered == 1).then_some((from, run))
+        });
+        let Some((from, run)) = detour else { return };
+        pieces.starts.remove(run);
+        pieces.jump.remove(run);
+        pieces.fall.remove(run);
+        let mut moved = pieces.insts.remove(run);
+        moved.pop();
+        pieces.insts[from].pop();
+        pieces.insts[from].extend(moved);
+        pieces.jump[from] = None;
+        pieces.fall[from] = true;
+        for to in pieces.jump.iter_mut().flatten().filter(|to| **to > run) {
+            *to -= 1;
+        }
+    }
+}
+
 fn loops(jump: &[Option<usize>]) -> BTreeMap<usize, usize> {
     let mut found: BTreeMap<usize, usize> = BTreeMap::new();
     for (b, target) in jump.iter().enumerate() {
@@ -178,6 +205,7 @@ pub(crate) fn arrange<'a>(
     let used = if cx.used == 0 { 0 } else { scratch + cx.used };
     let code_data = cx.code_data;
     let mut pieces = split(list, first)?;
+    straighten(&mut pieces);
     let loops = loops(&pieces.jump);
     let count = pieces.starts.len();
     let depth = |b: usize| loops.iter().filter(|(head, last)| **head <= b && b <= **last).count() as u32;

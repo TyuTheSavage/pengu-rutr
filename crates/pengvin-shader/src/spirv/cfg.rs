@@ -112,6 +112,7 @@ pub struct Cfg {
     pub read_sgprs: [bool; 128],
     pub read_vgprs: [bool; 256],
     pub live_in_sgprs: [bool; 106],
+    pub(super) lane_images: HashMap<usize, super::mirror::LaneImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +397,7 @@ impl Cfg {
                 read_sgprs: [false; 128],
                 read_vgprs: [false; 256],
                 live_in_sgprs: [false; 106],
+                lane_images: HashMap::new(),
             });
         }
 
@@ -454,6 +456,7 @@ impl Cfg {
             read_sgprs,
             read_vgprs,
             live_in_sgprs,
+            lane_images: HashMap::new(),
         })
     }
 
@@ -1323,6 +1326,10 @@ impl Cfg {
         if self.barrier_paths(&left_out).even() { left_out } else { none }
     }
 
+    pub(super) fn loop_bodies(&self) -> Vec<(usize, Vec<bool>)> {
+        Structurizer::new(self).map_or_else(|_| Vec::new(), |s| s.loops.into_iter().map(|(head, info)| (head, info.body)).collect())
+    }
+
     pub(crate) fn structure(&self) -> Result<Region, &'static str> {
         Structurizer::new(self)?.top()
     }
@@ -1572,8 +1579,16 @@ impl LiveScalars {
 
 impl Cfg {
     pub(super) fn compute_sgpr_liveness(&self, wave64: bool) -> (Vec<LiveScalars>, Vec<LiveScalars>) {
-        let blocks = self.blocks.iter().map(|blk| {
-            let mut used = LiveScalars::default();
+        self.sgpr_liveness_with_rays(wave64, &super::rayquery::Plan::default())
+    }
+
+    pub(super) fn sgpr_liveness_with_rays(
+        &self,
+        wave64: bool,
+        rq: &super::rayquery::Plan,
+    ) -> (Vec<LiveScalars>, Vec<LiveScalars>) {
+        let blocks = self.blocks.iter().enumerate().map(|(b, blk)| {
+            let mut used = rq.scalar_inputs(b, wave64);
             let mut defined = LiveScalars::default();
             for inst in &blk.insts {
                 let e = Effects::of(inst, &inst.fields(wave64), wave64);

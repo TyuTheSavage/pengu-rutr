@@ -9,12 +9,15 @@ bool occluded(uint slot, uint culling, vec3 origin, vec3 direction, float extent
     uint64_t va = structureAt(slot);
     if (va == 0ul) return false;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | culling,
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | RAY_FLAG_SKIP_AABBS | culling,
                           0x40u, origin, 0.0, direction, extent);
     while (rayQueryProceedEXT(q)) {}
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT && rayQueryGetIntersectionTEXT(q, true) < extent;
 }
 
+#ifdef PENGVIN_NVK
+#define storeVisibility(cell, id, visible) writeTexel(cell, id, uvec4((visible) ? 0x3f000000u : 0u))
+#else
 uint halfVisibility(uint format) {
     switch (format) {
         case 23u: return 0x80008000u;
@@ -70,14 +73,15 @@ void storeVisibility(uvec4 d, uint id, bool visible) {
     if (width >= 12u) dst.words[2] = value;
     if (width >= 16u) dst.words[3] = value;
 }
+#endif
 
 void main() {
     uint tid = gl_GlobalInvocationID.x;
     uint mode = root.sgpr[6];
-    if (tid >= recordWord(pass(64u), mode)) return;
+    if (tid >= recordWord(passCell(64u), mode)) return;
     uvec4 params = pass(224u);
     uint bricks = max(cbvLoad1(params, 0x14u), 1u);
-    uint index = recordWord(pass(mode == 16u ? 160u : 0u), tid);
+    uint index = recordWord(passCell(mode == 16u ? 160u : 0u), tid);
     uint cascade = mode == 16u ? index / bricks : index >> 29;
     uint probe = mode == 16u ? index % bricks : index & 0xfffffffu;
     uvec4 grid = scene(640u);
@@ -95,6 +99,6 @@ void main() {
         float start = exitSphere(origin, direction, 0.7 * scalarAt(grid, 0x7c8u));
         hit = occluded(96u, gl_RayFlagsCullFrontFacingTrianglesEXT, fma(direction, vec3(start), origin), direction, limit - start);
     }
-    uvec4 outputDesc = pass(192u);
+    Cell outputDesc = passCell(192u);
     storeVisibility(outputDesc, cascade * bricks + probe, !hit);
 }

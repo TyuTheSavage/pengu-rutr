@@ -1,0 +1,56 @@
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index 7646cd7..f1605d5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -374,6 +374,8 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 		getparam->value = nouveau_uvmm_strays(nouveau_cli_uvmm(cli));
+ 		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_PREEMPTS_GROUPS:
++		/* only PengVIn's NVK asks this, and it syncs its shared images itself */
++		WRITE_ONCE(cli->explicit_sync, true);
+ 		getparam->value = nvkm_device->fifo &&
+ 				  READ_ONCE(nvkm_device->fifo->rm.preempts_groups);
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index f5b34bf..185672a 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -113,6 +113,7 @@ struct nouveau_cli {
+ 	void *abi16;
+ 	struct list_head objects;
+ 	char name[32];
++	bool explicit_sync;
+ 
+ 	struct work_struct work;
+ 	struct list_head worker;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
+index dc2c617..af941d5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -121,12 +121,25 @@ nouveau_exec_job_submit(struct nouveau_job *job,
+ 	return 0;
+ }
+ 
++MODULE_PARM_DESC(explicit_flips, "Show a finished picture without waiting for the title's newer work (default: enabled)");
++static bool nouveau_explicit_flips = true;
++module_param_named(explicit_flips, nouveau_explicit_flips, bool, 0644);
++
+ static void
+ nouveau_exec_job_armed_submit(struct nouveau_job *job,
+ 			      struct drm_gpuvm_exec *vme)
+ {
++	enum dma_resv_usage shared = job->resv_usage;
++
++	/* every job fences every shared buffer of its VM, used or not. as a
++	 * write, that holds a finished picture back until newer work is done.
++	 * as a read it doesn't, and moving the buffer still waits for it.
++	 */
++	if (READ_ONCE(nouveau_explicit_flips) && READ_ONCE(job->cli->explicit_sync))
++		shared = DMA_RESV_USAGE_READ;
++
+ 	drm_gpuvm_exec_resv_add_fence(vme, job->done_fence,
+-				      job->resv_usage, job->resv_usage);
++				      job->resv_usage, shared);
+ 	drm_gpuvm_exec_unlock(vme);
+ }
+ 

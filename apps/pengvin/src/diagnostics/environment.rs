@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pengvin_core::config::Source;
 use pengvin_core::diagnostics::{Baseline, Environment, Mod, Payload, crash::mod_name, perf::Performance};
+use pengvin_core::switch;
 use pengvin_gpu::vk::context::Adapter;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 use pengvin_runtime::mods::DiscoveredMod;
@@ -10,12 +12,14 @@ use serde::{Deserialize, Serialize};
 use super::storage;
 use crate::benchmark::provenance;
 use crate::run::driver::{Driver, Gpu, NVIDIA};
-use crate::run::{Session, bus::Bus, channel::Message};
+use crate::run::{Session, bus::Bus, channel::Message, nouveau};
+use crate::settings::switch_host;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Runtime {
     Mark(super::marker::Mark),
     ShaderCache(bool),
+    RamInL2(bool),
     Device {
         vendor: u32,
         device: u32,
@@ -38,6 +42,11 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 pub(super) fn install() {
     ENABLED.store(true, Ordering::Release);
     pengvin_gpu::vk::observe_device(device);
+    pengvin_gpu::vk::on_ram_in_l2(|kept| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&Message::Diagnostic(Runtime::RamInL2(kept)));
+        }
+    });
     pengvin_gpu::d3d12x::on_shader_object_cache_opened(|cache| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&Message::Diagnostic(Runtime::ShaderCache(cache.listed > 0)));
@@ -85,6 +94,7 @@ fn architecture(vendor: u32, device: u32) -> Option<String> {
         Rdna::Rdna3 => "rdna3",
         Rdna::Rdna4 => "rdna4",
         Rdna::None if vendor == NVIDIA => match device {
+            0x1e00..=0x1fff | 0x2180..=0x21ff => "turing",
             0x20b0..=0x20ff | 0x2200..=0x25ff => "ampere",
             0x2600..=0x28ff => "ada",
             0x2b00..=0x2fff => "blackwell",
@@ -136,7 +146,36 @@ pub(super) fn initial(session: &Session) -> Environment {
     let mut env = system(settings, &plan.driver);
     env.memory_limit_mib = plan.scope.then_some(plan.memory_max_mib);
     env.mods = Some(mods(settings).len().min(u16::MAX as usize) as u16);
+    env.nouveau = nouveau(settings, &plan.driver);
+    env.test_settings = test_settings(session);
     env
+}
+
+fn test_settings(session: &Session) -> Vec<String> {
+    let settings = &session.plan.settings;
+    let host = switch_host(settings, &session.plan.driver);
+    let mut changed: Vec<String> = switch::all()
+        .into_iter()
+        .filter_map(|switch| {
+            let on = *settings.dev.gpu.get(switch.name())?;
+            (on != switch.starts().on(host)).then(|| format!("{}={on}", switch.key()))
+        })
+        .collect();
+    if !matches!(session.resolved.origins.of("dev.compute_lanes"), Source::Default) {
+        changed.push(format!("dev.compute_lanes={}", settings.dev.compute_lanes));
+    }
+    changed
+}
+
+fn nouveau(settings: &crate::settings::Settings, driver: &Driver) -> Option<String> {
+    let gpus = crate::run::driver::gpus();
+    let module = match nouveau::of(driver.selected_gpu(settings, &gpus)?) {
+        nouveau::Module::Patched => "current",
+        nouveau::Module::Older => "older",
+        nouveau::Module::Standard => "standard",
+        _ => return None,
+    };
+    Some(module.into())
 }
 
 pub(super) fn mods(settings: &crate::settings::Settings) -> Vec<DiscoveredMod> {
@@ -293,6 +332,7 @@ pub(super) fn observe(env: &mut Environment, message: &Message, cards: &[Gpu]) {
             }
         }
         Message::Diagnostic(Runtime::ShaderCache(warm)) => env.shader_cache = Some(*warm),
+        Message::Diagnostic(Runtime::RamInL2(kept)) => env.ram_in_l2 = Some(*kept),
         _ => (),
     }
 }

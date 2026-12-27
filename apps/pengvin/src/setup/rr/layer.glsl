@@ -48,7 +48,7 @@ Seen store(float f0, ivec2 size) {
     float distance = texelFetch(hit, p, 0).x;
     distance = distance > 0.0 && distance < FAR ? distance : FAR;
     imageStore(linearDepth, p, vec4(z));
-    imageStore(motionVectors, p, vec4(moved, depthChange(p, uv, moved, z, invSize), 0.0));
+    imageStore(motionVectors, p, vec4(moved, depthChange(p, uv, moved, z, invSize), z));
     imageStore(normals, p, vec4(octahedral, layer.roughness, 0.0));
     float share = reflectance(f0, layer.roughness * layer.roughness, facing);
     color = max(color, vec3(0.0));
@@ -60,7 +60,11 @@ Seen store(float f0, ivec2 size) {
 void prepare(float f0) {
     ivec2 size = imageSize(noisy);
     if (closed(size, 0u)) {
-        imageStore(linearDepth, ivec2(gl_GlobalInvocationID.xy), vec4(0.0));
+        ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+        Layer layer = layerAt(p);
+        imageStore(linearDepth, p, vec4(0.0));
+        // The filter leaves out clear glass, but not all that comes after does.
+        imageStore(motionVectors, p, vec4(vec3(0.0), layer.facing != 0u && layer.depth > 0.0 ? linear(layer.depth) : 0.0));
         skip(size);
         return;
     }

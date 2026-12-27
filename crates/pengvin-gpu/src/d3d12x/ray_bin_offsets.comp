@@ -36,17 +36,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
     uint data[];
 };
 
-#ifdef REBASED
-layout(set = 0, binding = 0, std140) uniform Globals {
-    uint64_t arena;
-    uint64_t size;
-} globals;
-#endif
 
 Words address(uint64_t va, uint bytes) {
-#ifdef REBASED
-    va = globals.arena + (va <= globals.size - bytes ? va : 0ul);
-#endif
     return Words(va);
 }
 
@@ -68,39 +59,14 @@ Words record(uvec4 d, uint i) {
     return address(base(d) + uint64_t(i) * stride(d), 4);
 }
 
-#ifdef REBASED
-bool inRange(uvec4 d, uint i) {
-    // Indexed accesses have byte offset zero. OOB_SELECT 2 and 3 ignore the index.
-    uint mode = bitfieldExtract(d.w, 28, 2);
-    if (mode == 3) return d.z >= 4;
-    if (mode == 2) return d.z != 0;
-    if (mode == 0 && stride(d) < 4) return false;
-    return i < d.z;
-}
-
-uint loadCount(uvec4 d, uint i) {
-    uint sel = d.w & 7u;
-    // Explicit one survives an out-of-bounds load, the implicit W does not.
-    if (sel == 1) return 1;
-    if (!inRange(d, i)) return 0;
-    return sel == 4 ? record(d, i).data[0] : uint(sel == 7);
-}
-#else
 #define inRange(d, i) ((i) < (d).z)
-#endif
 
 uint bytes(uvec4 d) {
     return d.z * max(1u, stride(d));
 }
 
 uint constantAt(uvec4 d, uint offset) {
-#ifdef REBASED
-    uint64_t va = (base(d) & ~3ul) + offset;
-    uint64_t limit = uint64_t(d.z) * max(1u, stride(d));
-    return offset + 4 <= limit && va + 4 <= globals.size ? Words(globals.arena + va).data[0] : 0;
-#else
     return offset + 4 <= bytes(d) ? address(base(d) + offset, 4).data[0] : 0;
-#endif
 }
 
 uint reserve(uvec4 counter, uint jobs) {
@@ -109,44 +75,16 @@ uint reserve(uvec4 counter, uint jobs) {
     return atomicAdd(address(base(counter), 4).data[0], jobs);
 }
 
-#ifdef PAIRED
-// Separate slots keep a fast subgroup from overwriting the previous
-// bin's reservation while the other subgroup is still consuming it.
-struct Half {
-    uint total;
-    uint mask;
-};
-shared Half halves[8][2];
-shared uint first[8];
-#endif
 
 uint jobIndex(uvec4 counter, uint bin, uint count, out uvec4 pending) {
     pending = subgroupBallot(count > 0);
     uint end = subgroupInclusiveAdd(count);
     uint prefix = end - count;
-#ifdef PAIRED
-    if (gl_SubgroupInvocationID == 31)
-        halves[bin][gl_SubgroupID] = Half(end, pending.x);
-    // A short counter restarts every bin at job zero. Order the previous
-    // bin's buffer stores before either half reuses those slots.
-    if (bytes(counter) < 4u)
-        groupMemoryBarrier();
-    barrier();
-    if (gl_SubgroupID == 0 && gl_SubgroupInvocationID == 0)
-        first[bin] = reserve(counter, halves[bin][0].total + halves[bin][1].total);
-    barrier();
-    // Use the same shuffle loop in both subgroups. A lane present in
-    // only one half contributes zero stores in the other half. This
-    // keeps the loop workgroup-uniform across divergent store counts.
-    pending.x = halves[bin][0].mask | halves[bin][1].mask;
-    return first[bin] + (gl_SubgroupID == 0 ? 0 : halves[bin][0].total) + prefix;
-#else
     uint total = subgroupBroadcast(end, 63);
     uint start = 0;
     if (gl_SubgroupInvocationID == 0)
         start = reserve(counter, total);
     return subgroupBroadcastFirst(start) + prefix;
-#endif
 }
 
 // Only six tiles in the 1280x720 capture. Give each tile its original

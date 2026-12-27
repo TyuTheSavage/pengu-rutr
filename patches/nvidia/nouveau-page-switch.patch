@@ -1,0 +1,100 @@
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index 734c624..b336987 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -330,7 +330,15 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 			NOUVEAU_GEM_PLACE_VERSION : 0;
+ 		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES:
++		if (getparam->value == PAGE_SHIFT || getparam->value == 16 ||
++		    getparam->value == 21) {
++			getparam->value = nouveau_uvmm_mapped(cli, getparam->value);
++			break;
++		}
++		if (getparam->value == NOUVEAU_LIVE_PAGES_OFF)
++			WRITE_ONCE(cli->uvmm.small_pages, true);
+ 		getparam->value = nouveau_large_pages &&
++				  !READ_ONCE(cli->uvmm.small_pages) &&
+ 				  drm->client.device.info.family >= NV_DEVICE_INFO_V0_TURING;
+ 		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS:
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 7820d20..86207e2 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -356,6 +356,7 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		}
+ 		nvbo->page = vmm->page[pi].shift;
+ 		nvbo->mixed_pages = nouveau_large_pages &&
++				    !READ_ONCE(cli->uvmm.small_pages) &&
+ 				    (domain & NOUVEAU_GEM_DOMAIN_GART) && !nvbo->comp;
+ 		nvbo->scattered = cli->device.info.family >= NV_DEVICE_INFO_V0_FERMI;
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 5fc75dc..427784c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -102,6 +102,7 @@ struct nouveau_cli {
+ 	struct {
+ 		struct nouveau_uvmm *ptr;
+ 		bool disabled;
++		bool small_pages;
+ 	} uvmm;
+ 
+ 	struct nouveau_sched *sched;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index aaeb6de..bde57ef 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -180,6 +180,26 @@ nouveau_uvmm_vmm_flush(struct nouveau_uvmm *uvmm)
+ 	nvif_vmm_raw_flush(&uvmm->vmm.vmm);
+ }
+ 
++u64
++nouveau_uvmm_mapped(struct nouveau_cli *cli, u8 shift)
++{
++	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
++	struct drm_gpuva *va;
++	u64 bytes = 0;
++
++	if (!uvmm)
++		return 0;
++
++	nouveau_uvmm_lock(uvmm);
++	drm_gpuvm_for_each_va(va, &uvmm->base) {
++		if (va != &uvmm->base.kernel_alloc_node &&
++		    READ_ONCE(uvma_from_va(va)->mapped_shift) == shift)
++			bytes += va->va.range;
++	}
++	nouveau_uvmm_unlock(uvmm);
++	return bytes;
++}
++
+ static int
+ nouveau_uvma_region_sparse_unref(struct nouveau_uvma_region *reg)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index 2013992..87d0671 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -89,6 +89,8 @@ int nouveau_uvmm_ioctl_vm_init(struct drm_device *dev, void *data,
+ int nouveau_uvmm_ioctl_vm_bind(struct drm_device *dev, void *data,
+ 			       struct drm_file *file_priv);
+ 
++u64 nouveau_uvmm_mapped(struct nouveau_cli *cli, u8 shift);
++
+ static inline void nouveau_uvmm_lock(struct nouveau_uvmm *uvmm)
+ {
+ 	mutex_lock(&uvmm->mutex);
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index b08cf9e..56fab64 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -77,6 +77,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE 0x50564701
+ #define NOUVEAU_GEM_PLACE_VERSION 3
+ #define NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES 0x50564702
++#define NOUVEAU_LIVE_PAGES_OFF 0x534d
+ #define NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS 0x50564703
+ #define NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE 0x50564704
+ #define NOUVEAU_GEM_PLACE_MAX 32

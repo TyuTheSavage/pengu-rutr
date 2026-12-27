@@ -880,10 +880,12 @@ pub(super) mod tests {
         use pengvin_probe::Mutex;
         use pengvin_shader::spirv::{RayNodes, ShaderOptions, SpirvError, Target, Wave64, translate_gfx10_to_spirv};
         const REFUSAL: &str = "ray queries under Wave64::Paired with coop_barrier are not supported yet";
-        const ARMS: [(&str, Wave64, bool, bool); 3] = [
+        const RECORDS: &str = "the title on NVIDIA, dev.rt_cores";
+        const ARMS: [(&str, Wave64, bool, bool); 4] = [
             ("native", Wave64::Native, false, false),
             ("native+skip_aabbs", Wave64::Native, false, true),
             ("paired+nvidia", Wave64::Paired, true, true),
+            (RECORDS, Wave64::Paired, true, true),
         ];
         #[derive(Clone, Copy, PartialEq)]
         enum Answer {
@@ -908,11 +910,21 @@ pub(super) mod tests {
             }
         }
         assert!(!programs.is_empty(), "no shipped compute program has a BVH intersect");
-        let answer = |p: &pengvin_shader::NativeProgram, mode, nvidia, skip_aabbs| {
+        let answer = |p: &pengvin_shader::NativeProgram, name, mode, nvidia, skip_aabbs| {
             let mut opts = ShaderOptions::from_native(p);
             opts.target.ray_nodes = RayNodes::Structures;
             opts.target.wave64 = mode;
             opts.target.nvidia_shapes = nvidia;
+            if name == RECORDS {
+                opts.target = Target { ray_nodes: RayNodes::Structures, ..crate::vk::host::nvidia_target() };
+                opts.rq_null_tlas_counter = super::super::rq_null_tlas::counter(&opts.target);
+                opts.rq_part_off = super::super::rq_null_tlas::part_switch(&opts.target, pengvin_shader::spirv::program_id(&p.code));
+                opts.rq_living_tops = super::super::rq_null_tlas::living_tops(&opts.target);
+                assert!(opts.rq_living_tops.is_some(), "top trees are found through their records");
+                if super::super::native::select(&p.code, &opts).is_some() {
+                    return (Answer::Other, "a hand-written program that knows no records stands in".into());
+                }
+            }
             opts.target.ray_traversal_primitive_culling = skip_aabbs;
             match translate_gfx10_to_spirv(&p.code, &opts) {
                 Err(SpirvError::Lowering(why)) if why.contains(REFUSAL) => {
@@ -928,7 +940,7 @@ pub(super) mod tests {
             }
         };
         let next = Mutex::new(0usize);
-        let answers = Mutex::new(vec![[(Answer::Other, String::new()), (Answer::Other, String::new()), (Answer::Other, String::new())]; programs.len()]);
+        let answers = Mutex::new(vec![[const { (Answer::Other, String::new()) }; ARMS.len()]; programs.len()]);
         std::thread::scope(|scope| {
             for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
                 scope.spawn(|| {
@@ -939,7 +951,7 @@ pub(super) mod tests {
                             *next - 1
                         };
                         let Some((_, p)) = programs.get(k) else { break };
-                        let both = ARMS.map(|(_, mode, nvidia, skip_aabbs)| answer(p, mode, nvidia, skip_aabbs));
+                        let both = ARMS.map(|(name, mode, nvidia, skip_aabbs)| answer(p, name, mode, nvidia, skip_aabbs));
                         answers.lock().unwrap()[k] = both;
                     }
                 });

@@ -146,6 +146,7 @@ pub mod media;
 pub mod nt;
 pub mod printf;
 pub mod psm;
+pub mod resource;
 pub mod settings;
 pub mod stdio;
 pub mod steam_focus;

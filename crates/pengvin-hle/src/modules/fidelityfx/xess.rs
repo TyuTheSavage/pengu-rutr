@@ -358,6 +358,7 @@ fn dispatch(
     xess::record(
         d.list.cast_const(),
         [resource(0), resource(2), resource(1), resource(6)],
+        resource(3),
         |cmd, [color, motion, depth], output| {
             if [color, motion, depth]
                 .iter()
@@ -438,11 +439,11 @@ extern "win64" fn ffxConfigure(_: usize, desc: *const Header) -> u32 {
 }
 
 #[repr(C)]
-struct PhaseCount {
-    header: Header,
+pub(super) struct PhaseCount {
+    pub(super) header: Header,
     render: u32,
     display: u32,
-    count: *mut i32,
+    pub(super) count: *mut i32,
 }
 
 #[repr(C)]

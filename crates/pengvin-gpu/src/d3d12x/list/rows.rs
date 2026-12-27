@@ -1,14 +1,19 @@
 use std::sync::Arc;
 
 use pengvin_core::cuts::Cut;
+use pengvin_shader::lane::table as native_table;
 use pengvin_shader::recode::table;
+use pengvin_shader::spirv::MESH_SHAPE;
+use smallvec::SmallVec;
 
 use super::super::{dispatch_time, draw_probe};
-use super::depth::{Groups, Rows, WORDS};
+use super::depth::{GIVEN, Groups, Rows, WORDS};
 use super::*;
 
 pub(in crate::d3d12x) static ROWS: Cut = Cut::new(35);
 pub(in crate::d3d12x) static LOOSE: Cut = Cut::new(36);
+
+pub(super) type Shape = [u32; MESH_SHAPE as usize];
 
 #[derive(Clone, Copy)]
 pub(super) struct Row {
@@ -92,6 +97,22 @@ impl Pending {
     }
 }
 
+pub(super) fn takes_tables(vk: &backend::VkBackend) -> bool {
+    mesh::tables() || joins_colors(vk)
+}
+
+fn joins_colors(vk: &backend::VkBackend) -> bool {
+    matches!(vk.host_gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12)
+        && !vk.mesh_via_compute()
+        && vk.quad_mask_on_card().is_some()
+        && vk.fns.cmd_draw_mesh_tasks_indirect2.is_some()
+        && kernels::bound(kernels::Kernel::TableRows).is_some()
+}
+
+fn launches(&[groups, how]: &[u64; 2]) -> u64 {
+    if how == GIVEN { backend::MESH_GROUPS_KNOWN | groups } else { groups }
+}
+
 impl CommandList {
     pub(super) fn join_rows(&mut self, groups: Groups) -> bool {
         if self.cmd == 0 || !ROWS.on() || groups.needs_single_draw(self) {
@@ -140,16 +161,12 @@ impl CommandList {
 
     fn takes_rows(&self, pso: &pipeline::PipelineState) -> bool {
         let Some(vk) = backend::get() else { return false };
-        matches!(vk.host_gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12)
-            && !vk.mesh_via_compute()
-            && vk.quad_mask_on_card().is_some()
-            && vk.fns.cmd_draw_mesh_tasks_indirect2.is_some()
+        joins_colors(vk)
             && pso.regeneration.is_none()
             && self.outside_queries_and_predication()
             && !bound::full_frame()
             && !draw_probe::active()
             && !dispatch_time::draws_active()
-            && kernels::bound(kernels::Kernel::TableRows).is_some()
     }
 
     fn follows(&self, pso: &pipeline::PipelineState, row: &Row, groups: Groups) -> bool {
@@ -206,13 +223,12 @@ impl CommandList {
             let _ = pso.graphics_soon(&key, std::time::Duration::ZERO);
             return None;
         }
-        let held = pso.graphics_bound(&key).filter(|held| held.draw_variant.is_empty());
-        let Some(held) = held else {
+        let Some(held) = pso.graphics_bound(&key) else {
             pso.refuse_rows();
             return None;
         };
         self.graphics.resolved = UNRESOLVED;
-        self.graphics_resolved.place(pso.serial, key, Arc::clone(&held), &mut self.kept);
+        self.graphics_resolved.place(pso.serial, key, Arc::clone(&held));
         Some((key, held))
     }
 
@@ -221,14 +237,12 @@ impl CommandList {
         let plain_key = pipeline::Targets { mesh_table: false, ..key };
         let plain = self.graphics_resolved.held(self.graphics.resolved).expect("resolved graphics state");
         let same = self.graphics_resolved.key(self.graphics.resolved) == Some(&plain_key) && plain.draw_state_id == held.draw_state_id;
-        let previous = std::mem::replace(&mut self.graphics_variant, plain.draw_variant);
-        let short = self.graphics.mesh_user.filter(|_| self.graphics_variant.is_empty() && vk.quad_mask_on_card().is_some());
+        let short = self.graphics.mesh_user.filter(|_| vk.quad_mask_on_card().is_some());
         let mut plain = [0; 64];
         match short {
             Some(user) => self.fill_stage_file(&mut plain[..32], user, true),
             None => self.graphics_words_into(&mut plain, pso),
         }
-        self.graphics_variant = previous;
         let rows = &mut self.rows;
         rows.table = Some((key, held));
         rows.serial = pso.serial;
@@ -296,11 +310,47 @@ impl CommandList {
             Some(at) => at,
             None => {
                 self.graphics.resolved = UNRESOLVED;
-                self.graphics_resolved.place(rows.serial, *key, Arc::clone(held), &mut self.kept)
+                self.graphics_resolved.place(rows.serial, *key, Arc::clone(held))
             }
         };
         let programs = self.bind_resolved_graphics(vk, at);
         self.draw_table(vk, upload, &rows.shared, rows.rows.words.len(), programs);
         Some(())
+    }
+
+    pub(super) fn draw_rows(
+        &mut self,
+        vk: &'static backend::VkBackend,
+        rows: &Rows,
+        shared: &[u32; table::WORDS.start],
+        shape: &Shape,
+    ) -> Option<()> {
+        const SHAPE: usize = pengvin_shader::spirv::MESH_SHAPE_WORD as usize;
+        let emit = vk.fns.cmd_draw_mesh_table?;
+        let n = rows.words.len();
+        pengvin_probe::total!("row tables", 1);
+        pengvin_probe::total!("row table draws", n as u64);
+        let words = Some(self.alloc_list_upload(Writer::Cpu, size_of_val(&rows.words[..]), 64)).filter(|&at| at != 0)?;
+        unsafe { std::ptr::copy_nonoverlapping(rows.words.as_ptr(), words as *mut [u32; WORDS], n) };
+        let line = size_of::<[u32; WORDS]>() * native_table::ROWS;
+        for (k, pairs) in rows.pairs.chunks(native_table::ROWS).enumerate() {
+            let mut push = [0; native_table::ENDS];
+            push.copy_from_slice(&self.cmd_pushed[..native_table::ENDS]);
+            push[..table::WORDS.start].copy_from_slice(shared);
+            push[table::ROWS_ADDRESS..][..2].copy_from_slice(&halves(to_gpu_va(words + (k * line) as u64)));
+            push[SHAPE..].copy_from_slice(shape);
+            self.push_changed(vk, &push, size_of_val(&push) as u32);
+            let groups: SmallVec<[u64; native_table::ROWS]> = pairs.iter().map(launches).collect();
+            unsafe { emit(self.cmd, groups.len() as u32, groups.as_ptr(), 4 * native_table::ENDS as u32) };
+            self.cmd_pushed_bytes = 4 * native_table::ENDS as u32;
+        }
+        self.cmd_pushed_pso = 0;
+        Some(())
+    }
+
+    pub(super) fn note_row(&mut self, pso: &pipeline::PipelineState, groups: Groups) {
+        if let Some(call) = groups.call() {
+            self.note_draw(pso, call);
+        }
     }
 }

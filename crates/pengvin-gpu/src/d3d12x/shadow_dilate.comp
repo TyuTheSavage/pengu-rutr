@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "nvk.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+#define pass root.p[5]
+
+const int REACH = 12;
+const uint SIDE = 32u;
+const uint HALF = SIDE / 2u;
+const int WIDTHS[12] = int[](12, 11, 11, 11, 11, 10, 10, 9, 8, 7, 6, 4);
+const vec2 NOTHING = vec2(3.4028235e38, -3.4028235e38);
+
+shared vec2 runs[SIDE * SIDE];
+shared vec2 wide[64];
+shared vec2 own[64];
+
+vec2 both(vec2 a, vec2 b) {
+    return vec2(min(a.x, b.x), max(a.y, b.y));
+}
+
+void put(uint image, ivec2 at, vec2 range) {
+    write2F(image, at, range.xyxx);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    ivec2 cell = ivec2(gl_LocalInvocationID.xy);
+    ivec2 rows = ivec2(constant2(constantsOf(tableRow(pass, 0x100u)), 0u)) >> 3;
+    int last = (int(uintBitsToFloat(constant1(constantsOf(tableRow(pass, 0x120u)), 0x150u))) >> 3) - 1;
+    ivec2 low = ivec2(0, rows.x), high = ivec2(last, rows.y);
+    ivec2 pixel = ivec2(gl_WorkGroupID.xy) * 8 + cell + ivec2(0, rows.x);
+    ivec2 corner = pixel - cell - REACH;
+    uint source = tableImage(pass, 0x0u);
+
+#define at(p) fetch2F(source, clamp(p, low, high)).xy
+    uint row = lane >> 1;
+    bool right = (lane & 1u) != 0u;
+    vec2 run = NOTHING;
+    [[unroll]] for (uint k = 0u; k < HALF; ++k) {
+        uint x = right ? HALF + k : HALF - 1u - k;
+        run = both(run, at(corner + ivec2(x, row)));
+        runs[row * SIDE + x] = run;
+    }
+    vec2 here = at(pixel);
+    vec2 range = both(at(pixel - ivec2(0, REACH)), at(pixel + ivec2(0, REACH)));
+    barrier();
+
+    int middle = (cell.y + REACH) * int(SIDE) + cell.x + REACH;
+    [[unroll]] for (int dy = 1 - REACH; dy < REACH; ++dy) {
+        int line = middle + dy * int(SIDE), reach = WIDTHS[abs(dy)];
+        range = both(range, both(runs[line - reach], runs[line + reach]));
+    }
+    put(tableImage(pass, 0x20u), pixel, range);
+    wide[lane] = range;
+    own[lane] = here;
+
+    const uint WIDE[3] = uint[](0xe0u, 0xc0u, 0x40u);
+    const uint OWN[3] = uint[](0x80u, 0x60u, 0xa0u);
+    [[unroll]] for (uint level = 0u; level < 3u; ++level) {
+        barrier();
+        uint step = 1u << level;
+        if (((uint(cell.x) | uint(cell.y)) & (2u * step - 1u)) == 0u) {
+            range = both(both(range, wide[lane + step]), both(wide[lane + 8u * step], wide[lane + 9u * step]));
+            here = both(both(here, own[lane + step]), both(own[lane + 8u * step], own[lane + 9u * step]));
+            ivec2 to = pixel >> int(level + 1u);
+            put(tableImage(pass, WIDE[level]), to, range);
+            put(tableImage(pass, OWN[level]), to, here);
+            wide[lane] = range;
+            own[lane] = here;
+        }
+    }
+}

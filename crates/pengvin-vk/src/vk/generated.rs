@@ -3,6 +3,8 @@ use super::{VkBufferAlloc, VkContext};
 use std::ffi::c_void;
 use std::ptr::null;
 
+pengvin_core::switch!(pub PLAIN_INDIRECT = "dev.gpu.plain_indirect", NvidiaAndNvk, Launch, "Records each indirect dispatch on its own instead of generating a batch of them on the card.", fix);
+
 pub const INDIRECT_BINDABLE: u32 = 0x80;
 pub(super) const PREPROCESS_BUFFER: u32 = 0x8000_0000;
 pub const CAPACITY: usize = 256;
@@ -254,10 +256,11 @@ impl ComputePass {
         self.memory.device_address + self.stream
     }
 
-    pub unsafe fn record(&self, cmd: VkCommandBuffer, shaders: &[VkShaderEXT]) {
-        assert!((1..=self.capacity).contains(&shaders.len()));
+    pub unsafe fn record(&self, cmd: VkCommandBuffer, sequences: usize, shaders: impl ExactSizeIterator<Item = VkShaderEXT>) {
+        assert!((1..=self.capacity).contains(&sequences));
+        assert!((1..=sequences).contains(&shaders.len()));
         let &Programs { commands, set } = &self.programs;
-        let writes: Vec<_> = shaders.iter().enumerate().map(|(i, &shader)| Write {
+        let writes: smallvec::SmallVec<[Write; 16]> = shaders.enumerate().map(|(i, shader)| Write {
             ty: 1_000_572_009, next: null(), index: i as u32, shader,
         }).collect();
         unsafe { (commands.update)(commands.ctx.device, set, writes.len() as u32, writes.as_ptr()) };
@@ -265,7 +268,7 @@ impl ComputePass {
             ty: 1_000_572_004, next: null(), stages: COMPUTE, set, layout: commands.layout,
             address: self.stream_address() + HEADER, size: u64::from(STRIDE) * self.capacity as u64,
             preprocess: self.memory.device_address, bytes: self.stream,
-            max: shaders.len() as u32, count: self.stream_address(), draws: 0,
+            max: sequences as u32, count: self.stream_address(), draws: 0,
         };
         unsafe { (commands.execute)(super::tape::driver(cmd), 0, &info) };
     }

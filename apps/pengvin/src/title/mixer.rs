@@ -1,7 +1,10 @@
 pub(super) mod chains;
 
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MAX_SOA_CHUNKS: usize = 32;
 
 static CLEAR: AtomicUsize = AtomicUsize::new(0);
 static PLACE: AtomicUsize = AtomicUsize::new(0);
@@ -119,13 +122,59 @@ unsafe extern "win64" fn spread(
         let share = _mm_fmadd_ps(share, rough, rough);
         let some = _mm_cmpneq_ps(among, none);
         let names = ((speakers + 8) as *const *const u16).read();
-        let mut gains = none;
-        for i in 0..count as usize {
-            let set = if known.is_null() || known_gains.is_null() {
-                nearest(mode, to.add(i), speakers + 0x20, &raw mut gains)
+        let use_known = !known.is_null() && !known_gains.is_null();
+        let layout = speakers + 0x20;
+        let (layout_count, sets, pre_chunks, soa) = if !use_known && mode & !2 == 0 && count > 1
+        {
+            let n = ((layout + 4) as *const i32).read();
+            if n > 0 {
+                let n = n as usize;
+                let sets = ((layout + 8) as *const usize).read();
+                let pre = (n / 8).min(MAX_SOA_CHUNKS);
+                let mut soa = [MaybeUninit::<[[__m256; 3]; 3]>::uninit(); MAX_SOA_CHUNKS];
+                for c in 0..pre {
+                    let row = sets + 384 * c;
+                    soa[c].write([eight(row), eight(row + 16), eight(row + 32)]);
+                }
+                (n, sets, pre, soa)
             } else {
+                (
+                    0,
+                    0,
+                    0,
+                    [MaybeUninit::<[[__m256; 3]; 3]>::uninit(); MAX_SOA_CHUNKS],
+                )
+            }
+        } else {
+            (
+                0,
+                0,
+                0,
+                [MaybeUninit::<[[__m256; 3]; 3]>::uninit(); MAX_SOA_CHUNKS],
+            )
+        };
+        let pre_soa = std::slice::from_raw_parts(soa.as_ptr().cast::<[[__m256; 3]; 3]>(), pre_chunks);
+        let mut gains = none;
+        let total = count as usize;
+        for i in 0..total {
+            if i + 4 < total {
+                if !use_known {
+                    _mm_prefetch::<_MM_HINT_T0>(to.add(i + 4).cast());
+                } else {
+                    _mm_prefetch::<_MM_HINT_T0>(known_gains.add(i + 4).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(known.add(i + 4).cast());
+                }
+                if !weights.is_null() {
+                    _mm_prefetch::<_MM_HINT_T0>(weights.add(i + 4).cast());
+                }
+            }
+            let set = if use_known {
                 gains = known_gains.add(i).read();
                 known.add(i).read()
+            } else if pre_chunks != 0 {
+                nearest_soa(mode, to.add(i), layout, sets, layout_count, pre_soa, &raw mut gains)
+            } else {
+                nearest(mode, to.add(i), layout, &raw mut gains)
             };
             if set == u32::MAX {
                 continue;
@@ -138,8 +187,9 @@ unsafe extern "win64" fn spread(
             let name = |k: u32| usize::from(names.add(set.wrapping_add(k) as usize).read());
             let to = [name(0), name(1), name(2)];
             let squares = _mm_blend_ps::<8>(_mm_mul_ps(gains, gains), none);
-            let squares = _mm_hadd_ps(squares, squares);
-            let sum = _mm_hadd_ps(squares, squares);
+            let pairs = _mm_add_ps(squares, _mm_movehdup_ps(squares));
+            let sum = _mm_add_ps(pairs, _mm_movehl_ps(pairs, pairs));
+            let sum = _mm_shuffle_ps::<0x00>(sum, sum);
             let rough = _mm_rsqrt_ps(sum);
             let fix = _mm_fmsub_ps(half, _mm_mul_ps(_mm_mul_ps(rough, rough), sum), half);
             let root = _mm_mul_ps(_mm_fmadd_ps(fix, rough, rough), sum);
@@ -155,6 +205,111 @@ unsafe extern "win64" fn spread(
                 *out.add(at) += part;
             }
         }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn nearest_soa(
+    mode: u32,
+    to: *const __m128,
+    layout: usize,
+    sets: usize,
+    count: usize,
+    pre: &[[[__m256; 3]; 3]],
+    gains: *mut __m128,
+) -> u32 {
+    unsafe {
+        let direction = to.read();
+        let still = _mm_mul_ps(direction, _mm_setzero_ps());
+        if _mm_movemask_ps(_mm_cmpunord_ps(still, still)) != 0 {
+            let original: Place = std::mem::transmute(PLACE.load(Ordering::Relaxed));
+            return original(mode, to, layout, gains);
+        }
+        gains.write(_mm_setzero_ps());
+        let (x, y, z) = (
+            _mm256_broadcastss_ps(direction),
+            _mm256_broadcastss_ps(_mm_shuffle_ps::<0x55>(direction, direction)),
+            _mm256_broadcastss_ps(_mm_shuffle_ps::<0xaa>(direction, direction)),
+        );
+        let none = _mm256_setzero_ps();
+        let (mut best, mut least, mut below) = (usize::MAX, LEAST, 3u32);
+        let mut i = 0usize;
+        for chunk in pre {
+            let g = [
+                _mm256_fmadd_ps(z, chunk[0][2], _mm256_fmadd_ps(y, chunk[0][1], _mm256_mul_ps(x, chunk[0][0]))),
+                _mm256_fmadd_ps(z, chunk[1][2], _mm256_fmadd_ps(y, chunk[1][1], _mm256_mul_ps(x, chunk[1][0]))),
+                _mm256_fmadd_ps(z, chunk[2][2], _mm256_fmadd_ps(y, chunk[2][1], _mm256_mul_ps(x, chunk[2][0]))),
+            ];
+            let lowest = _mm256_min_ps(_mm256_min_ps(g[0], g[1]), g[2]);
+            let mut better =
+                _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OS>(_mm256_set1_ps(least), lowest))
+                    as u32;
+            if better != 0 {
+                let mut low = [0f32; 8];
+                _mm256_storeu_ps(low.as_mut_ptr(), lowest);
+                let under = g.map(|g| {
+                    _mm256_movemask_ps(_mm256_and_ps(g, _mm256_cmp_ps::<_CMP_NEQ_UQ>(g, none)))
+                        as u32
+                });
+                while better != 0 {
+                    let k = better.trailing_zeros();
+                    better &= better - 1;
+                    let cnt = under.iter().map(|mask| mask >> k & 1).sum::<u32>();
+                    if least < low[k as usize] && cnt <= below {
+                        (best, least, below) = (i + k as usize, low[k as usize], cnt);
+                    }
+                }
+            }
+            i += 8;
+        }
+        while i + 8 <= count {
+            let gain = |k: usize| {
+                let [a, b, c] = eight(sets + 48 * i + 16 * k);
+                _mm256_fmadd_ps(z, c, _mm256_fmadd_ps(y, b, _mm256_mul_ps(x, a)))
+            };
+            let g = [gain(0), gain(1), gain(2)];
+            let lowest = _mm256_min_ps(_mm256_min_ps(g[0], g[1]), g[2]);
+            let mut better =
+                _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OS>(_mm256_set1_ps(least), lowest))
+                    as u32;
+            if better != 0 {
+                let mut low = [0f32; 8];
+                _mm256_storeu_ps(low.as_mut_ptr(), lowest);
+                let under = g.map(|g| {
+                    _mm256_movemask_ps(_mm256_and_ps(g, _mm256_cmp_ps::<_CMP_NEQ_UQ>(g, none)))
+                        as u32
+                });
+                while better != 0 {
+                    let k = better.trailing_zeros();
+                    better &= better - 1;
+                    let cnt = under.iter().map(|mask| mask >> k & 1).sum::<u32>();
+                    if least < low[k as usize] && cnt <= below {
+                        (best, least, below) = (i + k as usize, low[k as usize], cnt);
+                    }
+                }
+            }
+            i += 8;
+        }
+        for i in i..count {
+            let g = one(sets + 48 * i, direction);
+            let lowest = _mm_cvtss_f32(_mm_min_ss(
+                _mm_min_ss(g, _mm_shuffle_ps::<0x55>(g, g)),
+                _mm_shuffle_ps::<0xaa>(g, g),
+            ));
+            if least < lowest {
+                let under =
+                    _mm_movemask_ps(_mm_and_ps(g, _mm_cmpneq_ps(g, _mm_setzero_ps()))).count_ones();
+                if under <= below {
+                    (best, least, below) = (i, lowest, under);
+                }
+            }
+        }
+        if best == usize::MAX {
+            return u32::MAX;
+        }
+        gains.write(one(sets + 48 * best, direction));
+        best as u32 * 3
     }
 }
 

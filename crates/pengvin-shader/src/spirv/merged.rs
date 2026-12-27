@@ -32,7 +32,7 @@ impl Analysis {
         Self {
             host_rtz,
             quads: super::execflow::derives_from_quads(cfg),
-            samplers: super::execflow::samplers::<106>(cfg, opts.wave64),
+            samplers: super::execflow::samplers::<108>(cfg, opts.wave64),
             rounds,
             buffer_modes: super::buffer_modes::analyze(cfg, opts.wave64),
             table_cbv: super::table_cbv::analyze(cfg, opts, 0),

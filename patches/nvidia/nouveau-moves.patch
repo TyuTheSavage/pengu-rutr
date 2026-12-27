@@ -1,0 +1,1405 @@
+diff --git a/drivers/gpu/drm/nouveau/Kbuild b/drivers/gpu/drm/nouveau/Kbuild
+index 385d245..84406ba 100644
+--- a/drivers/gpu/drm/nouveau/Kbuild
++++ b/drivers/gpu/drm/nouveau/Kbuild
+@@ -41,6 +41,7 @@ nouveau-y += nouveau_gem.o
+ nouveau-$(CONFIG_DRM_NOUVEAU_SVM) += nouveau_svm.o
+ nouveau-$(CONFIG_DRM_NOUVEAU_SVM) += nouveau_dmem.o
+ nouveau-y += nouveau_mem.o
++nouveau-y += nouveau_place.o
+ nouveau-y += nouveau_prime.o
+ nouveau-y += nouveau_sgdma.o
+ nouveau-y += nouveau_ttm.o
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index deba84f..818530e 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -37,6 +37,7 @@
+ #include "nouveau_chan.h"
+ #include "nouveau_abi16.h"
+ #include "nouveau_vmm.h"
++#include "nouveau_place.h"
+ #include "nouveau_sched.h"
+ 
+ #include <nvkm/subdev/gsp.h>
+@@ -338,6 +339,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 			nouveau_gem_can_place(nouveau_cli_uvmm_locked(cli)) ?
+ 			NOUVEAU_GEM_PLACE_VERSION : 0;
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_PLACE_QUEUED:
++		getparam->value = nouveau_place_queues();
++		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES:
+ 		if (getparam->value == PAGE_SHIFT || getparam->value == 16 ||
+ 		    getparam->value == 21) {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index d4efc0e..201ce8a 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -975,7 +975,6 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	struct nouveau_channel *chan = drm->ttm.chan;
+ 	struct nouveau_cli *cli = chan->cli;
+ 	struct nouveau_fence *fence;
+-	bool placing = !evict && bo->destroy == nouveau_bo_del_ttm && nouveau_bo(bo)->placing;
+ 	int ret;
+ 
+ 	/* create temporary vmas for the transfer and attach them to the
+@@ -993,11 +992,9 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	else
+ 		mutex_lock_nested(&cli->mutex, SINGLE_DEPTH_NESTING);
+ 
+-	if (!placing) {
+-		ret = nouveau_fence_sync(nouveau_bo(bo), chan, true, ctx->interruptible);
+-		if (ret)
+-			goto out_unlock;
+-	}
++	ret = nouveau_fence_sync(nouveau_bo(bo), chan, true, ctx->interruptible);
++	if (ret)
++		goto out_unlock;
+ 
+ 	ret = nouveau_fence_create(&fence, chan);
+ 	if (ret)
+@@ -1023,23 +1020,14 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	 * Without this the operation can timeout and we'll fallback to a
+ 	 * software copy, which might take several minutes to finish.
+ 	 */
+-	if (!placing)
+-		nouveau_fence_wait(fence, drm->client.device.info.family >= NV_DEVICE_INFO_V0_AMPERE,
+-				   false);
++	nouveau_fence_wait(fence, drm->client.device.info.family >= NV_DEVICE_INFO_V0_AMPERE,
++			   false);
+ 	ret = ttm_bo_move_accel_cleanup(bo, &fence->base, evict, false,
+ 					new_reg);
+-	if (ret && placing)
+-		dma_fence_wait(&fence->base, false);
+ 	nouveau_fence_unref(&fence);
+ 
+ out_unlock:
+ 	mutex_unlock(&cli->mutex);
+-	if (ret && placing) {
+-		struct nouveau_mem *mem = nouveau_mem(bo->resource);
+-
+-		nvif_vmm_put(&drm->client.vmm.vmm, &mem->vma[1]);
+-		nvif_vmm_put(&drm->client.vmm.vmm, &mem->vma[0]);
+-	}
+ 	return ret;
+ }
+ 
+@@ -1205,10 +1193,12 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	struct nouveau_bo *nvbo = nouveau_bo(bo);
+ 	struct drm_gem_object *obj = &bo->base;
+ 	struct ttm_resource *old_reg = bo->resource;
+-	bool placing = !evict && bo->destroy == nouveau_bo_del_ttm && nvbo->placing;
+ 	struct nouveau_drm_tile *new_tile = NULL;
+ 	int ret = 0;
+ 
++	if (bo->destroy == nouveau_bo_del_ttm && nvbo->placing)
++		return -EBUSY;
++
+ 	if (new_reg->mem_type == TTM_PL_TT) {
+ 		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
+ 		if (ret)
+@@ -1229,7 +1219,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 
+ 		if (left <= 0)
+ 			return left ? left : -EBUSY;
+-	} else if (!placing) {
++	} else {
+ 		ret = ttm_bo_wait_ctx(bo, ctx);
+ 		if (ret)
+ 			return ret;
+@@ -1282,7 +1272,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	} else
+ 		ret = -ENODEV;
+ 
+-	if (ret && !placing) {
++	if (ret) {
+ 		/* Fallback to software copy. */
+ 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
+ 	}
+@@ -1300,6 +1290,7 @@ out_ntfy:
+ 		drm_gpuvm_bo_gem_evict(obj, !evict);
+ 	} else if (bo->destroy == nouveau_bo_del_ttm) {
+ 		WRITE_ONCE(nvbo->resident, bo->resource->mem_type);
++		WRITE_ONCE(nvbo->mapped, bo->resource);
+ 		nouveau_bo_note_stray(nvbo);
+ 	}
+ 	return ret;
+@@ -1599,15 +1590,174 @@ nouveau_bo_delete_mem_notify(struct ttm_buffer_object *bo)
+ 	nouveau_bo_move_ntfy(bo, NULL);
+ }
+ 
++static bool
++nouveau_bo_eviction_valuable(struct ttm_buffer_object *bo,
++			     const struct ttm_place *place)
++{
++	if (bo->destroy == nouveau_bo_del_ttm && nouveau_bo(bo)->placing)
++		return false;
++
++	return ttm_bo_eviction_valuable(bo, place);
++}
++
+ struct ttm_device_funcs nouveau_bo_driver = {
+ 	.ttm_tt_create = &nouveau_ttm_tt_create,
+ 	.ttm_tt_populate = &nouveau_ttm_tt_populate,
+ 	.ttm_tt_unpopulate = &nouveau_ttm_tt_unpopulate,
+ 	.ttm_tt_destroy = &nouveau_ttm_tt_destroy,
+-	.eviction_valuable = ttm_bo_eviction_valuable,
++	.eviction_valuable = nouveau_bo_eviction_valuable,
+ 	.evict_flags = nouveau_bo_evict_flags,
+ 	.delete_mem_notify = nouveau_bo_delete_mem_notify,
+ 	.move = nouveau_bo_move,
+ 	.io_mem_reserve = &nouveau_ttm_io_mem_reserve,
+ 	.io_mem_free = &nouveau_ttm_io_mem_free,
+ };
++
++static u32
++nouveau_bo_place_type(u32 domain)
++{
++	return domain == NOUVEAU_GEM_DOMAIN_VRAM ? TTM_PL_VRAM : TTM_PL_TT;
++}
++
++int
++nouveau_bo_place_begin(struct nouveau_bo *nvbo, u32 domain)
++{
++	const struct ttm_resource *from = nvbo->bo.resource;
++	const u32 to = nouveau_bo_place_type(domain);
++
++	dma_resv_assert_held(nvbo->bo.base.resv);
++
++	if (nvbo->placing || nvbo->bo.pin_count || !from)
++		return -EBUSY;
++	if (from->mem_type == to ||
++	    (from->mem_type == TTM_PL_SYSTEM && to == TTM_PL_TT)) {
++		WRITE_ONCE(nvbo->valid_domains, domain);
++		nouveau_bo_placement_set(nvbo, domain, 0);
++		return 0;
++	}
++	if (from->mem_type != nouveau_bo_place_type(nvbo->valid_domains))
++		return -EBUSY;
++
++	nvbo->placing = true;
++	return 1;
++}
++
++struct ttm_tt *
++nouveau_bo_place_ram(struct nouveau_bo *nvbo)
++{
++	struct ttm_operation_ctx ctx = {
++		.no_wait_gpu = true,
++		.gfp_retry_mayfail = true,
++	};
++	struct ttm_buffer_object *stage;
++	struct ttm_tt *ram;
++	int ret = -ENOMEM;
++
++	stage = kzalloc(sizeof(*stage), GFP_KERNEL);
++	if (!stage)
++		return ERR_PTR(-ENOMEM);
++	stage->bdev = nvbo->bo.bdev;
++	dma_resv_init(&stage->base._resv);
++	stage->base.resv = &stage->base._resv;
++
++	ram = nouveau_ttm_tt_create(&nvbo->bo, 0);
++	if (ram) {
++		stage->ttm = ram;
++		dma_resv_lock(stage->base.resv, NULL);
++		ret = ttm_bo_populate(stage, &ctx);
++		dma_resv_unlock(stage->base.resv);
++		if (ret)
++			nouveau_ttm_tt_destroy(stage->bdev, ram);
++	}
++
++	dma_resv_fini(&stage->base._resv);
++	kfree(stage);
++	return ret ? ERR_PTR(ret) : ram;
++}
++
++int
++nouveau_bo_place_reserve(struct nouveau_bo *nvbo, u32 domain, struct ttm_tt *ram,
++			 struct ttm_resource **to)
++{
++	struct ttm_operation_ctx ctx = { .no_wait_gpu = true };
++	struct ttm_buffer_object *bo = &nvbo->bo;
++	int ret;
++
++	dma_resv_assert_held(bo->base.resv);
++
++	if (ram)
++		bo->ttm = ram;
++
++	nouveau_bo_placement_set(nvbo, domain, 0);
++	nvbo->placements[0].flags |= TTM_PL_FLAG_DESIRED;
++	ret = ttm_bo_mem_space(bo, &nvbo->placement, to, &ctx);
++	nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
++	if (ret) {
++		*to = NULL;
++		return ret;
++	}
++	if ((*to)->mem_type != TTM_PL_TT)
++		return 0;
++
++	ret = ttm_bo_populate(bo, &ctx);
++	if (ret)
++		return ret;
++	return nouveau_ttm_tt_bind(bo->bdev, bo->ttm, *to);
++}
++
++int
++nouveau_bo_place_map(struct nouveau_bo *nvbo, struct ttm_resource *to)
++{
++	return nouveau_bo_move_prep(nouveau_bdev(nvbo->bo.bdev), &nvbo->bo, to);
++}
++
++void
++nouveau_bo_place_cancel(struct nouveau_bo *nvbo, struct ttm_resource *to)
++{
++	struct ttm_operation_ctx ctx = { .no_wait_gpu = true };
++	struct ttm_buffer_object *bo = &nvbo->bo;
++	struct nvif_vmm *vmm = &nouveau_bdev(bo->bdev)->client.vmm.vmm;
++	struct nouveau_mem *from = nouveau_mem(bo->resource);
++
++	dma_resv_assert_held(bo->base.resv);
++
++	nvif_vmm_put(vmm, &from->vma[1]);
++	nvif_vmm_put(vmm, &from->vma[0]);
++
++	if (bo->resource->mem_type == TTM_PL_VRAM && bo->ttm) {
++		nouveau_bo_del_io_reserve_lru(bo);
++		nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
++		nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_GART, 0);
++		ttm_bo_validate(bo, &nvbo->placement, &ctx);
++		nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
++	}
++
++	ttm_resource_free(bo, &to);
++	nvbo->placing = false;
++}
++
++void
++nouveau_bo_place_finish(struct nouveau_bo *nvbo, u32 domain, struct ttm_resource *to,
++			struct dma_fence *done)
++{
++	struct ttm_buffer_object *bo = &nvbo->bo;
++
++	dma_resv_assert_held(bo->base.resv);
++
++	nouveau_bo_del_io_reserve_lru(bo);
++	ttm_bo_unmap_virtual(bo);
++
++	if (dma_resv_reserve_fences(bo->base.resv, 1) ||
++	    ttm_bo_move_accel_cleanup(bo, done, false, false, to)) {
++		if (bo->resource->mem_type == TTM_PL_TT)
++			nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
++		ttm_resource_free(bo, &bo->resource);
++		ttm_bo_assign_mem(bo, to);
++	}
++
++	nvbo->offset = to->start << PAGE_SHIFT;
++	WRITE_ONCE(nvbo->valid_domains, domain);
++	WRITE_ONCE(nvbo->resident, to->mem_type);
++	nouveau_bo_placement_set(nvbo, domain, 0);
++	nvbo->placing = false;
++}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 49e485a..0397e77 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -9,6 +9,7 @@ struct nouveau_channel;
+ struct nouveau_cli;
+ struct nouveau_drm;
+ struct nouveau_fence;
++struct nouveau_place_bo;
+ struct nouveau_vma;
+ 
+ struct nouveau_bo {
+@@ -37,6 +38,8 @@ struct nouveau_bo {
+ 	bool scattered;
+ 	bool gpu_visible;
+ 	bool placing;
++	struct nouveau_place_bo *place;
++	struct ttm_resource *mapped;
+ 	u8 resident;
+ 
+ 	/* GPU address space is independent of CPU word size */
+@@ -101,6 +104,15 @@ int nouveau_bo_go_home(struct nouveau_bo *nvbo);
+ void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo);
+ void nouveau_bo_del_io_reserve_lru(struct ttm_buffer_object *bo);
+ 
++int nouveau_bo_place_begin(struct nouveau_bo *, u32 domain);
++struct ttm_tt *nouveau_bo_place_ram(struct nouveau_bo *);
++int nouveau_bo_place_reserve(struct nouveau_bo *, u32 domain, struct ttm_tt *ram,
++			     struct ttm_resource **to);
++int nouveau_bo_place_map(struct nouveau_bo *, struct ttm_resource *to);
++void nouveau_bo_place_cancel(struct nouveau_bo *, struct ttm_resource *to);
++void nouveau_bo_place_finish(struct nouveau_bo *, u32 domain, struct ttm_resource *to,
++			     struct dma_fence *done);
++
+ int nouveau_bo_new_pin(struct nouveau_cli *, u32 domain, u32 size, struct nouveau_bo **);
+ int nouveau_bo_new_map(struct nouveau_cli *, u32 domain, u32 size, struct nouveau_bo **);
+ int nouveau_bo_new_map_gpu(struct nouveau_cli *, u32 domain, u32 size,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
+index 4c2616f..12491b7 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -113,6 +113,8 @@ nouveau_exec_job_submit(struct nouveau_job *job,
+ 	if (!ret && uvmm->placements)
+ 		ret = nouveau_job_add_resv(job, drm_gpuvm_resv(&uvmm->base),
+ 					   DMA_RESV_USAGE_KERNEL);
++	if (!ret && uvmm->place_done)
++		ret = nouveau_job_add_fence(job, dma_fence_get(uvmm->place_done));
+ 	if (ret) {
+ 		drm_gpuvm_exec_unlock(vme);
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_place.c b/drivers/gpu/drm/nouveau/nouveau_place.c
+new file mode 100644
+index 0000000..ef1e53b
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nouveau_place.c
+@@ -0,0 +1,688 @@
++// SPDX-License-Identifier: MIT
++
++#include <linux/dma-fence.h>
++#include <linux/dma-resv.h>
++#include <linux/kref.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/timer.h>
++
++#include <drm/drm_exec.h>
++#include <drm/drm_gpuvm.h>
++#include <drm/drm_vma_manager.h>
++
++#include "nouveau_drv.h"
++#include "nouveau_bo.h"
++#include "nouveau_chan.h"
++#include "nouveau_fence.h"
++#include "nouveau_gem.h"
++#include "nouveau_mem.h"
++#include "nouveau_place.h"
++#include "nouveau_sched.h"
++#include "nouveau_uvmm.h"
++
++MODULE_PARM_DESC(queue_moves, "Let jobs queue up while memory waits to be moved (default: enabled)");
++static bool nouveau_queue_moves = true;
++module_param_named(queue_moves, nouveau_queue_moves, bool, 0600);
++
++MODULE_PARM_DESC(move_wait_ms, "Longest time running jobs may hold a memory move back (default: 250)");
++static uint nouveau_move_wait_ms = 250;
++module_param_named(move_wait_ms, nouveau_move_wait_ms, uint, 0600);
++
++bool
++nouveau_place_queues(void)
++{
++	return READ_ONCE(nouveau_queue_moves);
++}
++
++static unsigned long
++nouveau_place_deadline(void)
++{
++	return jiffies + msecs_to_jiffies(nouveau_place_queues() ?
++					  min(READ_ONCE(nouveau_move_wait_ms), 1000u) : 32u);
++}
++
++struct nouveau_place_gate;
++
++struct nouveau_place_wait {
++	struct dma_fence_cb cb;
++	struct nouveau_place_gate *gate;
++};
++
++struct nouveau_place_gate {
++	struct dma_fence base;
++	spinlock_t lock;
++	atomic_t left;
++	struct timer_list timer;
++	struct nouveau_place_wait waits[];
++};
++
++struct nouveau_place_bo {
++	struct nouveau_place *place;
++	struct nouveau_bo *nvbo;
++	struct ttm_resource *to;
++	struct nouveau_uvma **uvmas;
++	unsigned int uvma_count;
++	s32 *answer;
++	u32 domain;
++	int result;
++	bool moved;
++};
++
++struct nouveau_place {
++	struct nouveau_job base;
++	struct kref kref;
++
++	struct nouveau_uvmm *uvmm;
++	struct nouveau_place_gate *gate;
++	struct nouveau_fence *fence;
++	struct dma_fence *done;
++	struct nouveau_uvma **uvmas;
++
++	struct mutex cpu_lock;
++	bool started;
++	bool drains;
++
++	unsigned int count;
++	struct nouveau_place_bo bos[];
++};
++
++#define to_nouveau_place(job) container_of((job), struct nouveau_place, base)
++
++static const char *
++nouveau_place_gate_driver(struct dma_fence *fence)
++{
++	return "nouveau";
++}
++
++static const char *
++nouveau_place_gate_timeline(struct dma_fence *fence)
++{
++	return "memory move";
++}
++
++static const struct dma_fence_ops nouveau_place_gate_ops = {
++	.get_driver_name = nouveau_place_gate_driver,
++	.get_timeline_name = nouveau_place_gate_timeline,
++};
++
++static void
++nouveau_place_gate_idle(struct nouveau_place_gate *gate)
++{
++	if (atomic_dec_and_test(&gate->left))
++		dma_fence_signal(&gate->base);
++}
++
++static void
++nouveau_place_gate_waited(struct dma_fence *fence, struct dma_fence_cb *cb)
++{
++	struct nouveau_place_gate *gate =
++		container_of(cb, struct nouveau_place_wait, cb)->gate;
++
++	nouveau_place_gate_idle(gate);
++	dma_fence_put(&gate->base);
++}
++
++static void
++nouveau_place_gate_late(struct timer_list *t)
++{
++	struct nouveau_place_gate *gate = timer_container_of(gate, t, timer);
++
++	dma_fence_signal(&gate->base);
++}
++
++static int
++nouveau_place_wait_for_jobs(struct nouveau_place *place)
++{
++	struct nouveau_place_gate *gate;
++	struct dma_fence **fences;
++	unsigned int count, i;
++	int ret;
++
++	ret = dma_resv_get_fences(drm_gpuvm_resv(&place->uvmm->base),
++				  DMA_RESV_USAGE_BOOKKEEP, &count, &fences);
++	if (ret)
++		return ret;
++
++	gate = kzalloc(struct_size(gate, waits, count), GFP_KERNEL);
++	if (!gate) {
++		for (i = 0; i < count; i++)
++			dma_fence_put(fences[i]);
++		kfree(fences);
++		return -ENOMEM;
++	}
++
++	spin_lock_init(&gate->lock);
++	dma_fence_init(&gate->base, &nouveau_place_gate_ops, &gate->lock,
++		       dma_fence_context_alloc(1), 1);
++	atomic_set(&gate->left, count + 1);
++	timer_setup(&gate->timer, nouveau_place_gate_late, 0);
++	place->gate = gate;
++
++	for (i = 0; i < count; i++) {
++		struct nouveau_place_wait *wait = &gate->waits[i];
++
++		wait->gate = gate;
++		dma_fence_get(&gate->base);
++		if (dma_fence_add_callback(fences[i], &wait->cb,
++					   nouveau_place_gate_waited))
++			nouveau_place_gate_waited(fences[i], &wait->cb);
++		dma_fence_put(fences[i]);
++	}
++	kfree(fences);
++
++	mod_timer(&gate->timer, nouveau_place_deadline());
++	nouveau_place_gate_idle(gate);
++
++	return drm_sched_job_add_dependency(&place->base.base,
++					    dma_fence_get(&gate->base));
++}
++
++static void
++nouveau_place_free(struct kref *kref)
++{
++	struct nouveau_place *place = container_of(kref, struct nouveau_place, kref);
++
++	if (place->gate)
++		dma_fence_put(&place->gate->base);
++	dma_fence_put(place->done);
++	kfree(place->fence);
++	kvfree(place->uvmas);
++	mutex_destroy(&place->cpu_lock);
++	kfree(place);
++}
++
++static void
++nouveau_place_put(struct nouveau_place *place)
++{
++	kref_put(&place->kref, nouveau_place_free);
++}
++
++static int
++nouveau_place_find_uvmas(struct nouveau_place *place)
++{
++	struct nouveau_uvma **uvmas;
++	unsigned int count = 0, i;
++
++	for (i = 0; i < place->count; i++)
++		count += nouveau_uvmm_bo_uvmas(place->bos[i].nvbo, NULL);
++	if (!count)
++		return 0;
++
++	uvmas = kvmalloc_array(count, sizeof(*uvmas), GFP_KERNEL);
++	if (!uvmas)
++		return -ENOMEM;
++	place->uvmas = uvmas;
++
++	for (i = 0; i < place->count; i++) {
++		struct nouveau_place_bo *pbo = &place->bos[i];
++
++		pbo->uvmas = uvmas;
++		pbo->uvma_count = nouveau_uvmm_bo_uvmas(pbo->nvbo, uvmas);
++		uvmas += pbo->uvma_count;
++	}
++	return 0;
++}
++
++static int
++nouveau_place_job_submit(struct nouveau_job *job, struct drm_gpuvm_exec *vme)
++{
++	struct nouveau_place *place = to_nouveau_place(job);
++	struct drm_exec *exec = &vme->exec;
++	unsigned int i;
++	int ret = 0;
++
++	drm_exec_init(exec, vme->flags, 0);
++	drm_exec_until_all_locked(exec) {
++		ret = drm_exec_prepare_obj(exec, drm_gpuvm_resv_obj(&place->uvmm->base),
++					   vme->num_fences);
++		drm_exec_retry_on_contention(exec);
++		if (ret)
++			goto unlock;
++	}
++
++	for (i = 0; i < place->count; i++)
++		place->drains |= place->bos[i].nvbo->gpu_visible;
++
++	ret = nouveau_place_find_uvmas(place);
++	if (!ret && place->drains)
++		ret = nouveau_place_wait_for_jobs(place);
++	if (ret)
++		goto unlock;
++
++	for (i = 0; i < place->count; i++)
++		place->bos[i].nvbo->place = &place->bos[i];
++
++	return 0;
++
++unlock:
++	drm_gpuvm_exec_unlock(vme);
++	return ret;
++}
++
++static void
++nouveau_place_job_armed_submit(struct nouveau_job *job, struct drm_gpuvm_exec *vme)
++{
++	struct nouveau_place *place = to_nouveau_place(job);
++	struct nouveau_uvmm *uvmm = place->uvmm;
++
++	place->done = dma_fence_get(job->done_fence);
++	if (place->drains) {
++		dma_fence_put(uvmm->place_done);
++		uvmm->place_done = dma_fence_get(job->done_fence);
++	}
++
++	drm_gpuvm_exec_resv_add_fence(vme, job->done_fence,
++				      job->resv_usage, job->resv_usage);
++	drm_gpuvm_exec_unlock(vme);
++}
++
++static int
++nouveau_place_copy(struct nouveau_place *place)
++{
++	struct nouveau_drm *drm = place->base.cli->drm;
++	struct nouveau_channel *chan = drm->ttm.chan;
++	unsigned int i;
++	int ret = 0;
++
++	mutex_lock(&chan->cli->mutex);
++	for (i = 0; !ret && i < place->count; i++) {
++		struct ttm_buffer_object *bo = &place->bos[i].nvbo->bo;
++
++		ret = drm->ttm.move(chan, bo, bo->resource, place->bos[i].to);
++	}
++	if (!ret) {
++		ret = nouveau_fence_emit(place->fence);
++		if (ret)
++			nouveau_fence_unref(&place->fence);
++	}
++	if (ret)
++		nouveau_channel_idle(chan);
++	mutex_unlock(&chan->cli->mutex);
++
++	return ret;
++}
++
++static void
++nouveau_place_remap(struct nouveau_place_bo *pbo)
++{
++	struct nouveau_bo *nvbo = pbo->nvbo;
++
++	pbo->result = nouveau_uvmm_remap(pbo->uvmas, pbo->uvma_count,
++					 nouveau_mem(pbo->to));
++	if (pbo->result) {
++		nouveau_uvmm_remap(pbo->uvmas, pbo->uvma_count,
++				   nouveau_mem(nvbo->bo.resource));
++		return;
++	}
++	WRITE_ONCE(nvbo->mapped, pbo->to);
++	pbo->moved = true;
++}
++
++static struct dma_fence *
++nouveau_place_job_run(struct nouveau_job *job)
++{
++	struct nouveau_place *place = to_nouveau_place(job);
++	struct dma_fence *copied;
++	unsigned int i;
++	int ret;
++
++	if (place->gate && atomic_read(&place->gate->left))
++		return NULL;
++
++	mutex_lock(&place->cpu_lock);
++	place->started = true;
++	mutex_unlock(&place->cpu_lock);
++
++	for (i = 0; i < place->count; i++) {
++		struct ttm_buffer_object *bo = &place->bos[i].nvbo->bo;
++
++		drm_vma_node_unmap(&bo->base.vma_node, bo->bdev->dev_mapping);
++	}
++
++	ret = nouveau_place_copy(place);
++	if (ret) {
++		for (i = 0; i < place->count; i++)
++			place->bos[i].result = ret;
++		return ERR_PTR(ret);
++	}
++
++	for (i = 0; i < place->count; i++)
++		nouveau_place_remap(&place->bos[i]);
++	nouveau_uvmm_flush(place->uvmm);
++
++	copied = &place->fence->base;
++	place->fence = NULL;
++	return copied;
++}
++
++static void
++nouveau_place_job_free(struct nouveau_job *job)
++{
++	struct nouveau_place *place = to_nouveau_place(job);
++
++	if (place->gate)
++		timer_shutdown_sync(&place->gate->timer);
++	nouveau_job_done(job);
++	nouveau_job_free(job);
++	nouveau_place_put(place);
++}
++
++static enum drm_gpu_sched_stat
++nouveau_place_job_timeout(struct nouveau_job *job)
++{
++	struct nouveau_channel *chan = job->cli->drm->ttm.chan;
++
++	if (!atomic_read(&chan->killed))
++		nouveau_channel_kill(chan);
++	NV_PRINTK(err, job->cli, "memory move timeout, copy channel %d killed!\n",
++		  chan->chid);
++
++	return DRM_GPU_SCHED_STAT_RESET;
++}
++
++static const struct nouveau_job_ops nouveau_place_job_ops = {
++	.submit = nouveau_place_job_submit,
++	.armed_submit = nouveau_place_job_armed_submit,
++	.run = nouveau_place_job_run,
++	.free = nouveau_place_job_free,
++	.timeout = nouveau_place_job_timeout,
++};
++
++static void
++nouveau_place_settle(struct nouveau_bo *nvbo)
++{
++	struct nouveau_place_bo *pbo = nvbo->place;
++
++	nvbo->place = NULL;
++	if (pbo->moved)
++		nouveau_bo_place_finish(nvbo, pbo->domain, pbo->to, pbo->place->done);
++	else
++		nouveau_bo_place_cancel(nvbo, pbo->to);
++}
++
++struct dma_fence *
++nouveau_place_give_up(struct nouveau_bo *nvbo)
++{
++	struct nouveau_place *place = nvbo->place->place;
++
++	dma_resv_assert_held(nvbo->bo.base.resv);
++
++	if (place->gate)
++		dma_fence_signal(&place->gate->base);
++	return dma_fence_get(place->done);
++}
++
++int
++nouveau_place_hold(struct nouveau_bo *nvbo, struct nouveau_place **held)
++{
++	struct dma_resv *resv = nvbo->bo.base.resv;
++	struct nouveau_place *place;
++	long ret;
++
++	dma_resv_assert_held(resv);
++
++	*held = NULL;
++	if (!nvbo->place)
++		return 0;
++	place = nvbo->place->place;
++
++	if (!dma_resv_test_signaled(resv, DMA_RESV_USAGE_KERNEL)) {
++		dma_fence_put(nouveau_place_give_up(nvbo));
++		ret = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_KERNEL, true,
++					    MAX_SCHEDULE_TIMEOUT);
++		if (ret < 0)
++			return ret;
++	}
++
++	mutex_lock(&place->cpu_lock);
++	if (!place->started) {
++		kref_get(&place->kref);
++		*held = place;
++		return 0;
++	}
++	mutex_unlock(&place->cpu_lock);
++
++	ret = dma_fence_wait(place->done, true);
++	if (ret)
++		return ret;
++	nouveau_place_settle(nvbo);
++	return 0;
++}
++
++void
++nouveau_place_release(struct nouveau_place *place)
++{
++	if (!place)
++		return;
++	mutex_unlock(&place->cpu_lock);
++	nouveau_place_put(place);
++}
++
++static struct nouveau_sched *
++nouveau_place_sched(struct nouveau_cli *cli, struct nouveau_uvmm *uvmm)
++{
++	int ret = 0;
++
++	mutex_lock(&cli->mutex);
++	if (!uvmm->place_sched)
++		ret = nouveau_sched_create(&uvmm->place_sched, cli->drm, NULL, 1);
++	mutex_unlock(&cli->mutex);
++
++	return ret ? ERR_PTR(ret) : uvmm->place_sched;
++}
++
++static int
++nouveau_place_prepare(struct nouveau_place_bo *pbo)
++{
++	struct nouveau_bo *nvbo = pbo->nvbo;
++	struct dma_resv *resv = nvbo->bo.base.resv;
++	struct ttm_tt *ram = NULL;
++	int ret = 0;
++
++	if (pbo->domain == NOUVEAU_GEM_DOMAIN_GART && !nvbo->bo.ttm) {
++		ram = nouveau_bo_place_ram(nvbo);
++		if (IS_ERR(ram)) {
++			ret = PTR_ERR(ram);
++			ram = NULL;
++		}
++	}
++
++	if (!ret) {
++		dma_resv_lock(resv, NULL);
++		ret = nouveau_bo_place_reserve(nvbo, pbo->domain, ram, &pbo->to);
++		dma_resv_unlock(resv);
++	}
++	if (!ret)
++		ret = nouveau_bo_place_map(nvbo, pbo->to);
++	if (ret) {
++		dma_resv_lock(resv, NULL);
++		nouveau_bo_place_cancel(nvbo, pbo->to);
++		dma_resv_unlock(resv);
++	}
++	return ret;
++}
++
++static int
++nouveau_place_queue(struct nouveau_place *place, struct nouveau_sched *sched,
++		    struct drm_file *file_priv)
++{
++	struct nouveau_job_args args = {
++		.file_priv = file_priv,
++		.sched = sched,
++		.credits = 1,
++		.resv_usage = DMA_RESV_USAGE_BOOKKEEP,
++		.ops = &nouveau_place_job_ops,
++	};
++	int ret;
++
++	ret = nouveau_fence_create(&place->fence, nouveau_cli(file_priv)->drm->ttm.chan);
++	if (ret)
++		return ret;
++
++	ret = nouveau_job_init(&place->base, &args);
++	if (ret)
++		return ret;
++
++	kref_get(&place->kref);
++	ret = nouveau_job_submit(&place->base);
++	if (ret)
++		nouveau_job_fini(&place->base);
++	return ret;
++}
++
++static void
++nouveau_place_complete(struct nouveau_place *place, int ret)
++{
++	struct dma_resv *resv = drm_gpuvm_resv(&place->uvmm->base);
++	const bool queue = nouveau_place_queues();
++	unsigned int i;
++
++	if (!ret && queue)
++		dma_fence_wait(place->done, false);
++	dma_resv_lock(resv, NULL);
++	if (!ret && !queue)
++		dma_fence_wait(place->done, false);
++
++	for (i = 0; i < place->count; i++) {
++		struct nouveau_place_bo *pbo = &place->bos[i];
++
++		if (ret) {
++			nouveau_bo_place_cancel(pbo->nvbo, pbo->to);
++			pbo->result = ret;
++			continue;
++		}
++		if (pbo->nvbo->place == pbo)
++			nouveau_place_settle(pbo->nvbo);
++		if (pbo->moved)
++			pbo->result = min(dma_fence_get_status(place->done), 0);
++	}
++	dma_resv_unlock(resv);
++}
++
++static struct nouveau_bo *
++nouveau_place_bo_lookup(struct nouveau_uvmm *uvmm, struct drm_gem_object *gem)
++{
++	struct nouveau_bo *nvbo;
++
++	if (gem->funcs != &nouveau_gem_object_funcs || drm_gem_is_imported(gem) ||
++	    gem->resv != drm_gpuvm_resv(&uvmm->base))
++		return NULL;
++
++	nvbo = nouveau_gem_object(gem);
++	if (!nvbo->migratable || !nvbo->no_share ||
++	    nvbo->r_obj != drm_gpuvm_resv_obj(&uvmm->base) ||
++	    nvbo->bo.type != ttm_bo_type_device || nvbo->page != PAGE_SHIFT ||
++	    nvbo->kind || nvbo->mode || nvbo->comp)
++		return NULL;
++	return nvbo;
++}
++
++static int
++nouveau_place_begin(struct nouveau_place *place, struct drm_nouveau_gem_place *req,
++		    struct nouveau_bo **bos)
++{
++	struct dma_resv *resv = drm_gpuvm_resv(&place->uvmm->base);
++	unsigned int i;
++	int ret;
++
++	ret = dma_resv_lock_interruptible(resv, NULL);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < req->count; i++) {
++		struct drm_nouveau_gem_placement *p = &req->entries[i];
++
++		if (!bos[i])
++			continue;
++		ret = nouveau_bo_place_begin(bos[i], p->domain);
++		p->result = min(ret, 0);
++		if (ret > 0)
++			place->bos[place->count++] = (struct nouveau_place_bo) {
++				.place = place,
++				.nvbo = bos[i],
++				.answer = &p->result,
++				.domain = p->domain,
++				.result = -EBUSY,
++			};
++	}
++	dma_resv_unlock(resv);
++	return 0;
++}
++
++int
++nouveau_gem_ioctl_place(struct drm_device *dev, void *data,
++			struct drm_file *file_priv)
++{
++	struct drm_nouveau_gem_place *req = data;
++	struct nouveau_cli *cli = nouveau_cli(file_priv);
++	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
++	struct drm_gem_object *objects[NOUVEAU_GEM_PLACE_MAX] = {};
++	struct nouveau_bo *bos[NOUVEAU_GEM_PLACE_MAX] = {};
++	struct nouveau_sched *sched;
++	struct nouveau_place *place;
++	unsigned int i, j, ready;
++	int ret;
++
++	if (!nouveau_gem_can_place(uvmm) || !cli->drm->ttm.move)
++		return -EOPNOTSUPP;
++	if (!req->count || req->count > ARRAY_SIZE(bos) || req->flags)
++		return -EINVAL;
++
++	sched = nouveau_place_sched(cli, uvmm);
++	if (IS_ERR(sched))
++		return PTR_ERR(sched);
++
++	place = kzalloc(struct_size(place, bos, req->count), GFP_KERNEL);
++	if (!place)
++		return -ENOMEM;
++	kref_init(&place->kref);
++	mutex_init(&place->cpu_lock);
++	place->uvmm = uvmm;
++
++	for (i = 0; i < req->count; i++) {
++		struct drm_nouveau_gem_placement *p = &req->entries[i];
++
++		p->result = -EINVAL;
++		if (p->domain != NOUVEAU_GEM_DOMAIN_VRAM &&
++		    p->domain != NOUVEAU_GEM_DOMAIN_GART)
++			continue;
++		objects[i] = drm_gem_object_lookup(file_priv, p->handle);
++		if (!objects[i]) {
++			p->result = -ENOENT;
++			continue;
++		}
++		for (j = 0; j < i; j++)
++			if (objects[j] == objects[i])
++				break;
++		if (j == i)
++			bos[i] = nouveau_place_bo_lookup(uvmm, objects[i]);
++	}
++
++	ret = nouveau_place_begin(place, req, bos);
++	if (ret)
++		goto put;
++
++	for (i = 0, ready = 0; i < place->count; i++) {
++		struct nouveau_place_bo pbo = place->bos[i];
++
++		*pbo.answer = nouveau_place_prepare(&pbo);
++		if (!*pbo.answer)
++			place->bos[ready++] = pbo;
++	}
++	place->count = ready;
++	if (!ready)
++		goto put;
++
++	ret = nouveau_place_queue(place, sched, file_priv);
++	nouveau_place_complete(place, ret);
++	for (i = 0; i < place->count; i++)
++		*place->bos[i].answer = place->bos[i].result;
++
++put:
++	nouveau_place_put(place);
++	for (i = 0; i < req->count; i++)
++		drm_gem_object_put(objects[i]);
++	return ret;
++}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_place.h b/drivers/gpu/drm/nouveau/nouveau_place.h
+new file mode 100644
+index 0000000..498c1c6
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nouveau_place.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef __NOUVEAU_PLACE_H__
++#define __NOUVEAU_PLACE_H__
++
++struct dma_fence;
++struct nouveau_bo;
++struct nouveau_place;
++
++bool nouveau_place_queues(void);
++struct dma_fence *nouveau_place_give_up(struct nouveau_bo *);
++int nouveau_place_hold(struct nouveau_bo *, struct nouveau_place **);
++void nouveau_place_release(struct nouveau_place *);
++
++#endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.c b/drivers/gpu/drm/nouveau/nouveau_sched.c
+index 961707d..f4f5089 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -201,7 +201,7 @@ nouveau_job_wait_on_card(struct nouveau_job *job, struct dma_fence *fence)
+ 	return true;
+ }
+ 
+-static int
++int
+ nouveau_job_add_fence(struct nouveau_job *job, struct dma_fence *in_fence)
+ {
+ 	struct dma_fence_unwrap iter;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.h b/drivers/gpu/drm/nouveau/nouveau_sched.h
+index 6312c0e..efb708a 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.h
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.h
+@@ -102,6 +102,7 @@ int nouveau_job_init(struct nouveau_job *job,
+ 		     struct nouveau_job_args *args);
+ void nouveau_job_fini(struct nouveau_job *job);
+ int nouveau_job_submit(struct nouveau_job *job);
++int nouveau_job_add_fence(struct nouveau_job *job, struct dma_fence *in_fence);
+ int nouveau_job_add_resv(struct nouveau_job *job, struct dma_resv *resv,
+ 			 enum dma_resv_usage usage);
+ void nouveau_job_done(struct nouveau_job *job);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index b5b25e8..5800b84 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -23,6 +23,8 @@
+ #include "nouveau_drv.h"
+ #include "nouveau_gem.h"
+ #include "nouveau_mem.h"
++#include "nouveau_place.h"
++#include "nouveau_sched.h"
+ #include "nouveau_uvmm.h"
+ 
+ #include <nvif/vmm.h>
+@@ -620,7 +622,7 @@ select_page_shift(struct nouveau_uvmm *uvmm, struct drm_gpuva_op_map *op)
+ 	if (op_map_aligned_to_page_shift(op, nvbo->page))
+ 		return nvbo->page;
+ 
+-	struct nouveau_mem *mem = nouveau_mem(nvbo->bo.resource);
++	struct nouveau_mem *mem = nouveau_mem(READ_ONCE(nvbo->mapped));
+ 	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
+ 	int i;
+ 
+@@ -955,7 +957,7 @@ op_map(struct nouveau_uvma *uvma, u32 shifts)
+ 	if (drm_gpuva_invalidated(&uvma->va))
+ 		return 0;
+ 
+-	return nouveau_uvma_map_at(uvma, nouveau_mem(nvbo->bo.resource),
++	return nouveau_uvma_map_at(uvma, nouveau_mem(READ_ONCE(nvbo->mapped)),
+ 				   (uvma->shifts & shifts) ?: uvma->shifts);
+ }
+ 
+@@ -1003,7 +1005,7 @@ op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old)
+ 	if (!uvma->mapped_shift && !drm_gpuva_invalidated(&uvma->va)) {
+ 		if (owns)
+ 			ret = nouveau_uvma_map_at(uvma,
+-						  nouveau_mem(nvbo->bo.resource),
++						  nouveau_mem(READ_ONCE(nvbo->mapped)),
+ 						  shifts ?: uvma->shifts);
+ 		else
+ 			WRITE_ONCE(uvma->mapped_shift, old->mapped_shift);
+@@ -1418,13 +1420,20 @@ bind_lock_validate(struct nouveau_job *job, struct drm_exec *exec,
+ 			if (ret)
+ 				return ret;
+ 
++			nvbo = nouveau_gem_object(obj);
++			if (nvbo->place) {
++				ret = drm_sched_job_add_dependency(&job->base,
++								   nouveau_place_give_up(nvbo));
++				if (ret)
++					return ret;
++			}
++
+ 			/* Don't validate GEMs backing mappings we're about to
+ 			 * unmap, it's not worth the effort.
+ 			 */
+ 			if (va_op->op == DRM_GPUVA_OP_UNMAP)
+ 				continue;
+ 
+-			nvbo = nouveau_gem_object(obj);
+ 			if (nvbo->migratable)
+ 				nvbo->gpu_visible = true;
+ 			if (!(nvbo->valid_domains &
+@@ -1449,6 +1458,8 @@ bind_op_resizes(struct drm_gpuva *va, const struct nouveau_uvma *new, bool grows
+ 
+ 	if (!new || (old->shifts | new->shifts) == BIT(PAGE_SHIFT))
+ 		return false;
++	if (nouveau_gem_object(va->gem.obj)->place)
++		return true;
+ 	if (!mapped)
+ 		return old->shifts != new->shifts || grows;
+ 	return !(new->shifts & BIT(mapped)) || (grows && !is_power_of_2(new->shifts));
+@@ -2300,6 +2311,47 @@ nouveau_uvmm_strays(struct nouveau_uvmm *uvmm)
+ 	return bytes;
+ }
+ 
++unsigned int
++nouveau_uvmm_bo_uvmas(struct nouveau_bo *nvbo, struct nouveau_uvma **uvmas)
++{
++	struct drm_gem_object *obj = &nvbo->bo.base;
++	struct drm_gpuvm_bo *vm_bo;
++	struct drm_gpuva *va;
++	unsigned int count = 0;
++
++	dma_resv_assert_held(obj->resv);
++
++	drm_gem_for_each_gpuvm_bo(vm_bo, obj) {
++		drm_gpuvm_bo_for_each_va(va, vm_bo) {
++			if (uvmas)
++				uvmas[count] = uvma_from_va(va);
++			count++;
++		}
++	}
++	return count;
++}
++
++int
++nouveau_uvmm_remap(struct nouveau_uvma **uvmas, unsigned int count,
++		   struct nouveau_mem *mem)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		ret = nouveau_uvma_map(uvmas[i], mem);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++void
++nouveau_uvmm_flush(struct nouveau_uvmm *uvmm)
++{
++	nouveau_uvmm_vmm_flush(uvmm);
++}
++
+ static void
+ nouveau_uvmm_free(struct drm_gpuvm *gpuvm)
+ {
+@@ -2409,6 +2461,10 @@ nouveau_uvmm_fini(struct nouveau_uvmm *uvmm)
+ 	struct nouveau_cli *cli = uvmm->vmm.cli;
+ 	struct drm_gpuva *va, *next;
+ 
++	dma_fence_put(uvmm->place_done);
++	if (uvmm->place_sched)
++		nouveau_sched_destroy(&uvmm->place_sched);
++
+ 	nouveau_uvmm_lock(uvmm);
+ 	drm_gpuvm_for_each_va_safe(va, next, &uvmm->base) {
+ 		struct nouveau_uvma *uvma = uvma_from_va(va);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index 6272436..b2ead14 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -7,6 +7,8 @@
+ 
+ #include "nouveau_drv.h"
+ 
++struct nouveau_sched;
++
+ struct nouveau_uvmm {
+ 	struct drm_gpuvm base;
+ 	struct nouveau_vmm vmm;
+@@ -21,6 +23,9 @@ struct nouveau_uvmm {
+ 	bool late_unmaps;
+ 	bool bound;
+ 	u64 zero_end;
++
++	struct nouveau_sched *place_sched;
++	struct dma_fence *place_done;
+ };
+ 
+ struct nouveau_uvma_region {
+@@ -92,6 +97,10 @@ void nouveau_uvmm_bo_unmap_all(struct nouveau_bo *nvbo);
+ int nouveau_uvmm_bring_home(struct nouveau_uvmm *uvmm);
+ u64 nouveau_uvmm_strays(struct nouveau_uvmm *uvmm);
+ 
++unsigned int nouveau_uvmm_bo_uvmas(struct nouveau_bo *nvbo, struct nouveau_uvma **uvmas);
++int nouveau_uvmm_remap(struct nouveau_uvma **uvmas, unsigned int count, struct nouveau_mem *mem);
++void nouveau_uvmm_flush(struct nouveau_uvmm *uvmm);
++
+ int nouveau_uvmm_ioctl_vm_init(struct drm_device *dev, void *data,
+ 			       struct drm_file *file_priv);
+ 
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index a53cbf8..bca83c8 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -76,6 +76,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_HAS_VMA_TILEMODE 20
+ #define NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE 0x50564701
+ #define NOUVEAU_GEM_PLACE_VERSION 3
++#define NOUVEAU_GETPARAM_PENGVIN_PLACE_QUEUED 0x50564705
+ #define NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES 0x50564702
+ #define NOUVEAU_LIVE_PAGES_OFF 0x534d
+ #define NOUVEAU_GETPARAM_PENGVIN_UNMAPS 0x50564706
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
+index b758fe8..6ac6fe5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -36,2 +36,3 @@
+ #include "nouveau_mem.h"
++#include "nouveau_place.h"
+ #include "nouveau_vmm.h"
+@@ -45,2 +46,3 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
+ 	struct ttm_buffer_object *bo = vma->vm_private_data;
++	struct nouveau_place *place;
+ 	pgprot_t prot;
+@@ -56,2 +58,7 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
+ 
++	if (nouveau_place_hold(nouveau_bo(bo), &place)) {
++		ret = VM_FAULT_NOPAGE;
++		goto error_unlock;
++	}
++
+ 	nouveau_bo_del_io_reserve_lru(bo);
+@@ -60,2 +67,3 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
+ 	nouveau_bo_add_io_reserve_lru(bo);
++	nouveau_place_release(place);
+ 	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
+@@ -1079,111 +1087,2 @@ nouveau_gem_can_place(struct nouveau_uvmm *uvmm)
+ 
+-static int
+-nouveau_gem_place_one(struct nouveau_bo *nvbo, u32 domain)
+-{
+-	int ret = 0;
+-
+-	if (nvbo->bo.pin_count || !nvbo->bo.resource)
+-		return -EBUSY;
+-
+-	nouveau_bo_placement_set(nvbo, domain, 0);
+-	if (nvbo->bo.resource->mem_type != nvbo->placements[0].mem_type) {
+-		nvbo->placements[0].flags |= TTM_PL_FLAG_DESIRED;
+-		nvbo->placing = true;
+-		ret = nouveau_bo_validate(nvbo, true, true);
+-		nvbo->placing = false;
+-		if (!ret && nvbo->bo.resource->mem_type != nvbo->placements[0].mem_type)
+-			ret = -ENOSPC;
+-	}
+-	if (!ret)
+-		WRITE_ONCE(nvbo->valid_domains, domain);
+-	nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
+-	return ret;
+-}
+-
+-static struct nouveau_bo *
+-nouveau_gem_placement_bo(struct nouveau_uvmm *uvmm, struct drm_gem_object *gem)
+-{
+-	struct nouveau_bo *nvbo;
+-
+-	if (gem->funcs != &nouveau_gem_object_funcs || drm_gem_is_imported(gem) ||
+-	    gem->resv != drm_gpuvm_resv(&uvmm->base))
+-		return NULL;
+-
+-	nvbo = nouveau_gem_object(gem);
+-	if (!nvbo->migratable || !nvbo->no_share ||
+-	    nvbo->r_obj != drm_gpuvm_resv_obj(&uvmm->base) ||
+-	    nvbo->bo.type != ttm_bo_type_device || nvbo->page != PAGE_SHIFT ||
+-	    nvbo->kind || nvbo->mode || nvbo->comp)
+-		return NULL;
+-	return nvbo;
+-}
+-
+-int
+-nouveau_gem_ioctl_place(struct drm_device *dev, void *data,
+-			struct drm_file *file_priv)
+-{
+-	struct drm_nouveau_gem_place *req = data;
+-	struct nouveau_cli *cli = nouveau_cli(file_priv);
+-	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm_locked(cli);
+-	struct drm_gem_object *objects[NOUVEAU_GEM_PLACE_MAX] = {};
+-	struct nouveau_bo *bos[NOUVEAU_GEM_PLACE_MAX] = {};
+-	enum dma_resv_usage usage = DMA_RESV_USAGE_KERNEL;
+-	struct dma_resv *resv;
+-	unsigned int i, j;
+-	long left;
+-	int ret;
+-
+-	if (!nouveau_gem_can_place(uvmm) || !cli->drm->ttm.move)
+-		return -EOPNOTSUPP;
+-	if (!req->count || req->count > ARRAY_SIZE(bos) || req->flags)
+-		return -EINVAL;
+-
+-	for (i = 0; i < req->count; i++) {
+-		struct drm_nouveau_gem_placement *p = &req->entries[i];
+-
+-		p->result = -EINVAL;
+-		if (p->domain != NOUVEAU_GEM_DOMAIN_VRAM &&
+-		    p->domain != NOUVEAU_GEM_DOMAIN_GART)
+-			continue;
+-		objects[i] = drm_gem_object_lookup(file_priv, p->handle);
+-		if (!objects[i]) {
+-			p->result = -ENOENT;
+-			continue;
+-		}
+-		for (j = 0; j < i; j++)
+-			if (objects[j] == objects[i])
+-				break;
+-		if (j == i)
+-			bos[i] = nouveau_gem_placement_bo(uvmm, objects[i]);
+-	}
+-
+-	resv = drm_gpuvm_resv(&uvmm->base);
+-	ret = dma_resv_lock_interruptible(resv, NULL);
+-	if (ret)
+-		goto put;
+-	for (i = 0; i < req->count; i++)
+-		if (bos[i] && bos[i]->gpu_visible)
+-			usage = DMA_RESV_USAGE_BOOKKEEP;
+-
+-	left = dma_resv_wait_timeout(resv, usage, true, msecs_to_jiffies(32));
+-	if (left <= 0) {
+-		ret = left ? left : -EBUSY;
+-		goto unlock;
+-	}
+-
+-	uvmm->placements = true;
+-	for (i = 0; i < req->count; i++) {
+-		struct drm_nouveau_gem_placement *p = &req->entries[i];
+-
+-		if (bos[i])
+-			p->result = nouveau_gem_place_one(bos[i], p->domain);
+-	}
+-unlock:
+-	dma_resv_unlock(resv);
+-put:
+-	for (i = 0; i < req->count; i++)
+-		drm_gem_object_put(objects[i]);
+-	return ret;
+-}
+-
+ int

@@ -276,7 +276,12 @@ pub fn record(cmd: VkCommandBuffer, color: &Image, depth: &Image, motion: &Image
     let Some(frame) = rec.recording.next(header, meta.to_bytes(), total, 4, |h, frame_count, _| {
         FileHeader { frame_count, ..h }.to_bytes()
     }) else { return };
-    if !readback::capture(vk, cmd, frame, Arc::clone(&rec.buffers), &[
+    let buffers = Arc::clone(&rec.buffers);
+    let land = move |pixels: &[u8]| {
+        let _held = buffers;
+        frame.send(pixels);
+    };
+    if !readback::capture(vk, cmd, total, Box::new(land), &[
         (color.image, 0, ca, header.render_size),
         (depth.image, cb, da, header.render_size),
         (motion.image, cb + db, ma, header.render_size),

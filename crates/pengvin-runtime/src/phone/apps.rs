@@ -1,19 +1,22 @@
 //! The apps mods and PengVIn put on the phone: what each shows, and what choosing it does. Any
 //! thread adds, changes and removes them.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::folder::Picture;
 use super::layout::Tile;
 use super::lock;
+use super::state::SIDE_ID;
 use super::title::{Fault, Title};
 use super::{App, Icon, desk, picture, state};
 
 /// The number of the first of their icons.
 const FIRST_ICON: u32 = 0x5048_0000;
-/// The most icons made in one run, each once: the title keeps every one.
-pub(super) const MOST_ICONS: usize = 128;
+/// The most icons no app has any more: the title keeps every one, and an app can change its own as
+/// often as it likes.
+const MOST_LEFT: usize = 128;
 
 /// What an app's tile shows and does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +27,10 @@ pub struct Listing {
     pub locked: bool,
     /// The mark of something new.
     pub mark: bool,
+    /// The phone is on its side while it is open.
+    pub landscape: bool,
+    /// The player can turn the phone while it is open.
+    pub rotates: bool,
     pub does: Does,
 }
 
@@ -57,15 +64,30 @@ struct Own {
     face: Shown,
     locked: bool,
     mark: bool,
+    /// Whether it asks for the phone on its side.
+    asks: bool,
+    /// Whether the phone is on its side for it.
+    landscape: bool,
+    rotates: bool,
     does: Does,
 }
 
 #[derive(Clone)]
-enum Shown {
+pub(super) enum Shown {
     Stock,
     /// The icon of this place among [`ICONS`].
     Own(usize),
     Title(u64, Option<Arc<Icon>>),
+}
+
+impl Shown {
+    /// The place of its icon among [`ICONS`], when it has one there.
+    fn own(&self) -> Option<usize> {
+        match self {
+            Shown::Own(at) => Some(*at),
+            _ => None,
+        }
+    }
 }
 
 static APPS: Mutex<Vec<Own>> = Mutex::new(Vec::new());
@@ -83,17 +105,19 @@ fn of<R>(id: u32, f: impl FnOnce(&mut Own) -> R) -> Option<R> {
     apps().iter_mut().find(|a| a.id == id).map(f)
 }
 
-/// Keeps `face` for the title; none when its sizes do not hold together or there are too many.
-fn keep(face: Face) -> Option<Shown> {
+/// Keeps `face` for the title; none when its sizes do not hold together or the apps left too many
+/// behind.
+pub(super) fn keep(face: Face) -> Option<Shown> {
     let icon = match face {
         Face::Stock => return Some(Shown::Stock),
         Face::Title(_, Some(icon)) if !icon.valid() => return None,
         Face::Title(key, icon) => return Some(Shown::Title(key, icon.map(Arc::new))),
         Face::Own(icon) => icon,
     };
+    let used: HashSet<usize> = apps().iter().filter_map(|a| a.face.own()).collect();
     let mut icons = icons();
     let at = icons.iter().position(|i| **i == icon).or_else(|| {
-        if !icon.valid() || icons.len() >= MOST_ICONS {
+        if !icon.valid() || icons.len() - used.len() >= MOST_LEFT {
             return None;
         }
         icons.push(Arc::new(icon));
@@ -102,13 +126,12 @@ fn keep(face: Face) -> Option<Shown> {
     at.map(Shown::Own)
 }
 
-/// Adds `app` to the phone as `listing` says; its id, or none when the phone takes no more, `key` is
+/// Adds `app` to the phone as `listing` says; its id, or none when the phone takes none, `key` is
 /// another app's or the icon cannot be shown. `key` is the app's own from run to run: its place is
 /// kept by it. Once the title runs only [`super::prepare`] or an earlier app makes room for it.
 pub fn add_app(key: &str, listing: Listing, app: Arc<dyn App>) -> Option<u32> {
-    // Before its icon is kept: that is one of a few in this run.
-    let refused = |desk: &desk::Desk| desk.full() || desk.id_of(key).is_some();
-    if !super::takes_apps() || refused(&desk::desk()) {
+    // Before its icon is kept: that is for the rest of the run.
+    if !super::takes_apps() || desk::desk().id_of(key).is_some() {
         return None;
     }
     let face = keep(listing.face)?;
@@ -121,7 +144,7 @@ pub fn add_app(key: &str, listing: Listing, app: Arc<dyn App>) -> Option<u32> {
         let id = {
             let mut phone = super::phone();
             let phone = phone.get_or_insert_with(state::Phone::new);
-            let id = phone.add(label)?;
+            let id = phone.add(label);
             phone.change(id, label, listing.locked);
             id
         };
@@ -131,6 +154,9 @@ pub fn add_app(key: &str, listing: Listing, app: Arc<dyn App>) -> Option<u32> {
             face,
             locked: listing.locked,
             mark: listing.mark,
+            asks: listing.landscape,
+            landscape: listing.landscape,
+            rotates: listing.rotates,
             does: listing.does,
         });
         desk.add(id, key);
@@ -155,6 +181,11 @@ pub fn change_app(id: u32, listing: Listing, app: Arc<dyn App>) -> bool {
         own.app = app;
         own.face = face;
         (own.locked, own.mark) = (listing.locked, listing.mark);
+        (own.asks, own.rotates) = (listing.landscape, listing.rotates);
+        // One the player can turn stays as they have it until it opens again.
+        if !own.rotates {
+            own.landscape = own.asks;
+        }
         own.does = listing.does;
     });
     if changed.is_none() {
@@ -206,6 +237,7 @@ pub fn remove_app(id: u32) -> bool {
 #[cfg(test)]
 pub(super) fn forget() {
     apps().clear();
+    icons().clear();
     *desk::desk() = desk::Desk::default();
 }
 
@@ -239,14 +271,56 @@ pub(super) fn face(id: u32) -> Picture {
     }
 }
 
+/// Whether the phone is on its side while app `id` is open.
+pub(super) fn landscape(id: u32) -> bool {
+    id == SIDE_ID || of(id, |own| own.landscape) == Some(true)
+}
+
+/// Whether the player can turn the phone while app `id` is open.
+pub(super) fn rotates(id: u32) -> bool {
+    id == SIDE_ID || of(id, |own| own.rotates) == Some(true)
+}
+
+/// App `id` opens the way round it asks for, or, if the player can turn it, the way they hold the
+/// phone, on its `side` or not; whether that is on its side when it last was the other way round.
+pub(super) fn opens(id: u32, side: bool) -> Option<bool> {
+    let open = |own: &mut Own| {
+        let landscape = own.asks || own.rotates && side;
+        let was = std::mem::replace(&mut own.landscape, landscape);
+        (was != landscape).then_some(landscape)
+    };
+    of(id, open).flatten()
+}
+
+/// Has the phone the other way round while app `id` is open; whether that is on its side. None when
+/// it is not the player's to turn any more.
+pub(super) fn rotate(id: u32) -> Option<bool> {
+    let turn = |own: &mut Own| {
+        own.landscape ^= own.rotates;
+        own.rotates.then_some(own.landscape)
+    };
+    of(id, turn).flatten()
+}
+
+/// Whether app `id` has a layout for the phone on its side. The title's own all do.
+fn has_landscape(id: u32) -> bool {
+    let has = |own: &mut Own| own.asks || own.rotates || matches!(own.does, Does::Title(_));
+    of(id, has) == Some(true)
+}
+
 /// The key of the icon of app `id`, made now if it is not yet; none for a stock one.
 pub(super) fn icon(t: Title, id: u32) -> Result<Option<u64>, Fault> {
-    match of(id, |own| own.face.clone()) {
-        Some(Shown::Title(key, _)) => Ok(Some(key)),
-        Some(Shown::Own(at)) => super::picture_of(t, FIRST_ICON + at as u32, || {
+    of(id, |own| own.face.clone()).map_or(Ok(None), |face| key(t, &face))
+}
+
+/// The key of the picture `face` is, made now if it is not yet; none for a stock one.
+pub(super) fn key(t: Title, face: &Shown) -> Result<Option<u64>, Fault> {
+    match *face {
+        Shown::Title(key, _) => Ok(Some(key)),
+        Shown::Own(at) => super::picture_of(t, FIRST_ICON + at as u32, || {
             icons().get(at).map(Arc::clone)
         }),
-        Some(Shown::Stock) | None => Ok(None),
+        Shown::Stock => Ok(None),
     }
 }
 
@@ -267,6 +341,8 @@ pub struct Listed {
     pub mark: bool,
     /// Whether it is on one of the rows that show.
     pub shown: bool,
+    /// Whether it has a layout for the phone on its side.
+    pub landscape: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +378,7 @@ pub fn listed() -> Vec<Listed> {
             kind,
             mark: cell.map_or_else(|| marked(id), |c| c.dot()),
             shown,
+            landscape: kind != Kind::App || has_landscape(id),
         }
     };
     desk.all().into_iter().map(list).collect()

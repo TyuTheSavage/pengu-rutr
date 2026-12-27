@@ -824,6 +824,7 @@ impl Run {
         tracing::info!(saved = ?follow_view(n), played = VIEW, "Rush hour: on-foot view");
         hold_view(n, true);
         rain(n, 0.85);
+        call(n, Native::SetPedCanRagdoll, &[ped[0], ped[1], 0], 0);
         n.request_collision(CAR);
         n.clear_area(CAR, 4.);
         for step in 1..=35 {
@@ -1063,6 +1064,11 @@ impl Run {
         }
         self.lights.advance(n, t);
         self.lane.reserve(n, self.ped, first, self.getaway, t);
+        if t < DURATION && (out || (PARK - 1.0..PARK + 3.).contains(&t)) {
+            self.lane.cross(n, self.ped, at, first, self.getaway, t);
+        } else {
+            self.lane.resume(n);
+        }
         if (t >= 4.1 && self.last < 4.1) || (t >= 12.95 && self.last < 12.95) {
             reset_movement(n, self.ped);
         }
@@ -1189,10 +1195,12 @@ impl Run {
         for id in self.lights.active.iter().flatten() {
             call(n, Native::ResetJunction, &[*id], 0);
         }
+        self.lane.resume(n);
         rain(n, -1.);
         let [a, b] = self.ped;
         let present = call(n, Native::DoesEntityExist, &self.ped, 1)[0] & 255 != 0;
         if present {
+            call(n, Native::SetPedCanRagdoll, &[a, b, 1], 0);
             reset_movement(n, self.ped);
             self.pursuit.restore(n);
             if (5.32..10.8).contains(&self.last) {

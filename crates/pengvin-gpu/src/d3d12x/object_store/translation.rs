@@ -81,13 +81,13 @@ impl Module {
         }
         let start = Instant::now();
         let mut previous = PREVIOUS.take();
-        let (result, trace) = dependencies::trace(|| shader.compile(&mut previous));
+        let (result, trace) = pengvin_linux::region::scope(|| dependencies::trace(|| shader.compile(&mut previous)));
         PREVIOUS.set(previous);
         let compiled = result?;
         let module = Self {
             proof: catalog.and_then(|c| c.retain(&trace)),
-            words: compiled.words,
-            literal_samplers: compiled.literal_samplers,
+            words: compiled.words.to_vec(),
+            literal_samplers: compiled.literal_samplers.to_vec(),
         };
         if let Some(c) = catalog {
             c.translated.fetch_add(1, Ordering::Relaxed);

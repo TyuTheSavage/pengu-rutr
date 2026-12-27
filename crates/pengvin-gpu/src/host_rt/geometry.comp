@@ -17,9 +17,13 @@ struct Job {
 #ifdef MESHLET
     uint vertices;
     uint flip;
-    uint pad;
+    uint src_bytes;
 #else
     uint stride;
+#endif
+#ifdef QUANT24
+    uint readable;
+    uint pad;
 #endif
 };
 
@@ -31,7 +35,8 @@ layout(push_constant, std430) uniform Args { Job job; } pc;
 #endif
 
 #ifdef QUANT24
-void decode(Job job, uint i) {
+uvec3 position(Job job, uint i) {
+    if (i >= job.readable) return uvec3(QUIET_NAN);
     Words header = Words(job.src - 32ul);
     vec3 bias = uintBitsToFloat(uvec3(header.value[0], header.value[1], header.value[2]));
     vec3 scale = uintBitsToFloat(uvec3(header.value[4], header.value[5], header.value[6]));
@@ -41,6 +46,13 @@ void decode(Job job, uint i) {
     vec3 q = vec3(lo >> 8, ((hi & 65535u) << 8) | (lo & 255u), hi >> 16);
     vec3 p = q * scale + bias;
     uvec3 bits = floatBitsToUint(order == 0u ? p.zyx : order == 1u ? p.yzx : p);
+    // Compared as bits: a compiler may take a float to be a number.
+    bool fine = all(lessThanEqual(bits & 0x7fffffffu, uvec3(LARGEST_COORDINATE)));
+    return fine ? bits : uvec3(QUIET_NAN);
+}
+
+void decode(Job job, uint i) {
+    uvec3 bits = position(job, i);
     Words dst = Words(job.dst + 12ul * i);
     dst.value[0] = bits.x;
     dst.value[1] = bits.y;
@@ -56,21 +68,30 @@ uint vertex(uint64_t base, uint index) {
 #endif
 }
 
+// The buffer's own header says where the rest of it is, and that may be garbage.
 uvec3 triangle(Job job, uint i) {
     uint64_t base = job.src & ~3ul;
+    if (job.src_bytes < 12u) return uvec3(0);
     uint count = Words(base).value[0] & 0x1ffffu;
     uint tris = Words(base).value[1];
     if (count == 0u || i >= tris) return uvec3(0);
-    uint64_t data = base + 12ul + 16ul * count;
-    uint tri = Words(data + 4ul * i).value[0];
+    uint64_t data = 12ul + 16ul * count;
+    // The meshlets' headers come before the triangles: where this one can be read, so can they.
+    if (data + 4ul * i + 4ul > job.src_bytes) return uvec3(0);
+    uint tri = Words(base + data + 4ul * i).value[0];
     uint meshlet = tri >> 21;
     if (meshlet >= count) return uvec3(0);
     Words header = Words(base + 12ul + 16ul * meshlet);
     uint first = ((header.value[0] << 2) & 0x10000u) | (header.value[1] & 65535u);
     uint64_t indices = data + 4ul * tris;
-    uvec3 ids = uvec3(vertex(indices, first + (tri & 127u)),
-                      vertex(indices, first + ((tri >> 7) & 127u)),
-                      vertex(indices, first + ((tri >> 14) & 127u)));
+    uvec3 at = first + (uvec3(tri, tri >> 7, tri >> 14) & 127u);
+    uint last = max(at.x, max(at.y, at.z));
+#ifdef SHORT_INDEX
+    if (indices + 2ul * last + 2ul > job.src_bytes) return uvec3(0);
+#else
+    if (indices + 4ul * (last >> 1) + 4ul > job.src_bytes) return uvec3(0);
+#endif
+    uvec3 ids = uvec3(vertex(base + indices, at.x), vertex(base + indices, at.y), vertex(base + indices, at.z));
     if (any(greaterThanEqual(ids, uvec3(job.vertices)))) return uvec3(0);
     return job.flip != 0u ? ids.zyx : ids;
 }

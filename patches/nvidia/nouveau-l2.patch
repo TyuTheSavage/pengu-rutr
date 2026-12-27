@@ -1,0 +1,196 @@
+diff --git a/drivers/gpu/drm/nouveau/gv100_fence.c b/drivers/gpu/drm/nouveau/gv100_fence.c
+index a3029bd..935967b 100644
+--- a/drivers/gpu/drm/nouveau/gv100_fence.c
++++ b/drivers/gpu/drm/nouveau/gv100_fence.c
+@@ -68,6 +68,33 @@ gv100_fence_sync32(struct nouveau_channel *chan, u64 virtual, u32 sequence)
+ 	return 0;
+ }
+ 
++static int
++gv100_fence_refresh_ram(struct nouveau_channel *chan)
++{
++	struct nvif_push *push = &chan->chan.push;
++	int ret;
++
++	ret = PUSH_WAIT(push, 15);
++	if (ret)
++		return ret;
++
++	PUSH_MTHD(push, NVC36F, MEM_OP_A, 0,
++				MEM_OP_B, 0,
++				MEM_OP_C, NVDEF(NVC36F, MEM_OP_C, MEMBAR_TYPE, SYS_MEMBAR),
++				MEM_OP_D, NVDEF(NVC36F, MEM_OP_D, OPERATION, MEMBAR));
++	PUSH_MTHD(push, NVC36F, MEM_OP_A, 0,
++				MEM_OP_B, 0,
++				MEM_OP_C, 0,
++				MEM_OP_D, NVDEF(NVC36F, MEM_OP_D, OPERATION, L2_SYSMEM_INVALIDATE));
++	PUSH_MTHD(push, NVC36F, MEM_OP_A, 0,
++				MEM_OP_B, 0,
++				MEM_OP_C, NVDEF(NVC36F, MEM_OP_C, MEMBAR_TYPE, SYS_MEMBAR),
++				MEM_OP_D, NVDEF(NVC36F, MEM_OP_D, OPERATION, MEMBAR));
++
++	PUSH_KICK(push);
++	return 0;
++}
++
+ static int
+ gv100_fence_context_new(struct nouveau_channel *chan)
+ {
+@@ -81,6 +108,7 @@ gv100_fence_context_new(struct nouveau_channel *chan)
+ 	fctx = chan->fence;
+ 	fctx->base.emit32 = gv100_fence_emit32;
+ 	fctx->base.sync32 = gv100_fence_sync32;
++	fctx->base.refresh_ram = gv100_fence_refresh_ram;
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
+index 0968636..e11c1b0 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/mmu.h
+@@ -102,6 +102,7 @@ struct nvkm_vmm_map {
+ 
+ 	bool no_comp;
+ 	bool defer;
++	bool cached;
+ 	struct nvkm_tags *tags;
+ 	u64 next;
+ 	u64 type;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
+index 2b2dd3b..288a2d6 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -134,6 +134,7 @@ nouveau_exec_job_run(struct nouveau_job *job)
+ 	struct nouveau_exec_job *exec_job = to_nouveau_exec_job(job);
+ 	struct nouveau_channel *chan = exec_job->chan;
+ 	struct nouveau_fence *fence = exec_job->fence;
++	struct nouveau_fence_chan *fctx = chan->fence;
+ 	bool waits = false;
+ 	int i, ret;
+ 
+@@ -150,6 +151,12 @@ nouveau_exec_job_run(struct nouveau_job *job)
+ 		waits = true;
+ 	}
+ 
++	if (READ_ONCE(nouveau_cli_uvmm(job->cli)->ram_in_l2) && fctx->refresh_ram) {
++		ret = fctx->refresh_ram(chan);
++		if (ret)
++			return ERR_PTR(ret);
++	}
++
+ 	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 32);
+ 	if (ret) {
+ 		NV_PRINTK(err, job->cli, "nv50cal_space: %d\n", ret);
+@@ -261,7 +268,7 @@ nouveau_exec_job_init(struct nouveau_exec_job **pjob,
+ 		args.card_waits = NOUVEAU_JOB_CARD_WAITS;
+ 	/* Plus one to account for the HW fence. */
+ 	args.credits = job->push.count + 1;
+-	args.credits += args.card_waits;
++	args.credits += args.card_waits + 1;
+ 
+ 	args.in_sync.count = __args->in_sync.count;
+ 	args.in_sync.s = __args->in_sync.s;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.h b/drivers/gpu/drm/nouveau/nouveau_fence.h
+index 032c6f2..6870f24 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -47,6 +47,7 @@ struct nouveau_fence_chan {
+ 	u32  (*read)(struct nouveau_channel *);
+ 	int  (*emit32)(struct nouveau_channel *, u64, u32);
+ 	int  (*sync32)(struct nouveau_channel *, u64, u32);
++	int  (*refresh_ram)(struct nouveau_channel *chan);
+ 
+ 	u32 sequence;
+ 	u32 context;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index 203ca52..aaeb6de 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -134,11 +134,15 @@ nouveau_uvmm_vmm_unmap(struct nouveau_uvmm *uvmm,
+ 	return nvif_vmm_raw_unmap(vmm, addr, range, page_shift, sparse);
+ }
+ 
++MODULE_PARM_DESC(ram_in_l2, "Keep the title's memory that is in RAM in the card's L2 between uses (default: disabled)");
++static bool nouveau_ram_in_l2;
++module_param_named(ram_in_l2, nouveau_ram_in_l2, bool, 0600);
++
+ static int
+ nouveau_uvmm_vmm_map(struct nouveau_uvmm *uvmm,
+ 		     u64 addr, u64 range, u8 page_shift,
+ 		     u64 bo_offset, u8 kind,
+-		     struct nouveau_mem *mem)
++		     struct nouveau_mem *mem, bool cached)
+ {
+ 	struct nvif_vmm *vmm = &uvmm->vmm.vmm;
+ 	union {
+@@ -151,7 +155,7 @@ nouveau_uvmm_vmm_map(struct nouveau_uvmm *uvmm,
+ 	case NVIF_CLASS_VMM_GM200:
+ 	case NVIF_CLASS_VMM_GP100:
+ 		args.gf100.version = 0;
+-		if (mem->mem.type & NVIF_MEM_VRAM)
++		if (mem->mem.type & NVIF_MEM_VRAM || cached)
+ 			args.gf100.vol = 0;
+ 		else
+ 			args.gf100.vol = 1;
+@@ -233,10 +237,15 @@ nouveau_uvma_map_at(struct nouveau_uvma *uvma, struct nouveau_mem *mem,
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 offset = uvma->va.gem.offset;
+ 	u64 range = uvma->va.va.range;
++	const bool cached = READ_ONCE(nouveau_ram_in_l2) &&
++			    nouveau_gem_object(uvma->va.gem.obj)->migratable;
+ 	u8 mapped_shift = uvma->mapped_shift;
+ 	int ret = -EINVAL;
+ 	u8 shift = 0;
+ 
++	if (cached)
++		WRITE_ONCE(to_uvmm(uvma)->ram_in_l2, true);
++
+ 	while (shifts && ret == -EINVAL) {
+ 		shift = __fls(shifts);
+ 		shifts &= ~BIT(shift);
+@@ -244,7 +253,7 @@ nouveau_uvma_map_at(struct nouveau_uvma *uvma, struct nouveau_mem *mem,
+ 		    mem->mem.page < shift)
+ 			continue;
+ 		ret = nouveau_uvmm_vmm_map(to_uvmm(uvma), addr, range, shift,
+-					   offset, uvma->kind, mem);
++					   offset, uvma->kind, mem, cached);
+ 	}
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index 9eb251b..2013992 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -13,6 +13,7 @@ struct nouveau_uvmm {
+ 	struct maple_tree region_mt;
+ 	struct mutex mutex;
+ 	bool placements;
++	bool ram_in_l2;
+ };
+ 
+ struct nouveau_uvma_region {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
+index 06de07f..1267ade 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
+@@ -252,7 +252,7 @@ gh100_vmm_valid(struct nvkm_vmm *vmm, bool ro, bool priv, u8 kind, u8 comp,
+ 		struct nvkm_vmm_map *map)
+ {
+ 	const enum nvkm_memory_target target = nvkm_memory_target(map->memory);
+-	const bool vol = target == NVKM_MEM_TARGET_HOST;
++	const bool vol = target == NVKM_MEM_TARGET_HOST && !map->cached;
+ 	const struct nvkm_vmm_page *page = map->page;
+ 	u8 kind_inv, pcf;
+ 	int kindn, aper;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+index ee3c2db..63f79da 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+@@ -479,6 +479,7 @@ gp100_vmm_valid(struct nvkm_vmm *vmm, void *argv, u32 argc,
+ 		return ret;
+ 	}
+ 
++	map->cached = !vol;
+ 	if (vmm->func->valid2)
+ 		return vmm->func->valid2(vmm, ro, priv, kind, 0, map);
+ 

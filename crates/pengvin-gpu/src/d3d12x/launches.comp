@@ -1,0 +1,40 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+struct Launch {
+    uvec2 grid;
+    uvec2 count;
+    uvec2 tally;
+    uvec2 groups;
+    uvec2 send;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Launches { Launch launch[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint word[]; };
+layout(push_constant, std430) uniform Input { Launches launches; } pc;
+
+void main() {
+    Launch launch = pc.launches.launch[gl_GlobalInvocationID.x];
+    if ((launch.grid.x | launch.grid.y) == 0u) return;
+    Words groups = Words(launch.groups);
+    uvec3 size = uvec3(groups.word[0], groups.word[1], groups.word[2]);
+    if (any(equal(size, uvec3(0u)))) {
+        size = uvec3(0u, 1u, 1u);
+        if ((launch.send.x | launch.send.y) != 0u) {
+            Words send = Words(launch.send);
+            send.word[0] = 0u;
+            send.word[1] = 0u;
+            send.word[2] = 0u;
+            if ((launch.tally.x | launch.tally.y) != 0u) atomicAdd(Words(launch.tally).word[0], 1u);
+        }
+    }
+    uint shift = launch.grid.y >> 24;
+    Words grid = Words(uvec2(launch.grid.x, launch.grid.y & 0xffffffu));
+    grid.word[0] = (size.x + (1u << shift) - 1u) >> shift;
+    grid.word[1] = size.y;
+    grid.word[2] = size.z;
+    if ((launch.count.x | launch.count.y) != 0u) Words(launch.count).word[0] = size.x;
+}

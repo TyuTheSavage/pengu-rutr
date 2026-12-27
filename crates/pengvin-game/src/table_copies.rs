@@ -1,5 +1,5 @@
-use std::sync::{LazyLock, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 use pengvin_linux::sys::process_barrier;
 use pengvin_probe::{Mutex, MutexGuard};
@@ -160,8 +160,25 @@ struct CopyGate {
 }
 
 static COPY_GATE: CopyGate = CopyGate { fenced: AtomicBool::new(false), slot: AtomicU64::new(0) };
-static ASYMMETRIC: LazyLock<bool> = LazyLock::new(process_barrier);
+static ASYMMETRIC: AtomicU8 = AtomicU8::new(0);
 static REWRITE_BATCHES: Mutex<usize> = Mutex::new(0);
+
+#[inline(always)]
+fn asymmetric() -> bool {
+    match ASYMMETRIC.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_asymmetric(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+extern "win64" fn init_asymmetric() -> bool {
+    let ok = process_barrier();
+    ASYMMETRIC.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
 
 const JZ: &[u8] = &[0x0f, 0x84];
 const JNE: &[u8] = &[0x0f, 0x85];
@@ -232,7 +249,7 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
         c.put(&[0x48, 0x8b, 0x44, 0x24, 0x10]);
     }
     c.put(&[0x48 | ((site.source >> 3) << 2), 0x89, 0x42 | ((site.source & 7) << 3), disp8(LANE_SOURCE)?]);
-    if *ASYMMETRIC {
+    if asymmetric() {
         c.put(&[0x48, 0x89, 0x4a, disp8(LANE_DESTINATION)?]);
         c.put(&[0xa0]);
         c.put(&(&raw const COPY_GATE.fenced as u64).to_le_bytes());
@@ -353,7 +370,7 @@ fn close_in(lanes: &Lanes, at: u64) -> Option<SlotGuard> {
         return None;
     }
     let gate = SlotGuard { batches: rewrite_order() };
-    if *ASYMMETRIC && !COPY_GATE.fenced.load(Ordering::Relaxed) {
+    if asymmetric() && !COPY_GATE.fenced.load(Ordering::Relaxed) {
         COPY_GATE.fenced.store(true, Ordering::Release);
         if !process_barrier() {
             COPY_GATE.fenced.store(false, Ordering::Release);
@@ -398,10 +415,10 @@ impl OwnLane {
         (lane != 0 && field(lane, LANE_OWNER).load(Ordering::Relaxed) == this_thread()).then_some(Self(lane))
     }
 
-    #[inline]
+    #[inline(always)]
     fn enter(&self, sources: &[usize], slots: &[usize]) {
         let batch = field(self.0, LANE_DESTINATION);
-        if *ASYMMETRIC {
+        if asymmetric() {
             batch.store(BATCHED, Ordering::Relaxed);
             std::sync::atomic::compiler_fence(Ordering::SeqCst);
             if !COPY_GATE.fenced.load(Ordering::Relaxed) {
@@ -429,10 +446,28 @@ impl OwnLane {
         }
     }
 
-    #[inline]
-    #[target_feature(enable = "avx2")]
+    #[inline(always)]
     pub unsafe fn copy(&self, sources: &[usize], slots: &[usize]) {
-        unsafe { self.copy_with(sources, slots, plain_by_sign()) };
+        let count = sources.len().min(slots.len());
+        unsafe { Self::copy_win64(self.0, sources.as_ptr(), slots.as_ptr(), count) };
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    pub unsafe extern "win64" fn copy_win64(
+        lane: usize,
+        sources: *const usize,
+        slots: *const usize,
+        count: usize,
+    ) {
+        let sources = unsafe { std::slice::from_raw_parts(sources, count) };
+        let slots = unsafe { std::slice::from_raw_parts(slots, count) };
+        unsafe { Self(lane).copy_with(sources, slots, PLAIN_BY_SIGN_READY.load(Ordering::Relaxed)) };
+    }
+
+    #[inline(always)]
+    pub fn raw(&self) -> usize {
+        self.0
     }
 
     #[inline]
@@ -450,6 +485,8 @@ impl OwnLane {
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
         let published = field(self.0, LANE_PUBLISHED);
         let first = published.load(Ordering::Relaxed);
+        let dsts_base = (self.0 + LANE_DSTS) as *mut u64;
+        let words_base = (self.0 + LANE_WORDS) as *mut u8;
         for (i, (&source, &slot)) in sources.iter().zip(slots).enumerate() {
             let index = first as usize + i;
             unsafe {
@@ -458,14 +495,11 @@ impl OwnLane {
                 let is_plain = apart
                     && (slot & 1) == 0
                     && (_mm256_movemask_ps(_mm256_castsi256_ps(words)) & 8) == 0;
-                if is_plain {
-                    field(self.0, LANE_DSTS + 8 * (index & DEST_MASK))
-                        .store((slot as u64) | PLAIN_TAG, Ordering::Relaxed);
-                } else {
-                    field(self.0, LANE_DSTS + 8 * (index & DEST_MASK))
-                        .store(slot as u64, Ordering::Relaxed);
+                AtomicU64::from_ptr(dsts_base.add(index & DEST_MASK))
+                    .store((slot as u64) | u64::from(is_plain), Ordering::Relaxed);
+                if !is_plain {
                     _mm256_storeu_si256(
-                        (self.0 + LANE_WORDS + 32 * (index & LANE_MASK)) as *mut __m256i,
+                        words_base.add(32 * (index & LANE_MASK)).cast::<__m256i>(),
                         words,
                     );
                 }
@@ -481,13 +515,19 @@ pub type CompactCopy = (u64, [u32; 8]);
 pub type CompactSink = fn(&[CompactCopy], &[u64], u64, u64, u64, &[u64]);
 
 static PLAIN_BY_SIGN: OnceLock<fn() -> bool> = OnceLock::new();
+/// Cached snapshot of `plain_by_sign()` refreshed on every `CompactDrain::drain_batch_observed`
+/// so `OwnLane::copy` checks a single relaxed atomic instead of an indirect `OnceLock` callback.
+static PLAIN_BY_SIGN_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn set_plain_by_sign(sure: fn() -> bool) {
     let _ = PLAIN_BY_SIGN.set(sure);
+    PLAIN_BY_SIGN_READY.store(sure(), Ordering::Relaxed);
 }
 
 fn plain_by_sign() -> bool {
-    PLAIN_BY_SIGN.get().is_some_and(|sure| sure())
+    let apart = PLAIN_BY_SIGN.get().is_some_and(|sure| sure());
+    PLAIN_BY_SIGN_READY.store(apart, Ordering::Relaxed);
+    apart
 }
 
 pub(crate) struct Lanes {
@@ -696,7 +736,7 @@ pub unsafe fn watch(
                         std::thread::park_timeout(std::time::Duration::from_micros(250));
                     }
                     DrainPace::Idle => {
-                        std::thread::park_timeout(std::time::Duration::from_millis(1));
+                        std::thread::park_timeout(std::time::Duration::from_millis(4));
                     }
                 }
                 pace = drain_background_paced();

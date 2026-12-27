@@ -181,8 +181,10 @@ fn debug_file(hex: &str, downloads: &Downloads) -> Option<PathBuf> {
         let url = format!("{}/buildid/{hex}/debuginfo", server.trim_end_matches('/'));
         let fetched = downloads.run(
             Command::new("curl")
+                .args(["-q", "--proto", "=http,https", "--proto-redir", "=http,https"])
                 .args(["--fail", "--silent", "--location", "--connect-timeout", "5", "--max-time", "60", "--write-out", "%{http_code}", "--output"])
                 .arg(&part)
+                .arg("--")
                 .arg(&url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

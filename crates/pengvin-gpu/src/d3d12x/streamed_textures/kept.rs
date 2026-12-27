@@ -314,6 +314,50 @@ impl<T> Store<T> {
         true
     }
 
+    pub fn alone(&self, name: Name, texture: &Arc<T>) -> bool {
+        self.by_name.get(&name).is_none_or(|s| s.users == 1 || !Arc::ptr_eq(&s.texture, texture))
+    }
+
+    pub fn moves(&mut self, name: Name, texture: &Arc<T>, into: &Arc<T>, queue: impl FnOnce()) -> bool {
+        match self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.texture, texture)) {
+            Some(s) if s.users != 1 => return false,
+            Some(s) => {
+                queue();
+                s.texture = into.clone();
+            }
+            None => queue(),
+        }
+        true
+    }
+
+    pub fn drop_kept(&mut self, which: impl Fn(&T) -> bool, gone: &mut Vec<Arc<T>>) -> u64 {
+        let mut dropped = 0;
+        for spilled in [false, true] {
+            let queue = if spilled { &self.kept_spilled } else { &self.kept };
+            let picked: Vec<((u64, u64), Name)> = queue
+                .iter()
+                .filter(|(_, name)| self.by_name.get(name).is_some_and(|s| which(&s.texture)))
+                .map(|(&at, &name)| (at, name))
+                .collect();
+            for (at, name) in picked {
+                let Some(s) = self.by_name.remove(&name) else { continue };
+                let (queue, total) = if spilled {
+                    (&mut self.kept_spilled, &mut self.kept_spilled_bytes)
+                } else {
+                    (&mut self.kept, &mut self.kept_bytes)
+                };
+                queue.remove(&at);
+                *total = total.saturating_sub(s.bytes);
+                self.going.push_back((self.looks, if spilled { Keep::Spilled(s.bytes) } else { Keep::Card(s.bytes) }));
+                self.stats.dropped += 1;
+                self.stats.dropped_bytes += s.bytes;
+                dropped += s.bytes;
+                gone.push(s.texture);
+            }
+        }
+        dropped
+    }
+
     pub fn release(&mut self, name: Name, texture: &Arc<T>, gone: &mut Vec<Arc<T>>) {
         let Some(s) = self
             .by_name

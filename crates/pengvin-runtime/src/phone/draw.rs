@@ -2,53 +2,40 @@
 
 use std::sync::{Arc, Mutex};
 
-use pengvin_canvas::ModCanvas;
-use pengvin_mod::overlay::Overlay;
+use image::imageops::{self, FilterType};
+use image::{ImageBuffer, Rgba};
+use pengvin_canvas::{ModCanvas, ModFrame};
+use rico::keyboard_events::{PadKind, pad_kind};
 
 use super::folder::{
-    APP_ROWS, BIRDS, COLUMNS, Entry, Inside, NEW, Of, On, PICTURE_ROWS, Page, Picture, SWATCHES,
-    Spot, State, Target, Window,
+    BIRDS, Entry, Inside, NEW, Of, On, Page, Picture, SWATCHES, Spot, State, Target, Window,
 };
 use super::lock;
 use super::open::Source;
 use super::penguins::{COLORS, Look, PENGUINS};
 use super::places::{Background, View};
-use super::{ACCEPT, BACK, FIRST, Icon, SCREEN, SECOND, backgrounds, files};
-use crate::mods::{self, PadVendor};
+use super::shape::{Pen, SIDE, Shape, UPRIGHT};
+use super::{ACCEPT, BACK, FIRST, Icon, SCREEN, SECOND, backgrounds, files, side};
 
-/// The window: the upper two thirds of the screen.
-const LEFT_EDGE: f32 = 12.0;
-const TOP_EDGE: f32 = 12.0;
-pub(super) const WINDOW: (u32, u32) = (WIDTH, HEIGHT);
-const WIDTH: u32 = 488;
-const HEIGHT: u32 = 664;
 const CORNER: f32 = 40.0;
 const BORDER: f32 = 3.0;
-const MIDDLE: f32 = LEFT_EDGE + WIDTH as f32 / 2.0;
 
-const HEADING: f32 = 66.0;
-const GEAR: (f32, f32) = (450.0, 66.0);
+/// From the window's top to its button, and from its right.
+const GEAR: f32 = 50.0;
 const GEAR_SIDE: f32 = 40.0;
-const COLUMN: f32 = 150.0;
-const APP_ROW: f32 = 174.0;
-const FIRST_APP: f32 = 182.0;
 const ICON: f32 = 100.0;
 const NAME_WIDTH: f32 = 140.0;
-/// A small background.
-pub(super) const PICTURE: (u32, u32) = (128, 216);
-const PICTURE_ROW: f32 = 250.0;
-const FIRST_PICTURE: f32 = 238.0;
-/// The line at the window's foot.
-const FOOT: f32 = TOP_EDGE + HEIGHT as f32 - 28.0;
+/// From the window's foot to its last line.
+const FOOT: f32 = 28.0;
 
 pub(super) const GROUND: [u8; 3] = [24, 27, 36];
 const EDGE: [u8; 3] = [150, 155, 170];
-const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const NAME: [f32; 4] = [0.86, 0.88, 0.92, 1.0];
+pub(super) const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+pub(super) const NAME: [f32; 4] = [0.86, 0.88, 0.92, 1.0];
 const FADED: [f32; 4] = [0.86, 0.88, 0.92, 0.45];
 const SHADE: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
 const BLANK: [f32; 4] = [0.23, 0.26, 0.34, 1.0];
-const ROW: [f32; 4] = [0.12, 0.13, 0.18, 0.85];
+pub(super) const ROW: [f32; 4] = [0.12, 0.13, 0.18, 0.85];
 
 /// How much of a point is in a rounded box: `x` and `y` from its middle, `half` its half sides.
 fn within(x: f32, y: f32, half: (f32, f32), corner: f32) -> f32 {
@@ -59,22 +46,25 @@ fn within(x: f32, y: f32, half: (f32, f32), corner: f32) -> f32 {
 
 /// The whole screen with the empty window on it, over `picture` when it has one, and nothing round
 /// it.
-pub(super) fn window(picture: Option<&Icon>) -> Vec<u8> {
-    let half = (WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0);
-    let mut rgba = Vec::with_capacity((SCREEN.0 * SCREEN.1 * 4) as usize);
-    for y in 0..SCREEN.1 {
-        for x in 0..SCREEN.0 {
-            let (left, top) = (x as f32 - LEFT_EDGE, y as f32 - TOP_EDGE);
+pub(super) fn window(shape: &Shape, picture: Option<&Icon>) -> Vec<u8> {
+    let (screen, (width, height)) = (shape.pixels(), shape.window_pixels());
+    let edge = [shape.window[0], shape.window[1]].map(|e| (e * shape.scale).round());
+    let (corner, border) = (CORNER * shape.scale, BORDER * shape.scale);
+    let half = (width as f32 / 2.0, height as f32 / 2.0);
+    let mut rgba = Vec::with_capacity((screen.0 * screen.1 * 4) as usize);
+    for y in 0..screen.1 {
+        for x in 0..screen.0 {
+            let (left, top) = (x as f32 - edge[0], y as f32 - edge[1]);
             let (dx, dy) = (left + 0.5 - half.0, top + 0.5 - half.1);
-            let all = within(dx, dy, half, CORNER);
+            let all = within(dx, dy, half, corner);
             if all == 0.0 {
                 rgba.extend([0; 4]);
                 continue;
             }
-            let inner = (half.0 - BORDER, half.1 - BORDER);
-            let inside = within(dx, dy, inner, CORNER - BORDER);
+            let inner = (half.0 - border, half.1 - border);
+            let inside = within(dx, dy, inner, corner - border);
             let ground = picture.map_or(GROUND, |p| {
-                let at = ((top as u32 * WIDTH + left as u32) * 4) as usize;
+                let at = ((top as u32 * width + left as u32) * 4) as usize;
                 // Darker, so that the names stay readable on any picture.
                 std::array::from_fn(|c| (u32::from(p.rgba[at + c]) * 5 / 8) as u8)
             });
@@ -89,10 +79,11 @@ pub(super) fn window(picture: Option<&Icon>) -> Vec<u8> {
 }
 
 /// The whole screen as `picture`, which is of its size.
-pub(super) fn whole(picture: Option<Icon>) -> Vec<u8> {
+pub(super) fn whole(shape: &Shape, picture: Option<Icon>) -> Vec<u8> {
+    let screen = shape.pixels();
     let plain = || {
         let [r, g, b] = GROUND;
-        [r, g, b, 255].repeat((SCREEN.0 * SCREEN.1) as usize)
+        [r, g, b, 255].repeat((screen.0 * screen.1) as usize)
     };
     let mut rgba = picture.map_or_else(plain, |p| p.rgba);
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -104,15 +95,61 @@ pub(super) fn whole(picture: Option<Icon>) -> Vec<u8> {
 /// The page that shows, drawn on `ground`.
 pub(super) fn page(ground: &[u8], now: &Inside) -> Vec<u8> {
     let mut rgba = ground.to_vec();
+    lay(&mut rgba, &UPRIGHT, |o| draw(o, now));
+    rgba
+}
+
+/// The same for the phone on its side: the home on `wall`, and over it the page that shows on
+/// `ground` when that is a window. A picture as wide as the screen is high.
+pub(super) fn page_on_side(wall: &[u8], ground: Option<&[u8]>, now: &Inside) -> Vec<u8> {
+    let mut rgba = wall.to_vec();
+    // The player looks at the background itself while they choose its part.
+    if now.whole() {
+        lay(&mut rgba, &SIDE, |o| draw(o, now));
+        return shrunk(rgba);
+    }
+    lay(&mut rgba, &SIDE, |o| side::draw(o, now));
+    if let Some(ground) = ground {
+        let under = rgba.as_chunks_mut::<4>().0.iter_mut();
+        for (under, over) in under.zip(ground.as_chunks::<4>().0) {
+            let alpha = u32::from(over[3]);
+            for (under, over) in under.iter_mut().zip(&over[..3]) {
+                let both = u32::from(*over) * alpha + u32::from(*under) * (255 - alpha);
+                *under = (both / 255) as u8;
+            }
+        }
+        lay(&mut rgba, &SIDE, |o| draw(o, now));
+    }
+    shrunk(rgba)
+}
+
+/// `rgba`, drawn on the phone's side, at the size of the screen.
+fn shrunk(rgba: Vec<u8>) -> Vec<u8> {
+    let (width, height) = SIDE.pixels();
+    let drawn = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba);
+    drawn.map_or_else(Vec::new, |drawn| {
+        imageops::resize(&drawn, SCREEN.1, SCREEN.0, FilterType::Triangle).into_raw()
+    })
+}
+
+/// Lays what `draw` draws over `rgba`, a picture of the size `shape` has.
+fn lay(rgba: &mut [u8], shape: &'static Shape, draw: impl FnOnce(&Pen)) {
     let mut canvas = ModCanvas::default();
-    let Some(frame) = canvas.render(SCREEN, |o| draw(o, now)) else {
-        return rgba;
+    let size = shape.pixels();
+    let Some(frame) = canvas.render(size, |o| draw(&Pen::new(shape, o))) else {
+        return;
     };
-    let across = (SCREEN.0 * 4) as usize;
-    let rows = rgba.chunks_exact_mut(across).skip(frame.origin.1 as usize);
-    for (row, drawn) in rows.zip(frame.pixels.chunks_exact(frame.size.0.max(1) as usize)) {
+    let ModFrame {
+        origin,
+        size: drawn,
+        pixels,
+        ..
+    } = &frame;
+    let across = (size.0 * 4) as usize;
+    let rows = rgba.chunks_exact_mut(across).skip(origin.1 as usize);
+    for (row, drawn) in rows.zip(pixels.chunks_exact(drawn.0.max(1) as usize)) {
         let row = row.as_chunks_mut::<4>().0.iter_mut();
-        let row = row.skip(frame.origin.0 as usize);
+        let row = row.skip(origin.0 as usize);
         // What is drawn is all within the window, and holds its alpha already.
         for (under, [r, g, b, a]) in row.zip(drawn) {
             for (under, over) in under.iter_mut().zip([r, g, b]) {
@@ -121,11 +158,10 @@ pub(super) fn page(ground: &[u8], now: &Inside) -> Vec<u8> {
             }
         }
     }
-    rgba
 }
 
 /// `name` cut to `width` at `scale`, with an ellipsis when it was.
-fn fitted(o: &Overlay, name: &str, scale: f32, width: f32) -> String {
+pub(super) fn fitted(o: &Pen, name: &str, scale: f32, width: f32) -> String {
     let fits = |text: &str| o.measure(text, scale).0 <= width;
     if fits(name) {
         return name.to_owned();
@@ -141,36 +177,25 @@ fn fitted(o: &Overlay, name: &str, scale: f32, width: f32) -> String {
 }
 
 /// Text with a shade under it, `y` its middle.
-fn text(o: &Overlay, x: f32, y: f32, text: &str, scale: f32, ink: [f32; 4], align: i32) {
+pub(super) fn text(o: &Pen, x: f32, y: f32, text: &str, scale: f32, ink: [f32; 4], align: i32) {
     let y = y - o.measure(text, scale).1 / 2.0;
     o.text(x + 1.0, y + 2.0, text, scale, SHADE, align);
     o.text(x, y, text, scale, ink, align);
 }
 
-/// `icon` in the box of `width` by `height` round (`x`, `y`); whether it could be drawn.
-fn image(o: &Overlay, icon: &Icon, (x, y): (f32, f32), (width, height): (f32, f32)) -> bool {
-    o.canvas_create(icon.width, icon.height).is_some_and(|id| {
-        let (left, top) = (x - width / 2.0, y - height / 2.0);
-        o.canvas_update(id, &icon.rgba, icon.width * 4)
-            && o.canvas_draw(id, left, top, width, height, WHITE)
-    })
+/// The name at the window's top.
+pub(super) fn heading(o: &Pen, name: &str) {
+    let (x, y) = (o.shape.middle(), o.shape.down(o.shape.heading));
+    let large = o.text_scale(0.034);
+    let name = fitted(o, name, large, o.shape.window[2] - 158.0);
+    text(o, x, y, &name, large, WHITE, 1);
 }
 
-fn draw(o: &Overlay, now: &Inside) {
+fn draw(o: &Pen, now: &Inside) {
     let Some(page) = now.page() else { return };
-    let heading = |name: &str| {
-        let large = o.text_scale(0.034);
-        text(
-            o,
-            MIDDLE,
-            HEADING,
-            &fitted(o, name, large, 330.0),
-            large,
-            WHITE,
-            1,
-        );
-    };
+    let heading = |name: &str| heading(o, name);
     match page {
+        Page::Side => {}
         Page::Apps(folder) => {
             if let Some(folder) = now.folder(*folder) {
                 heading(&folder.name);
@@ -206,73 +231,71 @@ fn draw(o: &Overlay, now: &Inside) {
             draw_home(o, now, on, *row);
         }
     }
-    if !matches!(page, Page::Position { .. }) {
+    if !matches!(page, Page::Position { .. } | Page::Side) {
         let hint = format!("{}  Back", button(BACK));
-        let left = LEFT_EDGE + WIDTH as f32 - GEAR.0 + 4.0;
-        text(o, left, FOOT, &hint, o.text_scale(0.0185), NAME, 0);
+        let (left, y) = (o.shape.window[0] + 42.0, o.shape.foot() - FOOT);
+        text(o, left, y, &hint, o.text_scale(0.0185), NAME, 0);
     }
 }
 
-/// What the button of `press` is called on what the player last used.
+/// What the button of `press` is called on what the player last used, as in the title's own prompts.
 fn button(press: u8) -> &'static str {
     let source = super::open_apps(|o| o.source());
-    name(press, source, mods::pad_vendor(0))
+    name(press, source, pad_kind())
 }
 
-fn name(press: u8, source: Source, pad: PadVendor) -> &'static str {
-    let [key, letter, shape] = match press {
-        ACCEPT => ["Enter", "A", "Cross"],
-        BACK => ["Esc", "B", "Circle"],
-        FIRST => ["Space", "X", "Square"],
-        _ => ["Tab", "Y", "Triangle"],
+pub(super) fn name(press: u8, source: Source, pad: PadKind) -> &'static str {
+    let [key, xbox, shape, switch] = match press {
+        ACCEPT => ["Enter", "A", "Cross", "B"],
+        BACK => ["Esc", "B", "Circle", "A"],
+        FIRST => ["Space", "X", "Square", "Y"],
+        _ => ["Tab", "Y", "Triangle", "X"],
     };
     match (source, pad) {
         (Source::Keys | Source::Mouse, _) => key,
-        (Source::Pad, PadVendor::PlayStation) => shape,
-        (Source::Pad, _) => letter,
+        (Source::Pad, PadKind::PlayStation) => shape,
+        (Source::Pad, PadKind::Nintendo) => switch,
+        (Source::Pad, PadKind::Xbox | PadKind::Steam) => xbox,
     }
 }
 
-/// The middle of column `i % COLUMNS`.
-fn column(i: usize) -> f32 {
-    MIDDLE + ((i % COLUMNS) as f32 - 1.0) * COLUMN
-}
-
-/// A mark for each way there are more rows than show.
-fn more(o: &Overlay, top: usize, rows: usize, count: usize) {
-    let (mid, low) = (MIDDLE, TOP_EDGE + HEIGHT as f32 - 14.0);
+/// A mark for each way there are more rows than the `rows` from `top` on, of `count`.
+pub(super) fn more(o: &Pen, top: usize, rows: usize, count: usize) {
+    let (mid, low) = (o.shape.middle(), o.shape.foot() - 14.0);
     if top > 0 {
-        let y = 100.0;
-        o.triangle(mid - 13.0, y + 12.0, mid + 13.0, y + 12.0, mid, y, NAME);
-    }
-    if count.div_ceil(COLUMNS) > top + rows {
+        let y = o.shape.down(o.shape.first_row - 12.0);
         o.triangle(
-            mid - 13.0,
-            low - 12.0,
-            mid + 13.0,
-            low - 12.0,
-            mid,
-            low,
+            [(mid - 13.0, y + 12.0), (mid + 13.0, y + 12.0), (mid, y)],
+            NAME,
+        );
+    }
+    if count > top + rows {
+        o.triangle(
+            [
+                (mid - 13.0, low - 12.0),
+                (mid + 13.0, low - 12.0),
+                (mid, low),
+            ],
             NAME,
         );
     }
 }
 
-/// The title's icons read so far, by their keys.
-static ICONS: Mutex<Vec<(u64, Option<Arc<Icon>>)>> = Mutex::new(Vec::new());
+type Read = (u64, u32, Option<Arc<Icon>>);
+/// The title's icons read so far, by their keys and sides.
+static ICONS: Mutex<Vec<Read>> = Mutex::new(Vec::new());
 
-fn title_icon(key: u64) -> Option<Arc<Icon>> {
+pub(super) fn title_icon(key: u64, side: u32) -> Option<Arc<Icon>> {
     if key == 0 {
         return None;
     }
-    let side = ICON as u32;
     let mut icons = lock(&ICONS);
-    if let Some((_, icon)) = icons.iter().find(|(of, _)| *of == key) {
+    if let Some((.., icon)) = icons.iter().find(|(of, s, _)| (*of, *s) == (key, side)) {
         return icon.clone();
     }
     let icon = backgrounds::title(key)
         .map(|p| Arc::new(backgrounds::cover(&p, (side, side), View::default())));
-    icons.push((key, icon.clone()));
+    icons.push((key, side, icon.clone()));
     icon
 }
 
@@ -280,27 +303,33 @@ fn title_icon(key: u64) -> Option<Arc<Icon>> {
 pub(super) fn ready(folder: &Window) {
     for entry in &folder.entries {
         if let Picture::Title(key) = entry.icon {
-            title_icon(key);
+            title_icon(key, ICON as u32);
         }
     }
 }
 
-fn draw_app(o: &Overlay, entry: &Entry, (x, y): (f32, f32), chosen: bool) {
-    let (large, small) = (o.text_scale(0.034), o.text_scale(0.0205));
-    let half = ICON / 2.0;
+/// The icon of `entry`, `side` wide, round (`x`, `y`).
+pub(super) fn icon(o: &Pen, entry: &Entry, (x, y): (f32, f32), side: f32) {
+    let half = side / 2.0;
     let icon = match &entry.icon {
         Picture::None => None,
         Picture::Own(icon) => Some(icon.clone()),
-        Picture::Title(key) => title_icon(*key),
+        Picture::Title(key) => title_icon(*key, (side * o.shape.scale).round() as u32),
     };
-    if !icon.is_some_and(|icon| image(o, &icon, (x, y), (ICON, ICON))) {
+    if !icon.is_some_and(|icon| o.image(&icon, (x, y), (side, side))) {
         o.circle(x, y, half, BLANK, 0.0);
         let letter: String = entry.name.chars().take(1).collect();
-        text(o, x, y, &letter, large, WHITE, 1);
+        text(o, x, y, &letter, o.text_scale(0.034), WHITE, 1);
     }
     if !entry.enabled {
         o.circle(x, y, half + 1.0, SHADE, 0.0);
     }
+}
+
+fn draw_app(o: &Pen, entry: &Entry, (x, y): (f32, f32), chosen: bool) {
+    let small = o.text_scale(0.0205);
+    let half = ICON / 2.0;
+    icon(o, entry, (x, y), ICON);
     if chosen {
         o.circle(x, y, half + 8.0, WHITE, 5.0);
     }
@@ -313,22 +342,31 @@ fn draw_app(o: &Overlay, entry: &Entry, (x, y): (f32, f32), chosen: bool) {
     text(o, x, y + half + 28.0, &name, small, ink, 1);
 }
 
-fn draw_apps(o: &Overlay, folder: &Window) {
-    let cog = image(o, &gear(), GEAR, (GEAR_SIDE, GEAR_SIDE));
+fn draw_apps(o: &Pen, folder: &Window) {
+    let shape = o.shape;
+    let (x, y) = (
+        shape.window[0] + shape.window[2] - GEAR,
+        shape.down(shape.heading),
+    );
+    let cog = o.image(&gear(), (x, y), (GEAR_SIDE, GEAR_SIDE));
     if folder.gear || !cog {
-        o.circle(GEAR.0, GEAR.1, GEAR_SIDE / 2.0 + 9.0, WHITE, 4.0);
+        o.circle(x, y, GEAR_SIDE / 2.0 + 9.0, WHITE, 4.0);
     }
     let top = folder.spot.top;
     let shown = folder.entries.iter().enumerate();
-    for (i, entry) in shown.skip(top * COLUMNS).take(APP_ROWS * COLUMNS) {
-        let y = FIRST_APP + (i / COLUMNS - top) as f32 * APP_ROW;
+    for (i, entry) in shown
+        .skip(top * shape.columns)
+        .take(shape.app_rows * shape.columns)
+    {
+        let y = shape.down(shape.first_app) + (i / shape.columns - top) as f32 * shape.app_row;
         let chosen = i == folder.spot.at && !folder.gear;
-        draw_app(o, entry, (column(i), y), chosen);
+        draw_app(o, entry, (shape.column(i), y), chosen);
     }
-    more(o, top, APP_ROWS, folder.entries.len());
+    let rows = folder.entries.len().div_ceil(shape.columns);
+    more(o, top, shape.app_rows, rows);
     let small = o.text_scale(0.0185);
     let hint = format!("{}  Move", button(SECOND));
-    text(o, GEAR.0 + 20.0, FOOT, &hint, small, NAME, 2);
+    text(o, x + 20.0, shape.foot() - FOOT, &hint, small, NAME, 2);
 }
 
 /// What the end of a row says.
@@ -338,23 +376,19 @@ enum End {
     Icon(Look),
 }
 
-/// Rows of `tall`, the one at `at` selected.
-fn draw_rows(
-    o: &Overlay,
-    rows: &[(&str, End)],
-    at: usize,
-    tall: f32,
-    faded: impl Fn(usize) -> bool,
-) {
+/// Rows of `tall`, the one at `at` selected; of more than show at once, those round it.
+fn draw_rows(o: &Pen, rows: &[(&str, End)], at: usize, tall: f32, faded: impl Fn(usize) -> bool) {
     let small = o.text_scale(0.0235);
-    let (left, width) = (LEFT_EDGE + 26.0, WIDTH as f32 - 52.0);
-    for (i, (what, end)) in rows.iter().enumerate() {
-        let top = 112.0 + i as f32 * tall * 1.12;
+    let shape = o.shape;
+    let (left, width) = (shape.window[0] + 26.0, shape.window[2] - 52.0);
+    let first = (at + 1).saturating_sub(shape.list_rows);
+    for (i, (what, end)) in rows.iter().enumerate().skip(first).take(shape.list_rows) {
+        let top = shape.down(shape.first_row) + (i - first) as f32 * tall * 1.12;
         let (y, right) = (top + tall / 2.0, left + width - 24.0);
         let corner = tall * 0.26;
         o.rect(left, top, width, tall, ROW, corner);
         if i == at {
-            o.outline(left, top, width, tall, WHITE, corner, 4.0);
+            o.outline([left, top, width, tall], WHITE, corner, 4.0);
         }
         let ink = if faded(i) { FADED } else { WHITE };
         let room = match end {
@@ -376,10 +410,11 @@ fn draw_rows(
                 text(o, right, y, &fitted(o, end, small, 190.0), small, NAME, 2);
             }
             End::Icon(look) => {
-                image(o, &look.icon(), (right - 28.0, y), (56.0, 56.0));
+                o.image(&look.icon(), (right - 28.0, y), (56.0, 56.0));
             }
         }
     }
+    more(o, first, shape.list_rows, rows.len());
 }
 
 /// `background` in a few words.
@@ -396,7 +431,7 @@ fn words(background: &Background) -> String {
     }
 }
 
-fn draw_settings(o: &Overlay, now: &Inside, number: u32, row: usize) {
+fn draw_settings(o: &Pen, now: &Inside, number: u32, row: usize) {
     let Some(folder) = now.folder(number) else {
         return;
     };
@@ -415,7 +450,7 @@ fn draw_settings(o: &Overlay, now: &Inside, number: u32, row: usize) {
     draw_rows(o, &rows, row, 76.0, |_| false);
 }
 
-fn draw_home(o: &Overlay, now: &Inside, on: &On, row: usize) {
+fn draw_home(o: &Pen, now: &Inside, on: &On, row: usize) {
     let mut rows = Vec::new();
     let moved;
     match on {
@@ -437,24 +472,24 @@ fn draw_home(o: &Overlay, now: &Inside, on: &On, row: usize) {
     draw_rows(o, &rows, row, 76.0, |_| false);
 }
 
-fn draw_targets(o: &Overlay, targets: &[Target], at: usize) {
+fn draw_targets(o: &Pen, targets: &[Target], at: usize) {
     let end = |target: &Target| match target.state {
         State::Free => End::Nothing,
         State::Here => End::Text("Here".into()),
-        State::Full => End::Text("Full".into()),
     };
     let rows: Vec<(&str, End)> = targets.iter().map(|t| (&*t.name, end(t))).collect();
     draw_rows(o, &rows, at, 47.0, |i| targets[i].state != State::Free);
 }
 
 /// The buttons that move the picture, over its foot.
-fn draw_position(o: &Overlay, of: Of, view: View) {
+fn draw_position(o: &Pen, of: Of, view: View) {
     let small = o.text_scale(0.0205);
+    let shape = o.shape;
     let (left, foot, width) = match of {
-        Of::Phone => (24.0, SCREEN.1 as f32 - 24.0, SCREEN.0 as f32 - 48.0),
+        Of::Phone => (24.0, shape.size.1 - 24.0, shape.size.0 - 48.0),
         Of::Folder(_) => {
-            let width = WIDTH as f32 - 48.0;
-            (LEFT_EDGE + 24.0, TOP_EDGE + HEIGHT as f32 - 24.0, width)
+            let [left, _, width, _] = shape.window;
+            (left + 24.0, shape.foot() - 24.0, width - 48.0)
         }
     };
     let top = foot - 96.0;
@@ -480,10 +515,23 @@ fn draw_position(o: &Overlay, of: Of, view: View) {
 }
 
 /// The icon as it is, the colors, and the penguins on the color it has.
-fn draw_icons(o: &Overlay, icon: Look, at: usize) {
-    image(o, &icon.icon(), (MIDDLE, 154.0), (108.0, 108.0));
+fn draw_icons(o: &Pen, icon: Look, at: usize) {
+    let shape = o.shape;
+    let middle = shape.middle();
+    // On its side the icon as it is goes beside the others.
+    let ((x, y), size, middle, [first, swatches], [birds, step]) = match *shape == SIDE {
+        false => ((middle, 154.0), 108.0, middle, [242.0, 56.0], [374.0, 95.0]),
+        true => (
+            (middle - 220.0, 270.0),
+            128.0,
+            middle + 90.0,
+            [122.0, 58.0],
+            [256.0, 90.0],
+        ),
+    };
+    o.image(&icon.icon(), (x, y), (size, size));
     let spread = |i: usize, across: usize, step: f32| {
-        MIDDLE + ((i % across) as f32 - (across - 1) as f32 / 2.0) * step
+        middle + ((i % across) as f32 - (across - 1) as f32 / 2.0) * step
     };
     let ring = |x: f32, y: f32, half: f32, chosen: bool, has: bool| {
         if chosen {
@@ -498,7 +546,7 @@ fn draw_icons(o: &Overlay, icon: Look, at: usize) {
     for (i, (_, color)) in COLORS.into_iter().enumerate() {
         let (x, y) = (
             spread(i, SWATCHES, 72.0),
-            242.0 + (i / SWATCHES) as f32 * 56.0,
+            first + (i / SWATCHES) as f32 * swatches,
         );
         let [r, g, b] = color.map(|c| f32::from(c) / 255.0);
         o.circle(x, y, 20.0, [r, g, b, 1.0], 0.0);
@@ -507,10 +555,10 @@ fn draw_icons(o: &Overlay, icon: Look, at: usize) {
     for penguin in 0..PENGUINS.len() {
         let (x, y) = (
             spread(penguin, BIRDS, 108.0),
-            374.0 + (penguin / BIRDS) as f32 * 95.0,
+            birds + (penguin / BIRDS) as f32 * step,
         );
         let look = Look { penguin, ..icon };
-        image(o, &look.icon(), (x, y), (78.0, 78.0));
+        o.image(&look.icon(), (x, y), (78.0, 78.0));
         ring(
             x,
             y,
@@ -521,20 +569,25 @@ fn draw_icons(o: &Overlay, icon: Look, at: usize) {
     }
 }
 
-fn draw_backgrounds(o: &Overlay, now: &Inside, of: Of, spot: Spot) {
+fn draw_backgrounds(o: &Pen, now: &Inside, of: Of, spot: Spot) {
     let small = o.text_scale(0.0205);
-    let (width, height) = (PICTURE.0 as f32, PICTURE.1 as f32);
+    let shape = o.shape;
+    let (width, height) = (
+        shape.picture.0 as f32 / shape.scale,
+        shape.picture.1 as f32 / shape.scale,
+    );
     let chosen = now.chosen(of).0;
     let count = now.backgrounds(of);
     for i in (0..count)
-        .skip(spot.top * COLUMNS)
-        .take(PICTURE_ROWS * COLUMNS)
+        .skip(spot.top * shape.columns)
+        .take(shape.picture_rows * shape.columns)
     {
         let Some(background) = now.background(of, i) else {
             break;
         };
-        let x = column(i);
-        let y = FIRST_PICTURE + (i / COLUMNS - spot.top) as f32 * PICTURE_ROW;
+        let x = shape.column(i);
+        let y = shape.down(shape.first_picture)
+            + (i / shape.columns - spot.top) as f32 * shape.picture_row;
         let (left, top) = (x - width / 2.0, y - height / 2.0);
         let words: &[&str] = match (&background, of) {
             (Background::Plain, _) => &["Plain"],
@@ -543,7 +596,7 @@ fn draw_backgrounds(o: &Overlay, now: &Inside, of: Of, spot: Spot) {
             _ => &[],
         };
         let made = now.behind(&background).filter(|_| words.is_empty());
-        let made = made.map(|behind| backgrounds::small(&behind));
+        let made = made.map(|behind| backgrounds::small(&behind, shape.picture));
         // One that cannot be read says so.
         let words = if matches!(made, Some(Some(None))) {
             &["Not a", "picture"]
@@ -551,7 +604,7 @@ fn draw_backgrounds(o: &Overlay, now: &Inside, of: Of, spot: Spot) {
             words
         };
         let picture = made.flatten().flatten();
-        if !picture.is_some_and(|p| image(o, &p, (x, y), (width, height))) {
+        if !picture.is_some_and(|p| o.image(&p, (x, y), (width, height))) {
             o.rect(left, top, width, height, BLANK, 0.0);
         }
         for (line, word) in words.iter().enumerate() {
@@ -564,19 +617,25 @@ fn draw_backgrounds(o: &Overlay, now: &Inside, of: Of, spot: Spot) {
         }
         if i == spot.at {
             let (wide, tall) = (width + 12.0, height + 12.0);
-            o.outline(left - 6.0, top - 6.0, wide, tall, WHITE, 12.0, 4.0);
+            o.outline([left - 6.0, top - 6.0, wide, tall], WHITE, 12.0, 4.0);
         }
     }
     if now.files.is_empty() {
         let hint = format!("Add your own in {}", files::place());
-        let hint = fitted(o, &hint, small, WIDTH as f32 - 60.0);
-        text(o, MIDDLE, 104.0, &hint, small, NAME, 1);
+        let hint = fitted(o, &hint, small, shape.window[2] - 60.0);
+        let (x, y) = (shape.middle(), shape.down(shape.heading + 38.0));
+        text(o, x, y, &hint, small, NAME, 1);
     }
-    more(o, spot.top, PICTURE_ROWS, count);
+    more(
+        o,
+        spot.top,
+        shape.picture_rows,
+        count.div_ceil(shape.columns),
+    );
 }
 
 /// A square picture of `side`, each pixel `ink(x, y)` from its middle.
-fn square(side: u32, ink: impl Fn(f32, f32) -> [f32; 4]) -> Icon {
+pub(super) fn square(side: u32, ink: impl Fn(f32, f32) -> [f32; 4]) -> Icon {
     let half = side as f32 / 2.0;
     let mut rgba = Vec::with_capacity((side * side * 4) as usize);
     for y in 0..side {

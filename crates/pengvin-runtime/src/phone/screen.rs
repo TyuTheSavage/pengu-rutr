@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::lock;
-use super::state::is_window;
+use super::state::{SIDE_ID, is_window};
 use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style, Wanted};
 
 /// The phone's screen, in pixels.
@@ -65,10 +65,10 @@ fn put(screen: u64) {
     }
 }
 
-/// A window is laid over the home, an app in place of it.
+/// A window is laid over the home, an app in place of it, and so is the home on its side.
 fn style(app: Option<u32>) -> Style {
     Style {
-        blend: app.is_some_and(is_window),
+        blend: app.is_some_and(|id| is_window(id) && id != SIDE_ID),
         ..Style::default()
     }
 }
@@ -86,7 +86,7 @@ pub(super) fn watch(watch: impl ScreenWatch + 'static) -> u64 {
 
 /// Shows what the app that just opened paints on the phone's screen until [`hide`].
 pub(super) fn show() {
-    hide();
+    clear();
     let watcher = watch(Watch);
     if watcher == 0 {
         tracing::warn!("phone: the phone's screen cannot be watched");
@@ -110,7 +110,13 @@ pub(super) fn darken(id: u32) {
     lay(id, dark());
 }
 
+/// Shows nothing of an app any more: the phone turns upright.
 pub(super) fn hide() {
+    super::turn::want(false);
+    clear();
+}
+
+fn clear() {
     // Outside the lock: it waits for a read being handed over, which takes the lock.
     let gone = shown().take();
     if let Some(gone) = gone {
@@ -127,13 +133,41 @@ pub(super) fn painted() -> bool {
     PAINTED.load(Ordering::Acquire)
 }
 
+/// Whether what the open app painted is on the phone's screen.
+pub(super) fn covers() -> bool {
+    painted() && shown().as_ref().is_some_and(|s| s.waiting.is_none())
+}
+
+/// Lays `rgba`, a picture as wide as the screen is high, on the screen for the phone on its side:
+/// its left is at the phone's top.
+fn turned(rgba: &[u8], screen: &mut [u8]) {
+    /// Rows of the screen at a time: each is a column of the picture, one cache line for all.
+    const STRIP: usize = 16;
+    let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
+    let from = rgba.as_chunks::<4>().0;
+    let rows = screen.as_chunks_mut::<4>().0.chunks_mut(width * STRIP);
+    for (strip, rows) in rows.enumerate() {
+        for line in (0..width).step_by(STRIP) {
+            for (row, pixels) in rows.chunks_exact_mut(width).enumerate() {
+                for (x, pixel) in pixels[line..][..STRIP].iter_mut().enumerate() {
+                    *pixel = from[(width - 1 - line - x) * height + strip * STRIP + row];
+                }
+            }
+        }
+    }
+}
+
 /// Shows app `id`'s `rgba`, now or once the phone's screen is known; false when it is not open.
 pub(super) fn paint(id: u32, rgba: &[u8]) -> bool {
     if rgba.len() != ALL.bytes() {
         return false;
     }
     let mut picture = screens::memory(Paint::bytes(ALL, 0));
-    picture.bytes_mut().copy_from_slice(rgba);
+    if super::apps::landscape(id) {
+        turned(rgba, picture.bytes_mut());
+    } else {
+        picture.bytes_mut().copy_from_slice(rgba);
+    }
     let laid = lay(id, picture);
     if laid {
         PAINTED.store(true, Ordering::Release);

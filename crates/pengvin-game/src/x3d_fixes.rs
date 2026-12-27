@@ -46,6 +46,10 @@ pub mod job_contexts {
     pub const INTERIORS_HASH: u32 = 0xDA79_3F18;
     pub const INTERIORS_MIN: u32 = 256;
 
+    /// Hash for the title's `0x130`-byte lock-free async job pool (`+0x764_A8F0`, retail 448).
+    pub const ASYNC_JOBS_HASH: u32 = 0xD984_B168;
+    pub const ASYNC_JOBS_MIN: u32 = 2048;
+
     /// `pool_size(table, buckets, hash, default) -> u32`: `test edx, edx; je +0x2A; mov r10d, edx`.
     pub const POOL_SIZE_RVA: usize = 0x50C_EF40;
     pub const POOL_SIZE_ENTRY: [u8; 7] = [0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2];
@@ -86,6 +90,7 @@ pub mod job_contexts {
         match hash {
             JOB_CONTEXTS_HASH => size.max(JOB_CONTEXTS_MIN),
             INTERIORS_HASH => size.max(INTERIORS_MIN),
+            ASYNC_JOBS_HASH => size.max(ASYNC_JOBS_MIN),
             _ => size,
         }
     }

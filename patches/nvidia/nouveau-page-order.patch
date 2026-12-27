@@ -1,0 +1,435 @@
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index 7f75f24..61306c6 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -844,49 +844,67 @@ op_gem_obj(struct drm_gpuva_op *op)
+ 	}
+ }
+ 
+-static void
+-op_map(struct nouveau_uvma *uvma)
++static bool
++uvma_mapped(struct nouveau_uvma *uvma)
++{
++	return uvma->mapped_shift && !drm_gpuva_invalidated(&uvma->va);
++}
++
++static bool
++uvma_covers(const struct drm_gpuva *va, const struct nouveau_uvma *map)
++{
++	return va->va.addr <= map->va.va.addr &&
++	       va->va.addr + va->va.range >= map->va.va.addr + map->va.va.range;
++}
++
++static int
++op_map(struct nouveau_uvma *uvma, u32 shifts)
+ {
+ 	struct nouveau_bo *nvbo = nouveau_gem_object(uvma->va.gem.obj);
+ 
+ 	if (drm_gpuva_invalidated(&uvma->va))
+-		return;
++		return 0;
+ 
+-	nouveau_uvma_map(uvma, nouveau_mem(nvbo->bo.resource));
++	return nouveau_uvma_map_at(uvma, nouveau_mem(nvbo->bo.resource),
++				   (uvma->shifts & shifts) ?: uvma->shifts);
+ }
+ 
+ static void
+-op_unmap(struct drm_gpuva_op_unmap *u)
++op_unmap_range(struct nouveau_uvma *uvma, u64 addr, u64 end)
+ {
+-	struct drm_gpuva *va = u->va;
+-	struct nouveau_uvma *uvma = uvma_from_va(va);
+-
+-	/* nouveau_uvma_unmap() does not unmap if backing BO is evicted. */
+-	if (!u->keep)
+-		nouveau_uvma_unmap(uvma);
++	if (addr < end)
++		nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, end - addr,
++				       uvma->mapped_shift, !!uvma->region);
+ }
+ 
+ static void
+-op_unmap_range(struct nouveau_uvma *uvma, u64 addr, u64 range)
++op_unmap_around(struct nouveau_uvma *uvma, u64 addr, u64 end,
++		const struct nouveau_uvma *map)
+ {
+-	if (range)
+-		nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range,
+-				       uvma->mapped_shift, !!uvma->region);
++	u64 from = end, to = end;
++
++	if (map && map->mapped_shift == uvma->mapped_shift) {
++		from = clamp(map->va.va.addr, addr, end);
++		to = clamp(map->va.va.addr + map->va.va.range, from, end);
++	}
++
++	op_unmap_range(uvma, addr, from);
++	op_unmap_range(uvma, to, end);
++	WRITE_ONCE(uvma->mapped_shift, 0);
+ }
+ 
+ static void
+-op_unmap_kept(struct drm_gpuva_op_unmap *u, struct nouveau_uvma *map)
++op_unmap(struct drm_gpuva_op_unmap *u, const struct nouveau_uvma *map)
+ {
+ 	struct nouveau_uvma *uvma = uvma_from_va(u->va);
+ 
+-	if (uvma->mapped_shift != map->mapped_shift)
+-		nouveau_uvma_unmap(uvma);
+-	uvma->mapped_shift = 0;
++	if (uvma_mapped(uvma))
++		op_unmap_around(uvma, uvma->va.va.addr,
++				uvma->va.va.addr + uvma->va.va.range, map);
+ }
+ 
+ static int
+-op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old,
+-	      bool *kept)
++op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old)
+ {
+ 	struct nouveau_bo *nvbo = nouveau_gem_object(uvma->va.gem.obj);
+ 	const u32 shifts = uvma->shifts & GENMASK(old->mapped_shift, 0);
+@@ -900,67 +918,114 @@ op_remap_keep(struct nouveau_uvma *uvma, bool owns, struct nouveau_uvma *old,
+ 		else
+ 			WRITE_ONCE(uvma->mapped_shift, old->mapped_shift);
+ 	}
+-	*kept = uvma->mapped_shift == old->mapped_shift;
+ 	return ret;
+ }
+ 
+ static int
+-op_remap(struct drm_gpuva_op_remap *r,
+-	 struct nouveau_uvma_prealloc *new)
++op_remap_map(struct drm_gpuva_op_remap *r, struct nouveau_uvma_prealloc *new)
+ {
+ 	struct nouveau_uvma *uvma = uvma_from_va(r->unmap->va);
+-	u64 addr = uvma->va.va.addr;
+-	u64 end = uvma->va.va.addr + uvma->va.va.range;
+ 	int prev_ret = 0, next_ret = 0;
+-	bool kept;
+ 
+-	if (drm_gpuva_invalidated(&uvma->va) || !uvma->mapped_shift)
++	if (!uvma_mapped(uvma))
+ 		return 0;
+ 
+-	if (r->prev) {
+-		prev_ret = op_remap_keep(new->prev, new->prev_owns, uvma, &kept);
+-		if (kept)
+-			addr = r->prev->va.addr + r->prev->va.range;
+-	}
++	if (r->prev)
++		prev_ret = op_remap_keep(new->prev, new->prev_owns, uvma);
+ 
+-	if (r->next) {
+-		next_ret = op_remap_keep(new->next, new->next_owns, uvma, &kept);
+-		if (kept)
+-			end = r->next->va.addr;
+-	}
++	if (r->next)
++		next_ret = op_remap_keep(new->next, new->next_owns, uvma);
+ 
+-	op_unmap_range(uvma, addr, end - addr);
+-	uvma->mapped_shift = 0;
+ 	return prev_ret ?: next_ret;
+ }
+ 
++static void
++op_remap_unmap(struct drm_gpuva_op_remap *r, struct nouveau_uvma_prealloc *new)
++{
++	struct nouveau_uvma *uvma = uvma_from_va(r->unmap->va);
++	u64 addr = uvma->va.va.addr;
++	u64 end = uvma->va.va.addr + uvma->va.va.range;
++
++	if (!uvma_mapped(uvma))
++		return;
++
++	if (r->prev && new->prev->mapped_shift == uvma->mapped_shift)
++		addr = r->prev->va.addr + r->prev->va.range;
++
++	if (r->next && new->next->mapped_shift == uvma->mapped_shift)
++		end = r->next->va.addr;
++
++	op_unmap_around(uvma, addr, end, new->map);
++}
++
++static bool
++op_grows(struct drm_gpuva_op *op, struct nouveau_uvma_prealloc *new)
++{
++	struct drm_gpuva_op_remap *r = &op->remap;
++	struct nouveau_uvma *uvma;
++	u8 shift = new->map ? new->map->mapped_shift : 0;
++
++	if (op->op == DRM_GPUVA_OP_REMAP) {
++		uvma = uvma_from_va(r->unmap->va);
++		if (r->prev)
++			shift = max(shift, new->prev->mapped_shift);
++		if (r->next)
++			shift = max(shift, new->next->mapped_shift);
++	} else if (op->op == DRM_GPUVA_OP_UNMAP) {
++		uvma = uvma_from_va(op->unmap.va);
++	} else {
++		return false;
++	}
++
++	return uvma_mapped(uvma) && shift > uvma->mapped_shift;
++}
++
+ static int
+ nouveau_uvmm_sm(struct nouveau_uvmm *uvmm,
+ 		struct nouveau_uvma_prealloc *new,
+ 		struct drm_gpuva_ops *ops)
+ {
+ 	struct drm_gpuva_op *op;
+-	int ret = 0;
++	struct drm_gpuva *va;
++	u32 shifts = ~0;
++	bool grows = false;
++	int ret = 0, err;
+ 
+ 	drm_gpuva_for_each_op(op, ops) {
++		err = 0;
+ 		switch (op->op) {
+ 		case DRM_GPUVA_OP_MAP:
+-			op_map(new->map);
++			err = op_map(new->map, shifts);
+ 			break;
+ 		case DRM_GPUVA_OP_REMAP:
+-			ret = op_remap(&op->remap, new) ?: ret;
+-			break;
+-		case DRM_GPUVA_OP_UNMAP:
+-			op_unmap(&op->unmap);
++			va = op->remap.unmap->va;
++			if (op->remap.unmap->keep && uvma_covers(va, new->map) &&
++			    uvma_mapped(uvma_from_va(va)))
++				shifts = GENMASK(uvma_from_va(va)->mapped_shift, 0);
++			err = op_remap_map(&op->remap, new);
+ 			break;
+ 		default:
+ 			break;
+ 		}
++		ret = ret ?: err;
+ 	}
+ 
++	drm_gpuva_for_each_op(op, ops)
++		grows |= op_grows(op, new);
++	if (grows)
++		nouveau_uvmm_vmm_flush(uvmm);
++
+ 	drm_gpuva_for_each_op(op, ops) {
+-		if (op->op == DRM_GPUVA_OP_UNMAP && op->unmap.keep)
+-			op_unmap_kept(&op->unmap, new->map);
++		switch (op->op) {
++		case DRM_GPUVA_OP_REMAP:
++			op_remap_unmap(&op->remap, new);
++			break;
++		case DRM_GPUVA_OP_UNMAP:
++			op_unmap(&op->unmap, new->map);
++			break;
++		default:
++			break;
++		}
+ 	}
+ 
+ 	return ret;
+@@ -1316,7 +1381,9 @@ bind_resizes_live(struct nouveau_uvmm_bind_job *bind_job)
+ 			if (va_op->op == DRM_GPUVA_OP_REMAP) {
+ 				va = va_op->remap.unmap->va;
+ 				resizes = (va_op->remap.prev && bind_op_resizes(va, new->prev, false)) ||
+-					  (va_op->remap.next && bind_op_resizes(va, new->next, false));
++					  (va_op->remap.next && bind_op_resizes(va, new->next, false)) ||
++					  (va_op->remap.unmap->keep &&
++					   bind_op_resizes(va, new->map, !uvma_covers(va, new->map)));
+ 			} else if (va_op->op == DRM_GPUVA_OP_UNMAP && va_op->unmap.keep) {
+ 				va = va_op->unmap.va;
+ 				resizes = bind_op_resizes(va, new->map, true);
+@@ -1606,35 +1673,53 @@ nouveau_uvmm_bind_job_armed_submit(struct nouveau_job *job,
+ 	drm_gpuvm_exec_unlock(vme);
+ }
+ 
++static void
++bind_op_failed(struct nouveau_job *job, struct bind_job_op *op, int ret)
++{
++	struct nouveau_uvma *map = op->new.map;
++	struct nouveau_bo *nvbo = map ? nouveau_gem_object(map->va.gem.obj) : NULL;
++	struct nouveau_mem *mem = nvbo && nvbo->bo.resource ?
++				  nouveau_mem(nvbo->bo.resource) : NULL;
++
++	if (!printk_ratelimit())
++		return;
++
++	NV_PRINTK(err, job->cli,
++		  "no page at %llx+%llx (%d): kind %02x, sizes %x, %s memory in pages of 2^%d\n",
++		  op->va.addr, op->va.range, ret, map ? map->kind : 0,
++		  map ? map->shifts : 0,
++		  !mem ? "no" : mem->mem.type & NVIF_MEM_VRAM ? "card" : "system",
++		  mem ? mem->mem.page : 0);
++}
++
+ static struct dma_fence *
+ nouveau_uvmm_bind_job_run(struct nouveau_job *job)
+ {
+ 	struct nouveau_uvmm_bind_job *bind_job = to_uvmm_bind_job(job);
+ 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(job->cli);
+ 	struct bind_job_op *op;
+-	int ret = 0;
++	int ret = 0, err;
+ 
+ 	list_for_each_op(op, &bind_job->ops) {
++		err = 0;
+ 		switch (op->op) {
+ 		case OP_MAP_SPARSE:
+ 			/* noop */
+ 			break;
+ 		case OP_MAP:
+-			ret = nouveau_uvmm_sm_map(uvmm, &op->new, op->ops);
+-			if (ret)
+-				goto out;
++			err = nouveau_uvmm_sm_map(uvmm, &op->new, op->ops);
+ 			break;
+ 		case OP_UNMAP_SPARSE:
+ 			fallthrough;
+ 		case OP_UNMAP:
+-			ret = nouveau_uvmm_sm_unmap(uvmm, &op->new, op->ops);
+-			if (ret)
+-				goto out;
++			err = nouveau_uvmm_sm_unmap(uvmm, &op->new, op->ops);
+ 			break;
+ 		}
++		if (err)
++			bind_op_failed(job, op, err);
++		ret = ret ?: err;
+ 	}
+ 
+-out:
+ 	nouveau_uvmm_vmm_flush(uvmm);
+ 	if (ret)
+ 		NV_PRINTK(err, job->cli, "bind job failed: %d\n", ret);
+@@ -1932,7 +2017,8 @@ nouveau_uvmm_bo_map_all(struct nouveau_bo *nvbo, struct nouveau_mem *mem)
+ 		drm_gpuvm_bo_for_each_va(va, vm_bo) {
+ 			struct nouveau_uvma *uvma = uvma_from_va(va);
+ 
+-			nouveau_uvma_map(uvma, mem);
++			if (nouveau_uvma_map(uvma, mem))
++				nouveau_uvma_unmap(uvma);
+ 			drm_gpuva_invalidate(va, false);
+ 		}
+ 		nouveau_uvmm_vmm_flush(uvmm_from_gpuvm(vm_bo->vm));
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
+index f4d219d..96117d7 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
+@@ -218,7 +218,7 @@ nv50_instobj_release(struct nvkm_memory *memory)
+ 	struct nv50_instmem *imem = iobj->imem;
+ 	struct nvkm_subdev *subdev = &imem->base.subdev;
+ 
+-	wmb();
++	mb();
+ 	nvkm_bar_flush(subdev->device->bar);
+ 
+ 	if (refcount_dec_and_mutex_lock(&iobj->maps, &imem->base.mutex)) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
+index 93dd49b..bc72e58 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgh100.c
+@@ -108,11 +108,13 @@ gh100_vmm_pd0_pte(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map, u64 addr)
+ {
+ 	u64 data = addr | map->type;
++	u32 i;
+ 
+-	while (ptes--) {
+-		VMM_WO128(pt, vmm, ptei++ * NV_MMU_VER3_DUAL_PDE__SIZE, data, 0ULL);
+-		data += map->next;
+-	}
++	for (i = 0; i < ptes; i++, data += map->next)
++		VMM_WO064(pt, vmm, (ptei + i) * NV_MMU_VER3_DUAL_PDE__SIZE, data);
++	wmb();
++	for (i = 0; i < ptes; i++)
++		VMM_WO064(pt, vmm, (ptei + i) * NV_MMU_VER3_DUAL_PDE__SIZE + 8, 0ULL);
+ }
+ 
+ static void
+@@ -126,12 +128,14 @@ static void
+ gh100_vmm_pd0_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map)
+ {
++	u32 i;
++
+ 	nvkm_kmap(pt->memory);
+-	while (ptes--) {
+-		VMM_WO128(pt, vmm, ptei++ * NV_MMU_VER3_DUAL_PDE__SIZE,
+-			  *map->dma | map->type, 0ULL);
+-		map->dma += BIT(map->page->shift - PAGE_SHIFT);
+-	}
++	for (i = 0; i < ptes; i++, map->dma += BIT(map->page->shift - PAGE_SHIFT))
++		VMM_WO064(pt, vmm, (ptei + i) * NV_MMU_VER3_DUAL_PDE__SIZE, *map->dma | map->type);
++	wmb();
++	for (i = 0; i < ptes; i++)
++		VMM_WO064(pt, vmm, (ptei + i) * NV_MMU_VER3_DUAL_PDE__SIZE + 8, 0ULL);
+ 	nvkm_done(pt->memory);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+index 9e9d2cd..65bfd0d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+@@ -229,14 +229,16 @@ gp100_vmm_pd0_pte(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map, u64 addr)
+ {
+ 	u64 data = (addr >> 4) | map->type;
++	u32 i;
+ 
+ 	if (map->ctag)
+ 		data |= gp100_vmm_pte_comptagline_base(addr);
+ 
+-	while (ptes--) {
+-		VMM_WO128(pt, vmm, ptei++ * 0x10, data, 0ULL);
+-		data += map->next;
+-	}
++	for (i = 0; i < ptes; i++, data += map->next)
++		VMM_WO064(pt, vmm, (ptei + i) * 0x10, data);
++	wmb();
++	for (i = 0; i < ptes; i++)
++		VMM_WO064(pt, vmm, (ptei + i) * 0x10 + 8, 0ULL);
+ }
+ 
+ static void
+@@ -250,11 +252,14 @@ static void
+ gp100_vmm_pd0_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map)
+ {
++	u32 i;
++
+ 	nvkm_kmap(pt->memory);
+-	while (ptes--) {
+-		VMM_WO128(pt, vmm, ptei++ * 0x10, (*map->dma >> 4) | map->type, 0ULL);
+-		map->dma += BIT(map->page->shift - PAGE_SHIFT);
+-	}
++	for (i = 0; i < ptes; i++, map->dma += BIT(map->page->shift - PAGE_SHIFT))
++		VMM_WO064(pt, vmm, (ptei + i) * 0x10, (*map->dma >> 4) | map->type);
++	wmb();
++	for (i = 0; i < ptes; i++)
++		VMM_WO064(pt, vmm, (ptei + i) * 0x10 + 8, 0ULL);
+ 	nvkm_done(pt->memory);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c
+index 053b829..c52f8f1 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c
+@@ -41,10 +41,11 @@ tu102_vmm_invalidate(struct nvkm_vmm *vmm, u32 type)
+ 	nvkm_wr32(device, 0xb830a4, 0x00000000);
+ 	nvkm_wr32(device, 0xb830b0, 0x80000000 | type);
+ 
+-	nvkm_msec(device, 2000,
++	if (nvkm_msec(device, 2000,
+ 		if (!(nvkm_rd32(device, 0xb830b0) & 0x80000000))
+ 			break;
+-	);
++	) < 0)
++		nvkm_error_ratelimited(&vmm->mmu->subdev, "the card kept its old page entries\n");
+ 
+ 	mutex_unlock(&vmm->mmu->mutex);
+ }

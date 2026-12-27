@@ -1,0 +1,35 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "fog_pixels.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D rays;
+layout(binding = 1) uniform texture2D clearA;
+layout(binding = 2) uniform texture2D clearB;
+layout(binding = 3) uniform texture2D clearC;
+layout(binding = 4) uniform utexture2D lightA;
+layout(binding = 5) uniform utexture2D lightB;
+layout(binding = 6) uniform utexture2D lightC;
+layout(binding = 7, rgb10_a2) uniform writeonly image2D toClearA;
+layout(binding = 8, rgb10_a2) uniform writeonly image2D toClearB;
+layout(binding = 9, rgb10_a2) uniform writeonly image2D toClearC;
+layout(binding = 10, r32ui) uniform writeonly uimage2D toLightA;
+layout(binding = 11, r32ui) uniform writeonly uimage2D toLightB;
+layout(binding = 12, r32ui) uniform writeonly uimage2D toLightC;
+layout(push_constant) uniform Push { uvec2 tiles; };
+
+// The pixels that these rays were for, from the title's own pass over them.
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, textureSize(rays, 0))) || !traced(tiles, q, textureSize(rays, 0).x)) return;
+    ivec2 p = q * 2 + PLACES[int(texelFetch(rays, q, 0).x) & 3];
+    if (any(greaterThanEqual(p, textureSize(clearA, 0)))) return;
+    imageStore(toClearA, p, texelFetch(clearA, p, 0));
+    imageStore(toClearB, p, texelFetch(clearB, p, 0));
+    imageStore(toClearC, p, texelFetch(clearC, p, 0));
+    imageStore(toLightA, p, texelFetch(lightA, p, 0));
+    imageStore(toLightB, p, texelFetch(lightB, p, 0));
+    imageStore(toLightC, p, texelFetch(lightC, p, 0));
+}

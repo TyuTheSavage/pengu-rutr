@@ -1,6 +1,6 @@
 //! Where everything of the HUD goes. Lengths are in HUD units (a pixel at 1080 rows).
 
-use pengvin_core::hud::Level;
+use pengvin_core::hud::{Labels, Level};
 use pengvin_core::measurement::benchmark::BenchmarkAvailability;
 
 use super::font::{Atlas, Font};
@@ -569,7 +569,7 @@ pub enum BenchmarkLayer {
     #[default]
     None,
     Curtain,
-    Landing(std::sync::Arc<BenchmarkAvailability>),
+    Landing(std::sync::Arc<BenchmarkAvailability>, Labels),
     PreparationError(std::sync::Arc<str>),
     /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.
     Typing(super::TypingView),
@@ -577,18 +577,20 @@ pub enum BenchmarkLayer {
         std::sync::Arc<super::results::Report>,
         super::results::ResultsExport,
         usize,
+        Labels,
     ),
 }
 
 pub(super) fn landing_hint(
     output: (u32, u32),
     availability: &BenchmarkAvailability,
+    labels: Labels,
 ) -> Canvas {
     let reason = match availability {
         BenchmarkAvailability::Available => None,
         BenchmarkAvailability::Unavailable(reason) => Some(reason.as_str()),
     };
-    benchmark_hint(output, "F6  Run benchmark", reason)
+    benchmark_hint(output, labels.run_benchmark(), reason)
 }
 
 pub(super) fn benchmark_hint(output: (u32, u32), heading: &str, reason: Option<&str>) -> Canvas {
@@ -597,6 +599,15 @@ pub(super) fn benchmark_hint(output: (u32, u32), heading: &str, reason: Option<&
     let width = output.0.min(px(if reason.is_none() { 224 } else { 720 }) as u32);
     let height = output.1.min(px(if reason.is_none() { 44 } else { 68 }) as u32);
     let mut canvas = Canvas::new(width as usize, height as usize, PAGE, atlas);
+    let localized;
+    let heading = if pengvin_core::hud::menu_zh_cn()
+        && let Some(key) = heading.strip_suffix("  Run benchmark")
+    {
+        localized = format!("{key}  运行基准测试");
+        localized.as_str()
+    } else {
+        heading
+    };
     let title = canvas.fit_text(Font::Value, heading, width as i32 - px(24));
     canvas.text(px(12), px(29), Font::Value, &title, if reason.is_none() { TEXT } else { MUTED }, Align::Left, 0);
     if let Some(reason) = reason {

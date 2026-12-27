@@ -34,6 +34,13 @@ impl Groups {
             && super::super::SUN_FIT.load(std::sync::atomic::Ordering::Relaxed) & super::super::OUTER != 0
     }
 
+    pub(super) fn call(self) -> Option<DrawCall> {
+        mesh::tables().then(|| match self {
+            Self::Given(n) => DrawCall::Mesh([n, 1, 1]),
+            Self::Read { source, .. } => DrawCall::indirect(indirect::ARG_DISPATCH_MESH, source, 12, 1, 0),
+        })
+    }
+
     pub(super) fn pair(self) -> [u64; 2] {
         match self {
             Self::Given(n) => [u64::from(n), GIVEN],
@@ -73,6 +80,7 @@ pub(super) struct Table {
     pub(super) bias: (f32, f32, f32),
     pub(super) tag: u32,
     pub(super) given: bool,
+    pub(super) shape: rows::Shape,
     pixel: bool,
 }
 
@@ -243,6 +251,9 @@ impl CommandList {
             return false;
         }
         let Some(reads) = pso.row_reads().filter(|reads| reads.pixel.is_none() || ROWS.on()) else { return false };
+        if reads.pixel.is_some() && mesh::tables() {
+            return false;
+        }
         let Some(Some(left)) = self.depth_left(pso) else { return false };
         let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
         if quad_mask != sample_mask::ALL && self.targets.count == 0
@@ -256,19 +267,22 @@ impl CommandList {
             return false;
         }
         let Some(vk) = backend::get() else { return false };
-        if !matches!(vk.host_gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12)
-            || vk.mesh_via_compute()
-            || vk.fns.cmd_draw_mesh_tasks_indirect2.is_none()
-            || vk.quad_mask_on_card().is_none()
+        if !rows::takes_tables(vk)
             || self.targets.samples != 1
             || self.targets.count == 0 && !self.targets.mesh_pass(vk.host_gfx)
-            || kernels::bound(kernels::Kernel::TableRows).is_none()
         {
             return false;
         }
+        let native = mesh::tables();
         match groups {
             Groups::Given(0) => return true,
             Groups::Given(n) if n > kernels::MESH_GROUPS => return false,
+            Groups::Read { source, count } if native => {
+                if count != 0 || source == 0 {
+                    return false;
+                }
+                crate::um::reach("indirect mesh arguments", source, 12);
+            }
             _ => {}
         }
         let Some(row) = self.row(pso, reads) else { return false };
@@ -277,10 +291,10 @@ impl CommandList {
             pengvin_probe::total!("depth tables cut short by a state", 1);
             self.flush_depth();
         }
-        if self.boxes.pending() || self.mesh_rows.is_some() || self.mesh_batch.emit.is_some() || self.rows.any() {
+        if self.boxes.pending() || self.mesh_rows.is_some() || self.mesh_batch.emit.is_some() || self.rows.any() || self.leaves.any() {
             self.flush_mesh_rows();
         }
-        if pair[1] != GIVEN && !self.open_batch() {
+        if pair[1] != GIVEN && !native && !self.open_batch() {
             return false;
         }
         self.prepare_draw(vk, pso, quad_mask);
@@ -288,6 +302,8 @@ impl CommandList {
             return false;
         }
         let Some((key, held)) = self.row_binding(pso) else { return false };
+        let shape = if native { self.triangle_shape(pso) } else { Default::default() };
+        self.note_row(pso, groups);
         let bias = self.depth_bias.unwrap_or(self.graphics.depth_bias);
         let (viewport, scissor) = (self.viewports[0], self.scissors[0]);
         let look = Look {
@@ -323,7 +339,7 @@ impl CommandList {
                 }
                 depth.rows[at].start(pso);
                 let pixel = reads.pixel.is_some();
-                depth.tables.push(Table { look, serial: pso.serial, key, held, viewport, scissor, bias, tag, given: true, pixel });
+                depth.tables.push(Table { look, serial: pso.serial, key, held, viewport, scissor, bias, tag, given: true, shape, pixel });
                 depth.places.at[place] = (depth.places.turn, at as u32);
                 at
             }
@@ -342,6 +358,7 @@ impl CommandList {
 
     #[inline]
     pub(super) fn flush_depth(&mut self) {
+        self.flush_leaves();
         if self.depth.any() {
             self.flush_mesh_rows();
             self.emit_tables();
@@ -397,23 +414,24 @@ impl CommandList {
     }
 
     pub(super) fn emit_table(&mut self, vk: &'static backend::VkBackend, table: &Table, rows: &Rows) {
-        let Some(upload) = self.table_memory(rows, table.given) else {
+        let upload = if mesh::tables() { None } else { self.table_memory(rows, table.given) };
+        if upload.is_none() && !mesh::tables() {
             self.recording_error = object::E_OUTOFMEMORY;
             return;
-        };
+        }
         let resolved = match self.graphics_resolved.find(table.serial, &table.key) {
             Some(at) => at,
-            None => self.graphics_resolved.place(table.serial, table.key, Arc::clone(&table.held), &mut self.kept),
+            None => self.graphics_resolved.place(table.serial, table.key, Arc::clone(&table.held)),
         };
         let applied = self.applied_dynamic.stencil_front.zip(self.applied_dynamic.stencil_back);
         if let Some(references) = table.look.stencil.or(applied) {
             (self.stencil_ref_front, self.stencil_ref_back) = references;
         }
         if let Some(set) = vk.quad_mask_on_card()
-            && self.quad_on_card != table.look.quad_mask
+            && self.quad_on_card != Some(table.look.quad_mask)
         {
             unsafe { set(self.cmd, table.look.quad_mask) };
-            self.quad_on_card = table.look.quad_mask;
+            self.quad_on_card = Some(table.look.quad_mask);
         }
         self.graphics.resolved = resolved;
         self.graphics.cull = table.look.cull;
@@ -427,7 +445,14 @@ impl CommandList {
         }
         let programs = self.bind_resolved_graphics(vk, resolved);
         self.sync_dynamic_state(vk, true);
-        self.draw_table(vk, upload, &table.look.shared, rows.words.len(), programs);
+        match upload {
+            Some(upload) => self.draw_table(vk, upload, &table.look.shared, rows.words.len(), programs),
+            None => {
+                if self.draw_rows(vk, rows, &table.look.shared, &table.shape).is_none() {
+                    self.recording_error = object::E_OUTOFMEMORY;
+                }
+            }
+        }
     }
 
     pub(super) fn draw_table(

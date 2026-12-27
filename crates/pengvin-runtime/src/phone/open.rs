@@ -65,6 +65,10 @@ pub enum News {
     },
     /// Wheel notches, up is positive.
     Wheel(i32),
+    /// It is over the home, which it draws on itself.
+    Over,
+    /// The player turns the phone.
+    Rotate,
     Closed(Why),
 }
 
@@ -79,6 +83,13 @@ struct Held {
     since: Option<Instant>,
     /// The arrows to the side the home took, for the title to have back.
     turned: u8,
+}
+
+/// What turns the phone, on the pad or on the keyboard.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rotate {
+    down: bool,
+    hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,10 +111,17 @@ pub(super) struct Apps {
     held: [Held; 3],
     /// What the last press was made on.
     source: Source,
+    rotate: [Rotate; 3],
     /// The press the home screen took and nobody asked for yet, 0 for none.
     asked: u8,
     /// Whether the home's focus is still on its way to a tile.
     lands: bool,
+    /// Whether the player has the phone on its side, and whether the upright home was up since the
+    /// last time that was asked.
+    side: bool,
+    turned: bool,
+    /// The presses the open app has no use for, which are the title's.
+    leaves: u8,
     news: VecDeque<(u32, News)>,
 }
 
@@ -117,6 +135,10 @@ impl Apps {
         for held in &mut self.held {
             held.stale = true;
             held.again = None;
+        }
+        // Until a poll says otherwise, what turns the phone counts as held since before.
+        for rotate in &mut self.rotate {
+            rotate.down = true;
         }
     }
 
@@ -140,7 +162,9 @@ impl Apps {
 
     /// Whether presses are kept from the title, or still are until they are let go.
     pub(super) fn holds(&self) -> bool {
-        self.open.is_some() || self.held.iter().any(|h| h.hidden != 0)
+        self.open.is_some()
+            || self.held.iter().any(|h| h.hidden != 0)
+            || self.rotate.iter().any(|r| r.hidden)
     }
 
     /// Whether [`Apps::next`] has something to tell.
@@ -152,6 +176,11 @@ impl Apps {
     pub(super) fn chosen(&mut self, app: u32) {
         self.asked = 0;
         self.news.push_back((app, News::Chosen));
+    }
+
+    /// `app` draws itself over the home from now on.
+    pub(super) fn over(&mut self, app: u32) {
+        self.news.push_back((app, News::Over));
     }
 
     /// The player opened `app`; false while one is open.
@@ -186,13 +215,14 @@ impl Apps {
     /// `app` has the screen: what was pressed before is not its.
     fn start(&mut self, app: u32) {
         self.drop_presses();
+        self.leaves = 0;
         self.anew();
         self.news.push_back((app, News::Opened));
     }
 
     fn drop_presses(&mut self) {
         self.news
-            .retain(|(_, n)| !matches!(n, News::Press { .. } | News::Wheel(_)));
+            .retain(|(_, n)| !matches!(n, News::Press { .. } | News::Wheel(_) | News::Rotate));
     }
 
     /// Closes the open app; true when none has the screen after it. Presses it has not heard go
@@ -266,9 +296,12 @@ impl Apps {
             };
             return held.hidden;
         };
-        held.hidden = down;
+        // One the title has not seen stays kept until it is let go.
+        held.hidden |= down & !self.leaves;
+        let hidden = !self.leaves | held.hidden;
+        let pressed = pressed & !self.leaves;
         if stale {
-            return u8::MAX;
+            return hidden;
         }
         let mut told = Vec::new();
         for bit in 0..u8::BITS {
@@ -293,7 +326,69 @@ impl Apps {
         for news in told {
             self.tell(app, news);
         }
-        u8::MAX
+        hidden
+    }
+
+    /// The open app has no use for the presses `leaves`.
+    pub(super) fn leaves(&mut self, leaves: u8) {
+        self.leaves = leaves;
+    }
+
+    /// Whether the player has the phone on its side.
+    pub(super) fn side(&self) -> bool {
+        self.side
+    }
+
+    /// Whether the upright home was up since the last time, so that its focus is the one that counts:
+    /// as long as it `comes` up with the phone it still does the next time.
+    pub(super) fn turned(&mut self, comes: bool) -> bool {
+        let turned = self.turned;
+        self.turned &= comes;
+        turned
+    }
+
+    /// The upright home is up, or gone; whether it was the last one that was up.
+    pub(super) fn upright_up(&mut self) -> bool {
+        std::mem::replace(&mut self.turned, true)
+    }
+
+    /// The player has the phone on its `side` from now on, or upright. What the open app was opened
+    /// from is the other way round then, so that Back goes to the home.
+    pub(super) fn hold(&mut self, side: bool) {
+        if std::mem::replace(&mut self.side, side) == side {
+            return;
+        }
+        if let Some(open) = &mut self.open {
+            open.under = None;
+        }
+    }
+
+    /// One poll of what turns the phone on `source`, `down` or not and `asked` for with all that goes
+    /// with it, while the open app `rotates`, or the one `over` the home, or the home with neither;
+    /// whether the title must not see it, which it does not until it is let go.
+    pub(super) fn rotate(
+        &mut self,
+        source: Source,
+        down: bool,
+        asked: bool,
+        rotates: bool,
+        over: Option<u32>,
+    ) -> bool {
+        let app = self.app().or(over);
+        let rotate = &mut self.rotate[source as usize];
+        let was = std::mem::replace(&mut rotate.down, down);
+        rotate.hidden &= down;
+        if !(rotates && asked && down && !was) {
+            return rotate.hidden;
+        }
+        rotate.hidden = true;
+        match app {
+            Some(app) => self.tell(app, News::Rotate),
+            None => {
+                self.side = !self.side;
+            }
+        }
+        true
     }
 
     /// The wheel turned; whether the title must not see it.

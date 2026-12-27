@@ -8,8 +8,9 @@ use std::path::Path;
 use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
-use super::{ImageSlotWords, create_view, decode_gfx10_ssharp, to_vk_sampler_desc};
-use crate::d3d12x::backend::{NativeImageHandle, SamplerDesc, VkCommandBuffer, VkPipelineLayout};
+use super::native::NativeDescriptors;
+use super::{ImageSlotWords, create_view, decode_gfx10_ssharp, mirror, to_vk_sampler_desc};
+use crate::d3d12x::backend::{LANE, NativeImageHandle, SamplerDesc, VkCommandBuffer, VkPipelineLayout};
 use crate::d3d12x::textures::{self, ImageViewKey};
 use crate::vk::context::DescriptorIndexing;
 use crate::vk::descriptors::canonical_f32_bits;
@@ -21,6 +22,7 @@ use crate::vk::ffi::{
     VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_FILTER_NEAREST, VK_FORMAT_D16_UNORM_S8_UINT,
     VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R8_UINT, VK_FORMAT_R16_UINT,
     VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT,
@@ -31,7 +33,7 @@ use crate::vk::ffi::{
     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D_ARRAY,
     VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D,
     VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
+    VK_NULL_HANDLE,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT,
     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -54,14 +56,15 @@ use crate::vk::host::TitleMemory;
 use crate::vk::image::DedicatedImage;
 use crate::vk::{VkBufferAlloc, VkContext, VkError};
 use pengvin_shader::indexed_abi::{
-    BINDING_GLOBALS, BINDING_SAMPLED_BASE, BINDING_SAMPLERS, BINDING_STORAGE_BASE,
-    IMG_FLAG_IS_CUBE_ARRAY, IMG_FLAG_IS_R32_ATOMIC, IMG_FLAG_IS_UAV, IMG_MAGIC_HI, IMG_MIN_LOD_WORD,
-    IMG_SLOT_MASK, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_I32,
-    NUM_U32, RuntimeGlobals, SDIM_1D, SDIM_1D_ARRAY, SDIM_2D_ARRAY, SDIM_2DMS, SDIM_2DMS_ARRAY,
+    BINDING_CELLS, BINDING_GLOBALS, BINDING_SAMPLED_BASE, BINDING_SAMPLERS, BINDING_STORAGE_BASE,
+    BINDING_STORED_CELLS, HEADER_PACKED, MAX_CELLS,
+    IMG_ATOMIC_NUMBER_WORD, IMG_FLAG_IS_CUBE_ARRAY, IMG_FLAG_IS_R32_ATOMIC, IMG_FLAG_IS_UAV, IMG_MAGIC_HI, IMG_MIN_LOD_WORD,
+    IMG_NUMBER_WORD, IMG_SLOT_MASK, IMG_WIDE, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_F32, NUM_I32,
+    NUM_U32, RuntimeGlobals, SDIM_1D, SDIM_1D_ARRAY, SDIM_2D, SDIM_2D_ARRAY, SDIM_2DMS, SDIM_2DMS_ARRAY,
     SDIM_3D, SDIM_COUNT, SDIM_CUBE, SDIM_CUBE_ARRAY, TOTAL_BINDINGS, UAV_B5G5R5A1, UDIM_1D,
-    UDIM_1D_ARRAY, UDIM_2D_ARRAY, UDIM_2DMS, UDIM_2DMS_ARRAY, UDIM_3D, UDIM_COUNT, UFAM_I32_UNKNOWN,
-    UFAM_R32I, UFAM_R32UI, UFAM_U32_UNKNOWN, dxgi_numeric_class, encode_image_handle, encode_sampler_handle,
-    encode_sampler_handle_lod, sampled_binding, sampled_binding_capacity, sampler_lod_words,
+    UDIM_1D_ARRAY, UDIM_2D_ARRAY, UDIM_2DMS, UDIM_2DMS_ARRAY, UDIM_3D, UDIM_COUNT, UFAM_F32_UNKNOWN, UFAM_I32_UNKNOWN,
+    UFAM_R32I, UFAM_R32UI, UFAM_U32_UNKNOWN, dxgi_numeric_class, encode_image_handle,
+    encode_sampler_handle_lod, joined_sampled_capacity, joined_sampled_slot, joined_storage_capacity, joined_storage_slot, flat_word, joined_word, JOINED_WORD, sampled_binding, sampled_binding_capacity, sampler_lod_words,
     sdim_to_udim, storage_binding, view_type_to_sdim,
 };
 
@@ -75,6 +78,7 @@ const LITERAL_SAMPLERS: u32 = 1024;
 const LITERALS_FILE: &str = "literal-samplers.bin";
 const LITERALS_MAGIC: &[u8; 8] = b"VLITSMP3";
 const LITERAL_RECORD_SIZE: usize = 17;
+const WANTED: &str = "wanted";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LiteralKey {
@@ -96,6 +100,15 @@ impl LiteralKey {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Globals {
+    abi: RuntimeGlobals,
+    trail: u64,
+}
+
+const _: () = assert!(std::mem::offset_of!(Globals, trail) == crate::vk::warps::GLOBAL);
+
 fn globals(memory: TitleMemory) -> RuntimeGlobals {
     let (arena_gpu_va, space_size) = match memory {
         TitleMemory::Identity => (0, 1 << 37),
@@ -104,28 +117,77 @@ fn globals(memory: TitleMemory) -> RuntimeGlobals {
     RuntimeGlobals {
         arena_gpu_va,
         space_size,
-        flags: 0,
-        _pad: 0,
-        code_dir_va: 0,
-        code_dir_mask: 0,
-        _pad2: 0,
+        ..RuntimeGlobals::default()
     }
 }
 
-fn capacity(binding: u32, most: u32) -> u32 {
-    let array = binding - BINDING_SAMPLED_BASE;
+pengvin_core::switch!(JOINED_IMAGES = "dev.gpu.joined_images", Never, Launch, "Finds images of every number type in one table.");
+
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
+    most: u32,
+    joined: bool,
+    cells: bool,
+    flat: bool,
+}
+
+impl Room {
+    fn array(self, binding: u32) -> u32 {
+        match (self.flat, binding >= BINDING_STORAGE_BASE) {
+            (false, _) => binding,
+            (true, false) => BINDING_SAMPLED_BASE,
+            (true, true) => BINDING_STORAGE_BASE,
+        }
+    }
+}
+
+impl From<u32> for Room {
+    fn from(most: u32) -> Self {
+        Self { most, joined: false, cells: false, flat: false }
+    }
+}
+
+fn capacity(binding: u32, room: impl Into<Room>) -> u32 {
+    let Room { most, joined, .. } = room.into();
     let slots = if binding >= BINDING_STORAGE_BASE {
-        MAX_STORAGE_IMAGES
+        let family = (binding - BINDING_STORAGE_BASE) / UDIM_COUNT;
+        if joined { joined_storage_capacity(family) } else { MAX_STORAGE_IMAGES }
     } else {
-        sampled_binding_capacity(array / SDIM_COUNT, array % SDIM_COUNT)
+        let array = binding - BINDING_SAMPLED_BASE;
+        let (class, dim) = (array / SDIM_COUNT, array % SDIM_COUNT);
+        if joined { joined_sampled_capacity(class, dim) } else { sampled_binding_capacity(class, dim) }
     };
     slots.min(most)
 }
 
-fn image_slots(ty: VkDescriptorType, most: u32) -> u32 {
+fn joined(binding: u32, slot: u32) -> Option<(u32, u32)> {
+    if binding >= BINDING_STORAGE_BASE {
+        let array = binding - BINDING_STORAGE_BASE;
+        let (family, dim) = (array / UDIM_COUNT, array % UDIM_COUNT);
+        return matches!(family, UFAM_U32_UNKNOWN | UFAM_I32_UNKNOWN)
+            .then(|| (storage_binding(UFAM_F32_UNKNOWN, dim), joined_storage_slot(family) + slot));
+    }
+    let array = binding - BINDING_SAMPLED_BASE;
+    let (class, dim) = (array / SDIM_COUNT, array % SDIM_COUNT);
+    (class != NUM_F32).then(|| (sampled_binding(NUM_F32, dim), joined_sampled_slot(class, dim) + slot))
+}
+
+fn given(binding: u32, room: Room) -> u32 {
+    if room.flat {
+        return if binding >= BINDING_STORAGE_BASE { MAX_STORAGE_IMAGES } else { MAX_SAMPLED_IMAGES };
+    }
+    if room.joined && joined(binding, 0).is_none() {
+        capacity(binding, room.most)
+    } else {
+        capacity(binding, room)
+    }
+}
+
+fn image_slots(ty: VkDescriptorType, room: impl Into<Room>) -> u32 {
+    let room = room.into();
     (BINDING_SAMPLED_BASE..TOTAL_BINDINGS)
         .filter(|&b| kind(b) == ty)
-        .map(|b| capacity(b, most))
+        .map(|b| capacity(b, room))
         .sum()
 }
 
@@ -133,12 +195,14 @@ fn sampler_slots(most: u32) -> u32 {
     MAX_SAMPLERS.min(LITERAL_SAMPLERS.saturating_add(most))
 }
 
-fn unsupported(indexing: &DescriptorIndexing, most: u32) -> Option<String> {
+fn unsupported(indexing: &DescriptorIndexing, room: impl Into<Room>) -> Option<String> {
+    let room = room.into();
     let mut missing: Vec<_> = indexing.missing.iter().map(|s| (*s).to_owned()).collect();
     let l = &indexing.limits;
-    let samplers = sampler_slots(most);
-    let sampled = image_slots(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, most);
-    let storage = image_slots(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, most);
+    let samplers = sampler_slots(room.most);
+    let cells = if room.cells { MAX_CELLS } else { 0 };
+    let sampled = image_slots(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, room) + cells;
+    let storage = image_slots(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, room) + cells;
     // a sampler is a descriptor but not a resource
     let resources = 1 + sampled + storage;
     let all = resources + samplers;
@@ -193,9 +257,10 @@ fn storage_class(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat)
 }
 
 // The title reads GFX10 T# dimensions directly for palettes, depth reduction, water culling and
-// the haze and wind volumes. Only a gather reads a minimum LOD from word 4, and no gather takes a
-// volume, so there the word holds the depth.
-fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: u32) {
+// the haze and wind volumes, and the levels to choose one of the depth pyramid's in hidden object
+// tests. Only a gather reads a minimum LOD from word 4, and no gather takes a volume, so there the
+// word holds the depth.
+fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: u32, last_mip: u32) {
     let last_x = width.clamp(1, 1 << 14) - 1;
     let last_y = match words[0] & 0xF {
         SDIM_1D | SDIM_1D_ARRAY => 0,
@@ -203,10 +268,14 @@ fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: 
     };
     words[1] |= last_x << 30;
     words[2] = (last_x >> 2) | (last_y << 14);
-    words[3] = base_mip.min(0xF) << 12;
+    words[3] = base_mip.min(0xF) << 12 | last_mip.min(0xF) << 16;
     if words[0] & 0xF == SDIM_3D {
         words[4] = depth.clamp(1, 1 << 13) - 1;
     }
+}
+
+fn four_floats(vk_format: crate::d3d12x::backend::VkFormat) -> u32 {
+    u32::from(vk_format as VkFormat == VK_FORMAT_R32G32B32A32_SFLOAT) << IMG_WIDE.1
 }
 
 fn storage_handle(
@@ -218,13 +287,13 @@ fn storage_handle(
     base_mip: u32,
 ) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, true, false, slot, atomic);
-    set_extent(&mut words, extent, base_mip);
+    set_extent(&mut words, extent, base_mip, base_mip);
     words
 }
 
 fn sampled_handle(dim: u32, class: u32, slot: u32, extent: [u32; 3], key: ImageViewKey) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, false, dim == SDIM_CUBE_ARRAY, slot, 0);
-    set_extent(&mut words, extent, key.base_mip);
+    set_extent(&mut words, extent, key.base_mip, key.base_mip + key.mip_count.max(1) - 1);
     if dim != SDIM_3D {
         let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
         words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
@@ -237,7 +306,8 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
     if w0 >> 16 != IMG_MAGIC_HI
         || w0 & 0xFE00 != 0
         || w0 & 0xF >= SDIM_COUNT
-        || words[5..] != [0; 3]
+        || words[IMG_NUMBER_WORD..JOINED_WORD].iter().any(|&word| !numbers::is_number(word))
+        || words[JOINED_WORD] != 0 && !JOINED_IMAGES.on() && !LANE.on()
     {
         return false;
     }
@@ -249,7 +319,7 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
         SDIM_1D | SDIM_1D_ARRAY => 0xFFF,
         _ => 0x0FFF_CFFF,
     };
-    if dimensions & !mask != 0 || mip & !0xF000 != 0 {
+    if dimensions & !mask != 0 || mip & !(0xF_F000 | 1 << IMG_WIDE.1) != 0 {
         return false;
     }
     let slot = slots & IMG_SLOT_MASK;
@@ -328,7 +398,8 @@ fn dummy_view(binding: u32) -> (usize, u32, VkFormat, u32) {
 }
 
 struct Slots {
-    most: u32,
+    room: Room,
+    small: bool,
     next: HashMap<u32, u32>,
     free: HashMap<u32, Vec<u32>>,
     retired: Arc<Mutex<Vec<(u32, u32)>>>,
@@ -360,9 +431,10 @@ impl std::iter::Sum for ArraySlots {
 }
 
 impl Slots {
-    fn new(most: u32) -> Self {
+    fn new(room: impl Into<Room>) -> Self {
         Self {
-            most,
+            room: room.into(),
+            small: false,
             next: HashMap::new(),
             free: HashMap::new(),
             retired: Arc::default(),
@@ -389,12 +461,17 @@ impl Slots {
         ArraySlots {
             live,
             held: given.saturating_sub(live + free + retired),
-            capacity: u64::from(capacity(binding, self.most)),
+            capacity: u64::from(self.capacity(binding)),
             full: self.full.get(&binding).copied().unwrap_or(0),
         }
     }
 
+    fn capacity(&self, binding: u32) -> u32 {
+        given(binding, self.room).min(sets::capacity(binding).filter(|_| self.small).unwrap_or(u32::MAX))
+    }
+
     fn image(&mut self, view: VkImageView, binding: u32) -> Option<(u32, bool)> {
+        let most = self.capacity(binding);
         if let Some(&(_, slot)) = self
             .views
             .get(&view)
@@ -414,7 +491,7 @@ impl Slots {
             Some(slot) => slot,
             None => {
                 let next = self.next.entry(binding).or_insert(1);
-                if *next >= capacity(binding, self.most) {
+                if *next >= most {
                     *self.full.entry(binding).or_default() += 1;
                     return None;
                 }
@@ -637,6 +714,9 @@ struct LiteralFile<'a> {
 
 impl LiteralFile<'_> {
     fn open(&self) -> (Vec<LiteralKey>, Option<std::fs::File>) {
+        if crate::d3d12x::compiler::is_beside() {
+            return (numbered(self.path), None);
+        }
         let (kept, file) = open_literals(self.path, self.lost, self.held_elsewhere);
         if file.is_none() {
             (self.stopped)();
@@ -645,15 +725,26 @@ impl LiteralFile<'_> {
     }
 }
 
+pub(crate) mod heap;
+pub(crate) mod numbers;
+pub(crate) mod roots;
+mod sets;
+pub(in crate::d3d12x) mod cells;
 mod texels;
 
 pub(in crate::d3d12x) const TEXEL_LAYOUT_REVISION: u8 = 3;
 
 pub(crate) struct IndexedDescriptors {
     ctx: &'static VkContext,
-    layouts: [VkDescriptorSetLayout; 2],
+    layouts: Vec<VkDescriptorSetLayout>,
+    owned: Vec<VkDescriptorSetLayout>,
+    small: bool,
     texels: Option<texels::Table>,
-    set: VkDescriptorSet,
+    roots: Option<roots::Roots>,
+    cells: Option<cells::Cells>,
+    numbers: Option<numbers::Numbers>,
+    heap: Option<&'static heap::Heap>,
+    sets: [VkDescriptorSet; sets::COUNT],
     dummies: Vec<VkImageView>,
     pool: VkDescriptorPool,
     globals: VkBufferAlloc,
@@ -661,9 +752,15 @@ pub(crate) struct IndexedDescriptors {
     default_samplers: [VkSampler; 2],
     slots: Mutex<Slots>,
     ledger: LiteralLedger,
+    native: Option<NativeDescriptors>,
 }
 
 impl IndexedDescriptors {
+    #[inline]
+    pub(crate) fn native(&self) -> Option<&NativeDescriptors> {
+        self.native.as_ref()
+    }
+
     pub(crate) fn new(ctx: &'static VkContext) -> Result<Self, VkError> {
         let path = crate::d3d12x::object_store::shaders_dir().join(LITERALS_FILE);
         let literals = Some(LiteralFile {
@@ -672,14 +769,55 @@ impl IndexedDescriptors {
             held_elsewhere: crate::d3d12x::object_store::forget_here,
             stopped: crate::d3d12x::object_store::stop_keeping,
         });
-        let mut descriptors = Self::with_most(ctx, u32::MAX, literals)?;
+        let official = ctx.host().shader_target().is_some_and(|target| {
+            target.nvidia_shapes && !target.nvk_ir && target.addresses == pengvin_shader::spirv::Addresses::Rebased
+        });
+        let small = official && !LANE.on() && sets::SMALL_SETS.on() && ctx.properties.limits.max_bound_descriptor_sets >= sets::COUNT as u32;
+        let whole = Room { most: u32::MAX, joined: true, cells: false, flat: false };
+        if official && ctx.extensions.descriptor_heap {
+            let mut descriptors = Self::with_most(ctx, Room { flat: true, ..whole }, literals, false)?;
+            if let Some(heap) = descriptors.heap.filter(|_| roots::ROOT_BUFFERS.on() && crate::um::host_window().is_none()) {
+                descriptors.roots = Some(roots::Roots::in_heap(ctx, heap)?);
+            }
+            return Ok(descriptors);
+        }
+        let joined = official && !small && (JOINED_IMAGES.on() || LANE.on()) && unsupported(&ctx.descriptor_indexing, whole).is_none();
+        let room = Room { joined, ..whole };
+        let cells = official
+            && (cells::CARD_CELLS.on() || LANE.on())
+            && ctx.descriptor_indexing.cells
+            && crate::um::host_window().is_none()
+            && unsupported(&ctx.descriptor_indexing, Room { cells: true, ..room }).is_none();
+        let mut descriptors = Self::with_most(ctx, Room { cells, ..room }, literals, small)?;
+        if cells {
+            match cells::Cells::new(ctx, descriptors.home(BINDING_CELLS)) {
+                Ok(cells) => descriptors.cells = Some(cells),
+                Err(why) => tracing::info!(%why, "formatted buffers stay on device addresses"),
+            }
+        }
         if ctx.host().shader_target().is_some_and(|target| target.nvk_ir && target.addresses == pengvin_shader::spirv::Addresses::Direct) {
+            descriptors.cells = descriptors.numbered().then(|| cells::Cells::numbered(ctx)).flatten();
             match texels::Table::new(ctx) {
                 Ok(table) => {
-                    descriptors.layouts[1] = table.layout;
+                    descriptors.layouts.push(table.layout);
                     descriptors.texels = Some(table);
                 }
                 Err(why) => tracing::info!(%why, "formatted loads stay on device addresses"),
+            }
+        }
+        if descriptors.texels.is_none()
+            && roots::ROOT_BUFFERS.on()
+            && crate::um::host_window().is_none()
+            && official
+        {
+            match roots::Roots::new(ctx) {
+                Ok(roots) => {
+                    descriptors.layouts.truncate(1);
+                    descriptors.layouts.push(roots.layout);
+                    descriptors.layouts.extend(descriptors.owned.iter().skip(2));
+                    descriptors.roots = Some(roots);
+                }
+                Err(why) => tracing::info!(%why, "constants stay on device addresses"),
             }
         }
         Ok(descriptors)
@@ -687,64 +825,83 @@ impl IndexedDescriptors {
 
     fn with_most(
         ctx: &'static VkContext,
-        most: u32,
+        room: impl Into<Room>,
         literals: Option<LiteralFile>,
+        small: bool,
     ) -> Result<Self, VkError> {
-        if let Some(why) = unsupported(&ctx.descriptor_indexing, most) {
+        let given: Room = room.into();
+        // The heap holds the title's views, and set 0 only what stands in for none.
+        let room = if given.flat { Room::from(2) } else { given };
+        if let Some(why) = unsupported(&ctx.descriptor_indexing, room) {
             return Err(VkError::Unsupported(why));
         }
-        let words = globals(ctx.host().title_memory());
-        let globals = ctx.create_shared_buffer(
-            size_of_val(&words) as u64,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            false,
-        )?;
-        unsafe { globals.mapped.cast::<RuntimeGlobals>().write(words) };
+        let words = Globals { abi: globals(ctx.host().title_memory()), trail: crate::vk::warps::global() };
+        let heap = if given.flat { Some(heap::start(ctx, words)?) } else { None };
+        let globals = ctx.create_fed_buffer(size_of_val(&words) as u64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true)?;
+        unsafe { globals.mapped.cast::<Globals>().write(words) };
         let mut set_0 = Self {
             ctx,
             globals,
-            layouts: [set_layout(ctx, most)?, VK_NULL_HANDLE],
+            layouts: Vec::new(),
+            owned: Vec::new(),
+            small,
             texels: None,
+            roots: None,
+            cells: None,
+            numbers: numbers::Numbers::new(ctx, heap.is_some(), given.joined && given.cells && LANE.on()),
+            heap,
             pool: VK_NULL_HANDLE,
-            set: VK_NULL_HANDLE,
+            sets: [VK_NULL_HANDLE; sets::COUNT],
             dummies: Vec::new(),
             images: Vec::new(),
             default_samplers: [VK_NULL_HANDLE; 2],
-            slots: Mutex::new(Slots::new(most)),
+            slots: Mutex::new(Slots { small, ..Slots::new(given) }),
             ledger: LiteralLedger::default(),
+            native: ctx.descriptors().heap().map(|heap| {
+                mirror::open(heap, ctx.host().shader_target().map_or_else(Default::default, |target| target.nvk_features));
+                NativeDescriptors::new(ctx)
+            }),
         };
-        set_0.pool = pool(ctx, most)?;
-        set_0.set = allocate_set(ctx, set_0.pool, set_0.layouts[0])?;
+        for index in 0..if small { sets::COUNT } else { 1 } {
+            let bindings = layout_bindings(room);
+            let layout = if small { set_layout(ctx, small_bindings(bindings, index))? } else { set_layout(ctx, bindings)? };
+            set_0.owned.push(layout);
+        }
+        set_0.layouts.clone_from(&set_0.owned);
+        set_0.pool = pool(ctx, room, set_0.owned.len() as u32)?;
+        set_0.sets = [allocate_set(ctx, set_0.pool, set_0.owned[0])?; sets::COUNT];
+        for index in (1..set_0.owned.len()).filter(|&index| index != pengvin_shader::spirv::ROOT_SET as usize) {
+            set_0.sets[index] = allocate_set(ctx, set_0.pool, set_0.owned[index])?;
+        }
         set_0.populate()?;
-        tracing::info!(bindings = TOTAL_BINDINGS, "indexed descriptors: set 0 made");
+        tracing::info!(bindings = TOTAL_BINDINGS, small_sets = small, joined_images = given.joined, heap = given.flat, "indexed descriptors: set 0 made");
         if let Some(literals) = literals {
             set_0.keep_literals(literals);
         }
+        mirror::ready();
         Ok(set_0)
     }
 
     fn keep_literals(&mut self, literals: LiteralFile) {
         let (kept, file) = literals.open();
+        let (set, heap) = (self.home(BINDING_SAMPLERS), self.heap);
         let slots = self.slots.get_mut().unwrap_or_else(|e| e.into_inner());
         for &key in &kept {
             let ssharp = key.ssharp;
-            let sampler = literal_sampler(self.ctx, key, |why| {
+            let desc = literal_desc(self.ctx, key, |why| {
                 report_sampler_approximation(why, format_args!("literal S# {ssharp:08x?}"));
             });
+            let sampler = literal_sampler(self.ctx, key, &desc);
             let Some(slot) = slots.rekept(key, sampler.is_some()) else {
                 tracing::warn!("indexed descriptors: literal sampler slots full");
                 break;
             };
-            write_image(
-                self.ctx,
-                self.set,
-                BINDING_SAMPLERS,
-                slot,
-                VK_DESCRIPTOR_TYPE_SAMPLER,
-                key.sampler_or_default(sampler, self.default_samplers),
-                VK_NULL_HANDLE,
-            );
+            let pointed = key.sampler_or_default(sampler, self.default_samplers);
+            point_sampler(self.ctx, heap, set, slot, pointed);
+            mirror::sampler_made(pointed, slot);
+            if let Some(numbers) = &self.numbers {
+                numbers.place_literal(slot, &if sampler.is_some() { desc } else { default_literal_desc(key.compare) });
+            }
         }
         tracing::info!(
             literal_samplers = kept.len(),
@@ -758,19 +915,106 @@ impl IndexedDescriptors {
             next_slot: slots.next_literal,
             ..KeptFile::default()
         };
+        let wanted = literals.path.with_extension(WANTED);
+        if self.ledger.file.get_mut().unwrap_or_else(|e| e.into_inner()).file.is_some() && wanted.exists() {
+            for key in numbered(&wanted) {
+                self.intern_literal_sampler(key.ssharp, key.compare);
+            }
+            let _ = std::fs::remove_file(wanted);
+        }
+    }
+
+    pub(crate) fn literal_sampler_slot(&self, ssharp: [u32; 4], compare: bool) -> Option<u32> {
+        if !crate::d3d12x::compiler::is_beside() {
+            return Some(self.intern_literal_sampler(ssharp, compare));
+        }
+        let key = LiteralKey { ssharp, compare };
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot) = slots.literals.get(&key) {
+            return Some(slot);
+        }
+        let path = crate::d3d12x::object_store::shaders_dir().join(LITERALS_FILE);
+        let known = (slots.next_literal - FIRST_LITERAL_SLOT) as usize;
+        for key in numbered(&path).into_iter().skip(known) {
+            slots.rekept(key, true)?;
+        }
+        let slot = slots.literals.get(&key).copied();
+        if slot.is_none()
+            && let Err(why) = want(&path.with_extension(WANTED), key)
+        {
+            tracing::warn!(%why, "a sampler of a shader prepared beside the title was not asked for");
+        }
+        slot
     }
 
     pub(crate) fn set_layouts(&self) -> &[VkDescriptorSetLayout] {
-        &self.layouts[..1 + usize::from(self.texels.is_some())]
+        &self.layouts
     }
 
     pub(crate) fn layout_description(&self) -> Vec<u8> {
-        let most = self.slots.lock().unwrap_or_else(|e| e.into_inner()).most;
-        let mut bytes = layout_description(most);
+        let room = self.slots.lock().unwrap_or_else(|e| e.into_inner()).room;
+        let mut bytes = layout_description(if room.flat { Room::from(2) } else { room });
         if self.texels.is_some() {
             bytes.extend_from_slice(format!("texel-windows-v{TEXEL_LAYOUT_REVISION}").as_bytes());
         }
+        if self.roots.is_some() {
+            bytes.extend_from_slice(b"root-buffers-v1");
+        }
+        if self.small {
+            bytes.extend_from_slice(b"small-sets-v1");
+        }
+        if self.heap.is_some() {
+            bytes.extend_from_slice(b"descriptor-heap-v1");
+        }
         bytes
+    }
+
+    pub(crate) fn joined_images(&self) -> bool {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).room.joined
+    }
+
+    pub(crate) fn numbered(&self) -> bool {
+        self.numbers.is_some()
+    }
+
+    pub(crate) fn lanes(&self) -> bool {
+        self.numbers.is_some() && self.cells.as_ref().is_some_and(|cells| !cells.in_sets())
+    }
+
+    pub(crate) fn heap(&self) -> Option<&'static heap::Heap> {
+        self.heap
+    }
+
+    /// Whether `cmd` was without the heap, or `seen` is of another command buffer, so what was pushed has to be pushed again.
+    #[inline]
+    pub(crate) fn regain(&self, cmd: VkCommandBuffer, seen: &mut Option<u32>) -> bool {
+        let Some(heap) = self.heap else { return false };
+        let losses = crate::vk::heap::losses(cmd);
+        if *seen == Some(losses) {
+            return false;
+        }
+        *seen = Some(losses);
+        heap.bind(cmd);
+        true
+    }
+
+    fn point(&self, room: Room, binding: u32, slot: u32, view: VkImageView) {
+        if let Some(heap) = self.heap {
+            heap.point(binding >= BINDING_STORAGE_BASE, slot, Some(view));
+            return;
+        }
+        let twin = joined(binding, slot).filter(|_| room.joined);
+        for (binding, slot) in std::iter::once((binding, slot)).chain(twin) {
+            write_image(self.ctx, self.home(binding), binding, slot, kind(binding), VK_NULL_HANDLE, view);
+        }
+    }
+
+    pub(crate) fn roots(&self) -> Option<&roots::Roots> {
+        self.roots.as_ref()
+    }
+
+    pub(crate) fn cells(&self) -> Option<&cells::Cells> {
+        self.cells.as_ref()
     }
 
     pub(crate) fn texel_windows(&self) -> bool {
@@ -779,18 +1023,40 @@ impl IndexedDescriptors {
 
     #[inline]
     pub(crate) fn bind(&self, cmd: VkCommandBuffer, bind_point: u32, layout: VkPipelineLayout) {
+        if let Some(heap) = self.heap {
+            heap.bind(cmd);
+            return;
+        }
         unsafe {
             (self.ctx.dev.cmd_bind_descriptor_sets)(
                 cmd,
                 bind_point,
                 layout,
                 0,
-                self.set_layouts().len() as u32,
-                [self.set, self.texels.as_ref().map_or(0, |t| t.set)].as_ptr(),
+                1 + u32::from(self.texels.is_some()),
+                [self.sets[0], self.texels.as_ref().map_or(0, |t| t.set)].as_ptr(),
                 0,
                 std::ptr::null(),
             );
         }
+        if self.small {
+            const FIRST: usize = pengvin_shader::spirv::ROOT_SET as usize + 1;
+            let sets = &self.sets[FIRST..];
+            // SAFETY: `cmd` is recording and `layout` has these sets from `FIRST` on.
+            unsafe {
+                (self.ctx.dev.cmd_bind_descriptor_sets)(
+                    cmd, bind_point, layout, FIRST as u32, sets.len() as u32, sets.as_ptr(), 0, std::ptr::null(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn placed<'a>(&self, words: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        if self.small { sets::moved(words) } else { std::borrow::Cow::Borrowed(words) }
+    }
+
+    fn home(&self, binding: u32) -> VkDescriptorSet {
+        self.sets[if self.small { sets::home(binding) } else { 0 }]
     }
 
     pub(crate) fn sampled_image_slot(
@@ -801,10 +1067,19 @@ impl IndexedDescriptors {
         samples: u32,
         extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
+        if let Some(native) = &self.native {
+            return native.sampled_image_slot(view, key, vk_format, samples);
+        }
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let class = dxgi_numeric_class(handle_format(key, vk_format));
         let slot = self.image_slot(view, sampled_binding(class, dim))?;
-        let words = sampled_handle(dim, class, slot, extent, key);
+        let mut words = sampled_handle(dim, class, slot, extent, key);
+        words[IMG_WIDE.0] |= four_floats(vk_format);
+        self.join(&mut words, slot);
+        if let Some(numbers) = &self.numbers {
+            words[IMG_NUMBER_WORD] = numbers.image(view, false, slot, words[JOINED_WORD]);
+            words[IMG_ATOMIC_NUMBER_WORD] = numbers::null();
+        }
         Some(ImageSlotWords { slot: words })
     }
 
@@ -817,6 +1092,13 @@ impl IndexedDescriptors {
         samples: u32,
         extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
+        if let Some(native) = &self.native {
+            let mut slot = native.storage_image_slot(view, atomic_view, key, vk_format, samples)?;
+            if storage_class(key, vk_format).0 == UAV_B5G5R5A1 {
+                slot.slot[HEADER_PACKED.0] |= 1 << HEADER_PACKED.1;
+            }
+            return Some(slot);
+        }
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let udim = sdim_to_udim(dim);
         let (class, family) = storage_class(key, vk_format);
@@ -826,11 +1108,29 @@ impl IndexedDescriptors {
         } else {
             UFAM_R32UI
         };
+        let wide = matches!(key.dxgi_format, 15..=18);
         let atomic = atomic_view
+            .filter(|_| !wide)
             .and_then(|atomic| self.image_slot(atomic, storage_binding(atomic_family, udim)))
             .unwrap_or(0);
-        let words = storage_handle(dim, class, slot, atomic, extent, key.base_mip);
+        let mut words = storage_handle(dim, class, slot, atomic, extent, key.base_mip);
+        words[IMG_WIDE.0] |= four_floats(vk_format);
+        self.join(&mut words, slot);
+        if let Some(numbers) = &self.numbers {
+            words[IMG_NUMBER_WORD] = numbers.image(view, true, slot, words[JOINED_WORD]);
+            words[IMG_ATOMIC_NUMBER_WORD] = atomic_view
+                .filter(|_| wide || atomic != 0)
+                .map_or_else(numbers::null, |view| numbers.image(view, true, atomic, atomic));
+        }
         Some(ImageSlotWords { slot: words })
+    }
+
+    fn join(&self, words: &mut [u32; 8], slot: u32) {
+        if self.joined_images() {
+            let w0 = words[0];
+            let word = if self.heap.is_some() { flat_word } else { joined_word };
+            words[JOINED_WORD] = word(w0 & 0xF, w0 >> 4 & 3, w0 & IMG_FLAG_IS_UAV != 0, slot);
+        }
     }
 
     fn image_slot(&self, view: VkImageView, binding: u32) -> Option<u32> {
@@ -838,20 +1138,13 @@ impl IndexedDescriptors {
             return None;
         }
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = slots.room.array(binding);
         let Some((slot, new)) = slots.image(view, binding) else {
             tracing::warn!(binding, "indexed descriptors: image array full");
             return None;
         };
         if new {
-            write_image(
-                self.ctx,
-                self.set,
-                binding,
-                slot,
-                kind(binding),
-                VK_NULL_HANDLE,
-                view,
-            );
+            self.point(slots.room, binding, slot, view);
         }
         Some(slot)
     }
@@ -867,31 +1160,42 @@ impl IndexedDescriptors {
         let lod = lod_words(&desc);
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(sampler, slot)) = slots.samplers.get(&desc) {
-            return (sampler, encode_sampler_handle_lod(slot, lod));
+            return (sampler, self.sampler_words(sampler, slot, lod));
         }
         let slot = slots.next_sampler();
-        if slot >= sampler_slots(slots.most) {
+        let most = sampler_slots(slots.room.most);
+        if slot >= if self.heap.is_some() { most.min(crate::vk::heap::MOST_SAMPLERS) } else { most } {
             tracing::warn!("indexed descriptors: sampler array full");
-            return (VK_NULL_HANDLE, encode_sampler_handle(0));
+            return (VK_NULL_HANDLE, self.default_sampler_words());
         }
         let sampler = match self.ctx.sampler_ssharp(&desc) {
             Ok((sampler, _)) => sampler,
             Err(e) => {
                 tracing::warn!(err = %e, "indexed descriptors: sampler not made");
-                return (VK_NULL_HANDLE, encode_sampler_handle(0));
+                return (VK_NULL_HANDLE, self.default_sampler_words());
             }
         };
-        write_image(
-            self.ctx,
-            self.set,
-            BINDING_SAMPLERS,
-            slot,
-            VK_DESCRIPTOR_TYPE_SAMPLER,
-            sampler,
-            VK_NULL_HANDLE,
-        );
+        if let Some(heap) = self.heap {
+            heap.sampled(sampler, &desc);
+        }
+        self.point_sampler(slot, sampler);
+        mirror::sampler_made(sampler, slot);
         slots.samplers.insert(desc, (sampler, slot));
-        (sampler, encode_sampler_handle_lod(slot, lod))
+        (sampler, self.sampler_words(sampler, slot, lod))
+    }
+
+    fn sampler_words(&self, sampler: VkSampler, slot: u32, [range, bias]: [u32; 2]) -> [u32; 4] {
+        let any = self.dummies[(sampled_binding(NUM_F32, SDIM_2D) - BINDING_SAMPLED_BASE) as usize];
+        let number = self.numbers.as_ref().map_or(0, |numbers| numbers.sampler(any, sampler, slot));
+        encode_sampler_handle_lod(slot, [range, bias | number])
+    }
+
+    fn point_sampler(&self, slot: u32, sampler: VkSampler) {
+        point_sampler(self.ctx, self.heap, self.home(BINDING_SAMPLERS), slot, sampler);
+    }
+
+    fn default_sampler_words(&self) -> [u32; 4] {
+        self.sampler_words(self.default_samplers[DEFAULT_LITERAL_SLOT as usize], DEFAULT_LITERAL_SLOT, [0; 2])
     }
 
     /// Falls back to the default sampler for this instruction's comparison mode.
@@ -899,20 +1203,13 @@ impl IndexedDescriptors {
         let key = LiteralKey { ssharp, compare };
         let mut approximations = Vec::new();
         let placed = self.ledger.intern(&self.slots, key, |slot| {
-            let Some(sampler) = literal_sampler(self.ctx, key, |why| approximations.push(why))
-            else {
+            let desc = literal_desc(self.ctx, key, |why| approximations.push(why));
+            let Some(sampler) = literal_sampler(self.ctx, key, &desc) else {
                 return false;
             };
-            write_image(
-                self.ctx,
-                self.set,
-                BINDING_SAMPLERS,
-                slot,
-                VK_DESCRIPTOR_TYPE_SAMPLER,
-                sampler,
-                VK_NULL_HANDLE,
-            );
-            true
+            self.point_sampler(slot, sampler);
+            mirror::sampler_made(sampler, slot);
+            self.numbers.as_ref().is_none_or(|numbers| numbers.place_literal(slot, &desc))
         });
         for why in approximations {
             report_sampler_approximation(why, format_args!("literal S# {ssharp:08x?}"));
@@ -931,16 +1228,10 @@ impl IndexedDescriptors {
             return;
         }
         for &(binding, slot) in &freed {
-            let dummy = self.dummies[(binding - BINDING_SAMPLED_BASE) as usize];
-            write_image(
-                self.ctx,
-                self.set,
-                binding,
-                slot,
-                kind(binding),
-                VK_NULL_HANDLE,
-                dummy,
-            );
+            match self.heap {
+                Some(heap) => heap.point(binding >= BINDING_STORAGE_BASE, slot, None),
+                None => self.point(slots.room, binding, slot, self.dummies[(binding - BINDING_SAMPLED_BASE) as usize]),
+            }
         }
         let retiring = slots.retiring(freed);
         drop(slots);
@@ -990,15 +1281,7 @@ impl IndexedDescriptors {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let moved = slots.repoint(old, new);
         for &(binding, slot) in &moved {
-            write_image(
-                self.ctx,
-                self.set,
-                binding,
-                slot,
-                kind(binding),
-                VK_NULL_HANDLE,
-                new,
-            );
+            self.point(slots.room, binding, slot, new);
         }
         moved.len()
     }
@@ -1013,7 +1296,7 @@ impl IndexedDescriptors {
         let dim = view_type_to_sdim(key.view_type, samples > 1);
         let binding = sampled_binding(dxgi_numeric_class(handle_format(key, vk_format)), dim);
         let image = self.images.get(dummy_view(binding).0)?.image;
-        view_of_dummy(self.ctx, image, binding).ok()
+        view_of_dummy(self.ctx, image, binding, Some(VK_IMAGE_USAGE_SAMPLED_BIT)).ok()
     }
 
     #[cfg(test)]
@@ -1028,7 +1311,7 @@ impl IndexedDescriptors {
 
     #[cfg(test)]
     pub(crate) fn for_test(ctx: &'static VkContext, most: u32) -> Result<Self, VkError> {
-        Self::with_most(ctx, most, None)
+        Self::with_most(ctx, most, None, false)
     }
 
     /// The plane a `ClearUnorderedAccessView*` clears is the one its handle reads: a stencil
@@ -1040,7 +1323,11 @@ impl IndexedDescriptors {
         cpu_handle: u64,
     ) -> NativeImageHandle {
         let stencil = cpu_handle != 0
-            && stencil_handle(unsafe { (cpu_handle as *const u32).read_unaligned() });
+            && if self.native.is_some() {
+                mirror::is_unsigned(&unsafe { (cpu_handle as *const [u32; 8]).read_unaligned() })
+            } else {
+                stencil_handle(unsafe { (cpu_handle as *const u32).read_unaligned() })
+            };
         textures::twin_for_plane(address, primary.image, stencil).unwrap_or(primary)
     }
 }
@@ -1053,6 +1340,11 @@ pub(crate) fn atomic_uav_key(key: ImageViewKey) -> Option<ImageViewKey> {
         42 | 43 => Some(key),
         39 | 41 => Some(ImageViewKey {
             dxgi_format: 42,
+            ..key
+        }),
+        17 | 18 if numbers::wide_atomics() => Some(key),
+        15 | 16 if numbers::wide_atomics() => Some(ImageViewKey {
+            dxgi_format: 17,
             ..key
         }),
         _ => None,
@@ -1107,20 +1399,24 @@ fn default_literal_desc(compare: bool) -> crate::vk::SamplerDesc {
     }
 }
 
-fn literal_sampler(
-    ctx: &VkContext,
-    key: LiteralKey,
-    late: impl FnMut(&'static str),
-) -> Option<VkSampler> {
-    let desc = literal_sampler_desc(
+fn literal_desc(ctx: &VkContext, key: LiteralKey, late: impl FnMut(&'static str)) -> crate::vk::SamplerDesc {
+    literal_sampler_desc(
         key,
         ctx.properties.limits.max_sampler_lod_bias,
         ctx.sampler_filter_minmax,
         ctx.filter_minmax_image_component_mapping,
         late,
-    );
-    match ctx.sampler_ssharp(&desc) {
-        Ok((sampler, _)) => Some(sampler),
+    )
+}
+
+fn literal_sampler(ctx: &VkContext, key: LiteralKey, desc: &crate::vk::SamplerDesc) -> Option<VkSampler> {
+    match ctx.sampler_ssharp(desc) {
+        Ok((sampler, _)) => {
+            if let Some(heap) = heap::current() {
+                heap.sampled(sampler, desc);
+            }
+            Some(sampler)
+        }
         Err(e) => {
             tracing::warn!(err = %e, ?key, "indexed descriptors: literal sampler not made");
             None
@@ -1139,7 +1435,7 @@ fn literal_sampler_desc(
     if !compare {
         guest.compare = 0;
     }
-    let mut desc = to_vk_sampler_desc(&guest);
+    let mut desc = to_vk_sampler_desc(&SamplerDesc { bias_secondary: 0.0, ..guest });
     indexed_reduction(
         &mut desc,
         sampler_filter_minmax,
@@ -1278,6 +1574,29 @@ fn literal_records(data: &[u8]) -> Option<&[[u8; LITERAL_RECORD_SIZE]]> {
     Some(&records[..valid])
 }
 
+fn literal_key(record: &[u8; LITERAL_RECORD_SIZE]) -> LiteralKey {
+    let ssharp = std::array::from_fn(|i| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap()));
+    LiteralKey { ssharp, compare: record[16] == 1 }
+}
+
+fn numbered(path: &Path) -> Vec<LiteralKey> {
+    let data = std::fs::read(path).unwrap_or_default();
+    literal_records(&data).unwrap_or_default().iter().map(literal_key).collect()
+}
+
+fn want(path: &Path, key: LiteralKey) -> std::io::Result<()> {
+    if numbered(path).contains(&key) {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut record = Vec::with_capacity(LITERALS_MAGIC.len() + LITERAL_RECORD_SIZE);
+    if file.metadata()?.len() == 0 {
+        record.extend_from_slice(LITERALS_MAGIC);
+    }
+    record.extend_from_slice(&literal_record(key));
+    file.write_all(&record)
+}
+
 fn whole(data: &[u8]) -> bool {
     literal_records(data).is_some_and(|records| {
         LITERALS_MAGIC.len() + records.len() * LITERAL_RECORD_SIZE == data.len()
@@ -1379,16 +1698,7 @@ fn open_literals(
         })();
         return (Vec::new(), begun.is_ok().then_some(file));
     };
-    let kept: Vec<LiteralKey> = records
-        .iter()
-        .map(|record| {
-            let compare = record[16] == 1;
-            let ssharp = std::array::from_fn(|i| {
-                u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap())
-            });
-            LiteralKey { ssharp, compare }
-        })
-        .collect();
+    let kept: Vec<LiteralKey> = records.iter().map(literal_key).collect();
     let whole = LITERALS_MAGIC.len() + kept.len() * LITERAL_RECORD_SIZE;
     if whole < data.len() && !lost() {
         return (Vec::new(), None);
@@ -1401,7 +1711,8 @@ fn open_literals(
     (kept, at_end.is_ok().then_some(file))
 }
 
-fn layout_bindings(most: u32) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
+fn layout_bindings(room: impl Into<Room>) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
+    let room = room.into();
     let binding = |binding, ty, count| VkDescriptorSetLayoutBinding {
         binding,
         descriptorType: ty,
@@ -1414,12 +1725,18 @@ fn layout_bindings(most: u32) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
         binding(
             BINDING_SAMPLERS,
             VK_DESCRIPTOR_TYPE_SAMPLER,
-            sampler_slots(most),
+            sampler_slots(room.most),
         ),
     ];
     bindings.extend(
-        (BINDING_SAMPLED_BASE..TOTAL_BINDINGS).map(|b| binding(b, kind(b), capacity(b, most))),
+        (BINDING_SAMPLED_BASE..TOTAL_BINDINGS).map(|b| binding(b, kind(b), capacity(b, room))),
     );
+    if room.cells {
+        bindings.extend([
+            binding(BINDING_CELLS, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, MAX_CELLS),
+            binding(BINDING_STORED_CELLS, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, MAX_CELLS),
+        ]);
+    }
     let indexed = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
         | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
         | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -1433,9 +1750,9 @@ fn layout_bindings(most: u32) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
 }
 
 /// Set 0's layout as bytes: a stage object is created against it, so the object store is named for it.
-pub(crate) fn layout_description(most: u32) -> Vec<u8> {
+pub(crate) fn layout_description(room: impl Into<Room>) -> Vec<u8> {
     let mut out = Vec::new();
-    for (b, flags) in layout_bindings(most) {
+    for (b, flags) in layout_bindings(room) {
         for word in [b.binding, b.descriptorType as u32, b.descriptorCount, b.stageFlags, flags] {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -1443,8 +1760,21 @@ pub(crate) fn layout_description(most: u32) -> Vec<u8> {
     out
 }
 
-fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkError> {
-    let (bindings, flags): (Vec<_>, Vec<VkFlags>) = layout_bindings(most).into_iter().unzip();
+fn small_bindings(
+    bindings: Vec<(VkDescriptorSetLayoutBinding, VkFlags)>,
+    set: usize,
+) -> Vec<(VkDescriptorSetLayoutBinding, VkFlags)> {
+    let held = bindings.into_iter().filter(|(b, _)| sets::home(b.binding) == set);
+    held.map(|(b, flags)| {
+        let images = b.binding >= BINDING_SAMPLED_BASE;
+        let count = if images { sets::capacity(b.binding) } else { None };
+        (VkDescriptorSetLayoutBinding { descriptorCount: count.unwrap_or(b.descriptorCount), ..b }, flags)
+    })
+    .collect()
+}
+
+fn set_layout(ctx: &VkContext, bindings: Vec<(VkDescriptorSetLayoutBinding, VkFlags)>) -> Result<VkDescriptorSetLayout, VkError> {
+    let (bindings, flags): (Vec<_>, Vec<VkFlags>) = bindings.into_iter().unzip();
     let flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
         pNext: std::ptr::null(),
@@ -1465,30 +1795,36 @@ fn set_layout(ctx: &VkContext, most: u32) -> Result<VkDescriptorSetLayout, VkErr
     VkError::check("vkCreateDescriptorSetLayout", res).map(|()| layout)
 }
 
-fn pool(ctx: &VkContext, most: u32) -> Result<VkDescriptorPool, VkError> {
-    let sizes = [
+fn pool(ctx: &VkContext, room: Room, sets: u32) -> Result<VkDescriptorPool, VkError> {
+    let mut sizes = vec![
         VkDescriptorPoolSize {
             r#type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             descriptorCount: 1,
         },
         VkDescriptorPoolSize {
             r#type: VK_DESCRIPTOR_TYPE_SAMPLER,
-            descriptorCount: sampler_slots(most),
+            descriptorCount: sampler_slots(room.most),
         },
         VkDescriptorPoolSize {
             r#type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            descriptorCount: image_slots(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, most),
+            descriptorCount: image_slots(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, room),
         },
         VkDescriptorPoolSize {
             r#type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            descriptorCount: image_slots(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, most),
+            descriptorCount: image_slots(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, room),
         },
     ];
+    if room.cells {
+        sizes.extend(
+            [VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER]
+                .map(|kind| VkDescriptorPoolSize { r#type: kind, descriptorCount: MAX_CELLS }),
+        );
+    }
     let info = VkDescriptorPoolCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         pNext: std::ptr::null(),
         flags: VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
-        maxSets: 1,
+        maxSets: sets,
         poolSizeCount: sizes.len() as u32,
         pPoolSizes: sizes.as_ptr(),
     };
@@ -1580,7 +1916,14 @@ fn write_image(
     );
 }
 
-fn view_of_dummy(ctx: &VkContext, image: VkImage, binding: u32) -> Result<VkImageView, VkError> {
+fn point_sampler(ctx: &VkContext, heap: Option<&heap::Heap>, set: VkDescriptorSet, slot: u32, sampler: VkSampler) {
+    match heap {
+        Some(heap) => heap.point_sampler(slot, sampler),
+        None => write_image(ctx, set, BINDING_SAMPLERS, slot, VK_DESCRIPTOR_TYPE_SAMPLER, sampler, VK_NULL_HANDLE),
+    }
+}
+
+fn view_of_dummy(ctx: &VkContext, image: VkImage, binding: u32, usage: Option<VkFlags>) -> Result<VkImageView, VkError> {
     let (_, view_type, format, layers) = dummy_view(binding);
     let info = VkImageViewCreateInfo {
         sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1592,13 +1935,12 @@ fn view_of_dummy(ctx: &VkContext, image: VkImage, binding: u32) -> Result<VkImag
         components: VkComponentMapping::default(),
         subresourceRange: VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, layers),
     };
-    create_view(ctx, info, None, 0.0)
+    create_view(ctx, info, usage, 0.0)
 }
 
 impl IndexedDescriptors {
     fn populate(&mut self) -> Result<(), VkError> {
         let ctx = self.ctx;
-        let set = self.set;
         let buffer = VkDescriptorBufferInfo {
             buffer: self.globals.buffer,
             offset: 0,
@@ -1607,7 +1949,7 @@ impl IndexedDescriptors {
         write(
             ctx,
             &[descriptor(
-                set,
+                self.home(BINDING_GLOBALS),
                 BINDING_GLOBALS,
                 0,
                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1617,24 +1959,23 @@ impl IndexedDescriptors {
         );
 
         for slot in [DEFAULT_LITERAL_SLOT, DEFAULT_COMPARE_LITERAL_SLOT] {
-            let (sampler, _) =
-                ctx.sampler_ssharp(&default_literal_desc(slot == DEFAULT_COMPARE_LITERAL_SLOT))?;
+            let desc = default_literal_desc(slot == DEFAULT_COMPARE_LITERAL_SLOT);
+            let (sampler, _) = ctx.sampler_ssharp(&desc)?;
             self.default_samplers[slot as usize] = sampler;
-            write_image(
-                ctx,
-                set,
-                BINDING_SAMPLERS,
-                slot,
-                VK_DESCRIPTOR_TYPE_SAMPLER,
-                sampler,
-                VK_NULL_HANDLE,
-            );
+            if let Some(heap) = self.heap {
+                heap.sampled(sampler, &desc);
+            }
+            self.point_sampler(slot, sampler);
+            mirror::sampler_made(sampler, slot);
+            if let Some(numbers) = &self.numbers {
+                numbers.place_literal(slot, &desc);
+            }
         }
 
         self.images = Self::dummy_images(ctx)?;
         for binding in BINDING_SAMPLED_BASE..TOTAL_BINDINGS {
             let image = self.images[dummy_view(binding).0].image;
-            self.dummies.push(view_of_dummy(ctx, image, binding)?);
+            self.dummies.push(view_of_dummy(ctx, image, binding, None)?);
         }
         let infos: Vec<VkDescriptorImageInfo> = self
             .dummies
@@ -1648,11 +1989,44 @@ impl IndexedDescriptors {
         let writes: Vec<VkWriteDescriptorSet> = (BINDING_SAMPLED_BASE..TOTAL_BINDINGS)
             .zip(&infos)
             .map(|(binding, info)| {
-                descriptor(set, binding, 0, kind(binding), info, std::ptr::null())
+                descriptor(self.home(binding), binding, 0, kind(binding), info, std::ptr::null())
             })
             .collect();
         write(ctx, &writes);
+        self.fill_joined();
         Ok(())
+    }
+
+    fn fill_joined(&mut self) {
+        let room = self.slots.get_mut().unwrap_or_else(|e| e.into_inner()).room;
+        if !room.joined || room.flat {
+            return;
+        }
+        const STEP: usize = 16_384;
+        let ctx = self.ctx;
+        let fill = |binding: u32, count: u32, kind: VkDescriptorType, info: VkDescriptorImageInfo| {
+            let infos = vec![info; STEP];
+            for first in (0..count).step_by(STEP) {
+                let one = descriptor(self.home(binding), binding, first, kind, infos.as_ptr(), std::ptr::null());
+                write(ctx, &[VkWriteDescriptorSet { descriptorCount: (count - first).min(STEP as u32), ..one }]);
+            }
+        };
+        let arrays = (0..SDIM_COUNT).map(|dim| sampled_binding(NUM_F32, dim)).chain((0..UDIM_COUNT).map(|dim| storage_binding(UFAM_F32_UNKNOWN, dim)));
+        for binding in arrays {
+            fill(binding, capacity(binding, room), kind(binding), VkDescriptorImageInfo {
+                sampler: VK_NULL_HANDLE,
+                imageView: self.dummies[(binding - BINDING_SAMPLED_BASE) as usize],
+                imageLayout: VK_IMAGE_LAYOUT_GENERAL,
+            });
+        }
+        fill(BINDING_SAMPLERS, sampler_slots(room.most), VK_DESCRIPTOR_TYPE_SAMPLER, VkDescriptorImageInfo {
+            sampler: self.default_samplers[DEFAULT_LITERAL_SLOT as usize],
+            imageView: VK_NULL_HANDLE,
+            imageLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+        });
+        for slot in [DEFAULT_LITERAL_SLOT, DEFAULT_COMPARE_LITERAL_SLOT] {
+            write_image(ctx, self.home(BINDING_SAMPLERS), BINDING_SAMPLERS, slot, VK_DESCRIPTOR_TYPE_SAMPLER, self.default_samplers[slot as usize], VK_NULL_HANDLE);
+        }
     }
 
     fn dummy_images(ctx: &'static VkContext) -> Result<Vec<DedicatedImage>, VkError> {
@@ -1715,7 +2089,9 @@ impl Drop for IndexedDescriptors {
         let ctx = self.ctx;
         unsafe {
             (ctx.dev.destroy_descriptor_pool)(ctx.device, self.pool, std::ptr::null());
-            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.layouts[0], std::ptr::null());
+            for layout in self.owned.drain(..) {
+                (ctx.dev.destroy_descriptor_set_layout)(ctx.device, layout, std::ptr::null());
+            }
             for view in self.dummies.drain(..) {
                 (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
             }
@@ -1729,7 +2105,7 @@ mod tests {
     use crate::vk::ffi::{
         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, VK_COMPARE_OP_LESS_OR_EQUAL,
         VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        };
+    };
     use pengvin_shader::indexed_abi::{NUM_F32, SDIM_2D, UDIM_2D, UFAM_F32_UNKNOWN};
 
     const FULL: u32 = u32::MAX;

@@ -1,0 +1,731 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+#ifdef CHECKERED
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+layout(push_constant, std430) uniform Inputs {
+    uint word[64];
+} root;
+
+#include "nvk.glsl"
+
+spirv_instruction(set = "RADV.alu", id = 1) float sineTurns(float x);
+spirv_instruction(set = "RADV.alu", id = 2) float cosineTurns(float x);
+
+layout(constant_id = 0) const uint wrapLinear = 0u;
+layout(constant_id = 1) const uint clampLinear = 0u;
+layout(constant_id = 2) const uint clampNearest = 0u;
+layout(constant_id = 3) const uint clampCompare = 0u;
+layout(constant_id = 4) const uint borderNearest = 0u;
+
+const uint scene = 4u, pass = 5u;
+
+const uint COVERED_BY_WEIGHT = 0x101c18fcu;
+const uint LIT_THROUGH_BY_WEIGHT = 0x101c189cu;
+const uint LIT_THROUGH = 0x28600060u;
+const uint OTHER_DEPTH = 0x01800010u;
+const uint KEEPS_ITS_PLACE = 0x20680000u;
+const uint OVERLAID = 0x20600000u;
+const uint GLINT = 6u, SCREEN = 27u, WET = 29u;
+
+shared uint further[4];
+
+Constants constants(uint slot, uint off) {
+    return constantsOf(tableRow(root.word[slot], off));
+}
+
+uint image(uint slot, uint off) {
+    return tableImage(root.word[slot], off);
+}
+
+Card records(uint slot, uint off) {
+    return cardOf(tableRow(root.word[slot], off), 4u);
+}
+
+Bytes bytes(uint slot, uint off) {
+    return bytesOf(tableRow(root.word[slot], off), 4u);
+}
+
+#define float1(c, at) uintBitsToFloat(constant1(c, at))
+#define float2(c, at) uintBitsToFloat(constant2(c, at))
+#define float3(c, at) uintBitsToFloat(constant3(c, at))
+#define float4(c, at) uintBitsToFloat(constantRow(c, at))
+
+bool both(bool a, bool b) { return all(bvec2(a, b)); }
+bool either(bool a, bool b) { return any(bvec2(a, b)); }
+
+float when(bool which, float yes, float no) { return mix(no, yes, which); }
+
+bool among(uint set, uint material) {
+    return (set >> material & 1u) != 0u;
+}
+
+float saturate(float x) { return satFast(x); }
+vec2 saturate(vec2 v) { return vec2(satFast(v.x), satFast(v.y)); }
+vec3 saturate(vec3 v) { return vec3(satFast(v.x), satFast(v.y), satFast(v.z)); }
+float smoothed(float t) { return t * t * (3.0 - 2.0 * t); }
+vec3 unit(vec3 v) { return v * inversesqrt(dot(v, v)); }
+float pick(vec4 row, uint cascade) {
+    return when(cascade < 2u, when(cascade == 0u, row.x, row.y), when(cascade == 2u, row.z, row.w));
+}
+
+vec3 normalOf(vec3 stored) {
+    uvec3 b = uvec3(255.0 * stored);
+    uint low = b.y << 8 | b.x;
+    vec2 p = vec2(low & 0xfffu, (b.z << 16 | low) >> 12) * 0.000488400517 - 1.0;
+    float z = 1.0 - abs(p.x) - abs(p.y);
+    float fold = saturate(-z);
+    p += mix(vec2(fold), vec2(-fold), greaterThanEqual(p, vec2(0.0)));
+    return unit(vec3(p, z));
+}
+
+vec3 framed(vec3 normal, float width, vec4 frame, vec3 surface, inout vec3 bent) {
+    vec3 base = normal;
+    uint high = uint(255.0 * frame.y);
+    uint row = high << 8 & 0x700u | uint(255.0 * frame.x);
+    if (row != 0x7ffu) {
+        Bytes frames = bytes(scene, 0x1e0u);
+        vec4 a = uintBitsToFloat(load4(frames, row << 5, 0u, 4u));
+        vec2 b = uintBitsToFloat(load2(frames, row << 5, 16u, 4u));
+        vec3 side = a.xyz, up = vec3(a.w, b);
+        vec3 along = unit(side - up * dot(side, up));
+        vec3 across = unit(cross(side, up));
+        Constants tuning = constants(scene, 0x840u);
+        if (frame.z < 1.0) {
+            vec2 scale = float2(tuning, 0x38u);
+            vec2 detail = (sampleBase2(image(scene, 0x2c0u), wrapLinear, surface.xy * scale.y).xy * 2.0 - 1.0) * scale.x;
+            bent = unit(normal + (along * detail.x + across * detail.y) * (1.0 - frame.z));
+        }
+        float strength = (high & 8u) == 0u ? frame.z : 0.0;
+        if (strength > 0.0196078438) {
+            vec3 shape = float3(tuning, 0x50u);
+            vec2 lean = surface.xy * 2.0 - 1.0;
+            float bend = exp2(shape.z * log2(saturate(shape.x * sqrt(dot(lean, lean)))));
+            vec3 away = -unit(along * lean.x + across * lean.y) - up;
+            vec3 leaning = unit(up + away * shape.y * (1.0 - bend));
+            base = unit(mix(normal, leaning, strength));
+        }
+    }
+    return base;
+}
+
+vec3 overlaid(vec3 normal, uint material, ivec2 at, vec2 pixel, float width, float paint, vec3 surface) {
+    vec4 over = fetch2F(image(scene, 0x480u), at);
+    float weight = 1.0 - over.w;
+    vec3 top = normalOf(over.xyz);
+    bool applies = (uint(255.0 * paint) & 64u) != 0u;
+    vec3 bent = normal, base = normal;
+    if (material == WET) {
+        uint index = uint(width * pixel.y + pixel.x);
+        bool drawn = (texelU(tableTexels(root.word[scene], 0xa0u), index >> 5).x >> (index & 31u) & 1u) != 0u;
+        applies = both(applies, drawn);
+    } else {
+        base = framed(normal, width, fetch2F(image(scene, 0x740u), at), surface, bent);
+    }
+    if (applies) base = unit(mix(base, unit(mix(bent, top, weight)), weight));
+    return base;
+}
+
+float cloudShadow(Constants sun, vec3 world) {
+    vec4 x = float4(sun, 0x210u), y = float4(sun, 0x220u), z = float4(sun, 0x230u);
+    vec3 p = vec3(dot(x.xyz, world) + x.w, dot(y.xyz, world) + y.w, dot(z.xyz, world) + z.w);
+    vec2 ends = abs(p.xy * 2.0 - 1.0);
+    float edge = max(ends.x, ends.y);
+    vec3 cloud = vec3(0.0);
+    float fade = 1.0;
+    if (!(edge > 1.0)) {
+        cloud = sampleLevel2(image(scene, 0x4e0u), clampLinear, p.xy, 1.0).xyz;
+        fade = saturate(10.0 * edge - 9.0);
+    }
+    vec2 limits = uintBitsToFloat(card2(records(scene, 0x120u), 0x244u, 4u));
+    float depth = min(cloud.z, max(0.0, cloud.y * p.z - cloud.x));
+    float through = saturate(limits.y + exp2(-1.442695 * depth));
+    return through + (limits.x - through) * fade;
+}
+
+float fogShadow(Constants sun, Constants fog, uint mode, vec3 world, float fall) {
+    vec4 b4 = float4(fog, 0x740u);
+    vec3 near = float3(fog, 0x730u), far = b4.xyz;
+    vec3 tintNear = near, tintFar = far;
+    if ((mode & 8u) != 0u) {
+        Constants area = constants(scene, 0x8a0u);
+        vec4 low = float4(area, 0u), high = float4(area, 16u);
+        vec2 q = world.xy;
+        vec2 border = abs(q - high.zw * 0.5 - high.xy) / (high.zw * 0.5);
+        float inside = smoothed(saturate(5.0 * saturate(max(border.x, border.y)) - 4.0));
+        vec2 here = (q - high.xy) / high.zw, there = (q - low.xy) / low.zw;
+        here.y = 1.0 - here.y;
+        there.y = 1.0 - there.y;
+        vec4 a = sampleBase2(image(scene, 0x4c0u), clampLinear, here);
+        vec4 b = sampleBase2(image(scene, 0x380u), clampLinear, there);
+        vec4 c = sampleBase2(image(scene, 0x720u), clampLinear, here);
+        vec4 d = sampleBase2(image(scene, 0x340u), clampLinear, there);
+        a = mix(a, b, inside);
+        c = mix(c, d, inside);
+        near = a.xyz * a.w;
+        far = c.xyz * c.w;
+    }
+    if ((mode & 0x28u) == 0x28u) {
+        near *= tintNear;
+        far *= tintFar;
+    }
+    if ((mode & 0x10u) != 0u) {
+        vec4 r = float4(fog, 0x700u);
+        near = mix(near, r.xyz, r.w);
+        far = mix(far, float3(fog, 0x710u), r.w);
+    }
+    vec3 most = max(near, far);
+    float path = max(0.0, (b4.w - world.z) / max(0.0001, -fall));
+    return 1.0 - exp2(float1(sun, 0x4cu) * (-1.442695 * (most.x + most.y + most.z)) * path);
+}
+
+#define TWELVE(DO) DO(0) DO(1) DO(2) DO(3) DO(4) DO(5) DO(6) DO(7) DO(8) DO(9) DO(10) DO(11)
+
+#ifdef CHECKERED
+#define TAPPED(DO) DO(0) DO(1) DO(2) DO(3) DO(4) DO(5) DO(6) DO(7)
+
+const vec4 TAPS[8] = {
+    vec4(-0.0750096714, 0.0310700236, 0.0811898857, 0.918810129),
+    vec4(0.0668520486, -0.16139512, 0.174692824, 0.82530719),
+    vec4(0.11074057, 0.267351383, 0.28937906, 0.71062094),
+    vec4(-0.389761666, -0.16144457, 0.421875, 0.578125),
+    vec4(0.526652777, -0.218146726, 0.570044875, 0.429955125),
+    vec4(-0.280268765, 0.676628643, 0.732377589, 0.267622411),
+    vec4(-0.347373402, -0.838633567, 0.90773046, 0.0922695398),
+    vec4(1.01183278, 0.419114866, 1.09519994, -0.0951999426),
+};
+
+const vec2 RINGS[8] = {
+    vec2(0.0009765625, 0.00659179734), vec2(0.00659179734, 0.0305175837),
+    vec2(0.0305175837, 0.0837402418), vec2(0.0837402418, 0.177978516),
+    vec2(0.177978516, 0.324951172), vec2(0.324951172, 0.536376953),
+    vec2(0.536376953, 0.823974609), vec2(0.823974609, 1.19946289),
+};
+#else
+#define TAPPED(DO) TWELVE(DO)
+
+const vec4 TAPS[12] = {
+    vec4(-0.0426882924, 0.0114382967, 0.0441941731, 0.955805838),
+    vec4(0.0672393019, -0.0672392793, 0.0950907245, 0.904909253),
+    vec4(-0.0407686770, 0.152150702, 0.157518, 0.842481971),
+    vec4(-0.0594352235, -0.221814880, 0.229639664, 0.770360351),
+    vec4(0.219410379, 0.219410397, 0.310293138, 0.689706862),
+    vec4(-0.385072031, -0.103179917, 0.398655891, 0.601344109),
+    vec4(0.477269857, -0.127883121, 0.494105875, 0.505894125),
+    vec4(-0.421542791, 0.421542474, 0.596151292, 0.403848708),
+    vec4(0.182310238, -0.680388911, 0.704390585, 0.295609415),
+    vec4(0.211837689, 0.790599026, 0.818487585, 0.181512415),
+    vec4(-0.663375107, -0.663377292, 0.938155591, 0.061844409),
+    vec4(1.02692054, 0.275162742, 1.06314647, -0.063146472),
+};
+
+const vec2 RINGS[12] = {
+    vec2(0.0009765625, 0.00195312488), vec2(0.00195312488, 0.00904224627),
+    vec2(0.00904224627, 0.0248119198), vec2(0.0248119198, 0.052734375),
+    vec2(0.052734375, 0.0962818339), vec2(0.0962818339, 0.158926517),
+    vec2(0.158926517, 0.24414061), vec2(0.24414061, 0.35539636),
+    vec2(0.35539636, 0.49616611), vec2(0.49616611, 0.669921935),
+    vec2(0.669921935, 0.880135894), vec2(0.880135894, 1.13028038),
+};
+#endif
+
+float softShadow(uint map, vec3 at, vec2 turn, vec2 texel, float radius, float wide, float bias, float toWorld, bool lit, float hard) {
+    vec2 across = texel.x * radius * turn;
+    vec2 down = vec2(-0.25 * texel.y * radius) * turn.yx * vec2(1.0, -1.0);
+    float rise = radius * (wide + 1.0) * bias;
+    float blocked = 0.0, weights = 0.0;
+#define FETCH(k) float d##k = sampleBase2(map, clampNearest, at.xy + TAPS[k].x * vec2(across.x, down.x) + TAPS[k].y * vec2(across.y, down.y)).x;
+    TAPPED(FETCH)
+#define WEIGH(k) bool hit##k = d##k < at.z - TAPS[k].z * rise; { float w = when(hit##k, TAPS[k].w, 0.0); weights += w; blocked += w * d##k; }
+    TAPPED(WEIGH)
+    float size = when(weights == 0.0, 0.0, (at.z - blocked * recip(max(0.00001, weights))) * toWorld);
+    size = max(0.03125, saturate(size * recip(radius)));
+    float area = size * size;
+    float open = when(lit, 0.0009765625, 0.0009765625 * hard);
+#define OPEN(k) { float ring = max(0.0, min(RINGS[k].y, area) - RINGS[k].x); open += when(hit##k, 0.0, ring); }
+    TAPPED(OPEN)
+    open *= recip(area);
+    open *= when(lit, hard, 1.0);
+    float square = open * open;
+    return square + saturate(3.0 * size) * wide * (square * (3.0 - 2.0 * open) - square);
+}
+
+float airDithered(ivec2 pixel, float depth, uint frame, float fade) {
+    uint amounts = image(scene, 0x6e0u), depths = image(scene, 0x6a0u);
+    uint middle = fetch2U(amounts, pixel >> 1).x;
+    uvec2 moved = uvec2(pixel) + constant2(constants(scene, 0x140u), 0x5fcu);
+    vec2 cell = fract(vec2(moved) * 0.333333343) * vec2(3.0, 9.0);
+    uint step = (uint(int(cell.x + cell.y)) + frame) % 9u;
+    float turn = when(step == 0u, 0.45, 0.05 * float(0x18476352u >> (step * 4u + 28u & 28u) & 15u));
+    vec2 way = 1.05 * vec2(sineTurns(turn), cosineTurns(turn));
+    vec2 p = vec2(pixel);
+    float most = 0.0, sum = 0.0;
+    uint flags = middle;
+#define AIR(dx, dy) { \
+        ivec2 q = ivec2(uvec2(max(p + vec2(dx, dy), vec2(0.0))) >> 1); \
+        float d = fetch2F(depths, q).x; \
+        uint a = fetch2U(amounts, q).x; \
+        float share = float(a & 255u) * 0.00392156886; \
+        bool same = abs(1.0 - abs(depth) * recip(abs(d))) < 0.075; \
+        flags |= a; \
+        most += when(same, share * share, 0.0); \
+        sum += when(same, 1.0, 0.0); }
+    AIR(way.x, way.y)
+    AIR(-way.y, way.x)
+    AIR(way.y, -way.x)
+    AIR(-way.y, -way.x)
+    bool marked = (flags & 0x2000u) != 0u;
+    float own = float(middle & 255u) * 0.00392156886;
+    float held = when(sum == 0.0, when(marked, 0.0, own * own), most * recip(sum));
+    return when(marked, held, saturate(held + fade));
+}
+
+float airDensity(ivec2 pixel, float depth, uint frame, float fade) {
+    float air;
+    if ((constant1(constants(pass, 0x120u), 0x118u) & 2u) != 0u) {
+        float a = float(fetch2U(image(scene, 0x6e0u), pixel).x & 255u) * 0.00392156886;
+        air = saturate(a * a);
+    } else {
+        air = airDithered(pixel, depth, frame, fade);
+    }
+    return air;
+}
+
+struct March {
+    vec3 at;
+    vec3 along;
+    float growth;
+    float first;
+    float thick;
+    vec2 kept;
+    vec2 reach;
+    float far;
+};
+
+float passesBy(March m, float held, float depth, float open) {
+    bool front = held < 0.0;
+    float ahead = abs(held);
+    bool hit = both(!(ahead < depth), m.far - depth < when(front, m.reach.x, m.reach.y) * (m.far - ahead));
+    return when(hit, when(front, m.kept.x, open), 1.0);
+}
+
+float passesThrough(March m, float held, float depth, float open, float size) {
+    float t = m.thick * size;
+    return when(abs(depth + t - abs(held)) < t, when(held < 0.0, m.kept.x, open), 1.0);
+}
+
+#ifdef CHECKERED
+#define Shades vec2
+float seen(vec2 vis) { return max(vis.x, vis.y); }
+#else
+#define Shades float
+float seen(float vis) { return vis; }
+#endif
+
+struct Lit {
+    Shades vis;
+    vec3 tint;
+    float shade;
+    float early;
+    float back;
+    float near;
+    bool open;
+    bool marks;
+    bool marching;
+    bool probed;
+};
+
+Lit unlit() {
+    return Lit(Shades(0.0), vec3(0.0), 1.0, 1.0, 0.0, 0.0, false, false, false, false);
+}
+
+float turnedShadow(uint map, vec3 at, float jitter, vec2 texel, float radius, float wide, float bias, float toWorld, bool lit, bool plain) {
+    vec2 turn = vec2(sineTurns(jitter), cosineTurns(jitter));
+    float a = compareAt2(DIM_2D | AT_BASE, PLACED, map, clampCompare, at.xy + texel * vec2(2.0 * turn.x, 0.5 * turn.y), at.z);
+    float b = compareAt2(DIM_2D | AT_BASE, PLACED, map, clampCompare, at.xy + texel * vec2(-turn.y, 0.25 * turn.x), at.z);
+    float c = compareAt2(DIM_2D | AT_BASE, PLACED, map, clampCompare, at.xy + texel * vec2(0.5 * turn.x, -0.125 * turn.y), at.z);
+    float hard = 0.333333343 * (a + b + c);
+    float vis = hard;
+    if (!plain) {
+        vis = 0.0;
+        if (!both(lit, hard < 0.0001)) {
+            vis = softShadow(map, at, turn, texel, radius, max(wide, 0.0), bias, toWorld, lit, hard);
+        }
+    }
+    return vis;
+}
+
+Lit litAt(ivec2 pixel, uint kinds, bool pair) {
+    Constants view = constants(pass, 0x80u);
+    Constants camera = constants(pass, 0x120u);
+    Constants sun = constants(pass, 0xe0u);
+    Constants extra = constants(scene, 0x140u);
+    vec4 size = uintBitsToFloat(constant4(view, 0x44u));
+    vec2 place = vec2(pixel);
+    Lit it = unlit();
+
+    uint stencil = fetch2U(image(scene, 0x320u), pixel).y;
+    float depth = fetch2F(image(scene, 0x540u), pixel).x;
+    uint material = uint(255.0 * fetch2F(image(scene, 0x3c0u), pixel).w) & 31u;
+    vec4 surface = fetch2F(image(scene, 0x680u), pixel);
+    vec4 traits = fetch2F(image(scene, 0x560u), pixel);
+    vec4 cover = fetch2F(image(scene, 0x440u), pixel);
+
+    vec3 normal = normalOf(surface.yzw);
+    bool over = among(OVERLAID, material);
+    [[branch]] if (over) {
+        normal = overlaid(normal, material, pixel, place, size.x, traits.x, cover.yzw);
+    }
+
+    vec3 light = uintBitsToFloat(card4(records(pass, 0u), 0x110u, 4u).xyz);
+    float facing = dot(light, normal);
+    bool weighty = cover.w > 0.0;
+    bool through = either(among(LIT_THROUGH, material), both(weighty, among(LIT_THROUGH_BY_WEIGHT, material)));
+    bool open = both((stencil & 7u) != 7u, either(through, !(-facing < -0.01)));
+    uint group = stencil & 7u;
+
+    if (open) {
+        bool covered = both(weighty, among(COVERED_BY_WEIGHT, material));
+        if (material == SCREEN) covered = (uint(255.0 * cover.w) & 0xf0u) != 0u;
+        if (material == WET) covered = fetch2F(image(scene, 0x740u), pixel).w > 0.0;
+
+        vec2 uv = size.zw * (place + 0.5);
+        vec2 screen = uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+        vec4 rowX = float4(camera, 0u), rowY = float4(camera, 16u), eye = float4(camera, 48u);
+        vec2 q = (screen + float2(camera, 0x40u)) * vec2(rowX.w, rowY.w);
+        vec3 ray = rowX.xyz * q.x + rowY.xyz * q.y - float3(camera, 32u);
+        vec2 lens = float2(view, 8u);
+        float true_ = lens.x * recip(lens.y + 1.0 - abs(depth));
+        float away = true_;
+        if (both(surface.x == 1.0, among(OTHER_DEPTH, material))) {
+            away = lens.x * recip(lens.y + 1.0 - fetch2F(image(scene, 0x4a0u), pixel).x);
+        }
+        vec3 world = eye.xyz + away * ray;
+
+        float cloud = 1.0;
+        [[branch]] if ((kinds & 8u) != 0u) cloud = cloudShadow(sun, world);
+
+        uint frame = constant1(extra, 0x5f0u);
+        float jitter = fract(fetchArrayF(image(scene, 0x5e0u), ivec3(pixel & 63, 0)).x + float(frame & 63u) * 0.618034);
+
+        uint owner = 0u;
+        if (both(covered, group == 0u)) {
+            uint entity = uint(255.0 * traits.w) << 8 | uint(255.0 * traits.z);
+            uint item = load1(bytes(scene, 0x260u), entity * 48u, 12u) >> 16;
+            owner = load1(bytes(scene, 0x60u), item << 5, 24u) >> 20 & 3u;
+        }
+
+        Shades vis = Shades(0.0);
+        float haze = 0.0;
+        vec3 tint = vec3(1.0);
+        [[branch]] if (constant1(sun, 0x3cu) != 0u) {
+            float slope = float1(extra, 0x134u);
+            float rough = when(over, 0.0, slope * ((5.75904179 * traits.x - 2.87952089) * abs(2.0 * traits.x - 1.0)));
+            float lean = clamp(-dot(ray, normal) * rough, -0.5 * slope, 0.5 * slope);
+            float offset = 1.5 * abs(lean) + when(material == GLINT, 0.0, 0.5 * min(abs(rough), 0.5 * slope));
+
+            vec4 l0 = float4(sun, 0u), l1 = float4(sun, 16u), l2 = float4(sun, 32u);
+            vec3 p = away * (l0.xyz * ray.x + l1.xyz * ray.y + l2.xyz * ray.z);
+            vec4 filterSize = float4(sun, 0x150u);
+            vec4 radii = float4(sun, 0x60u);
+            vec3 limit = 0.5 - l2.w * jitter - filterSize.z * radii.xyz;
+            vec3 s0 = float3(sun, 0x90u), s1 = float3(sun, 0xa0u), s2 = float3(sun, 0xb0u), s3 = float3(sun, 0xc0u);
+            vec3 p0 = s0 * p + float3(sun, 0xd0u);
+            vec3 p1 = s1 * p + float3(sun, 0xe0u);
+            vec3 p2 = s2 * p + float3(sun, 0xf0u);
+            vec3 p3 = s3 * p + float3(sun, 0x100u);
+            vec4 reach = max(abs(vec4(p0.x, p1.x, p2.x, p3.x)), abs(vec4(p0.y, p1.y, p2.y, p3.y)));
+            if (constant1(sun, 0x1c4u) != 0u) {
+                reach = max(reach, 5.00000048 * abs(vec4(p0.z, p1.z, p2.z, p3.z) - 0.5) - 2.0);
+            }
+            bool first = reach.x < limit.x;
+            if (both(first, float1(extra, 0x52cu) != 1.0)) {
+                uint index = uint(size.x) * uint(pixel.y) + uint(pixel.x);
+                first = (load1(bytes(scene, 0x220u), index >> 5 << 2, 0u) >> (index & 31u) & 1u) != 0u;
+            }
+            uint cascade = first ? 0u : reach.y < limit.y ? 1u : reach.z < limit.z ? 2u : 3u;
+            vec3 at = vec3(
+                pick(vec4(p0.x, p1.x, p2.x, p3.x), cascade),
+                pick(vec4(p0.y, p1.y, p2.y, p3.y), cascade),
+                pick(vec4(p0.z, p1.z, p2.z, p3.z), cascade));
+            float deep = pick(vec4(s0.z, s1.z, s2.z, s3.z), cascade);
+            float low = pick(float4(sun, 0x110u), cascade);
+            float high = pick(float4(sun, 0x120u), cascade);
+            float most = pick(float4(sun, 0x130u), cascade);
+            float number = float(cascade);
+            bool lit = facing > 0.0;
+
+            float farther = saturate(1.75 - 0.05 * away);
+            float drift = offset * recip(1.0 + 2.0 * number * farther);
+            float tilt = min(saturate(facing + 1.0) * recip(filterSize.x) * high + low, most);
+            float noise = jitter, floor_ = low;
+            bool grazed = both(both(cascade == 0u, owner == 2u), lit);
+            float k = 7.0 * (1.0 - abs(facing)) + 2.0;
+            noise += when(grazed, k, 0.0);
+            floor_ *= when(grazed, k, 1.0);
+            at = vec3(at.x + 0.5, 0.25 * (at.y + 0.5 + number), at.z - drift * deep - floor_ - tilt * noise);
+
+            float blur = saturate(1.33333337 * (1.0 - cloud));
+            Constants fog = constants(scene, 0x860u);
+            uint mode = constant1(fog, 0x73cu);
+            [[branch]] if ((mode & 3u) != 0u) {
+                vec3 local = world - float3(constants(pass, 0x100u), 0xc0u);
+                if (float1(fog, 0x74cu) > local.z) blur = max(blur, fogShadow(sun, fog, mode, local, l2.z));
+            }
+            vec3 blurring = float3(sun, 0x50u);
+            float toWorld = (blurring.y * saturate(blur) + blurring.x) * pick(float4(sun, 0x70u), cascade);
+
+            float wide = 1.0;
+            if ((stencil & 8u) == 0u) wide = fetch2F(image(scene, 0x760u), pixel).x;
+            float radius = pick(radii, cascade);
+            radius *= when(wide > 0.0, 1.0 - wide + blurring.z * wide, 1.0);
+
+            float coarse = sampleBase2(image(scene, 0x420u), clampNearest, at.xy).x;
+            bool plain = either(cascade == 3u, radius < 2.0);
+            [[branch]] if (constant1(camera, 0x124u) != 0u) {
+                if (!plain) {
+                    vec2 span = sampleBase2(image(scene, 0x520u), clampNearest, at.xy).xy;
+                    plain = either(span.y + 0.5 * deep < at.z, !((at.z - span.x) * toWorld > 2.0));
+                }
+            }
+
+            uint map = image(scene, 0x360u);
+            vis = Shades(turnedShadow(map, at, jitter, filterSize.zw, radius, wide, low, toWorld, lit, plain));
+            it.marks = !plain;
+#ifdef CHECKERED
+            [[branch]] if (both(pair, !subgroupAllEqual(vis.x))) {
+                float other = fract(fetchArrayF(image(scene, 0x5e0u), ivec3(pixel & 63 ^ ivec2(1, 0), 0)).x + float(frame & 63u) * 0.618034);
+                vis.y = turnedShadow(map, at, other, filterSize.zw, radius, wide, low, toWorld, lit, plain);
+            }
+#endif
+            if (coarse < at.z) tint = sampleBase2(image(scene, 0x3e0u), clampLinear, at.xy).xyz;
+
+            haze = 1.0;
+            float lift = 0.0;
+            [[branch]] if (constant1(sun, 0x88u) != 0u) {
+                float inner = min(1.0, min(min(reach.x, reach.y), reach.z));
+                float outer = min(inner, reach.w);
+                float end = when(int(float1(sun, 0x8cu)) == 3, inner, outer);
+                haze = saturate(16.666666 * end - 6.0);
+                lift = saturate(16.666666 * end - 7.0);
+                lift *= lift;
+            }
+            vis = saturate(vis + lift);
+            tint = saturate(tint + lift);
+        }
+        vis *= when((owner & 1u) != 0u, saturate(1.0 - smoothed(saturate(5.0 * facing))), 1.0);
+        vis *= when(seen(vis) > 0.0001, cloud, 1.0);
+
+        haze = 1.0 - haze;
+        [[branch]] if ((kinds & 0x2004u) != 0u) {
+            if (seen(vis) > 0.0001) vis *= airDensity(pixel, away, frame, haze);
+        }
+
+        if (seen(vis) > 0.0001) {
+            it.marching = true;
+            it.near = true_;
+            it.back = when(facing < 0.0, 1.0, 0.0);
+            float fade = 1.0 - saturate(2.0 * haze);
+            bool whole = fade == 0.0;
+            bool person = (stencil & 8u) != 0u;
+            bool close = either((stencil & 3u) == 1u, person);
+            bool own = both(close, whole);
+            vec4 k6 = float4(camera, 0x60u), k7 = float4(camera, 0x70u), kF = float4(camera, 0xf0u);
+            vec4 k9 = float4(camera, 0x90u), kB = float4(camera, 0xb0u);
+            vec3 from = true_ * ray + (k6.w * true_) * normal;
+            vec4 usual = vec4(k7.y, k7.z, kF.y, k7.x) * fade + vec4(k6.y, k6.z, kF.x, k6.x);
+            vec4 kA = float4(camera, 0x100u);
+            float t = when(whole, 0.0, smoothed(saturate((true_ - kA.x) * recip(kA.y - kA.x))));
+            usual.yzw = mix(usual.yzw, vec3(float1(camera, 0x110u), kA.z, kA.w), t);
+            vec4 reachable = mix(usual, vec4(kB.z, k9.z, kF.z, kB.y), bvec4(own));
+            float front = when(person, 0.9, float1(camera, 0x114u));
+
+            if (either(either((stencil & 64u) != 0u, own), both(both(covered, !among(KEEPS_ITS_PLACE, material)), group != 5u))) {
+                vec4 v1 = uintBitsToFloat(constant4(view, 0x10u)), v2 = uintBitsToFloat(constant4(view, 0x20u));
+                float v3 = float1(view, 0x30u);
+                vec3 vx = vec3(v1.x, v1.w, v2.z), vy = vec3(v1.y, v2.x, v2.w), vz = vec3(v1.z, v2.y, v3);
+                ivec2 last = ivec2(size.xy - 1.0);
+                ivec2 step = ivec2(pixel.x == last.x ? -1 : 1, pixel.y == last.y ? -1 : 1);
+                uint depths = image(scene, 0x540u);
+                float dx = lens.x * recip(lens.y + 1.0 - abs(fetch2F(depths, ivec2(pixel.x + step.x, pixel.y)).x));
+                float dy = lens.x * recip(lens.y + 1.0 - abs(fetch2F(depths, ivec2(pixel.x, pixel.y + step.y)).x));
+                vec3 seen = vx * screen.x + vy * screen.y + vz;
+                vec3 still = true_ * ray;
+                vec3 ex = (seen + vx * (2.0 * size.z * float(step.x))) * dx - still;
+                vec3 ey = (seen - vy * (2.0 * size.w * float(step.y))) * dy - still;
+                vec3 flat_ = unit(cross(ey, ex));
+                float turned = dot(flat_, normal);
+                turned *= turned;
+                flat_ *= when(step.x != step.y, -1.0, 1.0);
+                from += flat_ * (saturate(1.0 - turned * turned) * (0.005 * jitter + 0.005));
+            }
+
+            float span = max(true_, when(own, 0.4, 2.5)) * reachable.w;
+            float shorter = min(span, when(close, 0.2, 8.0)), longer = ((1.0 + 0.65 * fade) * span - 8.0) * fade + 8.0;
+            span = when(whole, shorter, longer);
+            uint how = floatBitsToUint(kF.w);
+            bool solid = both((how & 16u) != 0u, !both(!whole, jitter < fade));
+            it.near *= when(either(own, group - 3u < 2u), 0.0125, k9.w);
+
+            vec3 to = from - light * span;
+            vec4 c0 = float4(camera, 0x1f0u), c1 = float4(camera, 0x200u), c2 = float4(camera, 0x210u), c3 = float4(camera, 0x220u);
+            vec4 clip = c0 * to.x + c1 * to.y + c2 * to.z + c3;
+            Constants lensed = constants(pass, 0x100u);
+            vec2 startZ = float2(lensed, 0x168u) * from.x + float2(lensed, 0x178u) * from.y + float2(lensed, 0x188u) * from.z + float2(lensed, 0x198u);
+            float perW = recip(clip.w);
+            vec3 end = vec3((vec2(clip.x, -clip.y) + clip.w) * 0.5, clip.z) * perW;
+            vec3 start = vec3(uv, startZ.x * recip(startZ.y));
+            March m;
+            m.first = when(own, 0.166666672, 0.03125);
+            m.growth = when(own, 1.15, 1.25);
+            m.along = (end - start) * m.first;
+            vec2 pixels = size.xy * m.along.xy;
+            float lead = inversesqrt(dot(pixels, pixels)) * when(constant1(camera, 0x128u) != 0u, 2.0, 1.0);
+            m.at = start + m.along * lead;
+            float rest = end.z - m.at.z;
+            m.thick = max(abs(rest), m.at.z - rest);
+            bool parted = (how & 4u) != 0u, twice = (how & 32u) != 0u;
+            float strength = sqrt(reachable.y);
+            m.kept = 1.0 - vec2(strength, when(parted, front, strength));
+            m.reach = vec2(when(parted, reachable.z, reachable.x), reachable.x);
+            m.far = eye.w + 1.0;
+            float later = when(either(twice, solid), 1.0, m.kept.y);
+
+            uint held = heapImage(root.word[6], constant1(constants(scene, 0x880u), 0x218u));
+            float stride = 1.0, gone = 0.0;
+#define PLACE(k) float t##k = gone + stride * jitter; gone += stride; float s##k = stride * m.first; stride *= m.growth;
+#define LOOK(k) float h##k = sampleBase2(held, borderNearest, m.at.xy + m.along.xy * t##k).x;
+#define BY(k, OPEN) it.shade *= passesBy(m, h##k, m.at.z + m.along.z * t##k, OPEN);
+#define THROUGH(k, OPEN) it.shade *= passesThrough(m, h##k, m.at.z + m.along.z * t##k, OPEN, s##k);
+            PLACE(0) PLACE(1) PLACE(2) PLACE(3)
+            float turnBack = gone;
+            PLACE(4) PLACE(5) PLACE(6) PLACE(7) PLACE(8) PLACE(9) PLACE(10) PLACE(11)
+            TWELVE(LOOK)
+            [[branch]] if (twice) {
+                vec2 on = m.at.xy + m.along.xy * turnBack;
+                it.probed = sampleBase2(image(scene, 0x540u), borderNearest, mix(on, end.xy, jitter)).x < 0.0;
+            }
+            [[branch]] if ((how & 512u) != 0u) {
+                THROUGH(0, m.kept.y) THROUGH(1, m.kept.y) THROUGH(2, m.kept.y) THROUGH(3, m.kept.y)
+                it.early = it.shade;
+                THROUGH(4, later) THROUGH(5, later) THROUGH(6, later) THROUGH(7, later)
+                THROUGH(8, later) THROUGH(9, later) THROUGH(10, later) THROUGH(11, later)
+            } else {
+                BY(0, m.kept.y) BY(1, m.kept.y) BY(2, m.kept.y) BY(3, m.kept.y)
+                it.early = it.shade;
+                BY(4, later) BY(5, later) BY(6, later) BY(7, later)
+                BY(8, later) BY(9, later) BY(10, later) BY(11, later)
+            }
+        }
+        it.tint = tint;
+        it.vis = vis;
+    }
+    it.open = open;
+    return it;
+}
+
+void settle(inout Lit it, Constants camera, uint slot) {
+    [[branch]] if ((constant1(camera, 0xfcu) & 32u) != 0u) {
+        if (subgroupElect()) further[slot] = 0u;
+        barrier();
+        if (subgroupAny(it.probed) && subgroupElect()) further[slot] = 1u;
+        barrier();
+        it.shade = further[slot] == 0u ? it.early : it.shade;
+    }
+    if (it.marching) {
+        float held = it.shade * it.back + (1.0 - it.back);
+        it.vis *= saturate(held + (it.shade - held) * saturate(it.near));
+    }
+    if (it.open) {
+        float least = float1(camera, 0x58u);
+        it.vis += (1.0 - it.vis) * least;
+        it.tint += (1.0 - it.tint) * least;
+    }
+}
+
+#ifdef CHECKERED
+bool standsApart(ivec2 pixel, uvec2 corner, Constants view, Constants sun) {
+    vec2 lens = float2(view, 8u);
+    uint depths = image(scene, 0x4a0u);
+    float here = lens.x * recip(lens.y + 1.0 - fetch2F(depths, pixel).x);
+    float beside = lens.x * recip(lens.y + 1.0 - fetch2F(depths, pixel ^ ivec2(1, 0)).x);
+    bool apart = 0.01 < abs(1.0 - abs(beside) * recip(abs(here)));
+    [[branch]] if (constant1(sun, 0x18cu) != 0u) {
+        apart = both(apart, (fetch2U(image(pass, 0xa0u), ivec2(corner)).x & 64u) != 0u);
+    }
+    return apart;
+}
+#endif
+
+void show(ivec2 pixel, float vis, vec3 tint) {
+    write2F(image(scene, 0x7e0u), pixel, vec4(sqrt(vis)));
+    write2F(image(scene, 0x7c0u), pixel, tint.xyzx);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    Constants view = constants(pass, 0x80u);
+    Constants camera = constants(pass, 0x120u);
+
+    uvec3 tiles = tableTexels(root.word[scene], 0x780u);
+    uint list = (constant1(constants(pass, 0xc0u), 0u) & 31u) << 3;
+    uint tile = texelU(tiles, load1(bytes(pass, 0x20u), list, 0u) + gl_WorkGroupID.x).x;
+    uvec2 corner = uvec2(tile & 255u, tile >> 8 & 255u);
+    uint kinds = tile >> 16;
+    vec4 size = uintBitsToFloat(constant4(view, 0x44u));
+
+#ifdef CHECKERED
+    uint row = lane >> 3;
+    uint odd = row + constant1(constants(scene, 0x140u), 0x5f0u) & 1u;
+    ivec2 pixel = ivec2(corner << 4 | uvec2((lane & 7u) << 1 | odd, row));
+    bool inside = all(lessThan(vec2(pixel), size.xy));
+    bool marks = false;
+    vec2 vis = vec2(0.0);
+    vec3 tint = vec3(0.0);
+    bool wanted = inside;
+    ivec2 at = pixel;
+    [[dont_unroll]] for (uint turn = 0u; turn < 2u; turn++) {
+        Lit it = unlit();
+        [[branch]] if (wanted) it = litAt(at, kinds, turn == 0u);
+        settle(it, camera, lane >> 6 | turn << 1);
+        if (turn == 0u) {
+            vis = it.vis;
+            tint = it.tint;
+            marks = it.marks;
+            wanted = false;
+            [[branch]] if (inside) wanted = standsApart(pixel, corner, view, constants(pass, 0xe0u));
+            at = pixel ^ ivec2(1, 0);
+        } else if (wanted) {
+            vis.y = it.vis.x;
+        }
+    }
+    if (inside) {
+        show(pixel, vis.x, tint);
+        show(pixel ^ ivec2(1, 0), vis.y, tint);
+    }
+#else
+    ivec2 pixel = ivec2(corner << 4 | uvec2(lane & 7u | lane >> 2 & 8u, lane >> 3 & 3u | lane >> 4 & 12u));
+    bool inside = all(lessThan(vec2(pixel), size.xy));
+    Lit it = unlit();
+    if (inside) it = litAt(pixel, kinds, false);
+    settle(it, camera, lane >> 6);
+    bool marks = it.marks;
+    if (inside) show(pixel, it.vis, it.tint);
+#endif
+
+    if (subgroupAny(marks) && subgroupElect()) {
+        uvec2 count = uvec2(size.xy) + 15u >> 4;
+        uint index = count.x * corner.y + corner.x + (count.y * count.x << 1);
+        writeTexel(tiles, index, uvec4(texelU(tiles, index).x | 0x4000u));
+    }
+}

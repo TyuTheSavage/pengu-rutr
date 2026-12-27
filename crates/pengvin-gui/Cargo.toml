@@ -27,6 +27,9 @@ fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 png = "0.18"
 rfd = "0.17"
 
+[dev-dependencies]
+pengvin-core.workspace = true
+
 [build-dependencies]
 data-encoding = { version = "2", optional = true }
 i-slint-compiler = { version = "=1.19.1", default-features = false, features = ["std", "rust", "serde", "display-diagnostics"], optional = true }

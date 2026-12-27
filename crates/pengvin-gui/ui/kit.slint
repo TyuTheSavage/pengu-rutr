@@ -223,8 +223,8 @@ export component Glyph inherits Path {
     width: Ink.icon-size; height: Ink.icon-size;
     viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
     stroke: root.colour; stroke-width: 1.75px; stroke-line-cap: round; stroke-line-join: round;
-    // Play and Stop read as solid shapes, as on media controls.
-    fill: root.name == "play" || root.name == "stop" ? root.colour : transparent;
+    // Play and Stop read as solid shapes, as on media controls, and a star that is given is solid.
+    fill: root.name == "play" || root.name == "stop" || root.name == "starred" ? root.colour : transparent;
     commands: root.name == "arrow-left" ? "M 19 12 L 5 12 M 12 19 L 5 12 L 12 5"
         : root.name == "arrow-right" ? "M 5 12 L 19 12 M 12 5 L 19 12 L 12 19"
         : root.name == "arrow-up-right" ? "M 7 7 H 17 V 17 M 7 17 L 17 7"
@@ -273,6 +273,7 @@ export component Glyph inherits Path {
         : root.name == "flag" ? "M 5 22 V 3.5 M 5 4 H 19 L 15.5 9 L 19 14 H 5"
         : root.name == "trash" ? "M 3 6 H 21 M 19 6 V 20 a 2 2 0 0 1 -2 2 H 7 a 2 2 0 0 1 -2 -2 V 6 M 8 6 V 4 a 2 2 0 0 1 2 -2 h 4 a 2 2 0 0 1 2 2 V 6 M 10 11 V 17 M 14 11 V 17"
         : root.name == "image" ? "M 5 3 H 19 a 2 2 0 0 1 2 2 V 19 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 5 a 2 2 0 0 1 2 -2 Z M 9 7 a 2 2 0 1 0 0 4 a 2 2 0 1 0 0 -4 Z M 21 15 L 17.9 11.9 a 2 2 0 0 0 -2.8 0 L 6 21"
+        : root.name == "star" || root.name == "starred" ? "M 12 2.5 L 14.94 8.46 L 21.51 9.41 L 16.76 14.04 L 17.88 20.59 L 12 17.5 L 6.12 20.59 L 7.24 14.04 L 2.49 9.41 L 9.06 8.46 Z"
         : root.name == "send" ? "M 22 2 L 11 13 M 22 2 L 15 22 L 11 13 L 2 9 Z"
         : root.name == "eye-off" ? "M 3 3 L 21 21 M 10.6 5.1 A 10.8 10.8 0 0 1 12 5 c 5 0 8.5 3.5 10 7 a 13 13 0 0 1 -2.2 3.3 M 6.6 6.6 A 12.5 12.5 0 0 0 2 12 c 1.5 3.5 5 7 10 7 a 10.6 10.6 0 0 0 5.4 -1.5 M 9.9 9.9 a 3 3 0 0 0 4.2 4.2"
         : "";
@@ -353,6 +354,7 @@ export component Button inherits Action { kind: ActionKind.secondary; }
 export component IconButton inherits Pressable {
     in property <string> icon;
     in property <length> size: Ink.control-height;
+    in property <length> icon-size: root.size > Ink.control-height ? Ink.icon-size-large : Ink.icon-size;
     in property <bool> quiet: false;
     in property <color> colour: Ink.text;
     width: root.size; height: root.size;
@@ -368,7 +370,7 @@ export component IconButton inherits Pressable {
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         Glyph {
             name: root.icon; colour: root.enabled ? root.colour : Ink.disabled;
-            width: root.size > Ink.control-height ? Ink.icon-size-large : Ink.icon-size; height: self.width;
+            width: root.icon-size; height: self.width;
         }
     }
 }
@@ -629,14 +631,15 @@ export component Toggle inherits Pressable {
     Rectangle {
         border-radius: root.height / 2;
         // Greyed out, the track stays visible (a well with an outline) so the control reads as there but unavailable.
-        background: root.enabled ? (root.checked ? Ink.accent : Ink.control-hover) : Ink.well;
+        // One that is on keeps some of the accent, so it does not read as off.
+        background: root.enabled ? (root.checked ? Ink.accent : Ink.control-hover) : root.checked ? Ink.accent.mix(Ink.well, 50%) : Ink.well;
         border-width: (Ink.focus-visible && root.has-focus) ? 2px : root.enabled ? 0px : 1px;
         border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : Ink.line;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         knob := Rectangle {
             x: root.checked ? root.width - root.inset - root.knob-size : root.inset; y: root.inset;
             width: root.knob-size; height: root.knob-size; border-radius: root.knob-size / 2;
-            background: root.enabled ? (root.checked ? Ink.on-accent : Ink.muted) : Ink.disabled;
+            background: root.enabled ? (root.checked ? Ink.on-accent : Ink.muted) : root.checked ? Ink.on-accent.transparentize(35%) : Ink.disabled;
             animate x { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
             animate background { duration: Motion.moderate; easing: Motion.ease-hover; enabled: Ink.motion; }
         }
@@ -1143,6 +1146,12 @@ export component TextArea inherits Rectangle {
     in property <string> label;
     in property <bool> error;
     callback edited(string);
+    public function paste-replace() {
+        field.focus();
+        field.select-all();
+        field.paste();
+        root.edited(field.text);
+    }
     property <length> inset: Ink.space-3 + 2px;
     min-height: 88px; background: Ink.control; border-radius: Ink.control-radius;
     border-width: Ink.focus-visible && field.has-focus ? 2px : root.error || field.has-focus ? 1px : 0px;

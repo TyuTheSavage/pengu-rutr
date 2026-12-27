@@ -8,6 +8,7 @@ use crate::priority::{self, Asked, State, Status};
 impl App {
     pub(super) fn read_priority(&self) {
         std::thread::spawn(|| {
+            priority::update();
             let status = priority::status();
             post(move |app| app.show_priority(status));
         });
@@ -30,6 +31,7 @@ impl App {
         self.app().set_priority_asking(true);
         std::thread::spawn(move || {
             let asked = priority::ask(on);
+            priority::update();
             let status = priority::status();
             post(move |app| {
                 app.app().set_priority_asking(false);

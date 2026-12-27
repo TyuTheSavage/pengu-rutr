@@ -44,7 +44,8 @@ pub const CLOSED_CALL: u32 = 4;
 pub struct PhoneApp {
     /// `size_of::<PhoneApp>()`.
     pub size: u32,
-    /// [`PhoneApp::LOCKED`], [`PhoneApp::MARK`], [`PhoneApp::OVERLAY`].
+    /// [`PhoneApp::LOCKED`], [`PhoneApp::MARK`], [`PhoneApp::OVERLAY`], [`PhoneApp::LANDSCAPE`],
+    /// [`PhoneApp::ROTATES`].
     pub flags: u32,
     /// The app's own among this mod's, the same from run to run: its place is kept by it. 1 to 64
     /// bytes.
@@ -74,6 +75,11 @@ pub struct PhoneApp {
     /// One `CLOSED_*`.
     pub on_closed: Option<unsafe extern "C" fn(user: usize, why: u32)>,
     pub user: usize,
+    /// The phone is on its side for `landscape`, or upright, and the screen is that way round from now
+    /// on: the player turned it, and it shows the last picture turned with it until the app paints; or
+    /// they hold it another way than the app last had it, which comes before `on_opened`, or after
+    /// `on_chosen` with [`PhoneApp::OVERLAY`]. Only with [`PhoneApp::ROTATES`], which needs it.
+    pub on_rotated: Option<unsafe extern "C" fn(user: usize, landscape: bool)>,
 }
 
 impl PhoneApp {
@@ -86,6 +92,14 @@ impl PhoneApp {
     /// It draws and reads its input itself. The home screen stays as it is until `close`, or until
     /// the player's input reaches the home again.
     pub const OVERLAY: u32 = 4;
+    /// The phone is on its side while the app is open: the screen is [`SCREEN_HEIGHT`] wide and
+    /// [`SCREEN_WIDTH`] high. With neither this nor [`PhoneApp::ROTATES`] it is upright. Once the app
+    /// is closed it is as the player held it before.
+    pub const LANDSCAPE: u32 = 8;
+    /// The player can turn the phone while the app is open, with the key they set for it or a pad's
+    /// right stick pressed, and it stays so once the app is closed. The app opens the way they hold the
+    /// phone, or on its side with [`PhoneApp::LANDSCAPE`].
+    pub const ROTATES: u32 = 16;
 }
 
 /// What the phone is doing; laid out as `pengvin_phone_state_t`.
@@ -94,7 +108,7 @@ impl PhoneApp {
 pub struct PhoneState {
     /// `size_of::<PhoneState>()`, set by the caller.
     pub size: u32,
-    /// [`PhoneState::HOME`], [`PhoneState::FREE`].
+    /// [`PhoneState::HOME`], [`PhoneState::FREE`], [`PhoneState::LANDSCAPE`].
     pub flags: u32,
     /// The id of the tile that has the focus, or 0.
     pub selected: u32,
@@ -110,6 +124,8 @@ impl PhoneState {
     pub const HOME: u32 = 1;
     /// The home screen takes the player's input.
     pub const FREE: u32 = 2;
+    /// The phone is on its side, or on its way there.
+    pub const LANDSCAPE: u32 = 4;
 }
 
 /// A tile of the phone; laid out as `pengvin_phone_tile_t`.
@@ -138,6 +154,9 @@ impl PhoneTile {
     pub const MARK: u32 = 8;
     /// It is on one of the rows that show.
     pub const SHOWN: u32 = 16;
+    /// It has a layout for the phone on its side, as the title's apps and folders do. The phone is
+    /// upright while an app without one is open, and then as the player held it.
+    pub const LANDSCAPE: u32 = 32;
 
     pub fn name(&self) -> &str {
         let end = self.name.iter().position(|&b| b == 0);
@@ -161,7 +180,7 @@ pub struct PhoneApi {
     pub prepare: unsafe extern "C" fn(ctx: usize) -> bool,
     /// Adds an app, or changes this mod's app of the same key. Everything is copied. Its id, never
     /// another app's in this run; or 0 if refused: a bad `size`, flag, key, name or icon, something
-    /// reserved, 64 apps already, 128 icons or 65536 names in this run from every mod together, or a
+    /// reserved, 65536 names in this run or 128 icons no app has any more from every mod together, or a
     /// phone not made ready while the mod loaded. A call under way on the script thread as an app
     /// changes can still end with what it was.
     pub add: unsafe extern "C" fn(ctx: usize, app: *const PhoneApp) -> u32,
@@ -169,11 +188,14 @@ pub struct PhoneApi {
     /// once from inside one; none starts from then on. Not under a lock its callbacks wait for. All
     /// go when the mod shuts down.
     pub remove: unsafe extern "C" fn(ctx: usize, id: u32) -> bool,
-    /// Sets [`PhoneApp::LOCKED`] and [`PhoneApp::MARK`] of one of this mod's apps. False for a flag
-    /// that is none.
+    /// Sets [`PhoneApp::LOCKED`] and [`PhoneApp::MARK`] of one of this mod's apps: each it leaves out
+    /// is off. The other flags are ignored: `add` with the same key changes those. While the app is
+    /// open that turns the phone at once as they say, but with [`PhoneApp::ROTATES`] leaves it as it is.
+    /// False for a flag that is none.
     pub mark: unsafe extern "C" fn(ctx: usize, id: u32, flags: u32) -> bool,
-    /// Shows [`SCREEN_WIDTH`] by [`SCREEN_HEIGHT`] RGBA pixels, rows packed, while this mod's app
-    /// `id` has the screen. Copied. False when it has not, or `len` is another.
+    /// Shows [`SCREEN_WIDTH`] by [`SCREEN_HEIGHT`] RGBA pixels, or the other way round while the phone
+    /// is on its side for the app, rows packed, while this mod's app `id` has the screen. Copied.
+    /// False when it has not, or `len` is another.
     pub paint: unsafe extern "C" fn(ctx: usize, id: u32, rgba: *const u8, len: usize) -> bool,
     /// Opens this mod's app `id` as if the player chose it, at the home's next frame. False unless
     /// the home takes input, or for one that is locked or opens the title's.
@@ -226,6 +248,8 @@ pub trait App: Send + Sync + 'static {
         false
     }
     fn wheel(&self, _notches: i32) {}
+    /// See [`PhoneApp::on_rotated`].
+    fn rotated(&self, _landscape: bool) {}
     /// One `CLOSED_*`.
     fn closed(&self, _why: u32) {}
 }
@@ -242,7 +266,8 @@ pub struct Listing<'a> {
     pub title_icon: u64,
     /// See [`PhoneApp::title_app`].
     pub title_app: u32,
-    /// [`PhoneApp::LOCKED`], [`PhoneApp::MARK`], [`PhoneApp::OVERLAY`].
+    /// [`PhoneApp::LOCKED`], [`PhoneApp::MARK`], [`PhoneApp::OVERLAY`], [`PhoneApp::LANDSCAPE`],
+    /// [`PhoneApp::ROTATES`].
     pub flags: u32,
 }
 
@@ -271,6 +296,11 @@ unsafe extern "C" fn wheel<A: App>(user: usize, notches: i32) {
     // SAFETY: as above.
     let app = unsafe { &*(user as *const A) };
     let _ = catch_unwind(AssertUnwindSafe(|| app.wheel(notches)));
+}
+unsafe extern "C" fn rotated<A: App>(user: usize, landscape: bool) {
+    // SAFETY: as above.
+    let app = unsafe { &*(user as *const A) };
+    let _ = catch_unwind(AssertUnwindSafe(|| app.rotated(landscape)));
 }
 unsafe extern "C" fn closed<A: App>(user: usize, why: u32) {
     // SAFETY: as above.
@@ -310,6 +340,7 @@ impl Phone<'_> {
             on_wheel: Some(wheel::<A>),
             on_closed: Some(closed::<A>),
             user: user as usize,
+            on_rotated: Some(rotated::<A>),
         };
         // SAFETY: `desc` and what it lends live across the call; the host copies them.
         let id = unsafe { (self.api.add)(self.api.ctx, &desc) };

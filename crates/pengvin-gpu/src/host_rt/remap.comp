@@ -20,6 +20,8 @@ layout(push_constant, std430) uniform Args {
     uint mask;
     uint passthrough;
     uint nearRadius;
+    uint room;
+    uint pad;
 } pc;
 
 bool lookup(uvec2 address, out uvec2 mapped) {
@@ -67,9 +69,16 @@ bool culled(uint flags, vec4 x, vec4 y, vec4 z) {
 
 void main() {
     uint index = gl_GlobalInvocationID.x;
-    if (index >= pc.count) return;
-    Instance src = Instance(pc.src + 64ul * index);
+    if (index >= max(pc.count, pc.room)) return;
     Instance dst = Instance(pc.dst + 64ul * index);
+    if (index >= pc.count) {
+        dst.x = uvec4(0);
+        dst.y = uvec4(0);
+        dst.z = uvec4(0);
+        dst.info = uvec4(0);
+        return;
+    }
+    Instance src = Instance(pc.src + 64ul * index);
     uvec4 x = src.x, y = src.y, z = src.z, info = src.info;
     vec4 a = uintBitsToFloat(x), b = uintBitsToFloat(y), c = uintBitsToFloat(z);
     Stats stats = Stats(pc.stats);

@@ -117,6 +117,47 @@ pub(super) fn clamp_i64_to_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+fn chinese() -> bool {
+    pengvin_core::hud::menu_zh_cn()
+}
+
+fn mod_label(text: &str) -> &str {
+    if !chinese() {
+        return text;
+    }
+    match text {
+        "Conflicts" => "快捷键冲突",
+        "Conflicts  —  None" => "无快捷键冲突",
+        "No hotkey conflicts detected." => "未检测到快捷键冲突。",
+        "Mods" => "模组",
+        "Select to configure this mod." => "选择此项可配置该模组。",
+        "Hotkey Conflicts" => "快捷键冲突",
+        "Back to Mods" => "返回模组列表",
+        "Return to the Mods list (or press Esc / B)." => "返回模组列表，也可按 Esc 或手柄返回键。",
+        "No hotkey conflicts" => "无快捷键冲突",
+        "All mod hotkeys are conflict-free." => "所有模组的快捷键均无冲突。",
+        "Hotkeys" => "快捷键",
+        "Settings" => "设置",
+        "lobo claus" => "圣诞企鹅洛博",
+        "Lobo Claus" => "圣诞企鹅洛博",
+        "They say a snowman near you would do anything for a cookie." => {
+            "听说附近有个雪人，为了一块饼干什么都愿意做。"
+        }
+        "Press a key combo or gamepad buttons. Esc cancels, Backspace or Delete unbinds." => {
+            "请按下组合键或手柄按键。按 Esc 取消，按退格键或 Delete 解除绑定。"
+        }
+        "Select to rebind. While capturing, Backspace or Delete unbinds." => {
+            "选择此项可重新绑定。等待输入时，按退格键或 Delete 解除绑定。"
+        }
+        "Unbound" => "未绑定",
+        "On" => "开",
+        "Off" => "关",
+        "Auto" => "自动",
+        "Default" => "默认",
+        _ => text,
+    }
+}
+
 fn mod_text_hash(text: &str) -> u32 {
     let bytes = if text.as_bytes().contains(&0) {
         intern(&text.replace('\0', ""))
@@ -153,32 +194,48 @@ pub(super) fn mod_config_kind(sid: u32) -> Option<ConfigKind> {
 
 fn format_mod_hotkey_title_with_prefix(mod_prefix: Option<&str>, hk: &ModHotkeyRow) -> String {
     let name = match mod_prefix {
-        Some(prefix) => format!("{prefix}: {}", hk.label),
-        None => hk.label.clone(),
+        Some(prefix) => format!("{}: {}", mod_label(prefix), mod_label(&hk.label)),
+        None => mod_label(&hk.label).to_owned(),
     };
     if hk.capturing {
-        format!("{name}  —  Press a key...")
+        if chinese() {
+            format!("{name}  —  请按键…")
+        } else {
+            format!("{name}  —  Press a key...")
+        }
     } else if !hk.conflicts.is_empty() {
-        format!("{name}  —  {} [Conflict]", hk.combined_display)
+        if chinese() {
+            format!("{name}  —  {} [冲突]", mod_label(&hk.combined_display))
+        } else {
+            format!("{name}  —  {} [Conflict]", hk.combined_display)
+        }
     } else {
-        format!("{name}  —  {}", hk.combined_display)
+        format!("{name}  —  {}", mod_label(&hk.combined_display))
     }
 }
 
 fn format_mod_hotkey_desc(hk: &ModHotkeyRow) -> String {
     if hk.capturing {
-        return "Press a key combo or gamepad buttons. Esc cancels, Backspace or Delete unbinds.".to_owned();
+        return mod_label("Press a key combo or gamepad buttons. Esc cancels, Backspace or Delete unbinds.").to_owned();
     }
     let mut parts = Vec::new();
     let desc = hk.description.trim();
     if !desc.is_empty() {
-        parts.push(desc.to_owned());
+        parts.push(mod_label(desc).to_owned());
     }
-    parts.push(format!("Keyboard: {} | Gamepad: {}", hk.key_display, hk.pad_display));
+    parts.push(if chinese() {
+        format!("键盘：{} | 手柄：{}", mod_label(&hk.key_display), mod_label(&hk.pad_display))
+    } else {
+        format!("Keyboard: {} | Gamepad: {}", hk.key_display, hk.pad_display)
+    });
     if !hk.conflicts.is_empty() {
-        parts.push(format!("Conflicts with: {}", hk.conflicts.join(", ")));
+        parts.push(if chinese() {
+            format!("冲突项：{}", hk.conflicts.join("、"))
+        } else {
+            format!("Conflicts with: {}", hk.conflicts.join(", "))
+        });
     }
-    parts.push("Select to rebind. While capturing, Backspace or Delete unbinds.".to_owned());
+    parts.push(mod_label("Select to rebind. While capturing, Backspace or Delete unbinds.").to_owned());
     parts.join("\n")
 }
 
@@ -581,46 +638,58 @@ pub(super) unsafe fn fill(base: usize, items: usize) {
                 .flat_map(|s| s.hotkeys.iter())
                 .filter(|hk| !hk.conflicts.is_empty())
                 .count();
-            let sec_conflicts = get_sec(mod_text_hash("Conflicts"), 1000);
+            let sec_conflicts = get_sec(mod_text_hash(mod_label("Conflicts")), 1000);
             if conflict_count > 0 {
-                let title = mod_text_hash(&format!("Conflicts ({conflict_count})"));
-                let desc = mod_text_hash(&format!(
-                    "{conflict_count} conflicting hotkey(s) detected.\nSelect to view and fix only conflicting hotkeys."
-                ));
+                let title = mod_text_hash(&format!("{} ({conflict_count})", mod_label("Conflicts")));
+                let desc = mod_text_hash(&if chinese() {
+                    format!("检测到 {conflict_count} 个快捷键冲突。\n选择此项可查看并解决冲突。")
+                } else {
+                    format!(
+                        "{conflict_count} conflicting hotkey(s) detected.\nSelect to view and fix only conflicting hotkeys."
+                    )
+                });
                 push(sec_conflicts, action_item(title, desc, ACT_MOD_NAV_CONFLICTS, None));
             } else {
-                let title = mod_text_hash("Conflicts  —  None");
-                let desc = mod_text_hash("No hotkey conflicts detected.");
+                let title = mod_text_hash(mod_label("Conflicts  —  None"));
+                let desc = mod_text_hash(mod_label("No hotkey conflicts detected."));
                 push(sec_conflicts, action_item(title, desc, 0, Some(desc)));
             }
 
-            let sec_mods = get_sec(mod_text_hash("Mods"), 900);
+            let sec_mods = get_sec(mod_text_hash(mod_label("Mods")), 900);
             tab().order = sections.iter().map(|s| s.mod_id.clone()).collect();
             for (idx, section) in sections.iter().enumerate() {
-                let title = mod_text_hash(&section.mod_name);
+                let title = mod_text_hash(mod_label(&section.mod_name));
                 let mod_conflicts = section
                     .hotkeys
                     .iter()
                     .filter(|hk| !hk.conflicts.is_empty())
                     .count();
                 let mut desc_parts = Vec::new();
-                desc_parts.push(format!(
-                    "{} hotkey(s), {} setting(s).",
-                    section.hotkeys.len(),
-                    section.configs.len()
-                ));
+                desc_parts.push(if chinese() {
+                    format!("{} 个快捷键，{} 项设置。", section.hotkeys.len(), section.configs.len())
+                } else {
+                    format!(
+                        "{} hotkey(s), {} setting(s).",
+                        section.hotkeys.len(),
+                        section.configs.len()
+                    )
+                });
                 if mod_conflicts > 0 {
-                    desc_parts.push(format!("{mod_conflicts} hotkey conflict(s)."));
+                    desc_parts.push(if chinese() {
+                        format!("{mod_conflicts} 个快捷键冲突。")
+                    } else {
+                        format!("{mod_conflicts} hotkey conflict(s).")
+                    });
                 }
-                desc_parts.push("Select to configure this mod.".to_owned());
+                desc_parts.push(mod_label("Select to configure this mod.").to_owned());
                 let desc = mod_text_hash(&desc_parts.join("\n"));
                 push(sec_mods, action_item(title, desc, mod_nav_open_hash(idx), None));
             }
         }
         ModsView::Conflicts => {
-            let sec = get_sec(mod_text_hash("Hotkey Conflicts"), 1000);
-            let back_title = mod_text_hash("Back to Mods");
-            let back_desc = mod_text_hash("Return to the Mods list (or press Esc / B).");
+            let sec = get_sec(mod_text_hash(mod_label("Hotkey Conflicts")), 1000);
+            let back_title = mod_text_hash(mod_label("Back to Mods"));
+            let back_desc = mod_text_hash(mod_label("Return to the Mods list (or press Esc / B)."));
             push(sec, action_item(back_title, back_desc, ACT_MOD_NAV_BACK, None));
 
             let mut conflicting: Vec<(String, &ModHotkeyRow)> = sections
@@ -639,8 +708,8 @@ pub(super) unsafe fn fill(base: usize, items: usize) {
                     .then_with(|| a.label.cmp(&b.label))
             });
             if conflicting.is_empty() {
-                let empty_title = mod_text_hash("No hotkey conflicts");
-                let empty_desc = mod_text_hash("All mod hotkeys are conflict-free.");
+                let empty_title = mod_text_hash(mod_label("No hotkey conflicts"));
+                let empty_desc = mod_text_hash(mod_label("All mod hotkeys are conflict-free."));
                 push(sec, action_item(empty_title, empty_desc, 0, Some(empty_desc)));
             } else {
                 for (mod_name, hk) in conflicting {
@@ -650,23 +719,23 @@ pub(super) unsafe fn fill(base: usize, items: usize) {
         }
         ModsView::Mod(target_id) => {
             if let Some(section) = sections.into_iter().find(|s| s.mod_id == target_id) {
-                let sec_head = get_sec(mod_text_hash(&section.mod_name), 1000);
-                let back_title = mod_text_hash("Back to Mods");
-                let back_desc = mod_text_hash("Return to the Mods list (or press Esc / B).");
+                let sec_head = get_sec(mod_text_hash(mod_label(&section.mod_name)), 1000);
+                let back_title = mod_text_hash(mod_label("Back to Mods"));
+                let back_desc = mod_text_hash(mod_label("Return to the Mods list (or press Esc / B)."));
                 push(sec_head, action_item(back_title, back_desc, ACT_MOD_NAV_BACK, None));
 
                 if !section.hotkeys.is_empty() {
-                    let sec_hk = get_sec(mod_text_hash("Hotkeys"), 950);
+                    let sec_hk = get_sec(mod_text_hash(mod_label("Hotkeys")), 950);
                     for hk in &section.hotkeys {
                         push_hotkey_row(sec_hk, None, hk);
                     }
                 }
 
                 if !section.configs.is_empty() {
-                    let sec_cfg = get_sec(mod_text_hash("Settings"), 900);
+                    let sec_cfg = get_sec(mod_text_hash(mod_label("Settings")), 900);
                     for cfg in section.configs {
-                        let title = mod_text_hash(&cfg.label);
-                        let desc = mod_text_hash(&cfg.description);
+                        let title = mod_text_hash(mod_label(&cfg.label));
+                        let desc = mod_text_hash(mod_label(&cfg.description));
                         let sid = SID_MOD_CONFIG_BASE + cfg.id;
                         let item = match cfg.kind {
                             ConfigKind::Bool { value, .. } => bool_item(title, desc, Source::Mod(sid), value, None),
@@ -687,7 +756,7 @@ pub(super) unsafe fn fill(base: usize, items: usize) {
                             ConfigKind::Choice { value, options, .. } => {
                                 let last = options.len().saturating_sub(1) as i32;
                                 let val = (value as i32).clamp(0, last);
-                                tab().choices.insert(sid, options.iter().map(|opt| intern(opt)).collect());
+                                tab().choices.insert(sid, options.iter().map(|opt| intern(mod_label(opt))).collect());
                                 int_item(title, desc, Source::Mod(sid), [val, 0, last, 1], None)
                             }
                             ConfigKind::Button => action_item(title, desc, mod_button_action_hash(cfg.id), None),

@@ -57,6 +57,7 @@
 *.cso
 *.spv
 *.wav
+!/mods/lobo-claus/sounds/*.wav
 *.xma
 *.ogg
 *.opus

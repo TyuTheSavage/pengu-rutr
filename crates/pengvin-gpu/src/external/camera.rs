@@ -1,4 +1,4 @@
-use super::{constants, upscaler_dispatches, words};
+use super::{buffer, upscaler_dispatches, words};
 use crate::vk::ffi::VkImage;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -61,7 +61,12 @@ impl Views {
 }
 
 fn read(table: u32) -> Option<(Pose, f32, [f32; 2])> {
-    let data = words::<52>(constants(table, 9)?)?.map(f32::from_bits);
+    const WORDS: usize = 52;
+    let (constants, bytes) = buffer(table, 9)?;
+    if bytes < WORDS as u64 * 4 {
+        return None;
+    }
+    let data = words::<WORDS>(constants)?.map(f32::from_bits);
     if !data.iter().all(|v| v.is_finite())
         || data[12..16] != [0.0, 0.0, 0.0, 1.0]
         || data[16] <= 0.0

@@ -21,8 +21,8 @@ pub struct Row {
 }
 
 pub struct View {
-    pub rows: [Row; 3],
-    pub selected: usize,
+    pub rows: Vec<Row>,
+    pub selected: Option<usize>,
 }
 
 pub(crate) fn on() -> bool {
@@ -85,6 +85,16 @@ fn label(source: u32, fallback: &'static str) -> &'static str {
 }
 
 pub fn view() -> Option<View> {
+    if super::eases_triggers(super::capture()) {
+        if super::pad_first() {
+            return None;
+        }
+        let row = |(source, name)| {
+            let level = super::drill::level(source);
+            Row { label: label(source, name), percent: (level * 100.0).round() as u8, held: level > 0.0 }
+        };
+        return Some(View { rows: TRIGGERS.into_iter().rev().map(row).collect(), selected: None });
+    }
     if !on() {
         return None;
     }
@@ -94,11 +104,11 @@ pub fn view() -> Option<View> {
     }
     let [(right, right_name), (left, left_name)] = TRIGGERS;
     Some(View {
-        rows: [
+        rows: vec![
             Row { label: "Move", percent: percent(MOVE), held: held[MOVE] },
             Row { label: label(right, right_name), percent: percent(1), held: held[1] },
             Row { label: label(left, left_name), percent: percent(2), held: held[2] },
         ],
-        selected: SELECTED.load(Ordering::Relaxed),
+        selected: Some(SELECTED.load(Ordering::Relaxed)),
     })
 }

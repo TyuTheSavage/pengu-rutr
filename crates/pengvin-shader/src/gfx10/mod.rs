@@ -12,6 +12,7 @@ pub(crate) mod effects;
 pub mod exec;
 mod fields;
 mod opcodes;
+pub mod loads;
 pub mod samplers;
 pub(crate) mod sp3;
 

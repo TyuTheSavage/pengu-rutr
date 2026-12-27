@@ -1,0 +1,626 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "nvk.glsl"
+
+layout(local_size_x = 8, local_size_y = 4) in;
+
+layout(push_constant, std430) uniform Inputs {
+    uint p[64];
+} root;
+
+layout(constant_id = 0) const uint LINEAR = 0u;
+layout(constant_id = 1) const uint BORDERED = 0u;
+
+#define scene root.p[4]
+#define pass root.p[5]
+#define row(c, at) uintBitsToFloat(card4(c, at, 16u))
+#define one(c, at) uintBitsToFloat(card1(c, at))
+#define two(c, at) uintBitsToFloat(card2(c, at, 4u))
+#define four(c, at) uintBitsToFloat(card4(c, at, 4u))
+
+#define both(a, b) all(bvec2(a, b))
+#define pick(c, a, b) mix(b, a, c)
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+
+void write1(uint image, ivec2 at, uint bits) {
+    uint none;
+    moduleWrite2U(DIM_2D | PLACED, image, at.x, at.y, bits, none, none, none);
+}
+
+void write3(uint image, ivec2 at, vec3 color) {
+    float none;
+    moduleWrite2F(DIM_2D | PLACED, image, at.x, at.y, color.x, color.y, color.z, none);
+}
+
+vec3 octahedral(vec2 code) {
+    vec3 n = vec3(code, 1.0 - abs(code.x) - abs(code.y));
+    float fold = min(n.z, 0.0);
+    n.xy += uintBitsToFloat(floatBitsToUint(vec2(fold)) ^ floatBitsToUint(n.xy) & 0x80000000u);
+    return n * inversesqrt(dot(n, n));
+}
+
+vec3 normalOf(vec3 bytes) {
+    uint low = uint(fma(bytes.x, 255.0, bytes.y * 65280.0) + 0.5), high = uint(bytes.z * 255.0 + 0.5);
+    return octahedral(fma(vec2(low & 4095u, high << 4 | low >> 12), vec2(0.000488400517), vec2(-1.0)));
+}
+
+float randomOf(uint seed) {
+    const uint m = 0xc083c5u;
+    uint h = m * (seed & 0xffffffu) + 0x3c6ef35fu;
+    h = m * ((h ^ (h >> 12)) & 0xffffffu) + 0x4cdf5a75u;
+    h = m * ((h ^ (h >> 12)) & 0xffffffu) + 0x61c88639u;
+    return float((h ^ (h >> 12)) & 0xffffffu) * 5.9604645e-8;
+}
+
+struct Pixel {
+    vec3 normal;
+    float bias;
+    vec3 plane;
+    float height;
+    vec4 place;
+    float depth;
+    float fade;
+    uint seed;
+};
+
+struct Probe {
+    float weight;
+    float alignment;
+    float apart;
+    float depth;
+    uint word;
+};
+
+uint64_t probesAt, lightsAt;
+uint probesSize, lightsSize;
+#define probes Bytes(probesAt, probesSize)
+#define lights Bytes(lightsAt, lightsSize)
+#define PLANE 707.10678
+#define SPREAD 1.6986436
+
+Probe weigh(Pixel p, uint id, bool inside) {
+    uvec3 record = moduleLoad3(probesAt, id * 12u, inside, 0u, 4u, 0u);
+    float depth = uintBitsToFloat(record.y);
+    vec2 at = vec2(record.x & 0x1fffu, record.x & 0x3ffe000u);
+    vec3 n = vec3(uintBitsToFloat(uvec2(record.z & 0xffu | 0x4b000000u, record.z & 0xff00u | 0x47000000u)) - vec2(8388736.0, 32895.5),
+        uintBitsToFloat(record.z >> 8 & 0xff00u | 0x47000000u) - 32895.5);
+    float along = fma(n.z, p.normal.z, fma(n.y, p.normal.y, fma(n.x, p.normal.x, 0.5 * p.normal.x)));
+    float size = fma(n.z, n.z, fma(n.y, n.y, fma(n.x, n.x, n.x)));
+    float alignment = max(along * inversesqrt(size), 0.0);
+    vec2 off = fma(at, p.place.xy, p.place.zw);
+    float above = fma(depth, fma(at.x, p.plane.x, fma(at.y, p.plane.y, p.plane.z)), -p.height);
+    float apart = depth - p.depth;
+    float weight = alignment * alignment * exp2(-fma(off.x, off.x, fma(off.y, off.y, above * above))) * sat(fma(-abs(apart), p.fade, 1.0));
+    return Probe(weight, alignment, apart, depth, record.x);
+}
+
+bool within(uint id) { return id * 12u < max(probesSize, 11u) - 11u; }
+bool liveOf(Probe p) { return p.depth >= 0.0; }
+float scoreOf(Probe p) { return pick(liveOf(p), max(p.alignment, 0.5) * recip(1.0 + abs(p.apart)), 0.0); }
+
+struct Choice {
+    uvec4 ids;
+    vec4 weights;
+    float total;
+    float best;
+    uint nearest;
+    uint chosen;
+};
+
+void walk(Pixel p, ivec2 base, vec2 center, ivec2 grid, uint layer, int layers, inout Choice c) {
+    [[dont_unroll]] for (int step = 0; step < 6; ++step) {
+        ivec2 cell = base + ivec2(step >> 1, step & 1);
+        if (step > 3) {
+            if (c.total != 0.0) break;
+            vec2 rem = (0.5 - center) + floor(center);
+            ivec2 toward = ivec2(greaterThan(rem, vec2(0.0))) - ivec2(lessThan(rem, vec2(0.0)));
+            cell = ivec2(center) + (step == 4 ? ivec2(toward.x, 0) : ivec2(0, toward.y));
+        }
+        cell = clamp(cell, ivec2(0), grid - 1);
+        uint id = uint(cell.y * grid.x + cell.x);
+        [[dont_unroll]] for (int k = 0; k < layers; ++k) {
+            Probe probe = weigh(p, id, within(id));
+            if (!liveOf(probe)) break;
+            float score = scoreOf(probe);
+            if (c.best < score) {
+                c.best = score;
+                c.nearest = id;
+            }
+            if (probe.weight > 0.0) {
+                c.total += probe.weight;
+                float r = randomOf(id + p.seed);
+                c.chosen = pick(r < probe.weight * (1.0 / c.total), id, c.chosen);
+                int slot = 0;
+                float least = c.weights.x;
+                if (c.weights.y < least) { slot = 1; least = c.weights.y; }
+                if (c.weights.z < least) { slot = 2; least = c.weights.z; }
+                if (c.weights.w < least) { slot = 3; least = c.weights.w; }
+                if (least < exp2(log2(r) * (1.0 / probe.weight))) {
+                    bvec4 here = equal(ivec4(slot), ivec4(0, 1, 2, 3));
+                    c.ids = mix(c.ids, uvec4(id), here);
+                    c.weights = mix(c.weights, vec4(probe.weight), here);
+                }
+            }
+            if (int(probe.word) >= 0) break;
+            id += layer;
+        }
+    }
+}
+
+struct Basis {
+    f16vec2 flatDeep;
+    f16vec2 yz;
+    f16vec2 xzyz;
+    f16vec2 zx;
+    f16vec2 xyd;
+};
+
+#define halves(a, b) unpackFloat2x16(packHalf2x16(vec2(a, b)))
+
+Basis basisOf(vec3 n, float cone) {
+    float c2 = cone * cone, a0 = 1.0 - c2;
+    float a1 = 0.4886025 * fma(-c2, cone, 1.0), a2 = fma(3.0, fma(-c2, c2, 1.0), -2.0 * a0);
+    float k = a2 * 0.8580855, m = a1 * 2.0943952, kx = k * n.x;
+    float x = m * n.x, y = m * n.y, z = m * n.z, xy = kx * n.y, d = a2 * 0.42904276 * fma(n.x, n.x, -n.y * n.y);
+    return Basis(halves(0.886227 * a0, a2 * fma(0.7431239 * n.z, n.z, -0.24770796)), halves(y, z), halves(kx * n.z, k * n.y * n.z), halves(z, x), halves(xy, d));
+}
+
+struct Light {
+    f16vec2 rg;
+    float16_t b;
+};
+
+Light lightOf(Basis s, uint id, bool live) {
+    uint at = id * 56u;
+    live = both(live, holds(lights, at, 56u));
+#define twin(k) moduleLoad2(lightsAt, at, live, (k) * 8u, 8u, 0u)
+    uvec2 q0 = twin(0u), q1 = twin(1u), q2 = twin(2u), q3 = twin(3u), q4 = twin(4u), q5 = twin(5u), q6 = twin(6u);
+#undef twin
+#define half2(w) unpackFloat2x16(w)
+    f16vec2 b0 = half2(q0.y), b1 = half2(q1.y), b3 = half2(q3.y), b4 = half2(q4.y);
+    f16vec2 rg = half2(q0.x) * s.flatDeep.xx;
+    rg = fma(half2(q1.x), s.yz.xx, rg);
+    rg = fma(half2(q2.x), s.yz.yy, rg);
+    rg = fma(half2(q3.x), s.xzyz.xx, rg);
+    rg = fma(half2(q4.x), s.xzyz.yy, rg);
+    rg = fma(half2(q5.x), s.xyd.xx, rg);
+    rg = fma(half2(q6.x), s.flatDeep.yy, rg);
+    rg = fma(f16vec2(b0.y, b1.y), s.zx.yy, rg);
+    rg = fma(f16vec2(b3.y, b4.y), s.xyd.yy, rg);
+    f16vec2 rest = fma(half2(q5.y), s.xyd, half2(q2.y) * s.zx);
+    float16_t b = fma(b0.x, s.flatDeep.x, rest.x + rest.y);
+    b = fma(b1.x, s.yz.x, b);
+    b = fma(b3.x, s.xzyz.x, b);
+    b = fma(b4.x, s.xzyz.y, b);
+    b = fma(half2(q6.y).x, s.flatDeep.y, b);
+#undef half2
+    return Light(max(rg, f16vec2(0.0hf)), max(b, 0.0hf));
+}
+
+uint packLight(vec3 rgb) {
+    vec3 c = clamp(rgb, 0.0, 65408.0);
+    float peak = max(max(c.x, c.y), max(c.z, 1.5258789e-5));
+    uint bias = (floatBitsToUint(peak) + 0x7804000u) & 0x7f800000u;
+    uvec3 bits = floatBitsToUint(c + uintBitsToFloat(bias));
+    return (bias << 4) + 0x10000000u | bits.z << 18 | bits.y << 9 | bits.x & 511u;
+}
+
+#ifdef FINAL_GATHER_TRANSMISSION
+struct Transmission {
+    bool enabled;
+    bool attenuate;
+    float blend;
+    vec3 gain;
+};
+
+Transmission transmission(ivec2 cell, uint surface, uint classes, uint opacities, uint profiles, uint covers, uvec2 choices, Bytes curves) {
+    const Transmission disabled = Transmission(false, false, 0.0, vec3(0.0));
+    if ((surface & 7u) == 4u || (surface & 3u) == 1u) return disabled;
+    uint id = uint(255.0 * fetch2F(classes, cell).w) & 31u;
+    const uint eligible = 0x181c18bcu;
+    const uint unconditional = 0x181c00a0u;
+    uint material = 1u << id;
+    if ((eligible & material) == 0u) return disabled;
+    float opacity = fetch2F(opacities, cell).w;
+    if ((unconditional & material) == 0u && !(0.0 < opacity)) return disabled;
+    vec3 gain = vec3(0.0);
+    if (id == 19u) {
+        vec4 profile = fetch2F(profiles, cell);
+        uint tag = (uint(255.0 * profile.w) << 8) + uint(255.0 * profile.z);
+        uint at = (tag > 32767u ? choices.x : choices.y) * 48u;
+        vec3 radii = 0.001 * uintBitsToFloat(load3(curves, at, 16u, 16u));
+        if (0.0 < max(radii.x, max(radii.y, radii.z))) {
+            vec3 curve = uintBitsToFloat(load3(curves, at, 36u, 4u));
+            float t = exp2(curve.x * log2(1.0 - opacity));
+            float n = -0.4808984 * fma(curve.z - curve.y, t, curve.y);
+            vec3 e = exp2(vec3(n) * (1.0 / max(vec3(0.0001), radii)));
+            gain = 0.25 * e * fma(e, e, vec3(3.0));
+        }
+    } else {
+        if (id == 27u) opacity = float(bitfieldExtract(uint(255.0 * opacity), 4, 4)) * 0.06666667;
+        else if (id != 5u) opacity = max(opacity, 0.0);
+        opacity = sat((1.0 - fetch2F(covers, cell).y) * opacity);
+        if (0.0 < 0.2 * opacity) {
+            float u = sat(2.0 * opacity);
+            float e = exp2(recip(max(0.0001, 0.2 * opacity)) * fma(0.09137069 * u, u, -0.09617967));
+            gain = vec3(0.25 * e * fma(e, e, 3.0));
+        }
+    }
+    return Transmission(true, (surface & 7u) == 3u, sat(2.0 * opacity), gain);
+}
+
+vec3 mantissas(uint word) { return vec3(word & 511u, bitfieldExtract(word, 9, 9), bitfieldExtract(word, 18, 9)); }
+
+vec3 gatherTransmission(uvec3 cells, uvec4 ids, vec4 weights) {
+    vec3 color = vec3(0.0);
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        if (weights[k] > 0.0) {
+            uint word = texelU(cells, ids[k]).x;
+            color = fma(vec3(ldexp(weights[k], int(word >> 27) - 24)), mantissas(word), color);
+        }
+    }
+    return color;
+}
+#endif
+
+void main() {
+    Card s = cardOf(tableRow(pass, 0x240u), 16u), b0 = cardOf(tableRow(pass, 0x220u), 16u), b11 = cardOf(tableRow(scene, 0xf60u), 16u);
+    Card view = cardOf(tableRow(pass, 0x60u), 16u), t13 = cardOf(tableRow(scene, 0x3e0u), 16u), t92 = cardOf(tableRow(scene, 0x2e0u), 4u);
+    Card t12 = cardOf(tableRow(scene, 0x380u), 4u);
+    Bytes found = bytesOf(tableRow(scene, 0x460u), 4u), lit = bytesOf(tableRow(scene, 0x420u), 8u);
+    probesAt = found.base;
+    probesSize = found.size;
+    lightsAt = lit.base;
+    lightsSize = lit.size;
+    uvec4 s1f = card4(s, 0x1f0u, 16u);
+    vec4 s10 = row(s, 0x10u), s20 = row(s, 0x20u);
+    bool packed = floatBitsToUint(s20.w) != 0u;
+    seat(planes, scene, 0xac0u);
+    seat(others, scene, 0xbc0u);
+    seat(tiles, scene, 0x700u);
+    seat(stencils, scene, 0x740u);
+    seat(bends, scene, 0xc80u);
+    seat(heights, scene, 0x680u);
+    seat(covers, scene, 0xd60u);
+    seat(skies, scene, 0xb80u);
+    seat(normals, pass, 0xa0u);
+    seat(masks, pass, 0x100u);
+    seat(glosses, pass, 0x160u);
+    seat(colors, pass, packed ? 0x1e0u : 0x1c0u);
+    seat(sheens, pass, 0x180u);
+    if (((planesFlaw | othersFlaw | tilesFlaw | stencilsFlaw | bendsFlaw | heightsFlaw | coversFlaw | skiesFlaw | normalsFlaw | masksFlaw | glossesFlaw | colorsFlaw | sheensFlaw) & FLAWED) != 0u) {
+        mend(planes);
+        mend(others);
+        mend(tiles);
+        mend(stencils);
+        mend(bends);
+        mend(heights);
+        mend(covers);
+        mend(skies);
+        mend(normals);
+        mend(masks);
+        mend(glosses);
+        mend(colors);
+        mend(sheens);
+    }
+    uvec3 noise = tableTexels(scene, 0x600u), counts = tableTexels(scene, 0x5c0u), marks = tableTexels(pass, 0x0u);
+    uvec2 covered = card2(b11, 0x9d8u, 4u);
+    vec4 grid = four(view, 0x44u), v1 = row(view, 0x10u), v2 = row(view, 0x20u);
+    vec3 dx = vec3(v1.x, v1.w, v2.z), dy = vec3(v1.y, v2.x, v2.w), origin = vec3(v1.z, v2.y, one(view, 0x30u));
+    vec2 zp = two(view, 0x8u);
+    bool direct = (card1(s, 0x144u) & 1u) == 0u;
+    float jitter = one(s, 0x68u);
+    uvec3 cells = floatBitsToUint(four(t12, 0x700u)).yzw;
+    vec2 cellsF = vec2(cells.xy);
+    float spacing = float(cells.z), invSpacing = recip(spacing);
+#ifdef FINAL_GATHER_TRANSMISSION
+    float thin = one(s, 0xf8u);
+    uint classes = tableImage(scene, 0x8c0u), opacities = tableImage(scene, 0x9c0u), profiles = tableImage(scene, 0xe20u), shades = tableImage(scene, 0xbe0u);
+    uvec2 choices = card2(t13, 0x5e0u, 4u);
+    Bytes curves = bytesOf(tableRow(scene, 0x660u), 16u);
+    uvec3 through = tableTexels(pass, 0x80u);
+#endif
+
+    uint mode = s1f.z, group = gl_WorkGroupID.x, tile = group >> (mode != 0u ? 2u : 3u);
+#ifdef FINAL_GATHER_TRANSMISSION
+    uvec2 whole = (uvec2(grid.xy) + 15u) >> 4;
+    tile += whole.x * whole.y;
+#endif
+    uint corner = texelU(tableTexels(pass, 0x20u), tile).x;
+    uint right = corner + ((group & 1u) << 3) + gl_LocalInvocationID.x;
+    uint down = ((group & (mode != 0u ? 2u : 6u)) << 1) + gl_LocalInvocationID.y;
+    ivec2 pixel = ivec2(right & 0xffffu, mode == 0u ? (corner >> 16) + down : (down << 1) + (corner >> 16) + (right & 1u));
+    if (any(lessThan(s10.xy - 1.0, vec2(pixel)))) return;
+
+    float plain = fetch2F(planes, pixel).x;
+    bool empty = plain == 0.0;
+    if (min(covered.x, covered.y) != 0u) empty = any(bvec2(empty, fetch2U(tiles, pixel >> 4).x != 0u));
+    if (empty) {
+        write3(colors, pixel, vec3(0.0));
+        return;
+    }
+
+    vec2 uv = clamp(s10.zw * (vec2(pixel) + 0.5), 0.0, 1.0);
+    vec2 spot = grid.xy * uv;
+    uvec2 texel = uvec2(spot);
+    float raw = direct ? fetch2F(planes, ivec2(texel)).x : abs(fetch2F(others, ivec2(texel)).x);
+    uint stencil = fetch2U(stencils, ivec2(texel)).y;
+    vec4 surface = fetch2F(normals, pixel);
+    uint word = texelU(noise, (floatBitsToUint(s20.z) << 14) & 0x1c000u | (uint(pixel.y) << 7) & 0x3f80u | right & 0x7fu).x;
+    vec3 n = normalOf(surface.xyz);
+
+    Pixel p;
+    vec2 step2 = 2.0 * grid.zw;
+    float a = dot(dx, n), b = dot(dy, n);
+    vec3 plane = vec3(step2.x * a, -step2.y * b, fma(grid.z - 1.0, a, fma(1.0 - grid.w, b, dot(origin, n))));
+    float farther = zp.y + 1.0;
+    float depth = zp.x * recip(farther - raw), invDepth = recip(max(depth, 0.00001));
+    vec2 texelF = vec2(texel);
+    vec2 ndc = fma(texelF, vec2(step2.x, -step2.y), vec2(grid.z - 1.0, 1.0 - grid.w));
+    float height = depth * fma(texelF.x, plane.x, fma(texelF.y, plane.y, plane.z));
+
+    vec2 shake = fma(vec2(word & 255u, bitfieldExtract(word, 8, 8)), vec2(jitter * 0.0078125), vec2(jitter * -0.99609375));
+    p.seed = floatBitsToUint(fma(float(bitfieldExtract(word, 16, 8)), 0.00390625, 0.001953125));
+    uvec2 shaken = uvec2(fma(shake, vec2(spacing), spot));
+    float shakenRaw = direct ? fetch2F(planes, ivec2(shaken)).x : abs(fetch2F(others, ivec2(shaken)).x);
+    vec2 shakenF = vec2(shaken);
+    float strays = fma(zp.x * recip(farther - shakenRaw), fma(shakenF.x, plane.x, fma(shakenF.y, plane.y, plane.z)), -height) * invDepth;
+    float follow = fma(0.75, exp2(-10000.0 * strays * strays), 0.25);
+    vec2 center = fma(spot, vec2(invSpacing), follow * shake);
+
+    p.normal = n;
+    p.depth = depth;
+    p.fade = 1.3333334 * invDepth;
+    float steep = invDepth * PLANE;
+    p.plane = vec3(plane.x * steep, plane.y * (steep * 0.0001220703125), plane.z * steep);
+    p.height = height * steep;
+    p.place = vec4(cellsF * grid.zw * vec2(SPREAD, SPREAD * 0.0001220703125), (0.5 * cellsF * grid.zw - center) * SPREAD);
+
+    Choice c = Choice(uvec4(~0u), vec4(0.0), 0.0, 0.0, ~0u, ~0u);
+    int layers = int(s1f.y);
+    if (layers > 0) {
+        ivec2 size = ivec2(cells.xy), last = size - 1, base = ivec2(center - 0.5);
+        ivec2 low = clamp(base, ivec2(0), last), high = clamp(base + 1, ivec2(0), last);
+        ivec2 rows = ivec2(low.y, high.y) * size.x;
+        c.ids = uvec4(ivec4(low.xx, high.xx) + rows.xyxy);
+        bool inside = within(c.ids.w);
+        Probe q0 = weigh(p, c.ids.x, inside), q1 = weigh(p, c.ids.y, inside), q2 = weigh(p, c.ids.z, inside), q3 = weigh(p, c.ids.w, inside);
+        if (both(int(q0.word | q1.word | q2.word | q3.word) < 0, layers > 1)) {
+            c.ids = uvec4(~0u);
+            walk(p, base, center, size, uint(size.x * size.y), layers, c);
+        } else {
+            c.weights = vec4(q0.weight, q1.weight, q2.weight, q3.weight);
+            float upTo = q0.weight + q1.weight, past = upTo + q2.weight;
+            c.total = past + q3.weight;
+            float mark = randomOf(c.ids.x + p.seed) * c.total;
+            c.chosen = pick(mark < upTo, pick(mark < q0.weight, c.ids.x, c.ids.y), pick(mark < past, c.ids.z, c.ids.w));
+            if (!(c.total > 0.0)) {
+                c.chosen = ~0u;
+                uvec4 ids = c.ids;
+                vec4 scores = vec4(scoreOf(q0), scoreOf(q1), scoreOf(q2), scoreOf(q3));
+                [[unroll]] for (int k = 0; k < 4; ++k) {
+                    c.nearest = pick(c.best < scores[k], ids[k], c.nearest);
+                    c.best = max(c.best, scores[k]);
+                }
+                vec2 rem = (0.5 - center) + floor(center);
+                ivec2 toward = ivec2(greaterThan(rem, vec2(0.0))) - ivec2(lessThan(rem, vec2(0.0)));
+                [[dont_unroll]] for (int k = 0; k < 2; ++k) {
+                    ivec2 cell = clamp(ivec2(center) + ivec2(k == 0 ? toward.x : 0, k == 0 ? 0 : toward.y), ivec2(0), last);
+                    uint id = uint(cell.y * size.x + cell.x);
+                    [[dont_unroll]] for (int layer = 0; layer < layers; ++layer) {
+                        Probe probe = weigh(p, id, within(id));
+                        if (!liveOf(probe)) break;
+                        float score = scoreOf(probe);
+                        c.nearest = pick(c.best < score, id, c.nearest);
+                        c.best = max(c.best, score);
+                        if (probe.weight > 0.0) {
+                            c.total += probe.weight;
+                            float r = randomOf(id + p.seed);
+                            c.chosen = pick(r * c.total < probe.weight, id, c.chosen);
+                            int slot = 0;
+                            float least = c.weights.x;
+                            if (c.weights.y < least) { slot = 1; least = c.weights.y; }
+                            if (c.weights.z < least) { slot = 2; least = c.weights.z; }
+                            if (c.weights.w < least) { slot = 3; least = c.weights.w; }
+                            if (least < exp2(log2(r) * (1.0 / probe.weight))) {
+                                bvec4 here = equal(ivec4(slot), ivec4(0, 1, 2, 3));
+                                c.ids = mix(c.ids, uvec4(id), here);
+                                c.weights = mix(c.weights, vec4(probe.weight), here);
+                            }
+                        }
+                        if (int(probe.word) >= 0) break;
+                        id += uint(size.x * size.y);
+                    }
+                    if (c.total > 0.0) break;
+                }
+            }
+        }
+    }
+    uint own = pick(c.chosen != ~0u, c.chosen, c.nearest);
+    bool lone = c.total == 0.0;
+    float kept = c.weights.x + c.weights.y + c.weights.z + c.weights.w;
+    if (kept > 0.0) {
+        c.weights *= recip(kept);
+    } else {
+        c.ids.x = own;
+        c.weights = vec4(1.0, 0.0, 0.0, 0.0);
+    }
+
+    const ivec4 aside = ivec4(1, -1, 0, 0), below = ivec4(0, 0, 1, -1);
+    vec3 lean = fma(fetch2F(bends, pixel).xyz, vec3(2.0), vec3(-1.0));
+    float length2 = sqrt(dot(lean, lean)), taps = 1.0;
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        vec3 t = fma(fetch2F(bends, pixel + ivec2(aside[k], below[k])).xyz, vec3(2.0), vec3(-1.0));
+        float w = pick(dot(t, n) > 0.0, 0.8, 0.0);
+        lean = fma(vec3(w), t, lean);
+        length2 = fma(w, sqrt(dot(t, t)), length2);
+        taps += w;
+    }
+    float open = length2 * recip(taps);
+    vec4 sd = row(s, 0xd0u), se = row(s, 0xe0u);
+    bool shaded = (stencil & 8u) != 0u;
+#ifdef FINAL_GATHER_TRANSMISSION
+    Transmission tx = transmission(ivec2(texel), stencil, classes, opacities, profiles, shades, choices, curves);
+#endif
+    float cone = -1.0, openness = open;
+    vec3 bent = n;
+    if (open < 1.0) {
+        float distant = sat(grid.y * one(b0, 0x54u) * 0.05 * invDepth);
+        float target = pick(shaded, se.y, uintBitsToFloat(s1f.w));
+        float power = fma(target - se.x, distant, se.x) * log2(open);
+        openness = exp2(power);
+        float share = sd.w;
+#ifdef FINAL_GATHER_TRANSMISSION
+        share = pick(tx.enabled, fma(thin - share, tx.blend, share), share);
+#endif
+        float blend = fma(share, openness, 1.0 - share);
+        if (blend > 0.0) {
+            lean *= inversesqrt(dot(lean, lean)) * open * exp2(-power);
+            bent = fma(n - lean, vec3(blend), lean);
+            bent *= inversesqrt(dot(bent, bent));
+        }
+        cone = 1.0 - sat(blend);
+    }
+    float seen = sat(1.1764705 * open * dot(bent, n));
+
+    Basis basis = basisOf(bent, cone);
+    f16vec2 near = halves(c.weights.x, c.weights.y), rear = halves(c.weights.z, c.weights.w);
+    f16vec4 shares = f16vec4(near, rear);
+    f16vec2 rg = f16vec2(0.0hf);
+    float16_t blue = 0.0hf;
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        Light l = lightOf(basis, c.ids[k], c.weights[k] > 0.0);
+        rg = fma(min(l.rg, sqrt(l.rg)), shares[k].xx, rg);
+        blue = fma(min(l.b, sqrt(l.b)), shares[k], blue);
+    }
+    vec3 light = vec3(rg, blue);
+    light = max(light, light * light);
+    vec2 level = two(t92, 0x0u);
+    light *= level.x * 0.31830987;
+#ifdef FINAL_GATHER_TRANSMISSION
+    if (tx.enabled) light = fma(level.x * 0.9549295 * tx.gain, gatherTransmission(through, c.ids, c.weights), light);
+#endif
+
+    vec3 ray = fma(dx, ndc.xxx, fma(dy, ndc.yyy, origin));
+    vec4 eye = row(b0, 0xc0u);
+    vec3 place = fma(ray, vec3(depth), -eye.xyz);
+
+    vec4 sa = row(s, 0x1a0u);
+    float da = sat(fma(sa.x, depth, sa.y)), db = sat(fma(sa.z, depth, sa.w));
+    float reach = fma(one(s, 0x1d8u), db - da, da);
+    vec4 ambient = four(t12, 0x7e0u);
+    light = fma(ambient.xyz, vec3(pick(shaded, reach, 0.0)), light);
+
+    vec4 map = four(t13, 0x6d8u);
+    vec2 mapAt = fma(map.zw, place.xy, two(t13, 0x6ecu));
+    float skyLight = one(t12, 0x744u);
+    float depthMap = sampleBase2(heights, LINEAR, mapAt).x, cover = sampleBase2(covers, LINEAR, mapAt).x;
+    if (skyLight > 0.0) {
+        vec4 s8b = row(b11, 0x8b0u), s8d = row(b11, 0x8d0u), sb4 = row(b11, 0xb40u), tint = four(t13, 0x4f8u);
+        vec4 s1b = row(s, 0x1b0u);
+        float high = exp2(one(t12, 0x74cu) * log2(sat(fma(s1b.x, place.z, s1b.y))));
+        float level2 = one(b11, 0x8acu) * sat(1.0 - high);
+        vec3 over = sampleLevel2(skies, BORDERED, fma(s8b.zw, place.xy, s8b.xy), level2).xyz;
+        float side = sat(0.1 - n.z);
+        over = fma(over, vec3(skyLight * reach * openness), sb4.yzw) * tint.yzw * fma(1.0 - side, high, side);
+        if (s8d.z != -1.0) {
+            vec2 gap = place.xy - s8d.xy;
+            float u = sat(fma(s8d.z, sqrt(dot(gap, gap)), -s8d.w) * recip(1.0 - s8d.w));
+            over *= fma(u * u, fma(-2.0, u, 3.0), 1e-4);
+        }
+        light += over;
+    }
+
+    vec4 t79 = four(t12, 0x798u), t7a = four(t12, 0x7a8u), t7b = four(t12, 0x7b8u);
+    float t6d = one(t13, 0x6d0u);
+    float invBand = 1.0 / t79.z;
+    invBand = pick(isinf(invBand), abs(invBand), invBand);
+    float near2 = sat(pick(shaded, 0.0, 1.0) - sat(fma(t79.x, depth, t79.y)));
+    vec3 shade = fma(vec3(t7a.w, t7b.xy) - t7a.xyz, vec3(near2), t7a.xyz);
+    float over = fma(-t79.z, cover, fma(-(map.y - t6d), depthMap, place.z - t6d) - t7b.w);
+    float lift = sat(invBand * over);
+    light *= fma(fma(1.0 - shade, vec3(lift), shade - 1.0), vec3(sat(t79.w * cover)), vec3(1.0)) * level.y;
+
+    if (packed) write1(colors, pixel, packLight(light));
+    else write3(colors, pixel, light);
+
+    uint count = texelU(counts, own).y, mask = fetch2U(masks, pixel).y;
+    uint lower = uint(15.0 * exp2(one(s, 0x80u) * log2(fma(-0.003921569, float(count), 1.0))));
+    write1(glosses, pixel, uint(7.0 * seen) << 4 | lower | pick(lone, 0x80u, 0u));
+
+    bool rough = (mask & 4u) != 0u, smooth2 = (mask & 8u) != 0u;
+    if (!rough) write3(sheens, pixel, vec3(0.0));
+    if (rough || smooth2) {
+        uint atlas = tableImage(scene, 0x9e0u);
+        vec2 atlasInv = vec2(one(t12, 0x714u), one(t12, 0x718u));
+        float scale = one(s, 0x104u);
+        uint code = load1(probes, own * 12u, 8u);
+        vec3 m = vec3(code & 255u, bitfieldExtract(code, 8, 8), bitfieldExtract(code, 16, 8)) - 127.5;
+        m *= inversesqrt(dot(m, m));
+        vec3 toward = ray * inversesqrt(dot(ray, ray));
+        float side = pick(m.z >= 0.0, 1.0, -1.0);
+        vec2 slant = m.xy * recip(side + m.z);
+        float txy = slant.y * m.x, tyy = fma(slant.y, m.y, -side), txx = fma(slant.x, side * m.x, -1.0);
+        vec2 tileAt = vec2((own << 3) & 0x7f8u, (own >> 8) << 3);
+        [[dont_unroll]] for (int k = 0; k < 2; ++k) {
+            if (!(k == 0 ? rough : smooth2)) continue;
+            vec3 facing = n;
+            float gloss = 0.007874016 * float(uint(255.0 * surface.w) & 0x7fu);
+            if (k == 0) {
+                vec4 coat = fetch2F(tableImage(pass, 0x140u), pixel);
+                facing = normalOf(coat.xyz);
+                gloss = coat.w;
+            }
+            gloss = max(0.001, gloss * gloss);
+            vec3 r = fma(vec3(-2.0 * dot(toward, facing)), facing, toward);
+            float lod = min(2.0, log2(fma(8.0, max(0.0, fma(scale, gloss, -0.125)), 1.0)));
+            vec3 l = vec3(fma(side * m.x, r.z, fma(side * txy, r.y, txx * r.x)), fma(m.y, r.z, fma(tyy, r.y, txy * r.x)), dot(m, r));
+
+            float radius = sqrt(1.0 - abs(l.z)), ax = abs(l.x), ay = abs(l.y);
+            float t = min(ax, ay) * recip(max(ax, ay) + 5.421011e-20);
+            float poly = fma(uintBitsToFloat(0xbccdf082u), t, uintBitsToFloat(0x3d2ba368u));
+            poly = fma(poly, t, uintBitsToFloat(0x3db4962eu));
+            poly = fma(poly, t, uintBitsToFloat(0xbe7d450eu));
+            poly = fma(poly, t, uintBitsToFloat(0x3bc9c25au));
+            poly = fma(poly, t, uintBitsToFloat(0x3f22dfbeu));
+            float angle = pick(ax < ay, fma(-poly, t, uintBitsToFloat(0x3f7fffbcu)), fma(poly, t, uintBitsToFloat(0x36887c4bu)));
+            float v = angle * radius;
+            vec2 flat2 = pick(bvec2(l.z < 0.0), vec2(1.0 - v, 1.0 - (radius - v)), vec2(radius - v, v));
+            flat2 = uintBitsToFloat(floatBitsToUint(flat2) ^ floatBitsToUint(l.xy) & 0x80000000u);
+            vec2 oct = 0.5 * vec2(flat2.y + flat2.x, flat2.x - flat2.y) + 0.5;
+
+            float mip = min(3.0, floor(lod));
+            vec2 mips = vec2(mip, min(3.0, mip + 1.0));
+            vec2 sides = vec2(uvec2(8u) >> uvec2(mips)), rcps = 1.0 / sides;
+            vec2 first = clamp(oct * sides.x, 0.5, sides.x - 0.5) * 8.0 * rcps.x + tileAt;
+            vec2 second = clamp(oct * sides.y, 0.5, sides.y - 0.5) * 8.0 * rcps.y + tileAt;
+            vec3 c0 = sampleLevel2(atlas, LINEAR, atlasInv * first, mips.x).xyz, c1 = sampleLevel2(atlas, LINEAR, atlasInv * second, mips.y).xyz;
+            vec3 color = fma(c1 - c0, vec3(fract(lod)), c0);
+            if (k == 0) {
+                vec2 fall = se.zw;
+#ifdef FINAL_GATHER_TRANSMISSION
+                if (tx.attenuate) fall = two(s, 0xf0u);
+#endif
+                float x = min(10.0, 0.02 * depth) * 1.442695;
+                float e = exp2(x), th = sat((e - recip(e)) * recip(e + recip(e)));
+                write3(sheens, pixel, color * exp2(log2(seen) * max(fall.x, fall.y * (th * th))));
+            } else {
+                write3(tableImage(pass, 0x1a0u), pixel, color);
+            }
+        }
+    }
+
+    if (((pixel.x | pixel.y) & 1) == 0) {
+        uint mark = texelU(marks, own).x;
+        uvec2 record = load2(probes, own * 12u, 0u, 4u);
+        vec2 at = fma(vec2(record.x & 8191u, bitfieldExtract(record.x, 13, 13)), vec2(step2.x, -step2.y), vec2(grid.z - 1.0, 1.0 - grid.w));
+        float behind = fma(-fma(dx.z, at.x, fma(dy.z, at.y, origin.z)), uintBitsToFloat(record.y), depth * ray.z);
+        float window = one(b11, 0xaccu);
+        float fraction = sat(fma(window, sat(float(mark & 63u) * 0.015873017), behind) * (1.0 / window));
+        uint bits = uint(63.0 * fraction) | uint(31.0 * sat(float(bitfieldExtract(mark, 6, 5)) * 0.032258064)) << 6 | uint(31.0 * sat(float(bitfieldExtract(mark, 11, 5)) * 0.032258064)) << 11;
+        write1(tableImage(pass, 0x200u), (pixel + 1) >> 1, bits);
+    }
+}

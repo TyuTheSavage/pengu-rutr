@@ -1,6 +1,7 @@
-//! An app on the phone with a list of things to do: each adds, changes or removes another app.
+//! An app on the phone with a list of things to do: each adds, changes or removes another app, or
+//! turns the phone.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use pengvin_mod::phone::{
     App, Listing, PRESS_ACCEPT, PRESS_BACK, PRESS_DOWN, PRESS_UP, PhoneApp, PhoneTile, SCREEN_HEIGHT, SCREEN_WIDTH,
@@ -22,15 +23,8 @@ struct PhoneExample;
 
 impl NativeMod for PhoneExample {
     fn init(host: Host) -> Result<Self, String> {
-        let app = Arc::new(List { host, state: Mutex::default() });
-        let icon = icon(CHOSEN);
-        let listing = Listing {
-            key: "list",
-            name: "Example",
-            icon: Some((ICON as u32, ICON as u32, &icon)),
-            ..Listing::default()
-        };
-        let id = host.phone().add(&listing, app.clone()).ok_or("the phone takes no apps")?;
+        let app = Arc::new_cyclic(|me| List { host, me: me.clone(), state: Mutex::default() });
+        let id = app.add(PhoneApp::ROTATES).ok_or("the phone takes no apps")?;
         app.state().id = id;
         Ok(Self)
     }
@@ -44,14 +38,29 @@ struct State {
     locked: bool,
     marked: bool,
     shortcut: Option<u32>,
+    landscape: bool,
 }
 
 struct List {
     host: Host,
+    me: Weak<List>,
     state: Mutex<State>,
 }
 
 impl List {
+    /// Adds this app, or changes it once it is there.
+    fn add(&self, flags: u32) -> Option<u32> {
+        let icon = icon(CHOSEN);
+        let listing = Listing {
+            key: "list",
+            name: "Example",
+            icon: Some((ICON as u32, ICON as u32, &icon)),
+            flags,
+            ..Listing::default()
+        };
+        self.host.phone().add(&listing, self.me.upgrade()?)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -64,27 +73,37 @@ impl List {
             if state.locked { "UNLOCK IT" } else { "LOCK IT" },
             if state.marked { "UNMARK IT" } else { "MARK IT" },
             if state.shortcut.is_some() { "REMOVE SHORTCUT" } else { "ADD SHORTCUT" },
+            "TURN THE PHONE",
         ];
-        let mut picture = Picture::new(GROUND);
-        picture.text("EXAMPLE", 60, 130, 7);
+        let (mut picture, title, top, step) = match state.landscape {
+            true => (Picture::new(GROUND, HEIGHT), 30, 100, 80),
+            false => (Picture::new(GROUND, WIDTH), 130, 280, 120),
+        };
+        picture.text("EXAMPLE", 60, title, 7);
         for (row, text) in rows.into_iter().enumerate() {
-            let y = 280 + row * 120;
-            picture.fill([32, y, WIDTH - 64, 96], if row == state.at { CHOSEN } else { ROW });
-            picture.text(text, 60, y + 34, 4);
+            let (y, high) = (top + row * step, step * 4 / 5);
+            picture.fill([32, y, picture.width - 64, high], if row == state.at { CHOSEN } else { ROW });
+            picture.text(text, 60, y + high / 2 - 14, 4);
         }
-        self.host.phone().paint(state.id, &picture.0);
+        self.host.phone().paint(state.id, &picture.rgba);
     }
 
     /// Chooses the row `by` rows down.
     fn go(&self, by: i32) {
         let mut state = self.state();
-        state.at = state.at.saturating_add_signed(by as isize).min(3);
+        state.at = state.at.saturating_add_signed(by as isize).min(4);
     }
 
     fn act(&self) {
         let phone = self.host.phone();
         let mut state = self.state();
         match (state.at, state.second) {
+            (4, _) => {
+                state.landscape ^= true;
+                // The phone is as the app says until the player can turn it again.
+                self.add(if state.landscape { PhoneApp::LANDSCAPE } else { 0 });
+                self.add(PhoneApp::ROTATES);
+            }
             (0, None) => {
                 let icon = icon(COLOURS[0]);
                 let listing = Listing {
@@ -158,6 +177,11 @@ impl App for List {
         self.paint();
     }
 
+    fn rotated(&self, landscape: bool) {
+        self.state().landscape = landscape;
+        self.paint();
+    }
+
     fn closed(&self, why: u32) {
         self.host.log(LogLevel::Info, &format!("the list closed: {why}"));
     }
@@ -174,9 +198,9 @@ impl Second {
     fn paint(&self, next: usize) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.1 = (state.1 + next) % COLOURS.len();
-        let mut picture = Picture::new(COLOURS[state.1]);
+        let mut picture = Picture::new(COLOURS[state.1], WIDTH);
         picture.text("SECOND APP", 60, 460, 6);
-        self.host.phone().paint(state.0, &picture.0);
+        self.host.phone().paint(state.0, &picture.rgba);
     }
 }
 
@@ -202,16 +226,20 @@ impl App for Shortcut {
     }
 }
 
-struct Picture(Vec<u8>);
+/// A picture for the phone's screen, upright or on its side.
+struct Picture {
+    width: usize,
+    rgba: Vec<u8>,
+}
 
 impl Picture {
-    fn new([r, g, b]: Colour) -> Self {
-        Self([r, g, b, 255].repeat(WIDTH * HEIGHT))
+    fn new([r, g, b]: Colour, width: usize) -> Self {
+        Self { width, rgba: [r, g, b, 255].repeat(WIDTH * HEIGHT) }
     }
 
     fn fill(&mut self, [x, y, w, h]: [usize; 4], colour: Colour) {
         for row in y..y + h {
-            for pixel in self.0[(row * WIDTH + x) * 4..][..w * 4].chunks_exact_mut(4) {
+            for pixel in self.rgba[(row * self.width + x) * 4..][..w * 4].chunks_exact_mut(4) {
                 pixel[..3].copy_from_slice(&colour);
             }
         }
@@ -224,7 +252,7 @@ impl Picture {
             for (row, bits) in rows.into_iter().enumerate() {
                 for dot in (0..5).filter(|dot| bits & (16 >> dot) != 0) {
                     let left = x + (at * 6 + dot) * size;
-                    if left + size <= WIDTH {
+                    if left + size <= self.width {
                         self.fill([left, y + row * size, size, size], TEXT);
                     }
                 }

@@ -16,6 +16,9 @@ use super::{ShaderOptions, ShaderStage, SpirvError};
 #[derive(Debug, Clone, Default)]
 pub struct UniformW64Census {
     pub path: &'static str,
+    pub paired: &'static str,
+    pub meetings: Vec<(u32, &'static str)>,
+    pub unfolded: String,
     pub refused: &'static str,
     pub refused_cond: String,
     pub refused_arm_yields: Vec<(usize, &'static str)>,
@@ -69,6 +72,7 @@ enum LdsOp {
     None,
     Read,
     Write,
+    Rewrite,
     Atomic,
     Barrier,
 }
@@ -108,6 +112,73 @@ fn classify_lds_op(inst: &Instruction, wave64: bool) -> LdsOp {
     }
 }
 
+fn lds_op(inst: &Instruction, wave64: bool, rewrites: &HashSet<usize>) -> LdsOp {
+    match classify_lds_op(inst, wave64) {
+        LdsOp::Write if rewrites.contains(&inst.offset) => LdsOp::Rewrite,
+        op => op,
+    }
+}
+
+fn lds_rewrites(cfg: &Cfg, wave64: bool) -> HashSet<usize> {
+    if cfg.uses_dynamic_vgprs {
+        return HashSet::new();
+    }
+    let mut writes: HashMap<u32, Vec<usize>> = HashMap::new();
+    for block in &cfg.blocks {
+        let mut known: HashMap<u8, u32> = HashMap::new();
+        for inst in &block.insts {
+            let Some(name) = inst.name() else {
+                known.clear();
+                continue;
+            };
+            let fields = inst.fields(wave64);
+            if let Fields::Ds { addr: Some(Operand::Vector { reg, .. }), offset0, offset1, gds: false, .. } = &fields
+                && name.starts_with("ds_write")
+                && let Some(&base) = known.get(reg)
+            {
+                let words = match name.rsplit('_').next() {
+                    Some("b64") => 2,
+                    Some("b96") => 3,
+                    Some("b128") => 4,
+                    _ => 1,
+                };
+                let starts = if name.starts_with("ds_write2") {
+                    let step = 4 * words * if name.contains("st64") { 64 } else { 1 };
+                    vec![u32::from(*offset0) * step, u32::from(*offset1) * step]
+                } else {
+                    vec![u32::from(*offset0) | u32::from(*offset1) << 8]
+                };
+                for word in starts.into_iter().flat_map(|at| (0..words).map(move |k| base.wrapping_add(at) / 4 + k)) {
+                    writes.entry(word).or_default().push(inst.offset);
+                }
+            }
+            let written = effects::vgprs(&fields, name).write;
+            known.retain(|&reg, _| !written.contains(reg));
+            if let Fields::Valu(v) = &fields
+                && name == "v_mov_b32"
+                && v.neg | v.abs == 0
+                && v.sdwa.is_none()
+                && v.dpp.is_none()
+                && let (Some(Operand::Vector { reg, .. }), Some(src)) = (v.dst, v.src.first())
+            {
+                let bits = match *src {
+                    Operand::Literal(bits) => Some(bits),
+                    Operand::Const(code) => super::lower::inline_const(code),
+                    _ => None,
+                };
+                if let Some(bits) = bits {
+                    known.insert(reg, bits);
+                }
+            }
+        }
+    }
+    writes
+        .into_values()
+        .filter(|sites| sites.iter().any(|site| *site != sites[0]))
+        .flatten()
+        .collect()
+}
+
 fn lds_step(state: &mut (bool, bool), op: LdsOp) -> bool {
     let (written, read) = *state;
     let (hazard, next) = match op {
@@ -115,23 +186,24 @@ fn lds_step(state: &mut (bool, bool), op: LdsOp) -> bool {
         LdsOp::Barrier => (false, (false, false)),
         LdsOp::Read => (written, (false, true)),
         LdsOp::Write => (read, (true, false)),
+        LdsOp::Rewrite => (written || read, (true, false)),
         LdsOp::Atomic => (written || read, (true, true)),
     };
     *state = next;
     hazard
 }
 
-pub(super) fn lds_transitions(
-    insts: &[Instruction], wave64: bool, entry: Option<(bool, bool)>,
-) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn lds_transitions<'a>(
+    insts: &'a [Instruction], wave64: bool, entry: Option<(bool, bool)>, rewrites: &'a HashSet<usize>,
+) -> impl Iterator<Item = usize> + 'a {
     entry.into_iter().flat_map(move |mut state| {
         insts.iter().enumerate().filter_map(move |(i, inst)| {
-            lds_step(&mut state, classify_lds_op(inst, wave64)).then_some(i)
+            lds_step(&mut state, lds_op(inst, wave64, rewrites)).then_some(i)
         })
     })
 }
 
-fn lds_inputs(cfg: &Cfg, wave64: bool) -> Vec<(bool, bool)> {
+fn lds_inputs(cfg: &Cfg, wave64: bool, rewrites: &HashSet<usize>) -> Vec<(bool, bool)> {
     let n = cfg.blocks.len();
     let mut in_state = vec![(false, false); n];
     let mut hazard = false;
@@ -142,7 +214,7 @@ fn lds_inputs(cfg: &Cfg, wave64: bool) -> Vec<(bool, bool)> {
         in_work[b] = false;
         let mut state = in_state[b];
         for inst in &cfg.blocks[b].insts {
-            hazard |= lds_step(&mut state, classify_lds_op(inst, wave64));
+            hazard |= lds_step(&mut state, lds_op(inst, wave64, rewrites));
         }
         let (written, read) = state;
         for s in cfg.successors(b) {
@@ -570,7 +642,9 @@ fn uniform_write<'f>(
     }
     if !matches!(inst.encoding, E::Mubuf | E::Mtbuf)
         || !name.contains("_load_")
+        || name.contains("d16")
         || name.contains("_atomic_")
+        || name.contains("_d16")
     {
         return None;
     }
@@ -772,11 +846,11 @@ fn region_is_coop_inlineable(region: &Region, block_yields: &[bool], loop_depth:
     region_has_no_exits(region, loop_depth) && !region_has_yield(region, block_yields)
 }
 
-fn region_has_yield(region: &Region, block_yields: &[bool]) -> bool {
+pub(super) fn region_has_yield(region: &Region, block_yields: &[bool]) -> bool {
     region_any_block(region, &mut |b| block_yields[b])
 }
 
-fn region_entry_block(region: &Region) -> Option<usize> {
+pub(super) fn region_entry_block(region: &Region) -> Option<usize> {
     match region {
         Region::Block(b) | Region::End(b) => Some(*b),
         Region::If { header, .. } => Some(*header),
@@ -812,7 +886,7 @@ fn region_has_no_exits(region: &Region, loop_depth: usize) -> bool {
     }
 }
 
-fn region_any_block(r: &Region, f: &mut impl FnMut(usize) -> bool) -> bool {
+pub(super) fn region_any_block(r: &Region, f: &mut impl FnMut(usize) -> bool) -> bool {
     match r {
         Region::Block(b) | Region::End(b) => f(*b),
         Region::Return | Region::Break | Region::Continue | Region::Exit(_) => false,
@@ -2102,17 +2176,6 @@ impl<'a> CoopLocalEnv<'a> {
             state.set_exec_words(HalfTaint::Mask, zd);
             tracker.narrow_exec(state);
             writes.sgpr = writes.sgpr.or(Sgprs::EXEC);
-            if let Some(Operand::Scalar { code, .. }) = v.dst
-                && code < 125
-            {
-                let dc = usize::from(code);
-                let exec_ids = [state.words[126].val_id, state.words[127].val_id];
-                for (k, c) in [dc, dc + 1].into_iter().enumerate() {
-                    state.set_word(c, HalfTaint::Mask, k as u8, zd, exec_ids[k], None);
-                    state.invalidate_scc_pair(c);
-                    writes.sgpr.add(c);
-                }
-            }
             return true;
         }
 
@@ -4639,8 +4702,12 @@ pub(crate) struct CoopState {
 pub(crate) struct Wave64Vars {
     pub plan: Wave64Plan,
     pub halves: bool,
+    pub lanes_alone: bool,
+    pub folded: bool,
+    pub apart: bool,
     pub split_fences: bool,
     pub lds_in: Vec<(bool, bool)>,
+    pub lds_rewrites: HashSet<usize>,
     pub coop: Option<CoopState>,
     pub uniform_readfirstlanes: HashSet<usize>,
     pub uniform_inputs: HashSet<usize>,
@@ -4662,6 +4729,25 @@ pub(super) fn may_pair(stage: ShaderStage, has_harness: bool) -> bool {
     has_harness || matches!(stage, ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification)
 }
 
+/// Whether one 32-lane subgroup may run both halves of each 64-lane wave of a compute program, lane n
+/// holding the registers of lanes n and n + 32.
+pub(super) fn foldable(cfg: &Cfg, opts: &ShaderOptions, rq: &super::rayquery::Plan) -> bool {
+    let threads: u32 = opts.workgroup_size.iter().map(|t| (*t).max(1)).product();
+    opts.target.fold_waves
+        && opts.wave64
+        && opts.target.wave64 == Wave64::Paired
+        && opts.stage == ShaderStage::Compute
+        && threads > 32
+        && !rq.is_active()
+        && opts.variants.is_none()
+        && opts.harness.is_none()
+        && opts.probe.is_none()
+        && opts.card_check.is_none()
+        && opts.card_range.is_none()
+        && !(cfg.uses_dynamic_vgprs && opts.vgprs != 0 && cfg.max_vgpr > opts.vgprs)
+        && !cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| i.shifts_wave())
+}
+
 impl Wave64Vars {
     pub fn analyze(cfg: &Cfg, opts: &ShaderOptions, rq: &super::rayquery::Plan) -> Self {
         let mut vars = Self::default();
@@ -4670,7 +4756,10 @@ impl Wave64Vars {
             vars.uniform_inputs = uniform::analyze(cfg, opts, rq);
         }
         if opts.wave64 && opts.target.wave64 == Wave64::Paired && may_pair(opts.stage, harness) {
-            vars.lds_in = lds_inputs(cfg, opts.wave64);
+            if opts.stage == ShaderStage::Compute && !harness {
+                vars.lds_rewrites = lds_rewrites(cfg, opts.wave64);
+            }
+            vars.lds_in = lds_inputs(cfg, opts.wave64, &vars.lds_rewrites);
             if !harness {
                 vars.uniform_readfirstlanes = compute_uniform_readfirstlanes(cfg, opts, rq);
                 vars.uniform_readfirstlanes.extend(cfg.blocks.iter().flat_map(|b| &b.insts)
@@ -4681,10 +4770,22 @@ impl Wave64Vars {
                 let split_sync = opts.nvk_waves() && (64..=960).contains(&threads)
                     && threads.is_multiple_of(64) && !opts.dispatch_threads
                     && !cfg.uses_dynamic_vgprs;
-                vars.halves = opts.stage == ShaderStage::Compute && !rq.is_active()
-                    && (!pair_fences || split_sync)
-                    && super::wave_plan::can_split(cfg, opts, &vars.uniform_readfirstlanes, pair_fences);
+                let split = if opts.stage != ShaderStage::Compute {
+                    Err("not compute")
+                } else if rq.is_active() {
+                    Err("ray queries")
+                } else if pair_fences && !split_sync {
+                    Err("shared memory order")
+                } else {
+                    super::wave_plan::can_split(cfg, opts, &vars.uniform_readfirstlanes, pair_fences)
+                };
+                uniform_w64_census(|c| c.paired = split.err().unwrap_or("no"));
+                vars.halves = split.is_ok();
                 vars.split_fences = vars.halves && pair_fences;
+                if !vars.halves && !pair_fences && !rq.is_active() && opts.stage == ShaderStage::Compute && opts.lane_flow() {
+                    vars.lanes_alone = super::mask_views::waves_split(cfg, opts, &vars.uniform_readfirstlanes);
+                    vars.halves = vars.lanes_alone;
+                }
             }
         }
         vars
@@ -4699,6 +4800,7 @@ impl Wave64Vars {
         rq_plan: &super::rayquery::Plan,
     ) {
         let has_harness = opts.harness.is_some();
+        let wg = if self.folded { opts.workgroup_size } else { wg };
         let total_threads = wg[0].max(1).saturating_mul(wg[1].max(1)).saturating_mul(wg[2].max(1));
         let num_warps = total_threads.div_ceil(32).clamp(1, 32);
         let stage_ok = may_pair(opts.stage, has_harness);
@@ -4716,7 +4818,7 @@ impl Wave64Vars {
             && !has_s_barrier
             && (2..=if opts.wave64 { 64 } else { 32 }).contains(&total_threads)
         {
-            self.lds_in = lds_inputs(cfg, opts.wave64);
+            self.lds_in = lds_inputs(cfg, opts.wave64, &self.lds_rewrites);
         }
         let paired = opts.target.wave64 == Wave64::Paired;
         let is_paired_mesh_task = paired
@@ -4734,6 +4836,21 @@ impl Wave64Vars {
             return;
         }
         let max_waves = total_threads.div_ceil(64).max(1);
+        if self.folded {
+            self.plan = Wave64Plan {
+                active: true,
+                coop_barrier: is_paired_nonuniform_compute_bar,
+                independent_pairs: is_paired_nonuniform_compute_bar && opts.nvk_waves(),
+                total_threads,
+                num_warps: max_waves.min(32),
+                max_waves,
+                always_has_partner: true,
+                scalar_stride: 1,
+                reserved_lds_bytes: if is_paired_nonuniform_compute_bar { 6 * 4 } else { 0 },
+                ..Wave64Plan::default()
+            };
+            return;
+        }
         let tail = total_threads % 64;
         let always_has_partner = tail == 0 || tail > 32;
 
@@ -4850,6 +4967,24 @@ impl Wave64Vars {
     pub fn active(&self) -> bool {
         self.plan.active
     }
+
+    fn facts(&self) -> Self {
+        Self {
+            lds_in: self.lds_in.clone(),
+            lds_rewrites: self.lds_rewrites.clone(),
+            uniform_readfirstlanes: self.uniform_readfirstlanes.clone(),
+            uniform_inputs: self.uniform_inputs.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn folded(&self) -> Self {
+        Self { folded: true, ..self.facts() }
+    }
+
+    pub fn without_meetings(&self) -> Self {
+        Self { apart: true, ..self.facts() }
+    }
 }
 
 impl<'a> LoweringCtx<'a> {
@@ -4957,6 +5092,14 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn warp_index(&mut self) -> u32 {
+        if self.w64.folded {
+            let half = self.w64_half_index();
+            let wave = self.w64_wave_id();
+            let word = self.b.ty_u32();
+            let one = self.b.const_u32(1);
+            let first = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, word, &[wave, one]);
+            return self.b.emit_res(OP_BITWISE_OR, word, &[first, half]);
+        }
         if self.opts.nvk_ir() && self.opts.stage == ShaderStage::Compute {
             return self.physical_subgroup();
         }
@@ -4967,6 +5110,10 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn w64_half_index(&mut self) -> u32 {
+        if self.w64.folded {
+            let half = self.lane_half();
+            return self.b.const_u32(half);
+        }
         let warp = self.warp_index();
         let word = self.b.ty_u32();
         let one = self.b.const_u32(1);
@@ -4974,6 +5121,15 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(crate) fn w64_wave_id(&mut self) -> u32 {
+        if self.w64.folded {
+            if self.opts.nvk_ir() {
+                return self.physical_subgroup();
+            }
+            let index = self.host_invocation_index();
+            let word = self.b.ty_u32();
+            let five = self.b.const_u32(5);
+            return self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, word, &[index, five]);
+        }
         let warp = self.warp_index();
         let word = self.b.ty_u32();
         let one = self.b.const_u32(1);
@@ -5097,6 +5253,15 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn w64_pair_sync(&mut self, v_wave: u32, target_epoch: u32) {
+        let how = if self.w64.plan.named_pairs() {
+            "named"
+        } else if self.w64.plan.max_waves <= 1 || !self.w64.plan.needs_sync {
+            "group"
+        } else {
+            "spin"
+        };
+        uniform_w64_census(|c| c.meetings.push((self.at, how)));
+        self.halves_met = true;
         if self.w64.plan.named_pairs() {
             self.nvk_pair_fence();
             return;
@@ -5217,6 +5382,8 @@ impl<'a> LoweringCtx<'a> {
         if self.w64_yield_splits_blocks() {
             self.coop_sync_vals(&[]);
         } else if self.w64.plan.max_waves <= 1 {
+            uniform_w64_census(|c| c.meetings.push((self.at, "group")));
+            self.halves_met = true;
             self.workgroup_barrier();
             self.invalidate_cache();
         } else {
@@ -5488,6 +5655,8 @@ impl<'a> LoweringCtx<'a> {
             !self.in_region,
             "coop_yield called inside a divergent lane region"
         );
+        uniform_w64_census(|c| c.meetings.push((self.at, if wait_barrier { "yield for a barrier" } else { "yield" })));
+        self.halves_met |= !wait_barrier;
         let coop = self.w64.coop.as_mut().expect("coop_yield requires coop_mode");
         let cont_pc = coop.next_pc;
         coop.next_pc += 1;
@@ -5749,13 +5918,6 @@ impl<'a> LoweringCtx<'a> {
     /// With `maxPreferredMeshWorkGroupInvocations == 32`, multi-subgroup Mesh/Task workgroups run their subgroups serially between
     /// workgroup barriers: spin-waiting between warps deadlocks and non-uniform `OpControlBarrier(Workgroup)` is miscompiled.
     pub(crate) fn lower_coop_state_machine(&mut self) -> Result<(), SpirvError> {
-        self.cooperative_machine(None)
-    }
-
-    pub(super) fn cooperative_machine(
-        &mut self,
-        mut trace: Option<&mut super::family::Trace>,
-    ) -> Result<(), SpirvError> {
         self.b.add_capability(CAP_GROUP_NON_UNIFORM);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
@@ -5805,7 +5967,7 @@ impl<'a> LoweringCtx<'a> {
             (1u32 << num_warps) - 1
         };
         let all_alive_c = self.b.const_u32(all_alive_val);
-        let lid_entry = self.load_local_invocation_index();
+        let lid_entry = self.host_invocation_index();
         let is_lane0 = self.b.emit_res(OP_I_EQUAL, bool_ty, &[lid_entry, c0]);
         let init_merge = self.w64_open(is_lane0);
         let slots: Vec<u32> = [c0, c1, c2, c3, c4, c5]
@@ -5824,10 +5986,6 @@ impl<'a> LoweringCtx<'a> {
         let loop_body = self.b.alloc_id();
         let loop_cont = self.b.alloc_id();
         let loop_merge = self.b.alloc_id();
-        if let Some(t) = trace.as_deref_mut() {
-            t.pc = pc_var;
-            t.offset = self.b.boundary();
-        }
         self.b.branch(loop_hdr);
 
         self.b.label(loop_hdr);
@@ -5875,30 +6033,15 @@ impl<'a> LoweringCtx<'a> {
 
         self.b.label(inner_body);
         self.invalidate_cache();
+        self.end_spent_machine(pc_var, end_pc);
         let cur_pc = self.b.load(u32_ty, pc_var);
         let switch_merge = self.b.alloc_id();
         let default_lbl = self.b.alloc_id();
-        if let Some(t) = trace.as_deref_mut() {
-            t.mesh = Some(super::family::MeshTrace {
-                head: self.b.boundary(),
-                stream: 0,
-                tail: 0,
-                current: cur_pc,
-                state: state_var,
-                yielded: yield_var,
-                resume: inner_cont,
-                merge: switch_merge,
-                yes: c_true,
-                wait: c1,
-                done: c2,
-                end: end_pc,
-            });
-        }
         self.b.selection_merge(switch_merge);
 
         let prefix = self.b.take_body();
         let n_blocks = self.cfg.blocks.len();
-        let structured = if trace.is_some() { None } else { self.cfg.structure().ok() };
+        let structured = self.cfg.structure().ok();
         self.w64.coop = Some(CoopState {
             pc_var,
             state_var,
@@ -5909,11 +6052,9 @@ impl<'a> LoweringCtx<'a> {
             tmp_vars,
         });
 
-        if let Some(t) = trace.as_deref_mut() {
-            self.capture_mesh_cases(t)?;
-        } else if let Some(root_region) = structured {
+        if let Some(root_region) = structured {
             let block_yields = self.w64_block_yields();
-            let local_meta = (self.w64.active() && self.harness.is_none())
+            let local_meta = (self.w64.active() && !self.w64.folded && self.harness.is_none())
                 .then(|| CoopLocalMeta::new(self.cfg, self.w64.plan, &self.lane_regs));
             let walk = HalfWalk {
                 yields: &block_yields,
@@ -5957,16 +6098,10 @@ impl<'a> LoweringCtx<'a> {
             }
         }
 
-        let coop = self.w64.coop.take().ok_or_else(super::family::incompatible)?;
-        if trace.is_some() && coop.cases.len() > (u16::MAX as usize - 3) / 2 {
-            return Err(super::family::incompatible());
-        }
+        let coop = self.w64.coop.take().expect("coop active");
         let cases_body = self.b.take_body();
         self.b.put_body(prefix);
         self.b.switch(cur_pc, default_lbl, &coop.cases);
-        if let Some(t) = trace.as_deref_mut() {
-            t.mesh.as_mut().ok_or_else(super::family::incompatible)?.stream = self.b.boundary();
-        }
         self.b.append_body(&cases_body);
 
         self.b.label(default_lbl);
@@ -5978,9 +6113,6 @@ impl<'a> LoweringCtx<'a> {
         self.b.label(switch_merge);
         self.b.branch(inner_cont);
 
-        if let Some(t) = trace {
-            t.mesh.as_mut().ok_or_else(super::family::incompatible)?.tail = self.b.boundary();
-        }
         self.b.label(inner_cont);
         self.b.branch(inner_hdr);
 
@@ -6000,7 +6132,7 @@ impl<'a> LoweringCtx<'a> {
         let elected = self.b.emit_res(OP_GROUP_NON_UNIFORM_ELECT, bool_ty, &[sub]);
         let do_rep = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[elected, not_done]);
         let rep_merge = self.w64_open(do_rep);
-        let lid_rep = self.load_local_invocation_index();
+        let lid_rep = self.host_invocation_index();
         let wid = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[lid_rep, c5]);
         let warp_bit = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[c1, wid]);
         let nxt_base = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[nxt, c1]);
@@ -6019,7 +6151,7 @@ impl<'a> LoweringCtx<'a> {
         });
         self.w64_close(rep_merge);
 
-        let lid_clr = self.load_local_invocation_index();
+        let lid_clr = self.host_invocation_index();
         let do_clr = self.b.emit_res(OP_I_EQUAL, bool_ty, &[lid_clr, c0]);
         let clr_merge = self.w64_open(do_clr);
         let clr_base = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[clr, c1]);
@@ -6120,7 +6252,7 @@ enum HoistNode {
         then_nodes: Vec<HoistNode>,
         else_nodes: Option<Vec<HoistNode>>,
     },
-    Loop(Vec<HoistNode>),
+    Loop(Vec<HoistNode>, Option<super::loop_cap::LoopLimit>),
     Break,
     Continue,
     Exit(u32),
@@ -6164,7 +6296,7 @@ impl HoistNode {
 
     fn max_loop_depth(&self) -> u32 {
         match self {
-            HoistNode::Loop(body) => 1 + HoistNode::loop_depth(body),
+            HoistNode::Loop(body, _) => 1 + HoistNode::loop_depth(body),
             _ => self
                 .arms()
                 .into_iter()
@@ -6273,7 +6405,7 @@ pub(crate) struct MaskedComputePlan {
     has_exit: bool,
 }
 
-fn region_has_active_barrier(cfg: &Cfg, region: &Region, left_out: &HashSet<usize>) -> bool {
+pub(super) fn region_has_active_barrier(cfg: &Cfg, region: &Region, left_out: &HashSet<usize>) -> bool {
     region_any_block(region, &mut |b| {
         cfg.blocks[b].insts.iter().any(|i| active_barrier(i, left_out))
     })
@@ -6481,9 +6613,7 @@ impl<'a> LoweringCtx<'a> {
             return None;
         }
         let block_yields = self.w64_block_yields();
-        let local_meta = self
-            .w64
-            .active()
+        let local_meta = (self.w64.active() && !self.w64.folded)
             .then(|| CoopLocalMeta::new(self.cfg, self.w64.plan, &self.lane_regs));
         let walk = HalfWalk {
             yields: &block_yields,
@@ -6790,7 +6920,7 @@ impl<'a> LoweringCtx<'a> {
             }
             Region::Loop(body) => {
                 let nodes = self.plan_hoisted_arm(body, walk, walk.at(body), true)?;
-                Some(vec![HoistNode::Loop(nodes)])
+                Some(vec![HoistNode::Loop(nodes, self.grouped_limit(body))])
             }
             Region::Break if in_loop => Some(vec![HoistNode::Break]),
             Region::Continue if in_loop => Some(vec![HoistNode::Continue]),
@@ -6818,6 +6948,8 @@ impl<'a> LoweringCtx<'a> {
         assert!(!self.in_region, "hoisted yield inside a divergent EXEC region");
         self.close_fused_group();
         let u32_ty = self.b.ty_u32();
+        uniform_w64_census(|c| c.meetings.push((self.at, "hoist")));
+        self.halves_met = true;
         let mut hoist = self.w64_hoist.take().expect("w64_hoist_yield requires a hoisted arm");
         while hoist.tmp_vars.len() < vals.len() {
             hoist.tmp_vars.push(self.b.local_var(u32_ty));
@@ -6916,7 +7048,11 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
-    fn lower_hoisted_loop(&mut self, body: &[HoistNode]) -> Result<(), SpirvError> {
+    fn lower_hoisted_loop(
+        &mut self,
+        body: &[HoistNode],
+        limit: Option<super::loop_cap::LoopLimit>,
+    ) -> Result<(), SpirvError> {
         let bool_ty = self.b.ty_bool();
         let u32_ty = self.b.ty_u32();
         let c_false = self.b.const_bool(false);
@@ -7000,7 +7136,9 @@ impl<'a> LoweringCtx<'a> {
             any = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[any, nz]);
         }
         self.loops.pop();
-        self.b.branch_cond(any, cont, merge);
+        let (within, turn) = self.within_limit(any, limit);
+        self.report_ended_loop(any, turn.as_ref());
+        self.b.branch_cond(within, cont, merge);
         self.b.label(cont);
         self.b.branch(header);
         self.b.label(merge);
@@ -7041,7 +7179,7 @@ impl<'a> LoweringCtx<'a> {
                 let var = self.lower_hoisted_if_header(*header, cond_op)?;
                 self.lower_hoisted_arms(var, then_nodes, else_nodes.as_deref())?;
             }
-            HoistNode::Loop(body) => self.lower_hoisted_loop(body)?,
+            HoistNode::Loop(body, limit) => self.lower_hoisted_loop(body, *limit)?,
             HoistNode::Break | HoistNode::Continue | HoistNode::Exit(_) => {
                 if let HoistNode::Exit(k) = node {
                     let var = self.exit_var();
@@ -7526,6 +7664,9 @@ impl<'a> LoweringCtx<'a> {
         if start >= end {
             return Ok(());
         }
+        if self.w64.folded {
+            return self.lower_folded_block(blk, start..end);
+        }
         if first_in_block && start == 0 {
             let sub = super::cfg::BasicBlock {
                 id: blk.id,
@@ -7616,9 +7757,7 @@ impl<'a> LoweringCtx<'a> {
         }
 
         let block_yields = self.w64_block_yields();
-        let local_meta = self
-            .w64
-            .active()
+        let local_meta = (self.w64.active() && !self.w64.folded)
             .then(|| CoopLocalMeta::new(self.cfg, self.w64.plan, &self.lane_regs));
         let walk = HalfWalk {
             yields: &block_yields,
@@ -7725,6 +7864,9 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         region: &Region,
     ) -> Result<bool, SpirvError> {
+        if self.w64.folded {
+            return self.lower_region(region);
+        }
         if self.b.project_masks && self.opts.nvk_waves() && !self.cfg.uses_dynamic_vgprs
             && !self.coherent && self.opts.variants.is_none()
             && (self.opts.vgprs == 0 || self.cfg.max_vgpr <= self.opts.vgprs)
@@ -7769,6 +7911,9 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn w64_yield_reason(&self, inst: &Instruction) -> Option<&'static str> {
+        if self.w64.folded {
+            return active_barrier(inst, &self.barriers_left_out).then_some("s_barrier");
+        }
         inst_yield_reason(
             inst,
             &self.w64.plan,
@@ -7779,7 +7924,7 @@ impl<'a> LoweringCtx<'a> {
         )
     }
 
-    fn w64_block_yields(&self) -> Vec<bool> {
+    pub(super) fn w64_block_yields(&self) -> Vec<bool> {
         self.cfg
             .blocks
             .iter()
@@ -7925,7 +8070,7 @@ impl<'a> LoweringCtx<'a> {
                 if self.w64.guards.contains(header)
                     && let Some((arm, active)) = self.lane_domain(*header, then_body, else_body.as_deref())
                 {
-                    return self.emit_lanes(arm, active);
+                    return self.emit_lanes(arm, active, crate::gfx10::effects::Vgprs::NONE);
                 }
                 let _tally = super::op_tally::branch(*cond_op);
                 let cond = self.eval_branch_cond_in_block(cond_op, Some(*header));

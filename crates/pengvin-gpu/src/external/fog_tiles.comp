@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "reflection.glsl"
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform utexture2D light;
+layout(binding = 1) uniform texture2D clear;
+layout(binding = 2) uniform texture2D depths;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Words { uint words[]; };
+layout(push_constant) uniform Push {
+    uvec2 tiles;
+    uvec2 counts;
+    uint lists;
+    float even;
+};
+
+// What a point has to be off by from those beside it, both ways, for the eye to see it: a step of a picture of 8 bits.
+const float LIKE = 0.14, SKY = 1e4;
+// How bright what lies behind the fog is taken to be.
+const float SCENE = 0.25;
+// How many points of a tile have to be off, or new.
+const uint ENOUGH = 8;
+
+shared uint off;
+
+struct Point { float reach; vec2 seen; };
+
+Point at(ivec2 p) {
+    float reach = texelFetch(depths, p, 0).x;
+    const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+    return Point(log2(clamp(reach, 0.05, 2.0 * SKY)), sqrt(vec2(dot(light9(texelFetch(light, p, 0).x), weights), dot(texelFetch(clear, p, 0).rgb, weights) * SCENE)));
+}
+
+float beside(Point own, ivec2 p, ivec2 way, ivec2 last) {
+    if (any(lessThan(p - way, ivec2(0))) || any(greaterThan(p + way, last))) return 0.0;
+    Point a = at(p - way), b = at(p + way);
+    if (max(abs(a.reach - own.reach), abs(b.reach - own.reach)) > LIKE) return 0.0;
+    vec2 away = abs(own.seen - 0.5 * (a.seen + b.seen));
+    return max(away.x, away.y);
+}
+
+// Which tiles of the title's rays want all of them in this frame: where the points it has just traced stand out from those
+// it kept, and where it has not kept any for long. Elsewhere more rays would show the same.
+void main() {
+    // The counts of the lists of tiles that follow (`fog_cull.comp`): no group yet, of one by one.
+    uint list = gl_GlobalInvocationID.x;
+    if (gl_GlobalInvocationID.y == 0 && list < lists) {
+        Words(counts).words[list * 8] = 0;
+        Words(counts).words[list * 8 + 1] = 1;
+        Words(counts).words[list * 8 + 2] = 1;
+    }
+    if (gl_LocalInvocationIndex == 0) off = 0;
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), last = textureSize(depths, 0) - 1;
+    if (all(lessThanEqual(p, last))) {
+        Point own = at(p);
+        bool fresh = texelFetch(clear, p, 0).a < 0.99 && own.reach < log2(SKY);
+        if (fresh || min(beside(own, p, ivec2(1, 0), last), beside(own, p, ivec2(0, 1), last)) >= even) atomicAdd(off, 1);
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0) Words(tiles).words[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = off >= ENOUGH ? 1 : 0;
+}

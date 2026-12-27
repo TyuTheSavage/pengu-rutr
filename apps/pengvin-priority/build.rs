@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::process::Command;
 
+const SIGNED: &str = "signed/pengvin-priority";
+const SIGNATURE: usize = 64;
+const RELEASE: usize = 4;
+
 fn digest(files: &[&str]) -> u64 {
     files.iter().flat_map(|file| std::fs::read(file).unwrap_or_else(|why| panic!("{file}: {why}"))).fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
         (sum ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -10,6 +14,7 @@ fn digest(files: &[&str]) -> u64 {
 fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=object");
+    println!("cargo:rerun-if-changed={SIGNED}");
     let sources = ["src/scheduler.bpf.c", "src/shared.h"];
     let object = format!("object/{:016x}.o", digest(&sources));
     if !Path::new(&object).is_file() {
@@ -34,5 +39,11 @@ fn main() {
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
     let object = std::fs::canonicalize(&object).expect("the object is there");
     println!("cargo:rustc-env=SCHEDULER_OBJECT={}", object.display());
-    println!("cargo:rustc-env=PRIORITY_VERSION={:016x}", digest(&all));
+    let sources = digest(&all);
+    println!("cargo:rustc-env=PRIORITY_SOURCES={sources:016x}");
+    let signed = std::fs::read(SIGNED).unwrap_or_default();
+    let from = signed.len().checked_sub(SIGNATURE + RELEASE).and_then(|end| signed[..end].last_chunk().copied());
+    if from.map(u64::from_le_bytes) != Some(sources) {
+        println!("cargo:warning=players get the signed program, which is from other sources: scripts/sign-priority.sh signs this one");
+    }
 }

@@ -360,7 +360,11 @@ impl Timeline {
                             }
                         };
                         match dependency {
-                            Some((on, when)) if floors.len() < DEEPEST && when > since.max(floor) => {
+                            Some((on, when))
+                                if floors.len() < DEEPEST
+                                    && when > since.max(floor)
+                                    && !matches!(on, At::Thread(who) if floors.iter().any(|&(other, _)| other == who)) =>
+                            {
                                 if floors.is_empty() {
                                     via = reason;
                                     first = match on {
@@ -373,6 +377,12 @@ impl Timeline {
                                 floors.push((stream, since.max(floor)));
                                 at = on;
                                 t = when;
+                            }
+                            Some((_, when)) if when >= since && when < t => {
+                                push!(when, t, Part::Latency(stream));
+                                push!(since, when, Part::Blocked(stream, reason));
+                                waits.push((stream, since.max(floor), t));
+                                t = since;
                             }
                             _ => {
                                 push!(since, t, Part::Blocked(stream, reason));

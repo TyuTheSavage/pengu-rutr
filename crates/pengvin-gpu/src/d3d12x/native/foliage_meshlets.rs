@@ -1,0 +1,49 @@
+use pengvin_shader::ShaderOptions;
+use pengvin_shader::spirv::MeshTopology;
+use sha2::{Digest, Sha256};
+
+fn supported(opts: &ShaderOptions) -> bool {
+    opts.wave64
+        && opts.user_sgpr_count == 17
+        && opts.user_sgpr_base == 0
+        && opts.workgroup_size == [128, 1, 1]
+        && opts.mesh_max_vertices == 128
+        && opts.mesh_max_primitives == 128
+        && opts.mesh_topology == MeshTopology::Triangles
+        && !opts.mesh_rows
+        && !opts.mesh_table
+        && !opts.mesh_statistics
+        && !opts.tree_fade
+        && !opts.child_fade
+        && opts.payload_bytes == 0
+        && opts.vs_pos_format == 4
+        && opts.vs_clip_cntl == 0
+}
+
+fn is(code: &[u8], opts: &ShaderOptions, bytes: usize, hash: [u8; 32]) -> bool {
+    code.len() == bytes && supported(opts) && Sha256::digest(code)[..] == hash
+}
+
+pub(super) fn props(code: &[u8], opts: &ShaderOptions) -> bool {
+    const PROGRAM: [u8; 32] = [
+        0x4c, 0x8a, 0x9f, 0xfe, 0xc0, 0xd3, 0xcf, 0x09, 0x7e, 0x32, 0x51, 0xcd, 0xde, 0xb6, 0xc0, 0xd5,
+        0x26, 0x4c, 0x81, 0x42, 0x77, 0x9e, 0xdd, 0x13, 0x5e, 0xd4, 0x45, 0x5a, 0x05, 0x51, 0xf3, 0xa9,
+    ];
+    is(code, opts, 38_616, PROGRAM)
+}
+
+pub(super) fn skinned(code: &[u8], opts: &ShaderOptions) -> bool {
+    const PROGRAM: [u8; 32] = [
+        0xe7, 0x53, 0x87, 0x83, 0x71, 0xfd, 0xe7, 0x9c, 0x91, 0x7a, 0x01, 0xba, 0x86, 0xb5, 0x0e, 0xcb,
+        0xca, 0x6c, 0xb1, 0xcf, 0xa8, 0xac, 0xc2, 0x46, 0xa8, 0x3d, 0x73, 0x20, 0xce, 0x42, 0xf6, 0xba,
+    ];
+    is(code, opts, 39_832, PROGRAM)
+}
+
+pub(super) fn shadows(code: &[u8], opts: &ShaderOptions) -> bool {
+    const PROGRAM: [u8; 32] = [
+        0x2a, 0x86, 0x40, 0x7b, 0x70, 0xaf, 0x34, 0xd9, 0x0f, 0x11, 0xa3, 0xca, 0x12, 0x67, 0xaa, 0x0d,
+        0xe7, 0xd9, 0x69, 0xa5, 0x78, 0xff, 0x26, 0xf3, 0x9b, 0x3a, 0xba, 0xfb, 0xd4, 0x78, 0x36, 0xf0,
+    ];
+    is(code, opts, 19_928, PROGRAM)
+}

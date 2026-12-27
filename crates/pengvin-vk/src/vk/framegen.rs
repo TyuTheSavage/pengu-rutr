@@ -112,7 +112,8 @@ impl BaseRate {
         self.elapsed = std::time::Duration::ZERO;
         self.frames = 0;
         let paused = rate_paused();
-        let crossing = if paused { fps > 40.0 } else { fps < 30.0 };
+        let (pause, resume) = guard_rates(crate::pacing::policy().interval());
+        let crossing = if paused { fps > resume } else { fps < pause };
         self.streak = if crossing { self.streak + 1 } else { 0 };
         if self.streak >= if paused { 2 } else { 3 } {
             self.streak = 0;
@@ -120,6 +121,11 @@ impl BaseRate {
             tracing::info!(fps, paused = !paused, "Frame generation: base rate changed");
         }
     }
+}
+
+fn guard_rates(cap_interval_ns: u64) -> (f64, f64) {
+    let cap = if cap_interval_ns == 0 { f64::INFINITY } else { 1e9 / cap_interval_ns as f64 };
+    ((cap * 0.85).min(30.0), (cap * 0.95).min(40.0))
 }
 
 pub fn switch(on: bool) {

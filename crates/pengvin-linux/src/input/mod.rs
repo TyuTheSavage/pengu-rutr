@@ -4,6 +4,7 @@ pub mod icons;
 pub mod pad;
 pub mod report;
 pub mod steam;
+pub mod steam_virtual;
 
 mod evdev;
 mod hid;
@@ -22,6 +23,16 @@ pub struct ControllerState {
     pub right_y: f32,
     /// Buttons the title never sees (`GUIDE`, `TOUCHPAD`, `CREATE`), for mods.
     pub extras: u32,
+}
+
+static SWITCH_LABELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_switch_labels(on: bool) {
+    SWITCH_LABELS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn switch_labels() -> bool {
+    SWITCH_LABELS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // Extra buttons, as `PENGVIN_PAD_EXTRA_*`.

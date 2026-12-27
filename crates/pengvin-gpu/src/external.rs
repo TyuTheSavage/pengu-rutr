@@ -4,6 +4,7 @@ use std::sync::Arc;
 use pengvin_probe::Mutex;
 
 use crate::d3d12x::backend::{self, NativeImageHandle};
+use crate::d3d12x::descriptors::native::decode_vsharp_range;
 use crate::d3d12x::{list, sync, textures};
 use crate::object::This;
 use crate::vk::NativeImage;
@@ -12,11 +13,18 @@ use crate::vk::ffi::*;
 pub mod camera;
 pub mod capture;
 mod e5b9;
+pub mod every;
+pub mod fog;
+mod fog_lay;
+pub(crate) use fog_lay::lay as lay_fog;
 pub mod dlss;
 pub mod raw;
 pub mod replay;
 pub mod rr;
+mod sanitize;
+mod steady;
 mod thin;
+pub mod water;
 pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).
@@ -59,12 +67,25 @@ pub struct Device {
 pub use pengvin_shader::spirv::fsr4;
 pub use crate::upscaler::{Image, upscaler_dispatched, upscaler_dispatches, want_fp8};
 
-pub fn fsr_matrix_supported() -> bool {
-    backend::get().is_some_and(|vk| {
-        vk.ctx.extensions.fsr_int8_matrix
-            && vk.ctx.subgroups.full
-            && vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false).required_size == Some(32)
-    })
+pengvin_core::switch!(TENSOR_FSR = "dev.gpu.tensor_fsr", Nvk, Launch, "Runs FSR 4's INT8 convolutions on Tensor Cores.");
+
+#[derive(Clone, Copy, Debug)]
+pub enum FsrMatrix {
+    Wave32,
+    Warp,
+}
+
+pub fn fsr_matrix(device: VkDevice) -> Option<FsrMatrix> {
+    let vk = backend::get()?;
+    let ctx = vk.ctx;
+    if ctx.device != device || !ctx.extensions.fsr_int8_matrix || !ctx.subgroups.full {
+        return None;
+    }
+    if ctx.driver_id == VK_DRIVER_ID_MESA_NVK {
+        return (TENSOR_FSR.on() && ctx.subgroups.fixed(32)).then_some(FsrMatrix::Warp);
+    }
+    (vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false).required_size == Some(32))
+        .then_some(FsrMatrix::Wave32)
 }
 
 pub fn device() -> Option<Device> {
@@ -120,11 +141,11 @@ pub fn clear_pre_upscale_hooks() {
     HAS_PRE_UPSCALE_HOOKS.store(false, Ordering::Release);
 }
 
-fn run_pre_upscale_hooks(args: &Upscale) {
+fn run_pre_upscale_hooks(args: &Upscale) -> bool {
     if !HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire) {
-        return;
+        return false;
     }
-    let Some(dev) = device() else { return };
+    let Some(dev) = device() else { return false };
     let frame = PreUpscaleFrame {
         size: size_of::<PreUpscaleFrame>() as u32,
         device: dev.device,
@@ -142,10 +163,11 @@ fn run_pre_upscale_hooks(args: &Upscale) {
         let hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
         hooks.iter().map(|e| e.callback.clone()).collect()
     };
-    for callback in entries {
+    for callback in &entries {
         // SAFETY: command buffer is recording and Vulkan handles stay live for this pass.
         callback.dispatch(|cb, user| unsafe { cb(user, &frame) });
     }
+    !entries.is_empty()
 }
 
 pub struct Upscale {
@@ -169,8 +191,13 @@ fn words<const N: usize>(at: u64) -> Option<[u32; N]> {
 }
 
 fn constants(table: u32, slot: u64) -> Option<u64> {
-    let [lo, hi] = words(u64::from(table) + slot * 32)?;
-    (lo != 0).then_some(u64::from(lo) | (u64::from(hi & 0xffff) << 32))
+    buffer(table, slot).map(|(base, _)| base)
+}
+
+fn buffer(table: u32, slot: u64) -> Option<(u64, u64)> {
+    let descriptor: [u32; 4] = words(u64::from(table) + slot * 32)?;
+    let (base, bytes, _) = (descriptor[3] >> 30 == 0).then(|| decode_vsharp_range(descriptor))??;
+    Some((base, bytes))
 }
 
 fn texture(resource: *const c_void) -> Result<(u64, NativeImageHandle, Arc<NativeImage>), String> {
@@ -205,6 +232,12 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
     if let Some(img) = own.iter().find(|i| i.desc.width == width && i.desc.height == height && i.desc.dxgi_format == format) {
         return Some(img.clone());
     }
+    let img = fresh_image(width, height, format, what)?;
+    own.push(img.clone());
+    Some(img)
+}
+
+fn fresh_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<NativeImage>> {
     let desc = crate::resource::ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -221,7 +254,6 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
     let (img, _) = backend::get()?.create_native_image(&desc, None, false)?;
     sync::init_image(img.clone());
     tracing::info!(width, height, format, "upscaler: an image of our own, {what}");
-    own.push(img.clone());
     Some(img)
 }
 
@@ -310,9 +342,9 @@ pub fn upscale(
     };
     let (motion_source, motion) = input(motion, "motion vectors", &[(VK_R16G16_SFLOAT, FFX_R16G16_FLOAT)])?;
     let optional = |resource: *const c_void, name, formats: &[(u32, u32)]| {
-        (!resource.is_null()).then(|| input(resource, name, formats).map(|(_, image)| image)).transpose()
+        (!resource.is_null()).then(|| input(resource, name, formats)).transpose()
     };
-    let exposure = optional(
+    let (exposure_source, exposure) = optional(
         exposure,
         "exposure",
         &[
@@ -324,10 +356,11 @@ pub fn upscale(
             (VK_R16G16_SFLOAT, FFX_R16G16_FLOAT),
             (VK_R16G16B16A16_SFLOAT, FFX_R16G16B16A16_FLOAT),
         ],
-    )?;
+    )?
+    .unzip();
     let mask = [(VK_R8_UNORM, FFX_R8_UNORM)];
-    let reactive = optional(reactive, "reactive mask", &mask)?;
-    let transparency = optional(transparency, "transparency and composition mask", &mask)?;
+    let reactive = optional(reactive, "reactive mask", &mask)?.map(|(_, image)| image);
+    let transparency = optional(transparency, "transparency and composition mask", &mask)?.map(|(_, image)| image);
     let (out_va, out_img, destination) = texture(output).map_err(|e| format!("output: {e}"))?;
     let direct_ok = out_img.format == VK_E5B9G9R9_UFLOAT
         && provider == crate::upscaler::Provider::Fsr4
@@ -349,8 +382,20 @@ pub fn upscale(
         }
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
-    list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider as u32, |cmd| {
-        let args = Upscale {
+    let fsr4 = provider == crate::upscaler::Provider::Fsr4;
+    let lights = steady::Lights::of(&color_source, exposure_source.as_ref(), fsr4);
+    let list = list.cast::<crate::object::Object>() as This;
+    let graphics = list::on_graphics_queue(list);
+    list::record_foreign(list, *b"UPSC", provider as u32, |cmd| {
+        let (color_source, color, color_repaired) = match lights {
+            Some(lights) => {
+                lights.record(cmd)?;
+                let color = image(&handle(&lights.steadied), FFX_R16G16B16A16_FLOAT, 0);
+                (lights.steadied, color, lights.sanitized)
+            }
+            None => (color_source, color, false),
+        };
+        let mut args = Upscale {
             cmd,
             color,
             depth,
@@ -363,8 +408,14 @@ pub fn upscale(
             destination: Some(destination),
             output_view,
         };
-        run_pre_upscale_hooks(&args);
+        let hooked = run_pre_upscale_hooks(&args);
+        // Captures and frame generation still take the title's own.
+        let (color, motion) = (args.color, args.motion);
+        if fsr4 {
+            sanitize::record(&mut args, graphics, color_repaired && !hooked);
+        }
         let ran = run(&args);
+        (args.color, args.motion) = (color, motion);
         if ran && written.image != out_img.image {
             if let Some((source, packed)) = &conversion {
                 e5b9::record(cmd, source, packed)?;

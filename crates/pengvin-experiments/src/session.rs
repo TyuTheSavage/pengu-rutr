@@ -589,6 +589,9 @@ struct Refreshed {
     uploaded: Vec<(String, i64)>,
 }
 
+const CATALOG_UNREACHABLE: &str = "Couldn’t reach the experiments server.";
+const MAX_BROWSE_RETRIES: u8 = 15;
+
 fn catalog_error(error: anyhow::Error) -> anyhow::Error {
     use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, TransportErrorCode};
     const NO_APPLICATION_PROTOCOL: u8 = 120;
@@ -602,7 +605,7 @@ fn catalog_error(error: anyhow::Error) -> anyhow::Error {
         ) if matches!(source, ConnectionError::ConnectionClosed(close) if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)) => {
             "The experiments server and this launcher use different versions."
         }
-        _ => "Couldn’t reach the experiments server.",
+        _ => CATALOG_UNREACHABLE,
     };
     error.context(message)
 }
@@ -629,7 +632,7 @@ async fn list(
     let mut worker = Executor::new(services, profile, bases, compiler)?;
     let mut caps = Capabilities {
         protocol: crate::model::PROTOCOL,
-        radv: crate::radv::available(&worker.profile).then(crate::radv::recipe),
+        mesa: crate::mesa::available(&worker.profile).map(crate::mesa::recipe),
         schedule: Vec::new(),
         until,
         hardware: worker.hardware.clone(),
@@ -757,6 +760,39 @@ async fn preview(client: &Client, offer: &Offer) -> Result<Vec<String>> {
     Ok(patches)
 }
 
+#[derive(Default)]
+struct AutomaticFailures(Vec<AutomaticFailure>);
+
+struct AutomaticFailure {
+    at: Instant,
+    lease: String,
+    accepted: bool,
+}
+
+impl AutomaticFailures {
+    fn record(&mut self, lease: &str) {
+        self.0.push(AutomaticFailure {
+            at: Instant::now(),
+            lease: lease.to_owned(),
+            accepted: false,
+        });
+    }
+
+    fn uploaded(&mut self, lease: &str, status: i64) {
+        if status == 0 && let Some(failure) = self.0.iter_mut().find(|f| f.lease == lease) {
+            failure.accepted = true;
+        }
+    }
+
+    fn blocked(&mut self, now: Instant) -> bool {
+        self.0.retain(|f| now.duration_since(f.at) < Duration::from_secs(3600));
+        // List and Reserve enforce the host cooldown after accepted uploads.
+        // Locally stop Automatic if three failures could not be uploaded to the host.
+        let limit = crate::model::SESSION_FAILURE_LIMIT as usize;
+        self.0.len() >= limit && self.0.iter().any(|f| !f.accepted)
+    }
+}
+
 struct Session {
     emit: Emit,
     pauses: Vec<std::sync::mpsc::Sender<()>>,
@@ -775,7 +811,9 @@ struct Session {
     automatic: Option<TimeLimit>,
     failed: HashSet<(i64, String)>,
     missed: HashSet<(i64, String)>,
-    consecutive_failures: u32,
+    failures: AutomaticFailures,
+    transient_error: bool,
+    browse_retries: u8,
     paused: bool,
     held: bool,
     resume: Option<Offer>,
@@ -860,6 +898,7 @@ impl Session {
         if !result.uploaded.is_empty() {
             for (id, status) in result.uploaded {
                 self.history.sent(&id, status)?;
+                self.failures.uploaded(&id, status);
             }
             self.history.emit(&self.emit)?;
         }
@@ -884,6 +923,11 @@ impl Session {
             profile: self.profile.clone(),
         })?;
         let available = self.ready.insert(available);
+        self.transient_error = false;
+        self.browse_retries = 0;
+        if self.automatic.is_some() && self.failures.blocked(Instant::now()) {
+            return self.stop_automatic("Automatic runs stopped after three consecutive failures.");
+        }
         if let Some(saved) = self.resume.take() {
             let resume = available
                 .offers
@@ -997,12 +1041,19 @@ impl Session {
             }
         };
         if execution.outcome == Outcome::Failed {
-            self.failed.insert((job.id, job.offer.experiment.revision()));
-            if self.automatic.is_some() {
-                self.consecutive_failures += 1;
+            let key = (job.id, job.offer.experiment.revision());
+            if execution.transient_download() {
+                // Transient download interruption: retry on the next tick instead of
+                // permanently skipping the experiment or tripping the AFK failure fuse.
+                self.missed.insert(key);
+            } else {
+                self.failed.insert(key);
+                if self.automatic.is_some() {
+                    self.failures.record(&lease.id);
+                }
             }
         } else if execution.outcome == Outcome::Completed {
-            self.consecutive_failures = 0;
+            self.failures = AutomaticFailures::default();
         }
         let cancelled = execution.outcome == Outcome::Cancelled;
         if cancelled {
@@ -1035,9 +1086,6 @@ impl Session {
             self.history.emit(&self.emit)?;
             if self.automatic.is_some() && record.execution.gpu_failed() {
                 return self.stop_automatic("Automatic runs stopped after a GPU failure.");
-            }
-            if self.automatic.is_some() && self.consecutive_failures >= crate::model::SESSION_FAILURE_LIMIT {
-                return self.stop_automatic("Automatic runs stopped after three consecutive failures.");
             }
             if !cancelled && !self.paused && !self.held {
                 if let Some(message) = record.execution.failure_message() {
@@ -1136,6 +1184,7 @@ impl Session {
             }
             Command::Refresh { profile } => {
                 self.refresh_sources = true;
+                self.browse_retries = 0;
                 self.profile = profile;
                 self.invalidate();
                 self.refresh = true;
@@ -1207,7 +1256,7 @@ impl Session {
                 });
                 self.failed.clear();
                 self.missed.clear();
-                self.consecutive_failures = 0;
+                self.failures = AutomaticFailures::default();
                 (self.emit)(Event::Automatic(self.automatic))?;
                 self.invalidate();
             }
@@ -1297,11 +1346,13 @@ async fn run(
         active: None,
         refreshing: None,
         refresh: false,
-        refresh_sources: false,
+        refresh_sources: true,
         automatic: None,
         failed: HashSet::new(),
         missed: HashSet::new(),
-        consecutive_failures: 0,
+        failures: AutomaticFailures::default(),
+        transient_error: false,
+        browse_retries: 0,
         paused: false,
         held: false,
         resume: None,
@@ -1344,7 +1395,21 @@ async fn run(
                     let job = session.active.take().unwrap();
                     session.finish(job,result.unwrap_or_else(|e| Err(e.into()))).await?;
                 },
-                _ = tick.tick(), if session.participant.is_some() && !session.exiting => { session.missed.clear(); session.refresh = !session.paused && (session.automatic.is_some() || session.history.has_pending(&session.host.to_string())?); },
+                _ = tick.tick(), if (session.participant.is_some() || (session.browser.is_some() && session.ready.is_none() && session.transient_error && session.browse_retries < MAX_BROWSE_RETRIES)) && !session.exiting => {
+                    session.missed.clear();
+                    let retry_browse = session.browser.is_some()
+                        && session.ready.is_none()
+                        && session.transient_error
+                        && session.browse_retries < MAX_BROWSE_RETRIES;
+                    if retry_browse && session.automatic.is_none() {
+                        session.browse_retries = session.browse_retries.saturating_add(1);
+                    }
+                    session.refresh = !session.paused && (
+                        session.automatic.is_some()
+                        || retry_browse
+                        || session.history.has_pending(&session.host.to_string())?
+                    );
+                },
                 result = async { session.refreshing.as_mut().unwrap().await }, if session.refreshing.is_some() => {
                     session.refreshing = None;
                     session.available(result?).await?;
@@ -1353,9 +1418,9 @@ async fn run(
             Ok(())
         }.await;
         if let Err(e) = result {
-            emit(Event::Error {
-                message: e.to_string(),
-            })?;
+            let message = e.to_string();
+            session.transient_error = message == CATALOG_UNREACHABLE;
+            emit(Event::Error { message })?;
             if session.active.is_none() {
                 session.idle()?;
             }

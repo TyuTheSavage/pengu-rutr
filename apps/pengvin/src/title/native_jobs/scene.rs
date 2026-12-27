@@ -28,7 +28,7 @@ fn global(first: u32, local: u32) -> u32 {
 }
 
 pub(super) fn install() -> Result<(), ReplaceError> {
-    residency::install()?;
+    residency::install();
     ages::install()?;
     if strays::MESHES.guard() {
         meshes::install()?;

@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint v[]; };
+layout(push_constant, std430) uniform Input {
+    uint64_t kept;
+    uint64_t title;
+    uint width;
+    uint height;
+    uint pitch;
+    uint all;
+    uint64_t told;
+} pc;
+layout(binding = 0) readonly uniform uimage2D image;
+
+#if BYTES < 4
+const int PACKED = 4 / BYTES;
+const int WORDS = 1;
+#else
+const int PACKED = 1;
+const int WORDS = BYTES / 4;
+#endif
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x * PACKED >= pc.width || at.y >= pc.height) return;
+#if BYTES < 4
+    uvec4 now = uvec4(0);
+    for (int i = 0; i < PACKED; ++i) {
+        uint texel = imageLoad(image, ivec2(int(at.x) * PACKED + i, at.y)).x;
+        now.x = bitfieldInsert(now.x, texel, i * BYTES * 8, BYTES * 8);
+    }
+#else
+    uvec4 now = imageLoad(image, ivec2(at));
+#endif
+    uint64_t place = uint64_t(at.y) * pc.pitch + uint64_t(at.x) * (WORDS * 4);
+    Words kept = Words(pc.kept + place);
+    bool changed = pc.all != 0u;
+    for (int i = 0; i < WORDS; ++i) changed = changed || kept.v[i] != now[i];
+    if (!changed) return;
+    if (pc.told != 0ul) Words(pc.told).v[0] = 1u;
+    Words title = Words(pc.title + place);
+    for (int i = 0; i < WORDS; ++i) {
+        kept.v[i] = now[i];
+        title.v[i] = now[i];
+    }
+}

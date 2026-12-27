@@ -2,6 +2,7 @@
 //! Steam owns its in-memory shortcuts while running; only edit its files while it is closed.
 mod vdf;
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
@@ -28,6 +29,8 @@ impl Target {
 pub struct Shortcut {
     target: Target,
     exe: String,
+    /// The executable itself, which a shortcut made before the distrobox was entered names.
+    direct: Option<String>,
     start: String,
     options: String,
     artwork: Vec<(&'static str, Vec<u8>)>,
@@ -49,6 +52,7 @@ impl Shortcut {
         Self::prepare(
             target,
             &exe,
+            super::Distrobox::current().as_ref(),
             &std::env::current_dir()?,
             config,
             profile,
@@ -59,6 +63,7 @@ impl Shortcut {
     fn prepare(
         target: Target,
         exe: &Path,
+        distrobox: Option<&super::Distrobox>,
         start: &Path,
         config: &Path,
         profile: Option<&str>,
@@ -75,6 +80,19 @@ impl Shortcut {
         if let Some(profile) = profile {
             options.push_str(&format!(" --profile {}", quote(profile)?));
         }
+        let direct = quote(path_text(exe)?)?;
+        let (exe, direct) = match distrobox {
+            // Steam runs on the host, which may lack the box's libraries. Its LD_PRELOAD is not for distrobox.
+            Some(distrobox) => {
+                options = format!(
+                    "-u LD_PRELOAD {} enter -n {} -- {direct} {options}",
+                    quote(&distrobox.enter)?,
+                    quote(&distrobox.name)?
+                );
+                (quote("/usr/bin/env")?, Some(direct))
+            }
+            None => (direct, None),
+        };
         let icon = match target {
             Target::Launcher => pengvin_gui::ICON_LARGE,
             Target::Title => pengvin_gui::TITLE_ICON_LARGE,
@@ -125,7 +143,8 @@ impl Shortcut {
         }
         Ok(Self {
             target,
-            exe: quote(path_text(exe)?)?,
+            exe,
+            direct,
             start: quote(path_text(start)?)?,
             options,
             artwork,
@@ -174,7 +193,7 @@ impl Shortcut {
                 atomic_write(&grid.join(format!("{appid}{suffix}.png")), art)?;
             }
             if let Some(original) = original {
-                atomic_write(&config.join("shortcuts.vdf.bak"), original)?;
+                back_up(config, original)?;
             }
             closed()?;
             ensure!(
@@ -203,11 +222,18 @@ impl Shortcut {
         );
         let name = vdf::string(self.target.name());
         let exe = vdf::string(&self.exe);
-        let found = entries.iter().position(|(_, value)| match value {
-            Value::Map(entry) => {
-                vdf::get(entry, "AppName") == Some(&name) && vdf::get(entry, "Exe") == Some(&exe)
-            }
-            _ => false,
+        let naming = |exe: &Value| {
+            entries.iter().position(|(_, value)| match value {
+                Value::Map(entry) => {
+                    vdf::get(entry, "AppName") == Some(&name) && vdf::get(entry, "Exe") == Some(exe)
+                }
+                _ => false,
+            })
+        };
+        let found = naming(&exe).or_else(|| {
+            self.direct
+                .as_deref()
+                .and_then(|direct| naming(&vdf::string(direct)))
         });
         let mut entry = match found {
             Some(index) => match &entries[index].1 {
@@ -292,6 +318,7 @@ fn quote(text: &str) -> Result<String> {
 
 fn configs(home: &Path) -> Result<Vec<PathBuf>> {
     let mut configs = vec![];
+    let mut seen = HashSet::new();
     for root in [
         ".local/share/Steam/userdata",
         ".steam/root/userdata",
@@ -313,12 +340,15 @@ fn configs(home: &Path) -> Result<Vec<PathBuf>> {
             }
             let config = entry.path().join("config");
             if config.is_dir() {
-                configs.push(config.canonicalize()?);
+                let path = config.canonicalize()?;
+                let meta = fs::metadata(&path)?;
+                if seen.insert((meta.dev(), meta.ino())) {
+                    configs.push(path);
+                }
             }
         }
     }
     configs.sort();
-    configs.dedup();
     Ok(configs)
 }
 
@@ -343,6 +373,20 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Keep every list a shortcut was added to. A list that Steam lost must not replace the good one.
+fn back_up(config: &Path, original: &[u8]) -> Result<()> {
+    let mut path = config.join("shortcuts.vdf.bak");
+    let mut number = 0;
+    while let Some(kept) = read_optional(&path)? {
+        if kept == original {
+            return Ok(());
+        }
+        number += 1;
+        path = config.join(format!("shortcuts.vdf.bak.{number}"));
+    }
+    atomic_write(&path, original)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

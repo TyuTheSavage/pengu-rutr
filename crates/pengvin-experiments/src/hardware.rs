@@ -113,6 +113,7 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
         }
     } else if vendor == Vendor::Nvidia {
         match device {
+            0x1e00..=0x1fff | 0x2180..=0x21ff => Some(Architecture::Turing),
             0x20b0..=0x20ff | 0x2200..=0x25ff => Some(Architecture::Ampere),
             0x2600..=0x28ff => Some(Architecture::Ada),
             0x2b00..=0x2fff => Some(Architecture::Blackwell),

@@ -9,6 +9,7 @@ pub struct Settings {
     pub monitor: Option<Monitor>,
     pub window_system: WindowSystem,
     pub fixed_output: Option<(u32, u32)>,
+    pub output: Option<(u32, u32)>,
 }
 
 /// `display.window_system`: the display server the title's window goes to.

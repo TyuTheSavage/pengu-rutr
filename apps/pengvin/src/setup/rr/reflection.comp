@@ -12,7 +12,7 @@ layout(binding = 3) uniform utexture2D rays;
 layout(binding = 4) uniform texture2D light;
 layout(binding = 5, r32ui) writeonly uniform uimage2D reflection;
 layout(binding = 6) uniform texture2D before;
-layout(binding = 7, rgba16f) writeonly uniform image2D after;
+layout(binding = 7, rgba16f) uniform image2D after;
 layout(binding = 8) uniform texture2D motionVectors;
 layout(binding = 9) uniform texture2D previousDepth;
 layout(binding = 10) uniform texture2D adapted;
@@ -93,6 +93,8 @@ float mirrored(ivec2 p) {
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(reflection)))) return;
+    // What `window.comp` works on, with the depth, which `after` still holds here.
+    vec4 shown = vec4(0.0);
     uint ray = texelFetch(rays, p, 0).x;
     if (layered == 0u) imageStore(after, p, vec4(0.0));
     vec3 color = vec3(0.0);
@@ -101,7 +103,7 @@ void main() {
     float k = layered == 0u ? glareWeight(exposure, weight, texelFetch(adapted, ivec2(0), 0).x) : 0.0;
     if (ray == NONE && layered == 0u) {
         color = texelFetch(light, p, 0).rgb;
-        float share = closed(textureSize(rays, 0), 1u) ? 0.0 : smoothstep(0.0, ENOUGH, tracedAround(p, texelFetch(depth, p, 0).x));
+        float share = closed(textureSize(rays, 0), 1u) ? 0.0 : smoothstep(0.0, ENOUGH, tracedAround(p, texelFetch(depth, p, 0).x, ENOUGH));
         vec3 cleaned = texelFetch(filtered, p, 0).rgb;
         if (share > 0.0 && texelFetch(depth, p, 0).x > 0.0 && all(greaterThanEqual(cleaned, vec3(0.0))) && !any(isinf(cleaned)))
             color = mix(color, steadied(p, cleaned, k) * scale, share);
@@ -113,7 +115,9 @@ void main() {
         vec3 clean = texelFetch(filtered, p, 0).rgb;
         if (cleaned && all(greaterThanEqual(clean, vec3(0.0))) && !any(isinf(clean))) color = layered != 0u ? clean : steadied(p, clean, k);
         if (cleaned) color = mix(color, raw, mirrored(p));
+        if (layered == 2u) shown = vec4(min(color, vec3(65504.0)), imageLoad(after, p).w);
         color *= scale;
     }
+    if (layered == 2u) imageStore(after, p, shown);
     imageStore(reflection, p, uvec4(packLight(color)));
 }

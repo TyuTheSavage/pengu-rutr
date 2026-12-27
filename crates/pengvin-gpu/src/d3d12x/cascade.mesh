@@ -9,9 +9,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 spirv_execution_mode(capabilities = [4466], 4461, 32);
-#ifndef SOFTWARE_FTZ
 spirv_execution_mode(capabilities = [4465], 4460, 32);
-#endif
 
 layout(local_size_x = 128) in;
 layout(triangles, max_vertices = 128, max_primitives = 128) out;
@@ -31,9 +29,6 @@ perprimitiveEXT out gl_MeshPerPrimitiveEXT {
 const uint scene = 8, firstModel = 9, indexTable = 15;
 const uint streamsLow = 2, streamsHigh = 3, drawMode = 4;
 
-// Both layouts pass a device address for the prefix. Only MESH_ROWS can also
-// use the title's model pointers directly.
-#if defined(MESH_ROWS) || defined(REBASED_ROWS)
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Prefix { uvec4 data; };
 
 uint meshRow(uint linear, out uint group) {
@@ -54,62 +49,44 @@ uint meshRow(uint linear, out uint group) {
     group = linear - (odd ? split : start);
     return row == firstModel + 48u && odd ? 0u : row + (odd ? 8u : 0u);
 }
-#endif
 
 #include "mesh_buffers.glsl"
 
 uint streamHeader(Span data, uint offset) {
-    return Word(address((data.start & ~3ul) + offset, 4)).data;
+    return Word((data.start & ~3ul) + offset).data;
 }
 
 uint stream(uint spec, uint i) {
     return ((spec >> 7) & 0x1fffffcu) + i * ((spec >> 3) & 60u);
 }
 
-#ifndef MESH_ROWS
-uint palette(Span data, Span skeleton, uint header, uint index, uint first) {
-#else
 uint palette(Span data, uint header, uint index, uint first, uint origin, uint maskBase) {
-#endif
     uint format = header >> 17;
     uint key = format & 4095u;
     if ((header & 0x60000000u) != 0x60000000u) {
         uint at = ((streamHeader(data, 32) >> 7) & 0x1fffffcu) + (index << (format & 31u));
         key = (rawWord(data, at & ~3u) >> ((at & 3u) * 8u)) & (key == 0 ? 255u : 65535u);
     }
-#ifndef MESH_ROWS
-    uint maskBase = word(skeleton, 116);
-#endif
     if (maskBase != invalid) {
         key += first;
         uint mask = rawWord(raw(table(scene, 1856)), (maskBase & ~3u) + ((key >> 2) & 1020u));
         uint bit = 1u << (key & 15u);
         key = (mask & bit) == 0 ? 0u : 1u + (mask >> 16) + bitCount(mask & (bit - 1u));
     }
-#ifndef MESH_ROWS
-    return (key & 4095u) + word(skeleton, 48);
-#else
     return (key & 4095u) + origin;
-#endif
 }
 
 vec3 position(Span data, uint index) {
     uvec2 packed = streamPair(data, stream(streamHeader(data, 0), index));
     vec3 xyz = vec3(packed.x >> 8, ((packed.y & 65535u) << 8) | (packed.x & 255u), packed.y >> 16);
     data.start &= ~3ul;
-    uvec4 bias = Quad(address(data.start + 96, 16)).data;
-    precise vec3 p = flush(flush(xyz * quad(data.start + 112).xyz) + flush(uintBitsToFloat(bias.xyz)));
+    uvec4 bias = Quad(data.start + 96).data;
+    precise vec3 p = xyz * quad(data.start + 112).xyz + uintBitsToFloat(bias.xyz);
     return bias.w == 0 ? p.zyx : bias.w == 1 ? p.yzx : p;
 }
 
 bool lookup(uvec4 d, uint first, uint cell, out uvec4 corners) {
     if (direct(d)) {
-#ifndef MESH_ROWS
-        if (cell >= record(d, first).w) {
-            return false;
-        }
-        corners = record(d, first + cell + record(d, first + 1).y);
-#else
         if (first >= d.z) {
             return false;
         }
@@ -120,7 +97,6 @@ bool lookup(uvec4 d, uint first, uint cell, out uvec4 corners) {
         }
         uint offset = first + 1 < d.z ? Word(start + stepBytes + 4).data : 0;
         corners = record(d, first + cell + offset);
-#endif
     } else {
         uint i = first;
         [[dont_unroll]] for (uint k = 0; k < 3; ++k) {
@@ -153,18 +129,18 @@ vec3 trilinear(uint model, vec3 pos, uvec4 d, uint first, uvec4 corners, uvec2 s
         uint64_t start = base(d) + uint64_t(first) * stepBytes;
         even *= stepBytes;
         odd *= stepBytes;
-        uvec4 p = Quad(address(start + even.x, 16)).data;
+        uvec4 p = Quad(start + even.x).data;
         if (p.x == invalid || (rejectNegative && int(p.w) < 0)) {
             return vec3(0.);
         }
-        sum = flush(flush(uintBitsToFloat(p.xyz)) * a.x);
-        sum = flush(sum + flush(point(start, odd.x) * a.y));
-        sum = flush(sum + flush(point(start, even.y) * a.z));
-        sum = flush(sum + flush(point(start, odd.y) * a.w));
-        sum = flush(sum + flush(point(start, even.z) * b.x));
-        sum = flush(sum + flush(point(start, odd.z) * b.y));
-        sum = flush(sum + flush(point(start, even.w) * b.z));
-        sum = flush(sum + flush(point(start, odd.w) * b.w));
+        sum = uintBitsToFloat(p.xyz) * a.x;
+        sum = sum + point(start, odd.x) * a.y;
+        sum = sum + point(start, even.y) * a.z;
+        sum = sum + point(start, odd.y) * a.w;
+        sum = sum + point(start, even.z) * b.x;
+        sum = sum + point(start, odd.z) * b.y;
+        sum = sum + point(start, even.w) * b.z;
+        sum = sum + point(start, odd.w) * b.w;
     } else {
         [[dont_unroll]] for (uint i = 0; i < 8; ++i) {
             uint at = first + ((i & 1u) == 0 ? even : odd)[i >> 1];
@@ -172,22 +148,12 @@ vec3 trilinear(uint model, vec3 pos, uvec4 d, uint first, uvec4 corners, uvec2 s
             if (i == 0 && (p.x == invalid || (rejectNegative && int(p.w) < 0))) {
                 return vec3(0.);
             }
-            precise vec3 part = flush(flush(uintBitsToFloat(p.xyz)) * (i < 4 ? a : b)[i & 3u]);
-            sum = i == 0 ? part : flush(sum + part);
+            precise vec3 part = uintBitsToFloat(p.xyz) * (i < 4 ? a : b)[i & 3u];
+            sum = i == 0 ? part : sum + part;
         }
     }
     Span axes = fixedFields(model, 32);
     vec4 x, y;
-#ifndef MESH_ROWS
-    if (axes.bytes >= 32) {
-        x = quad(axes.start);
-        y = quad(axes.start + 16);
-    } else {
-        x = tail(axes, 0);
-        y = tail(axes, 16);
-    }
-    vec3 z = flush(vec3(y.zw, uintBitsToFloat(word(axes, 32))));
-#else
     uint last = 0;
     if (axes.bytes >= 36) {
         x = quad(axes.start);
@@ -198,21 +164,13 @@ vec3 trilinear(uint model, vec3 pos, uvec4 d, uint first, uvec4 corners, uvec2 s
         y = tail(axes, 16);
     }
     vec3 z = vec3(y.zw, uintBitsToFloat(last));
-#endif
-    precise vec3 r = flush(fma(z, sum.zzz, flush(fma(vec3(x.w, y.xy), sum.yyy, flush(x.xyz * sum.x)))));
-    precise vec3 warped = flush(pos + r);
+    precise vec3 r = fma(z, sum.zzz, fma(vec3(x.w, y.xy), sum.yyy, x.xyz * sum.x));
+    precise vec3 warped = pos + r;
     return warped;
 }
 
 vec3 deform(uint model, Span data, uint index, uint first, vec3 pos, vec3 fallback) {
     Span info = fixedFields(model, 64);
-#ifndef MESH_ROWS
-    uint object = word(info, 20);
-    uint style = int(object) < 0 ? invalid : word(scalarTable(scene, 1888), 48 * object + 36) >> 16;
-    Span styles = scalarTable(scene, 1664);
-    uint start = style * 1580u;
-    uint points = word(styles, start + (word(info, 48) == 0 ? 1540u : 1544u));
-#else
     Span styles = scalarTable(scene, 1664);
     uint object, alt;
     if (info.bytes >= 52) {
@@ -225,7 +183,6 @@ vec3 deform(uint model, Span data, uint index, uint first, vec3 pos, vec3 fallba
     uint style = int(object) < 0 ? invalid : word(scalarTable(scene, 1888), 48 * object + 36) >> 16;
     uint start = style * 1580u;
     uint points = word(styles, start + (alt == 0 ? 1540u : 1544u));
-#endif
     if (points == invalid) {
         return fallback;
     }
@@ -243,11 +200,6 @@ vec3 deform(uint model, Span data, uint index, uint first, vec3 pos, vec3 fallba
 vec4 vertex(uint model, uint header, uint index) {
     Span data = Span(packUint2x32(uvec2(root.p[model + streamsLow], root.p[model + streamsHigh] & 65535u)), invalid);
     Span skeleton = fixedFields(model, 0);
-#ifndef MESH_ROWS
-    uint first = word(skeleton, 84);
-    uint at = 48u * palette(data, skeleton, header, index, first);
-    Span bones = raw(table(scene, 64));
-#else
     Span bones = raw(table(scene, 64));
     Span world = fixedFields(model, 128);
     Span view = fixedFields(model, 160);
@@ -262,7 +214,6 @@ vec4 vertex(uint model, uint header, uint index) {
         maskBase = 0;
     }
     uint at = 48u * palette(data, header, index, first, origin, maskBase);
-#endif
     vec4 x, y, z;
     if ((uint(bones.start) & 3u) == 0 && at <= 0xffffffcfu && at + 48 <= bones.bytes) {
         uint64_t bone = bones.start + at;
@@ -275,17 +226,13 @@ vec4 vertex(uint model, uint header, uint index) {
         z = tail(bones, at + 32);
     }
     vec3 p = position(data, index);
-    precise vec4 q = flush(vec4(x.x, y.x, z.x, x.x) * vec4(p.xxx, x.x));
-    q = flush(fma(vec4(x.y, y.y, z.y, x.y), vec4(p.yyy, x.y), q));
-    q = flush(fma(vec4(x.z, y.z, z.z, x.z), vec4(p.zzz, x.z), q));
-    precise vec3 skinned = flush(q.xyz + vec3(x.w, y.w, z.w));
+    precise vec4 q = vec4(x.x, y.x, z.x, x.x) * vec4(p.xxx, x.x);
+    q = fma(vec4(x.y, y.y, z.y, x.y), vec4(p.yyy, x.y), q);
+    q = fma(vec4(x.z, y.z, z.z, x.z), vec4(p.zzz, x.z), q);
+    precise vec3 skinned = q.xyz + vec3(x.w, y.w, z.w);
     if (q.w > 0.) {
         skinned = deform(model, data, index, first, p, skinned);
     }
-#ifndef MESH_ROWS
-    vec4 a, b, c, d;
-    transform(scalarTable(model, 128), 0, a, b, c, d);
-#else
     vec4 a, b, c, d, e, f, g, h;
     if (world.bytes >= 64 && view.bytes >= 416) {
         a = quad(world.start);
@@ -300,53 +247,31 @@ vec4 vertex(uint model, uint header, uint index) {
         transform(world, 0, a, b, c, d);
         transform(view, 352, e, f, g, h);
     }
-#endif
-    precise vec4 w = flush(a * skinned.x);
-    w = flush(fma(b, skinned.yyyy, w));
-    w = flush(fma(c, skinned.zzzz, w));
-    w = flush(w + d);
-#ifndef MESH_ROWS
-    transform(scalarTable(model, 160), 352, a, b, c, d);
-#else
+    precise vec4 w = a * skinned.x;
+    w = fma(b, skinned.yyyy, w);
+    w = fma(c, skinned.zzzz, w);
+    w = w + d;
     a = e;
     b = f;
     c = g;
     d = h;
-#endif
-    precise vec4 v = flush(a * w.x);
-    v = flush(fma(b, w.yyyy, v));
-    v = flush(fma(c, w.zzzz, v));
-    return flush(fma(d, w.wwww, v));
+    precise vec4 v = a * w.x;
+    v = fma(b, w.yyyy, v);
+    v = fma(c, w.zzzz, v);
+    return fma(d, w.wwww, v);
 }
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
     uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
-#if defined(MESH_ROWS) || defined(REBASED_ROWS)
     uint local;
     uint model = meshRow(group, local);
     group = local;
-#else
-    const uint model = firstModel;
-#endif
     group &= 0x1ffffffu;
     uvec4 mesh = uvec4(0);
     uvec2 header = uvec2(0), item = uvec2(0);
     uint vertices = 0, triangles = 0;
     if (model != 0) {
-#ifndef MESH_ROWS
-        mesh = table(model, 96);
-        Span meta = scalar(mesh);
-        header = pair(meta, 0);
-        uint count = header.x & 0x1ffffu;
-        uint mode = root.p[model + drawMode];
-        if ((mode & (1u << 28)) != 0) {
-            group = meshletIndex(mode, group);
-        } else if (group >= count) {
-            group = 0;
-        }
-        item = pair(meta, 12 + 16 * group);
-#else
         uint mode = root.p[model + drawMode];
         bool indexed = (mode & (1u << 28)) != 0;
         mesh = table(model, 96);
@@ -372,7 +297,6 @@ void main() {
             }
             item = pair(meta, 12 + 16 * group);
         }
-#endif
         vertices = (item.x & 127u) + 1;
         triangles = ((item.x >> 7) & 127u) + 1;
     }
@@ -381,7 +305,6 @@ void main() {
     Span payload = raw(mesh);
     if (lane < triangles) {
         uint first = (item.y >> 16) | ((item.x << 1) & 65536u);
-#ifdef MESH_ROWS
         uint at = start + 4 * first;
         uint packed;
         if ((uint(payload.start) & 3u) == 0 && at + 4 * triangles <= payload.bytes) {
@@ -389,16 +312,12 @@ void main() {
         } else {
             packed = rawWord(payload, at + 4 * lane);
         }
-#else
-        uint packed = rawWord(payload, start + 4 * (first + lane));
-#endif
         gl_PrimitiveTriangleIndicesEXT[lane] = min((uvec3(packed) >> uvec3(0, 7, 14)) & 127u, uvec3(vertices - 1));
         gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT = false;
     }
     if (lane < vertices) {
         uint first = (item.y & 65535u) | ((item.x << 2) & 65536u);
         uint offset = start + 4 * header.y + 2 * (first + lane);
-#ifdef MESH_ROWS
         uint begin = (start + 4 * header.y + 2 * first) & 0x7ffffffeu;
         uint last = (begin + 2 * (vertices - 1)) | 3u;
         uint bits;
@@ -408,9 +327,6 @@ void main() {
             bits = rawWord(payload, offset & 0x7ffffffcu);
         }
         uint index = (bits >> ((offset & 2u) * 8u)) & 65535u;
-#else
-        uint index = (rawWord(payload, offset & 0x7ffffffcu) >> ((offset & 2u) * 8u)) & 65535u;
-#endif
         gl_MeshVerticesEXT[lane].gl_Position = vertex(model, header.x, index);
     }
 }

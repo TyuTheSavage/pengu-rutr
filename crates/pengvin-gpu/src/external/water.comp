@@ -1,0 +1,229 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "reflection.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform utexture2D rays;
+layout(binding = 1) uniform texture2D distances;
+layout(binding = 2) uniform texture2D radiance;
+layout(binding = 3) uniform texture2D surfaces;
+layout(binding = 4) uniform texture2D depths;
+layout(binding = 5) uniform texture2D adapted;
+layout(binding = 6) uniform texture2D before;
+layout(binding = 7) uniform texture2D surfacesBefore;
+layout(binding = 8, rgba16f) uniform writeonly image2D after;
+layout(binding = 9, r32ui) uniform writeonly uimage2D lit;
+#if WHOLE
+layout(binding = 10, rgba8) uniform writeonly image2D surfacesAfter;
+#endif
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Scale { float read; float write; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Weight { float value; };
+layout(push_constant) uniform Push {
+    vec4 projection;
+    vec4 previousX, previousY, previousZ;
+    vec4 right, up, forward;
+    Scale scale;
+    Weight weight;
+    uint restarted;
+};
+
+const uint UNTRACED = 1u << 29, NONE = 0xffffffffu;
+const float FAR = 65504.0, SKY = 20000.0;
+const vec3 LUMA = vec3(0.2125, 0.7154, 0.0721);
+// EACH: how many pixels across and down share a ray. REACH: how many rays to each side of its own a pixel looks at.
+// NEAR and AROUND: how far the light of a ray carries, and that of the rays the last frames are held to, in rays.
+// MOST: how many rays the last frames may count for. LEAN: how many those around do, where few of the closest fit.
+#if WHOLE
+const int EACH = 1;
+const ivec2 REACH = ivec2(4, 3);
+const float NEAR = 0.9, AROUND = 2.0, MOST = 12.0, LEAN = 0.2;
+#else
+const int EACH = 2;
+const ivec2 REACH = ivec2(3, 2);
+const float NEAR = 0.5, AROUND = 1.4, MOST = 6.0, LEAN = 1e-4;
+#endif
+const int GROUP = 8 / EACH;
+const ivec2 SIDE = ivec2(GROUP) + 2 * REACH;
+const int COUNT = SIDE.x * SIDE.y;
+// How much more of the water a pixel may cover down the picture than across.
+const float FLATTEST = 2.5;
+// What a ray that does not fit the slope of a pixel still counts for.
+const float ANY = 0.003;
+// How far a wave may move between two frames, in pixels.
+const float FASTEST = 6.0;
+
+shared uint wet;
+// Where a ray went, from the camera, and which of the pixels that share it sent it. Below 0 it has none.
+shared vec4 hits[COUNT];
+// Its light, and how unlikely it was for the title to send it that way.
+shared vec4 lights[COUNT];
+
+struct Surface {
+    vec3 place, normal;
+    float alpha;
+};
+
+vec3 viewRay(vec2 uv) {
+    vec2 clip = (uv * 2.0 - 1.0) * vec2(1.0, -1.0);
+    return clip.x * right.xyz + clip.y * up.xyz + forward.xyz;
+}
+
+float linear(float depth) { return projection.w / (depth - projection.z); }
+
+bool surfaceAt(ivec2 q, out Surface s) {
+    vec4 packed = texelFetch(surfaces, q, 0);
+    float depth = texelFetch(depths, q, 0).x;
+    if (packed == vec4(0.0) || depth <= 0.0) return false;
+    float roughness = float(uint(round(packed.a * 255.0)) & 63u) / 63.0;
+    s = Surface(viewRay((vec2(q) + 0.5) / vec2(textureSize(surfaces, 0))) * linear(depth), octahedral(bytes(packed.rgb)), max(roughness * roughness, 0.001));
+    return true;
+}
+
+// How unlikely it is for a surface to send a ray to a point, from 1 at the middle of its GGX lobe. The lobe falls with the
+// square of this.
+float unlikely(Surface s, vec3 to) {
+    vec3 middle = normalize(to - s.place) - normalize(s.place);
+    float along = dot(middle, s.normal), square = along * along;
+    return along <= 0.0 ? 1e3 : 1.0 + (dot(middle, middle) - square) / (square * s.alpha * s.alpha);
+}
+
+vec3 normalAt(texture2D from, ivec2 q, vec3 other) {
+    vec4 packed = texelFetch(from, clamp(q, ivec2(0), textureSize(from, 0) - 1), 0);
+    return packed == vec4(0.0) ? other : octahedral(bytes(packed.rgb));
+}
+
+// How the normal turns from one pixel to the next, and how far, squared, where it turns evenly: what changes with every
+// pixel is ripples too fine to see, not a wave.
+float turning(texture2D from, ivec2 q, vec3 n, out vec3 across, out vec3 down) {
+    vec3 l = normalAt(from, q - ivec2(1, 0), n), r = normalAt(from, q + ivec2(1, 0), n);
+    vec3 u = normalAt(from, q - ivec2(0, 1), n), d = normalAt(from, q + ivec2(0, 1), n);
+    across = (r - l) * 0.5;
+    down = (d - u) * 0.5;
+    vec3 x = r + l - 2.0 * n, y = d + u - 2.0 * n;
+    return max(max(dot(across, across) - dot(x, x) / 12.0, dot(down, down) - dot(y, y) / 12.0), 0.0);
+}
+
+vec3 holdDown(vec3 c, float k) { return c / (1.0 + k * dot(c, LUMA)); }
+vec3 letGo(vec3 c, float k) { return c / max(1.0 - k * dot(c, LUMA), 0.001); }
+
+void load(int at, ivec2 p, float k) {
+    hits[at] = vec4(0.0, 0.0, 0.0, -1.0);
+    lights[at] = vec4(0.0);
+    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, textureSize(rays, 0)))) return;
+    uint ray = texelFetch(rays, p, 0).x;
+    if (ray == NONE || (ray & UNTRACED) != 0u) return;
+    uint spot = EACH == 1 ? 0u : (ray >> 24) & 3u;
+    vec3 color = texelFetch(radiance, p, 0).rgb;
+    Surface s;
+    // The title leaves 0 where it has no light for a ray, as for one that goes down into the water.
+    if (color == vec3(0.0) || any(isnan(color)) || any(isinf(color)) || !surfaceAt(p * EACH + ivec2(spot & 1u, spot >> 1), s)) return;
+    float far = texelFetch(distances, p, 0).x;
+    vec3 to = s.place + octahedral(ray) * (far > 0.0 && far < SKY ? far : SKY);
+    hits[at] = vec4(to, float(spot));
+    lights[at] = vec4(holdDown(max(color, vec3(0.0)), k), unlikely(s, to));
+}
+
+// Where in the last frame the water faced the way it does here now, so that a wave takes its picture along.
+vec2 followed(vec2 at, vec3 normal, float slack) {
+    ivec2 q = ivec2(round(at));
+    vec3 then = normalAt(surfacesBefore, q, normal), across, down;
+    turning(surfacesBefore, q, then, across, down);
+    vec3 miss = normal - then;
+    float a = dot(across, across) + slack, b = dot(across, down), c = dot(down, down) + slack;
+    vec2 to = vec2(dot(across, miss), dot(down, miss));
+    vec2 moved = vec2(c * to.x - b * to.y, a * to.y - b * to.x) / (a * c - b * b);
+    return vec2(q) + moved * min(FASTEST / max(length(moved), 1e-6), 1.0);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy), size = textureSize(surfaces, 0);
+    Surface s;
+    bool water = all(lessThan(q, size)) && surfaceAt(q, s);
+    if (gl_LocalInvocationIndex == 0u) wet = 0u;
+    barrier();
+    if (water) atomicOr(wet, 1u);
+    barrier();
+    float k = scale.read * weight.value * texelFetch(adapted, ivec2(0), 0).x;
+    if (!(k > 0.0 && k < 1e30)) k = 0.0;
+    if (wet != 0u) {
+        ivec2 corner = ivec2(gl_WorkGroupID.xy) * GROUP - REACH;
+        for (int i = int(gl_LocalInvocationIndex); i < COUNT; i += 64) load(i, corner + ivec2(i % SIDE.x, i / SIDE.x), k);
+    }
+    barrier();
+#if WHOLE
+    if (all(lessThan(q, size))) imageStore(surfacesAfter, q, texelFetch(surfaces, q, 0));
+#endif
+    if (!water) {
+        imageStore(after, q, vec4(0.0));
+        imageStore(lit, q, uvec4(0u));
+        return;
+    }
+    vec3 across, down;
+    float rough = s.alpha * s.alpha, turns = turning(surfaces, q, s.normal, across, down);
+    s.alpha = sqrt(rough + turns);
+    // Water seen at a flat angle changes faster down the picture than across it.
+    float flatness = clamp(length(s.place) / max(abs(s.place.z), 1e-3), 1.0, FLATTEST);
+    vec2 shape = vec2(1.0 / flatness, flatness) * -0.5;
+    ivec2 own = ivec2(gl_LocalInvocationID.xy), middle = own / EACH + REACH;
+    vec2 spot = EACH == 1 ? vec2(-0.25) : vec2(own & 1) * 0.5 - 0.25;
+    vec4 sum = vec4(0.0), mean = vec4(0.0);
+    vec3 square = vec3(0.0);
+    [[unroll]] for (int y = -REACH.y; y <= REACH.y; ++y) {
+        // So flat that the rows furthest up and down hardly count.
+        if (abs(y) == REACH.y && flatness == FLATTEST) continue;
+        [[unroll]] for (int x = -REACH.x; x <= REACH.x; ++x) {
+            int at = (middle.y + y) * SIDE.x + middle.x + x;
+            vec4 hit = hits[at], light = lights[at];
+            if (hit.w < 0.0) continue;
+            vec2 away = vec2(x, y) + vec2(int(hit.w) & 1, int(hit.w) >> 1) * 0.5 - 0.25 - spot;
+            float part = min(light.a / unlikely(s, hit.xyz), 1.0), fits = part * part + ANY, far = dot(away * away, shape);
+            if (abs(y) < REACH.y && abs(x) < REACH.x) sum += vec4(light.rgb, 1.0) * fits * exp(far / (NEAR * NEAR));
+            float w = fits * exp(far / (AROUND * AROUND));
+            mean += vec4(light.rgb, 1.0) * w;
+            square += light.rgb * light.rgb * w;
+        }
+    }
+    mean.rgb /= max(mean.a, 1e-20);
+    // Where no ray is close, the light of those around.
+    float sure = sum.a + LEAN;
+    vec3 now = (sum.rgb + mean.rgb * LEAN) / sure;
+    if (restarted == 0u && mean.a > 0.0) {
+        vec2 uv = (vec2(q) + 0.5) / vec2(size);
+        float z = dot(s.place, forward.xyz) / dot(forward.xyz, forward.xyz);
+        vec4 point = vec4((uv * 2.0 - 1.0) * vec2(1.0, -1.0) * projection.xy * z, z, 1.0);
+        vec2 at = (vec2(dot(previousX, point), dot(previousY, point)) / dot(previousZ, point) * vec2(0.5, -0.5) + 0.5) * vec2(size) - 0.5;
+        at = followed(at, s.normal, rough + 1e-7);
+        ivec2 corner = ivec2(floor(at));
+        vec2 part = at - vec2(corner);
+        float slack = max(rough * 0.25 + turns, 1e-6);
+        vec4 old = vec4(0.0);
+        float total = 0.0, alike = 0.0;
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            ivec2 next = ivec2(i & 1, i >> 1), from = corner + next;
+            if (any(lessThan(from, ivec2(0))) || any(greaterThanEqual(from, size))) continue;
+            vec4 then = texelFetch(before, from, 0);
+            if (then.a <= 0.0) continue;
+            vec3 turned = octahedral(bytes(texelFetch(surfacesBefore, from, 0).rgb)) - s.normal;
+            vec2 share = mix(1.0 - part, part, bvec2(next));
+            float same = exp(-dot(turned, turned) / slack), w = (same + 1e-4) * share.x * share.y;
+            old += vec4(holdDown(then.rgb, k), then.a) * w;
+            total += w;
+            alike = max(alike, same);
+        }
+        if (total > 0.0) {
+            old /= total;
+            vec3 loose = 2.0 * sqrt(max(square / max(mean.a, 1e-20) - mean.rgb * mean.rgb, vec3(0.0))) + 0.1 * mean.rgb;
+            float kept = min(old.a, MOST) * alike;
+            now = (clamp(old.rgb, mean.rgb - loose, mean.rgb + loose) * kept + now * sure) / (kept + sure);
+            sure += kept;
+        }
+    }
+    float held = scale.read * scale.write;
+    if (!(held > 0.0 && held < 1e30)) held = 1.0;
+    vec3 color = letGo(now, k);
+    imageStore(after, q, vec4(min(color, vec3(FAR)), sure));
+    imageStore(lit, q, uvec4(rgb9e5(color * held)));
+}

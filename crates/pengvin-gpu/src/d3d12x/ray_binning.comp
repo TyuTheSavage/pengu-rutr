@@ -1,5 +1,5 @@
 #version 460
-#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12) || defined(PENGVIN_NVK)
 #extension GL_GOOGLE_include_directive : require
 #endif
 #extension GL_EXT_buffer_reference2 : require
@@ -8,9 +8,15 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_EXT_control_flow_attributes : require
 
+#ifdef PENGVIN_NVK
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "nvk.glsl"
+#define TSharp uint
+#else
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
@@ -24,6 +30,7 @@ spirv_instruction(set = "RADV.raw_desc", id = 8) void rawBufStore1(uint f, uvec4
 spirv_instruction(set = "RADV.raw_desc", id = 8) void rawBufStore2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uvec2 data);
 spirv_instruction(set = "RADV.raw_desc", id = 8) void rawBufStore4(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uvec4 data);
 spirv_instruction(set = "RADV.raw_desc", id = 9) uint rawBufAtomicAdd(uint f, uvec4 d, uint vo, uint so, uint ix, uint b, uint data);
+#endif
 spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
 spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
 
@@ -41,6 +48,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Des
     uvec4 q[];
 };
 
+#ifndef PENGVIN_NVK
 const uint RAW_IMG_2D = 0x1u;
 const uint RAW_SAMPLE_LOD = 0x11u;
 const uint RAW_GATHER4_LZ = 0x41u;
@@ -48,10 +56,23 @@ const uint RAW_BUF = 0x9u;
 const uint RAW_BUF_SCALAR = 0x80009u;
 const uint RAW_BUF_FMT = 0x100009u;
 const uint RAW_BUF_FMT_D16_1 = 0x300009u;
+#endif
+// Emit SPV_KHR_ray_traversal_primitive_culling + RayTraversalPrimitiveCullingKHR (4478):
+// glslang folds gl_RayFlagsSkipAABBEXT to a plain uint constant without declaring the capability.
+spirv_instruction(
+    extensions = ["SPV_KHR_ray_traversal_primitive_culling"],
+    capabilities = [4478],
+    id = 83
+) uint rayFlagSkipAABBs(uint flag);
+#define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
 const uint RAW_BUF_FMT_D16_4 = 0xf00009u;
 const uint RAW_BUF_ATOMIC_ADD = 0x29u;
 
 const uint DEAD_KEY = 0xffffu;
+#ifdef PENGVIN_NVK
+layout(constant_id = 0) const uint ALPHA_SAMPLER = 0u;
+layout(constant_id = 1) const uint POINT_CLAMP_SAMPLER = 0u;
+#else
 #ifdef RAY_BINNING_GFX12
 const uint SAMPLER_MAX_LOD = 0x01800000u;
 #else
@@ -64,12 +85,51 @@ const uvec4 POINT_CLAMP_SAMPLER = uvec4(0x00000092u, SAMPLER_MAX_LOD, 0x04000000
 const uvec4 ALPHA_SAMPLER = uvec4(0u, SAMPLER_MAX_LOD, 0x18500000u, 0u);
 const uvec4 POINT_CLAMP_SAMPLER = uvec4(0x00000092u, SAMPLER_MAX_LOD, 0x14000000u, 0u);
 #endif
+#endif
 
 // host_rt null-TLAS diagnostic counter and live Reflections part-off switch (rq_null_tlas.rs).
 const uint64_t RQ_NULL_TLAS_COUNTER = 0x1ffec00000ul;
 const uint64_t RQ_PARTS_OFF = 0x1ffec00040ul;
 const uint RQ_PART_REFLECTIONS_BIT = 1u;
 
+#ifdef PENGVIN_NVK
+#define Raw Bytes
+#define Cell uvec3
+#define globalDesc(off) tableRow(user.sgpr[4], off)
+#define passDesc(off) tableRow(user.sgpr[5], off)
+#define passCell(off) tableTexels(user.sgpr[5], off)
+#define loadTSharp(base, off) tableImage(base, off)
+#define bindlessDesc(idx) moduleLoad4(titleTable(user.sgpr[10]), (idx) << 5, true, 0u, 16u, FIXED)
+#define bindlessCell(idx) moduleLoad4(titleTable(user.sgpr[10]), (idx) << 5, true, 16u, 16u, FIXED).xyz
+#define rawBuffer(d) bytesOf(d, 4u)
+#define cbvLoad1(d, off) constant1(constantsOf(d), off)
+#define cbvLoad2(d, off) constant2(constantsOf(d), off)
+#define cbvLoad4(d, off) constant4(constantsOf(d), off)
+#define globalFields(off) fieldsOf(globalDesc(off))
+#define rawLoad1(d, off, base) load1(d, off, base)
+#define rawLoad2(d, off, base) load2(d, off, base, 4u)
+#define rawLoad4(d, off, base) load4(d, off, base, 4u)
+#define rawStore2(d, off, v) store2(d, off, 0u, 4u, v)
+#define fmtLoad1(cell, i) texelU(cell, i).x
+#define fmtStore4(cell, i, v) writeTexel(cell, i, v)
+#define fmtStoreD16(cell, i, v) writeTexel(cell, i, uvec4((v).x & 65535u))
+#define fmtStoreD16_1(cell, i, v) writeTexel(cell, i, uvec4(v))
+#define rawImageLoadU(f, t, at, i) read2U(t, (at).xy)
+#define rawImageLoadF(f, t, at, i) fetch2F(t, (at).xy)
+#define rawImageStoreU(f, t, at, i, v) write2U(t, (at).xy, v)
+#define pointGather(t, uv) sample2(DIM_2D | AT_BASE | GATHER, t, POINT_CLAMP_SAMPLER, (uv).x, (uv).y)
+#define pointSample(t, uv) sampleBase2(t, POINT_CLAMP_SAMPLER, uv)
+#else
+#define Raw uvec4
+#define Cell uvec4
+#define passCell passDesc
+#define globalFields globalDesc
+#define field1 cbvLoad1
+#define field2 cbvLoad2
+#define field4 cbvLoad4
+#define rawStore2(d, off, v) rawBufStore2(RAW_BUF, d, off, 0u, 0u, 0u, v)
+#define pointGather(t, uv) rawSample(RAW_GATHER4_LZ, t, POINT_CLAMP_SAMPLER, vec4(uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u)
+#define pointSample(t, uv) rawSample(RAW_SAMPLE_LOD, t, POINT_CLAMP_SAMPLER, vec4(uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u)
 uvec4 loadDesc(uint base, uint off) {
     return DescMem(uint64_t(base & ~3u) + uint64_t(off)).q[0];
 }
@@ -180,6 +240,7 @@ void fmtStoreD16(uvec4 d, uint idx, uvec2 v) {
 }
 
 #endif
+#endif
 
 float nmax(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : max(a, b)); }
 float nmin(float a, float b) { return isnan(a) ? b : (isnan(b) ? a : min(a, b)); }
@@ -259,13 +320,14 @@ U32 u32Ref(uint64_t va) {
 bool tlasCanTrace(uint64_t va) {
     bool valid = va != 0ul;
     if (!valid) {
-        atomicAdd(u32Ref(RQ_NULL_TLAS_COUNTER).v[0], 1u);
+        uint64_t lost = RQ_NULL_TLAS_COUNTER;
+        atomicAdd(u32Ref(lost).v[0], 1u);
     }
     bool part_on = (u32Ref(RQ_PARTS_OFF).v[0] & RQ_PART_REFLECTIONS_BIT) == 0u;
     return valid && part_on;
 }
 
-uvec3 loadCompressedTriCorners(uvec4 indices, uint prim) {
+uvec3 loadCompressedTriCorners(Raw indices, uint prim) {
     uint runs = ((rawLoad1(indices, 0u, 0u) << 4) & 0x1ffff0u) | 12u;
     uint run = rawLoad1(indices, (prim << 2) + runs, 0u);
     uint part_off = (run >> 21) << 4;
@@ -297,7 +359,7 @@ bool alphaTestCandidate(
     bool tested
 ) {
     bool fixed_threshold = walk_id <= 3u;
-    uvec4 materials = rawBuffer(globalDesc(0x240u));
+    Raw materials = rawBuffer(globalDesc(0x240u));
     uint material = (inst_sbt & (fixed_threshold ? 0xffffffu : 0x3fffu)) + geom;
     uint offset = ((inst_sbt & 0x3fffu) + geom) * 0x74u;
     uint first = rawLoad1(materials, material * 0x74u, 0u);
@@ -355,6 +417,9 @@ bool alphaTestCandidate(
 
     precise float third = (1.0 - bary.x) - bary.y;
     uint idx_slot = rawLoad1(materials, offset, 12u);
+#ifdef PENGVIN_NVK
+    uvec3 corners = loadCompressedTriCorners(rawBuffer(bindlessDesc(idx_slot)), prim);
+#else
     uvec3 corners;
     for (;;) {
         uint k = subgroupBroadcastFirst(idx_slot);
@@ -363,12 +428,13 @@ bool alphaTestCandidate(
             break;
         }
     }
+#endif
 
     uvec2 kind = rawLoad2(materials, offset, 0u);
     if ((kind.y & 0x40u) != 0u) corners = corners.zyx;
-
-    uvec4 uv_desc = bindlessDesc(subgroupBroadcastFirst(rawLoad1(materials, offset, 16u)));
-    uvec4 uvs = rawBuffer(uv_desc);
+#ifdef PENGVIN_NVK
+    uvec4 uv_desc = bindlessDesc(rawLoad1(materials, offset, 16u));
+    Raw uvs = rawBuffer(uv_desc);
     uint form = rawLoad1(uvs, 12u, 0u);
     uint stride = (form >> 3) & 60u;
     uint base = (form >> 7) & 0x01fffffcu;
@@ -379,26 +445,51 @@ bool alphaTestCandidate(
             uv[c] = uintBitsToFloat(rawLoad2(uvs, o, 0u));
         }
     } else {
-        float scale = uintBitsToFloat(cbvLoad1(uvs, 0x7cu));
-        uvec2 uv_select = (uvec2(uv_desc.w) >> uvec2(0u, 3u)) & 7u;
-        uvec2 uv_fill = uvec2(equal(uv_select, uvec2(7u)));
-        uvec2 uv_mapped = mix(uv_select, uv_fill, greaterThanEqual(uv_select, uvec2(6u)));
-        uint uv_select_bits = (uv_desc.w & 0xfc0u) | uv_mapped.x | (uv_mapped.y << 3u);
-#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
-        uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, 0x30018000u | uv_select_bits);
+        float scale = uintBitsToFloat(rawLoad1(uvs, 0u, 0x7cu));
+        for (int c = 0; c < 3; c++) uv[c] = scale * unpackSnorm2x16(rawLoad1(uvs, stride * corners[c] + base, 0u));
+    }
 #else
-        uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, (uvs.w & ~0x0007ffffu) | (24u << 12) | uv_select_bits);
+    // The title reads every ray's coordinates through the first ray's mesh, which breaks cut-outs up in runs.
+    uint uv_slot = rawLoad1(materials, offset, 16u);
+    vec2 uv[3];
+    for (;;) {
+        uint k = subgroupBroadcastFirst(uv_slot);
+        if (uv_slot == k) {
+            uvec4 uv_desc = bindlessDesc(k);
+            uvec4 uvs = rawBuffer(uv_desc);
+            uint form = rawLoad1(uvs, 12u, 0u);
+            uint stride = (form >> 3) & 60u;
+            uint base = (form >> 7) & 0x01fffffcu;
+            if ((form & 15u) == 2u) {
+                [[unroll]] for (int c = 0; c < 3; c++) {
+                    uint o = stride * corners[c] + base;
+                    uv[c] = uintBitsToFloat(rawLoad2(uvs, o, 0u));
+                }
+            } else {
+                float scale = uintBitsToFloat(cbvLoad1(uvs, 0x7cu));
+                uvec2 uv_select = (uvec2(uv_desc.w) >> uvec2(0u, 3u)) & 7u;
+                uvec2 uv_fill = uvec2(equal(uv_select, uvec2(7u)));
+                uvec2 uv_mapped = mix(uv_select, uv_fill, greaterThanEqual(uv_select, uvec2(6u)));
+                uint uv_select_bits = (uv_desc.w & 0xfc0u) | uv_mapped.x | (uv_mapped.y << 3u);
+#if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
+                uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, 0x30018000u | uv_select_bits);
+#else
+                uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, (uvs.w & ~0x0007ffffu) | (24u << 12) | uv_select_bits);
 #endif
-        [[unroll]] for (int c = 0; c < 3; c++) {
-            uint o = stride * corners[c] + base;
-            vec2 raw_snorm = uintBitsToFloat(rawBufLoad2(RAW_BUF_FMT, uvs_snorm, o, 0u, 0u, 0u));
-            if (uvs.z < 4u || o > uvs.z - 4u) {
-                raw_snorm = mix(raw_snorm, vec2(0.0), equal(uv_select, uvec2(7u)));
+                [[unroll]] for (int c = 0; c < 3; c++) {
+                    uint o = stride * corners[c] + base;
+                    vec2 raw_snorm = uintBitsToFloat(rawBufLoad2(RAW_BUF_FMT, uvs_snorm, o, 0u, 0u, 0u));
+                    if (uvs.z < 4u || o > uvs.z - 4u) {
+                        raw_snorm = mix(raw_snorm, vec2(0.0), equal(uv_select, uvec2(7u)));
+                    }
+                    precise vec2 scaled = scale * raw_snorm;
+                    uv[c] = scaled;
+                }
             }
-            precise vec2 scaled = scale * raw_snorm;
-            uv[c] = scaled;
+            break;
         }
     }
+#endif
 
     vec4 placing = uintBitsToFloat(rawLoad4(materials, offset, 68u));
     uint img_slot = rawLoad1(materials, offset, 52u);
@@ -420,6 +511,11 @@ bool alphaTestCandidate(
     precise float wide = sp_t + z_len;
     precise float twice = wide * 2.0;
 
+#ifdef PENGVIN_NVK
+    uint image = heapImage(user.sgpr[10], img_slot);
+    uvec2 extent = moduleSize(DIM_2D | PICKED, image, 0).xy;
+    uint width = extent.x, height = extent.y;
+#else
     uint width = 0u, height = 0u;
     for (;;) {
         uint k = subgroupBroadcastFirst(img_slot);
@@ -436,6 +532,7 @@ bool alphaTestCandidate(
             break;
         }
     }
+#endif
 
     precise float size6 = -5.0 + (-1.0 + log2(nmin(float(int(width)), float(int(height)))));
     precise float lod7 = 7.0 + log2(twice);
@@ -444,6 +541,9 @@ bool alphaTestCandidate(
     float threshold = fixed_threshold ? 0.1 : uintBitsToFloat(rawLoad1(materials, offset, 84u));
     float sample_lod = fixed_lod ? 3.0 : lod;
 
+#ifdef PENGVIN_NVK
+    float alpha = pickedLevel2(image, ALPHA_SAMPLER, coord, sample_lod).a;
+#else
     float alpha = 0.0;
     for (;;) {
         uint k = subgroupBroadcastFirst(img_slot);
@@ -453,6 +553,7 @@ bool alphaTestCandidate(
             break;
         }
     }
+#endif
 
     bool kept = threshold <= alpha;
     if (!kept) {
@@ -479,7 +580,7 @@ bool runPrimaryWalk(
     if (!tlasCanTrace(va)) {
         return false;
     }
-    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT, mask, ray_origin, 0.0, ray_dir, tmax);
+    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS, mask, ray_origin, 0.0, ray_dir, tmax);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint inst_custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -648,9 +749,9 @@ PrimaryResult tracePrimary(
 // Irradiance cache cascade probe marker (shared by 0x0975c and 0x0a718)
 // ---------------------------------------------------------------------------
 
-void markIrradianceProbe(uvec4 cb320, vec3 pos, vec3 ref_dir) {
-    uvec4 sb0 = cbvLoad4(cb320, 0x634u);
-    float sz0 = uintBitsToFloat(cbvLoad1(cb320, 0x690u));
+void markIrradianceProbe(Raw cb320, vec3 pos, vec3 ref_dir) {
+    uvec4 sb0 = field4(cb320, 0x634u);
+    float sz0 = uintBitsToFloat(field1(cb320, 0x690u));
     vec3 ndc = vec3(
         fma(uintBitsToFloat(sb0.w), pos.x, uintBitsToFloat(sb0.x)),
         fma(uintBitsToFloat(sb0.w), pos.y, uintBitsToFloat(sb0.y)),
@@ -660,10 +761,10 @@ void markIrradianceProbe(uvec4 cb320, vec3 pos, vec3 ref_dir) {
     for (;;) {
         float m = max(abs(ndc.x), max(abs(ndc.y), abs(ndc.z)));
         if (!(m >= 1.0)) break;
-        uint max_c = cbvLoad1(cb320, 0x730u) - 1u;
+        uint max_c = field1(cb320, 0x730u) - 1u;
         if (!(cascade < max_c)) break;
-        uvec4 sb = cbvLoad4(cb320, 0x644u + (cascade << 4));
-        float sz = uintBitsToFloat(cbvLoad1(cb320, 0x6a0u + (cascade << 4)));
+        uvec4 sb = field4(cb320, 0x644u + (cascade << 4));
+        float sz = uintBitsToFloat(field1(cb320, 0x6a0u + (cascade << 4)));
         cascade += 1u;
         ndc = vec3(
             fma(uintBitsToFloat(sb.w), pos.x, uintBitsToFloat(sb.x)),
@@ -674,7 +775,7 @@ void markIrradianceProbe(uvec4 cb320, vec3 pos, vec3 ref_dir) {
     float m_final = max(abs(ndc.x), max(abs(ndc.y), abs(ndc.z)));
     if (!(m_final <= 1.0)) return;
 
-    uvec2 dims = cbvLoad2(cb320, 0x58cu);
+    uvec2 dims = field2(cb320, 0x58cu);
     vec3 uvw = fma(vec3(0.5), ndc, vec3(0.5));
     float dxy = float(dims.x);
     float dz = float(dims.y);
@@ -723,7 +824,7 @@ void markIrradianceProbe(uvec4 cb320, vec3 pos, vec3 ref_dir) {
     }
     if (best_x != -1) {
         uint idx = ((cascade * dims.x + uint(best_x)) * dims.x + uint(best_y)) * dims.y + uint(best_z);
-        fmtStoreD16(passDesc(0x180u), idx, uvec2(0x00400040u, 0x00400040u));
+        fmtStoreD16(passCell(0x180u), idx, uvec2(0x00400040u, 0x00400040u));
     }
 }
 
@@ -761,6 +862,10 @@ uint encodeSignedRgb9e5(vec3 c) {
 }
 
 uvec3 loadTriangleValues(uint slot, uvec3 indices) {
+#ifdef PENGVIN_NVK
+    uvec3 cell = bindlessCell(slot);
+    return uvec3(cellU(cell, indices.x).x, cellU(cell, indices.y).x, cellU(cell, indices.z).x);
+#else
     // All three corners use the same descriptor, even when lanes disagree on the slot.
     for (;;) {
         uint k = subgroupBroadcastFirst(slot);
@@ -769,6 +874,7 @@ uvec3 loadTriangleValues(uint slot, uvec3 indices) {
             return uvec3(fmtLoad1(d, indices.x), fmtLoad1(d, indices.y), fmtLoad1(d, indices.z));
         }
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -796,6 +902,25 @@ float hash24(uint a_in, uint b_in, uint c_in) {
 // Wave-level histogram atomic add (0x0c4e0..0x0c5d8)
 // ---------------------------------------------------------------------------
 
+#ifdef PENGVIN_NVK
+void tally(uvec4 d, uint key, uint count) {
+    uint64_t at = packUint2x32(uvec2(d.x & ~3u, titleHigh(d.y))) + uint64_t(key * 4u);
+    if (key < d.z) atomicAdd(U32(at).v[0], count);
+}
+
+// The first lane's bin takes one add for all its lanes; the others add their own.
+void histogram(uint key, uint pass_slot) {
+    uvec4 d = passDesc(pass_slot);
+    uint first = subgroupBroadcastFirst(key);
+    if (key == DEAD_KEY) return;
+    if (key == first) {
+        uint count = subgroupAdd(1u);
+        if (subgroupElect()) tally(d, key, count);
+    } else {
+        tally(d, key, 1u);
+    }
+}
+#else
 void histogram(uint key, uint pass_slot) {
     uint rest = subgroupBallot(key != DEAD_KEY).x;
     while (rest != 0u) {
@@ -817,6 +942,7 @@ void histogram(uint key, uint pass_slot) {
         rest &= ~counted;
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Main entry point
@@ -827,14 +953,14 @@ void main() {
     uint view = user.sgpr[6];
 
     // 1. Binning head: chunk descriptor & active lane count (0x00028..0x00098)
-    uint chunk_entry = subgroupBroadcastFirst(fmtLoad1(passDesc(0x40u), gl_WorkGroupID.x));
+    uint chunk_entry = fmtLoad1(passCell(0x40u), gl_WorkGroupID.x);
     bool lane_live = ((chunk_entry >> 27) - 1u) >= lane;
     uint bin_a = DEAD_KEY;
     uint bin_b = DEAD_KEY;
 
     if (lane_live) {
         uint ray_idx = (chunk_entry & 0x07ffffffu) + lane;
-        uint packed_px = fmtLoad1(passDesc(0x60u), ray_idx);
+        uint packed_px = fmtLoad1(passCell(0x60u), ray_idx);
         uvec2 pixel = uvec2(packed_px & 0xffffu, packed_px >> 16);
 
         // 2. Load packed GBuffer ray header from pass[0x280] (0x0009c..0x000a8)
@@ -930,8 +1056,8 @@ void main() {
             precise vec3 origin = base_pos - eps_pos;
 
             float spread = uintBitsToFloat(cbvLoad1(cb1020, view == 0u ? 0xacu : (view == 1u ? 0x170u : 0x278u)));
-            uvec4 cb320 = globalDesc(0x320u);
-            float radius = uintBitsToFloat(cbvLoad1(cb320, 0x7c8u));
+            Raw cb320 = globalFields(0x320u);
+            float radius = uintBitsToFloat(field1(cb320, 0x7c8u));
             precise float orig_x2 = origin.x * origin.x;
             precise float orig_y2 = origin.y * origin.y;
             precise float orig_z2 = origin.z * origin.z;
@@ -969,7 +1095,7 @@ void main() {
 
             // 7. Post-primary water/plane irradiance probe mark (0x096e8..0x09ea0)
             if (view != 2u && hit.mark != 31u) {
-                uvec4 planes = rawBuffer(globalDesc(0x280u));
+                Raw planes = rawBuffer(globalDesc(0x280u));
                 uint plane_word = rawLoad1(planes, hit.mark << 2, 0u);
                 float plane_z = unpackHalf2x16(plane_word).x;
                 float z_bias = uintBitsToFloat(cbvLoad1(passDesc(0x2a0u), 0xc8u));
@@ -1033,7 +1159,7 @@ void main() {
                 bool in_screen = (ndc_z > 0.0) && (sat(hit_uv.x) == hit_uv.x) && (sat(hit_uv.y) == hit_uv.y);
 
                 if (user.sgpr[9] != 0u && ss_rand_ok && in_screen) {
-                    vec4 d4 = rawSample(RAW_GATHER4_LZ, loadTSharp(user.sgpr[4], 0xbc0u), POINT_CLAMP_SAMPLER, vec4(hit_uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+                    vec4 d4 = pointGather(loadTSharp(user.sgpr[4], 0xbc0u), hit_uv);
                     vec2 zparams = uintBitsToFloat(cbvLoad2(cb_cam, 0x08u));
                     float min_d = min(min(d4.x, min(d4.y, d4.z)), d4.w);
                     float lin_d = zparams.x * (1.0 / ((zparams.y + 1.0) - min_d));
@@ -1065,11 +1191,11 @@ void main() {
                     if (ss_ok) {
                         bool disocc_ok = true;
                         if (view == 0u && cbvLoad1(cb1020, 0x2a8u) == 0u) {
-                            vec2 mv = rawSample(RAW_SAMPLE_LOD, loadTSharp(user.sgpr[4], 0x840u), POINT_CLAMP_SAMPLER, vec4(hit_uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).xy;
+                            vec2 mv = pointSample(loadTSharp(user.sgpr[4], 0x840u), hit_uv).xy;
                             precise vec2 mv_step = inv_res * mv;
                             precise vec2 prev_uv = hit_uv + mv_step;
                             if (sat(prev_uv.x) == prev_uv.x && sat(prev_uv.y) == prev_uv.y) {
-                                vec4 pd4 = rawSample(RAW_GATHER4_LZ, loadTSharp(user.sgpr[5], 0x100u), POINT_CLAMP_SAMPLER, vec4(prev_uv, 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u);
+                                vec4 pd4 = pointGather(loadTSharp(user.sgpr[5], 0x100u), prev_uv);
                                 float bias_d = uintBitsToFloat(cbvLoad1(cb1020, 0x304u));
                                 vec4 pd = abs(pd4) + vec4(bias_d);
                                 vec4 rel = abs(pd - vec4(lin_d)) * (vec4(1.0) / max(vec4(uintBitsToFloat(0x3727c5acu)), pd));
@@ -1094,7 +1220,7 @@ void main() {
 
                 if (!screen_space_hit) {
                     // Material binning & feedback store (0x0a4bc..0x0a710)
-                    uvec4 materials = rawBuffer(globalDesc(0x240u));
+                    Raw materials = rawBuffer(globalDesc(0x240u));
                     uint mat_idx = hit.material & 0x3fffu;
                     uvec2 mat01 = rawLoad2(materials, mat_idx * 0x74u, 0u);
                     if (mat01.x < 0xffc00000u) {
@@ -1123,10 +1249,10 @@ void main() {
                             }
                             if (((inst_flags & 0x40000000u) | (mat01.x & 1u)) != 0u) {
                                 uint fb_idx = bitfieldExtract(inst_flags, 10, 13);
-                                uvec4 obj_buf = rawBuffer(globalDesc(0x20u));
+                                Raw obj_buf = rawBuffer(globalDesc(0x20u));
                                 uint fb_w0 = rawLoad1(obj_buf, fb_idx * 0x44u, 24u);
                                 uint fb_w1 = cbvLoad1(cb1020, 0x308u);
-                                rawBufStore2(RAW_BUF, rawBuffer(passDesc(0x1a0u)), fb_idx << 3, 0u, 0u, 0u, uvec2(fb_w0, fb_w1));
+                                rawStore2(rawBuffer(passDesc(0x1a0u)), fb_idx << 3, uvec2(fb_w0, fb_w1));
                             }
                         }
                     } else {
@@ -1157,7 +1283,7 @@ void main() {
                         uint64_t vis_va = tlasAddress(0xe0u);
                         if (tlasCanTrace(vis_va)) {
                             float near_nonopaque = 10000.0;
-                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT, 0xffu, origin, 0.0, ray_dir, vis_tmax);
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 0xffu, origin, 0.0, ray_dir, vis_tmax);
                             while (rayQueryProceedEXT(rq)) {
                                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                                     float ct = rayQueryGetIntersectionTEXT(rq, false);
@@ -1187,12 +1313,8 @@ void main() {
                 }
 
                 // 9. Vertex-color / signed RGB9E5 image store to pass[0x220] when view == 0 (0x0b700..0x0c014)
-#ifdef RAY_BINNING_FAST
-                if (view == 0u && !screen_space_hit) {
-#else
                 if (view == 0u) {
-#endif
-                    uvec4 materials = rawBuffer(globalDesc(0x240u));
+                    Raw materials = rawBuffer(globalDesc(0x240u));
                     uint mat_off = (hit.material & 0x3fffu) * 0x74u;
                     uint mat_w1 = rawLoad1(materials, mat_off, 4u);
                     vec3 color = vec3(0.0);
@@ -1203,6 +1325,9 @@ void main() {
                             uint idx_slot = rawLoad1(materials, mat_off, 12u);
                             uvec3 corners;
                             if (int(vc_desc.y) < 0) {
+#ifdef PENGVIN_NVK
+                                corners = loadCompressedTriCorners(rawBuffer(bindlessDesc(idx_slot)), hit.primitive);
+#else
                                 for (;;) {
                                     uint k = subgroupBroadcastFirst(idx_slot);
                                     if (idx_slot == k) {
@@ -1210,6 +1335,7 @@ void main() {
                                         break;
                                     }
                                 }
+#endif
                             } else {
                                 uint base_i = (vc_desc.y & 0x7fffffffu) + hit.primitive * 3u;
                                 corners = loadTriangleValues(idx_slot, base_i + uvec3(0u, 1u, 2u));
@@ -1235,7 +1361,7 @@ void main() {
             // 11. Write hit payload or alternate screen-space depth to pass[0x200] & pass[0x1c0] (0x0c05c..0x0c41c)
             precise float linear = fma(float(pixel.y), cur_w, float(pixel.x));
             uint first_idx = f2uSat(3.0 * linear);
-            uvec4 main_words = passDesc(0x200u);
+            Cell main_words = passCell(0x200u);
 
             if (!screen_space_hit) {
                 uint d16 = uint(float16BitsToUint16(float16_t(out_dist)));
@@ -1253,7 +1379,7 @@ void main() {
                 fmtStore4(main_words, first_idx, uvec4(w0));
                 fmtStore4(main_words, first_idx + 1u, uvec4(w1));
                 fmtStore4(main_words, first_idx + 2u, uvec4(w2));
-                fmtStore4(passDesc(0x1c0u), f2uSat(linear), uvec4(hit.packed_hit));
+                fmtStore4(passCell(0x1c0u), f2uSat(linear), uvec4(hit.packed_hit));
             } else {
                 float alt_depth = -1000.0;
                 if (int(hit.packed_hit) >= 0) {
@@ -1269,7 +1395,7 @@ void main() {
                             float d_b = rawImageLoadF(RAW_IMG_2D, loadTSharp(user.sgpr[4], 0x980u), ivec4(d_px, 0, 0), 0).x;
                             if (max(d_a, d_b) > 0.0) {
                                 if (d_a < d_b) {
-                                    alt_depth = uintBitsToFloat(cbvLoad1(globalDesc(0x380u), 0x370u));
+                                    alt_depth = uintBitsToFloat(field1(globalFields(0x380u), 0x370u));
                                 } else {
                                     vec2 zp = uintBitsToFloat(cbvLoad2(cb_cam, 0x08u));
                                     float z_bias = uintBitsToFloat(cbvLoad1(passDesc(0x2a0u), 0xc8u));
@@ -1282,7 +1408,7 @@ void main() {
                             }
                         }
                     } else {
-                        uvec4 planes = rawBuffer(globalDesc(0x280u));
+                        Raw planes = rawBuffer(globalDesc(0x280u));
                         alt_depth = unpackHalf2x16(rawLoad1(planes, hit.mark << 2, 0u)).x;
                     }
                 }

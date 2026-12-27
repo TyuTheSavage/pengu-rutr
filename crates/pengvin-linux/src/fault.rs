@@ -20,16 +20,17 @@ pub fn collect_signal() -> c_int {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Order {
-    Guarded = 0,
-    Dirty = 1,
-    Instructions = 2,
-    Watches = 3,
-    ModGuard = 4,
-    Title = 5,
-    Crash = 6,
+    Far = 0,
+    Guarded = 1,
+    Dirty = 2,
+    Instructions = 3,
+    Watches = 4,
+    ModGuard = 5,
+    Title = 6,
+    Crash = 7,
 }
 
-const PLACES: usize = 7;
+const PLACES: usize = 8;
 
 /// Runs in a synchronous signal handler: must be async-signal-safe, lock-free, and allocation-free.
 pub type Consumer = unsafe fn(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool;
@@ -125,6 +126,7 @@ thread_local! {
 }
 
 const PLACE_NAMES: [&str; PLACES] = [
+    "Far",
     "Guarded",
     "Dirty",
     "Instructions",
@@ -146,6 +148,10 @@ extern "C" fn on_signal(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         let (info, uc_ref) = (&*info, &mut *(uc as *mut ucontext_t));
         let running = RUNNING.with(Cell::get);
         if running != 0 {
+            if running != Order::Far as usize + 1 && offer_at(Order::Far as usize, sig, info, uc_ref) {
+                *libc::__errno_location() = errno;
+                return;
+            }
             // A fault inside a consumer: guarded regions take it; when `Instructions` writes
             // through `zero_lines` into a write-watched page, `Dirty` may open the page first
             // (`SIGSEGV` from `mprotect`, `SIGBUS` from the signalled userfaultfd).
@@ -455,6 +461,24 @@ core::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".size pengvin_linux_guarded_slots32, . - pengvin_linux_guarded_slots32",
+    ".globl pengvin_linux_guarded_rows32",
+    ".hidden pengvin_linux_guarded_rows32",
+    ".type pengvin_linux_guarded_rows32, @function",
+    "pengvin_linux_guarded_rows32:",
+    "mfence",
+    "2:",
+    "mov rax, qword ptr [rsi]",
+    "movntdqa xmm0, xmmword ptr [rax]",
+    "movntdqa xmm1, xmmword ptr [rax + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 8",
+    "add rdi, 32",
+    "dec rdx",
+    "jnz 2b",
+    "mov eax, 1",
+    "ret",
+    ".size pengvin_linux_guarded_rows32, . - pengvin_linux_guarded_rows32",
     ".globl pengvin_linux_guarded_exit",
     ".hidden pengvin_linux_guarded_exit",
     ".type pengvin_linux_guarded_exit, @function",
@@ -575,6 +599,7 @@ unsafe extern "C" {
         offsets: *const u32,
         count: usize,
     ) -> u32;
+    fn pengvin_linux_guarded_rows32(to: *mut u8, from: *const u64, count: usize) -> u32;
     fn pengvin_linux_guarded_exit();
     fn pengvin_linux_guarded_zero_lines(at: *mut u8, lines: usize) -> usize;
     fn pengvin_linux_guarded_zero_exit();
@@ -702,6 +727,16 @@ pub(crate) fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> bool {
         block += n;
     }
     true
+}
+
+pub(crate) fn read_rows32(at: &[u64], out: &mut [[u8; 32]]) -> bool {
+    if at.is_empty() {
+        return true;
+    }
+    if at.len() > out.len() || install().is_err() {
+        return false;
+    }
+    unsafe { pengvin_linux_guarded_rows32(out.as_mut_ptr().cast(), at.as_ptr(), at.len()) != 0 }
 }
 
 /// # Safety

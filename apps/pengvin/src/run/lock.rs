@@ -38,6 +38,10 @@ impl fmt::Display for Holder {
     }
 }
 
+fn try_exclusive(file: &File) -> bool {
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
 pub fn acquire(path: &Path, holder: &Holder, one: &str) -> Result<Lock, Failure> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).at(parent.display())?;
@@ -49,7 +53,18 @@ pub fn acquire(path: &Path, holder: &Holder, one: &str) -> Result<Lock, Failure>
         .truncate(false)
         .open(path)
         .at(path.display())?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let mut locked = try_exclusive(&file);
+    if !locked {
+        // A brief shared probe (such as lock::held) can overlap startup; retry briefly before failing.
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if try_exclusive(&file) {
+                locked = true;
+                break;
+            }
+        }
+    }
+    if !locked {
         let mut text = String::new();
         let _ = file.read_to_string(&mut text);
         let held = serde_json::from_str::<Holder>(&text).map_or_else(|_| format!("another {one}"), |holder| holder.to_string());
@@ -61,4 +76,18 @@ pub fn acquire(path: &Path, holder: &Holder, one: &str) -> Result<Lock, Failure>
         .and_then(|()| writeln!(file, "{text}"))
         .at(path.display())?;
     Ok(Lock { _file: file })
+}
+
+/// Whether another process holds this lock right now.
+pub fn held(path: &Path) -> bool {
+    match File::open(path) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        },
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }

@@ -123,6 +123,11 @@ pub(crate) fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+pub(super) fn next_id_from(least: u64) -> u64 {
+    NEXT.fetch_max(least.saturating_sub(1), Ordering::Relaxed);
+    next_id()
+}
+
 /// Held while a swapchain is retired or destroyed: no wait runs on it and every id queued before is settled lost.
 pub(crate) fn retiring() -> std::sync::RwLockWriteGuard<'static, u64> {
     let mut g = GENERATION.write().unwrap_or_else(|e| e.into_inner());

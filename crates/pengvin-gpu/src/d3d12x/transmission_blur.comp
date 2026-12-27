@@ -1,0 +1,211 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_GOOGLE_include_directive : require
+
+// The two halves of the title's blur of light through see-through things (ad953000 and 9cf909b0).
+// The first half's image is read by the second alone and has 16 bytes a pixel for three halves, so
+// where its format keeps every bit it holds two pixels in each texel instead, and beside them one
+// texel for each group that tells whether it holds anything. A group with nothing around it is
+// already what the title would write there: it is neither blurred nor written.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant, std430) uniform Root { uint word[64]; } root;
+
+#include "nvk.glsl"
+
+const int REACH = 6;
+const uint SOURCE = 0x20u;
+const uint TARGET = 0x40u;
+
+struct Pass {
+    uint table;
+    uvec2 size;
+    vec2 scale;
+    float adapt;
+};
+
+Pass passOf() {
+    uint scene = root.word[4], table = root.word[5];
+    Pass p;
+    p.table = table;
+    p.size = constant2(constantsOf(tableRow(table, 0u)), root.word[6] * 32u);
+    p.scale = uintBitsToFloat(constant2(constantsOf(tableRow(scene, 0x4c0u)), 0u));
+    p.adapt = 0.0;
+    if (constant1(constantsOf(tableRow(table, 0x60u)), 0x38u) != 0u) {
+        p.adapt = fetch2F(tableImage(scene, 0x13e0u), ivec2(0)).x;
+    }
+    return p;
+}
+
+uint groupsAcross(Pass p) {
+    return (p.size.x + 7u) >> 3;
+}
+
+bool packs(Pass p, uint middle) {
+    return wideImage(p.table, middle) && 5u * groupsAcross(p) <= p.size.x;
+}
+
+bool outside(Pass p) {
+    return any(greaterThanEqual(gl_WorkGroupID.xy * 8u, p.size));
+}
+
+ivec2 tellerOf(Pass p, uint row) {
+    return ivec2(4u * groupsAcross(p) + gl_WorkGroupID.x, row);
+}
+
+uvec2 weigh(Pass p, vec3 color) {
+    precise vec3 c = color * p.scale.x;
+    precise float light = c.g * uintBitsToFloat(0x3f372474u);
+    light = fma(c.b, uintBitsToFloat(0x3d93a92au), light);
+    light = fma(c.r, uintBitsToFloat(0x3e59999au), light);
+    precise float weight = recip(fma(p.adapt, light, 1.0));
+    precise vec3 kept = c * weight * p.scale.y;
+    bool lit = abs(c.r) + abs(c.g) + abs(c.b) != 0.0;
+    return uvec2(packHalf2x16(kept.rg), packHalf2x16(vec2(kept.b, lit ? weight : 0.0)));
+}
+
+shared uvec2 taps[8 * 24];
+
+const uint WEIGHTS[7] = { 0x31d731d7u, 0x31433143u, 0x2fb02fb0u, 0x2c8e2c8eu, 0x28612861u, 0x22d422d4u, 0x1c521c52u };
+
+// The three halves of a pixel, red and green in the first word.
+uvec2 blurred(uint base, uint step) {
+    uvec2 word = taps[base + REACH * step];
+    f16vec2 rg = unpackFloat2x16(word.x), bw = unpackFloat2x16(word.y);
+    word = taps[base + (REACH + 1) * step];
+    precise f16vec2 red = unpackFloat2x16(word.x) * unpackFloat2x16(WEIGHTS[1]);
+    precise f16vec2 blue = bw * unpackFloat2x16(WEIGHTS[0]);
+    red = fma(unpackFloat2x16(WEIGHTS[0]), rg, red);
+    blue = fma(unpackFloat2x16(word.y), unpackFloat2x16(WEIGHTS[1]), blue);
+    word = taps[base + (REACH - 1) * step];
+    red = fma(unpackFloat2x16(word.x), unpackFloat2x16(WEIGHTS[1]), red);
+    blue = fma(unpackFloat2x16(word.y), unpackFloat2x16(WEIGHTS[1]), blue);
+#define TAP(k) \
+    word = taps[base + (REACH + k) * step]; \
+    red = fma(unpackFloat2x16(word.x), unpackFloat2x16(WEIGHTS[k]), red); \
+    blue = fma(unpackFloat2x16(word.y), unpackFloat2x16(WEIGHTS[k]), blue); \
+    word = taps[base + (REACH - k) * step]; \
+    red = fma(unpackFloat2x16(word.x), unpackFloat2x16(WEIGHTS[k]), red); \
+    blue = fma(unpackFloat2x16(word.y), unpackFloat2x16(WEIGHTS[k]), blue);
+    TAP(2)
+    TAP(3)
+    TAP(4)
+    TAP(5)
+    TAP(6)
+    float16_t over = float16_t(recip(float(max(unpackFloat2x16(0x068eu).x, blue.y))));
+    return uvec2(packFloat2x16(red * over), packFloat2x16(f16vec2(blue.x * over, 1.0)));
+}
+
+vec4 pixelOf(uvec2 halves) {
+    return vec4(unpackHalf2x16(halves.x), unpackHalf2x16(halves.y));
+}
+
+// Two halves that are never below zero as a float that is never zero, tiny, endless or no number,
+// so that nothing on the way to the image and back may change it.
+float kept(uint halves) {
+    uint up = halves << 1;
+    return uintBitsToFloat(halves & 0x3fffffffu | (up & 0xc0000000u ^ 0x40000000u));
+}
+
+uint given(float word) {
+    uint bits = floatBitsToUint(word);
+    return bits & 0x3fffffffu | bits >> 1 & 0x40000000u;
+}
+
+#ifdef DOWN
+shared uint lit[3];
+
+void main() {
+    Pass p = passOf();
+    uint source = tableImage(p.table, SOURCE), target = tableImage(p.table, TARGET);
+    ivec2 id = ivec2(gl_LocalInvocationID.xy), corner = ivec2(gl_WorkGroupID.xy) * 8, pos = corner + id;
+    int last = int(p.size.y) - 1, top = corner.y - REACH, index = int(gl_LocalInvocationIndex);
+    if (packs(p, SOURCE)) {
+        if (outside(p)) return;
+        int row = int(gl_WorkGroupID.y);
+        if (index < 3) {
+            int of = row + index - 1;
+            lit[index] = of >= 0 && of * 8 <= last ? uint(fetch2F(source, tellerOf(p, uint(of))).x) : 0u;
+        }
+        barrier();
+        uvec3 around = uvec3(lit[0], lit[1], lit[2]);
+        if ((around.x | around.y | around.z) == 0u) return;
+        for (int k = 0; k < 2; k++) {
+            int cell = index + k * 64;
+            if (cell < 80) {
+                int line = clamp(top + (cell >> 2), 0, last);
+                int group = (line >> 3) - row;
+                uvec3 pair = uvec3(0u);
+                if ((group == 0 ? around.y : group < 0 ? around.x : around.z) != 0u) {
+                    vec3 words = fetch2F(source, ivec2(4 * gl_WorkGroupID.x + (cell & 3), line)).xyz;
+                    pair = uvec3(given(words.x), given(words.y), given(words.z));
+                }
+                vec2 blues = unpackHalf2x16(pair.z);
+                taps[2 * cell] = weigh(p, vec3(unpackHalf2x16(pair.x), blues.x));
+                taps[2 * cell + 1] = weigh(p, vec3(unpackHalf2x16(pair.y), blues.y));
+            }
+        }
+    } else {
+        for (int k = 0; k < 3; k++) {
+            int row = id.y + 8 * k;
+            if (row < 20) {
+                ivec2 at = clamp(ivec2(pos.x, top + row), ivec2(0), ivec2(p.size) - 1);
+                taps[8 * row + id.x] = weigh(p, fetch2F(source, at).rgb);
+            }
+        }
+    }
+    barrier();
+    if (any(greaterThanEqual(uvec2(pos), p.size))) return;
+    write2F(target, pos, pixelOf(blurred(uint(8 * id.y + id.x), 8u)));
+}
+#else
+shared uint lit[2];
+shared uvec2 made[64];
+
+void main() {
+    Pass p = passOf();
+    uint source = tableImage(p.table, SOURCE), target = tableImage(p.table, TARGET);
+    ivec2 id = ivec2(gl_LocalInvocationID.xy), corner = ivec2(gl_WorkGroupID.xy) * 8, pos = corner + id;
+    ivec2 end = ivec2(p.size) - 1;
+    int line = clamp(pos.y, 0, end.y), left = corner.x - REACH + id.x;
+    uint index = gl_LocalInvocationIndex;
+    bool packed = packs(p, TARGET);
+    if (packed && outside(p)) return;
+    vec3 a = fetch2F(source, ivec2(clamp(left, 0, end.x), line)).rgb;
+    vec3 b = fetch2F(source, ivec2(clamp(left + 8, 0, end.x), line)).rgb;
+    vec3 c = vec3(0.0);
+    if (id.x < 4) c = fetch2F(source, ivec2(clamp(left + 16, 0, end.x), line)).rgb;
+    uvec3 any3 = floatBitsToUint(a) | floatBitsToUint(b) | floatBitsToUint(c);
+    bool some = subgroupAny((any3.x | any3.y | any3.z) != 0u);
+    if ((index & 31u) == 0u) lit[index >> 5] = uint(some);
+    uint at = 24u * uint(id.y) + uint(id.x);
+    uvec2 near = uvec2(0u), mid = uvec2(0u), far = uvec2(0u);
+    if (some) {
+        near = weigh(p, a);
+        mid = weigh(p, b);
+        far = weigh(p, c);
+    }
+    taps[at] = near;
+    taps[at + 8u] = mid;
+    if (id.x < 4) taps[at + 16u] = far;
+    barrier();
+    if (packed) {
+        bool live = (lit[0] | lit[1]) != 0u;
+        if (index == 0u) write2F(target, tellerOf(p, gl_WorkGroupID.y), vec4(live ? 1.0 : 0.0));
+        if (!live) return;
+        uvec2 mine = blurred(at, 1u);
+        made[index] = mine;
+        barrier();
+        if ((index & 1u) == 0u && pos.y <= end.y) {
+            uvec2 next = made[index + 1u];
+            vec4 words = vec4(kept(mine.x), kept(next.x), kept(mine.y & 0xffffu | next.y << 16), 1.0);
+            write2F(target, ivec2(4 * gl_WorkGroupID.x + (id.x >> 1), pos.y), words);
+        }
+        return;
+    }
+    if (any(greaterThan(pos, end))) return;
+    write2F(target, pos, pixelOf(blurred(at, 1u)));
+}
+#endif

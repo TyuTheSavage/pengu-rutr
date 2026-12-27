@@ -15,6 +15,9 @@ use super::ffi::{
     VkMemoryAllocateInfo, VkMemoryRequirements,
 };
 
+mod alone;
+pub use alone::{allocate_alone, compresses_depth};
+
 const PAGE: u64 = 64 << 10;
 const PIECE: u64 = 512 << 10;
 const GRANULE: u64 = 256;
@@ -220,6 +223,7 @@ pub struct Allocation {
     zeroed: bool,
     aliasable: bool,
     used_for: Option<ImageUse>,
+    target_in_ram: bool,
 }
 
 impl Allocation {
@@ -314,6 +318,7 @@ impl Allocation {
             zeroed: self.zeroed,
             aliasable: false,
             used_for: self.used_for,
+            target_in_ram: self.target_in_ram,
         };
         if let Some(used_for) = self.used_for {
             IN_USE.sub(used_for, self.size);
@@ -452,6 +457,12 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         self.uncount();
         if let Some(heap) = HEAP.get() {
+            if self.block == alone::BLOCK {
+                return heap.free_alone(self);
+            }
+            if self.target_in_ram {
+                heap.targets_in_ram.fetch_sub(self.size, Ordering::Relaxed);
+            }
             heap.give_back(self);
         }
     }
@@ -747,6 +758,17 @@ fn heap_blocks(heap: &Heap, at: u64, end: u64, out: &mut Vec<Whose>) {
 static LET_GO: AtomicU64 = AtomicU64::new(0);
 
 const REFUSED_FOR: Duration = Duration::from_millis(100);
+
+pengvin_core::switch!(TARGETS_ON_CARD = "dev.gpu.targets_on_card", Nvidia, Live,
+    "Render targets, depth and storage images take the room kept free on the card instead of going to RAM.");
+
+pub fn exiting() -> bool {
+    EXIT_GATE.is_stopped()
+}
+
+pub fn targets_in_ram() -> u64 {
+    HEAP.get().map_or(0, |heap| heap.targets_in_ram.load(Ordering::Relaxed))
+}
 
 static SPACE_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -1808,6 +1830,7 @@ struct Heap {
     woke: Condvar,
     grown_on_caller: AtomicU64,
     spilled: Spilled,
+    targets_in_ram: AtomicU64,
 }
 
 static HEAP: OnceLock<Heap> = OnceLock::new();
@@ -1836,6 +1859,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
             woke: Condvar::new(),
             grown_on_caller: AtomicU64::new(0),
             spilled: Spilled::default(),
+            targets_in_ram: AtomicU64::new(0),
         };
         // SAFETY: registers a plain function with no captured state before spawning any worker.
         if unsafe { libc::atexit(stop_tending) } != 0 {
@@ -1884,15 +1908,25 @@ pub fn allocate(ctx: &'static VkContext, reqs: &VkMemoryRequirements, what: Imag
     }
     let card = ctx.find_memory_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     let spill = ctx.host().pool.spill_types.select(reqs.memoryTypeBits);
-    let first = if card.is_some_and(|k| heap.room(k)) { Growth::Required } else { Growth::Existing };
+    let target = what != ImageUse::Sampled;
+    let stays = target && TARGETS_ON_CARD.on() && card.is_some() && card != spill;
+    let first = if card.is_some_and(|k| heap.room(k) || stays && heap.opens(k, size)) { Growth::Required } else { Growth::Existing };
     let tries = [(card, first), (spill, Growth::Required), (card, Growth::Required)];
     for (kind, grow) in tries {
         let Some(kind) = kind else {
             continue;
         };
-        if let Some(allocation) = heap.take(kind, size, align, grow).map(|allocation| heap.counted(allocation, what)) {
+        let mut taken = heap.take(kind, size, align, grow);
+        if taken.is_none() && stays && Some(kind) == card && heap.clear_card(kind) && heap.opens(kind, size) {
+            taken = heap.take(kind, size, align, Growth::Required);
+        }
+        if let Some(mut allocation) = taken.map(|allocation| heap.counted(allocation, what)) {
             if Some(kind) == spill && spill != card {
                 heap.note_spill(size, what);
+                if target {
+                    allocation.target_in_ram = true;
+                    heap.targets_in_ram.fetch_add(allocation.size, Ordering::Relaxed);
+                }
             }
             return Ok(allocation);
         }
@@ -1946,8 +1980,12 @@ pub fn targets_on_card(ctx: &'static VkContext) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let local_mib = ctx.local_vram_mib();
-        let compresses_card_only = ctx.host().compresses_card_only();
-        let (on, reason) = resolve_targets_on_card(local_mib, compresses_card_only);
+        let compresses_card_only = ctx.host().compresses_card_only() || alone::TARGETS_ALONE.on() && ctx.host().compresses_alone();
+        let (on, reason) = if alone::compresses_on_12_gb(ctx, local_mib) {
+            (true, "NVK compression on a 12 GB card")
+        } else {
+            resolve_targets_on_card(local_mib, compresses_card_only)
+        };
         tracing::info!(on, local_mib, compresses_card_only, reason, "targets on card: resolved");
         on
     })
@@ -2691,6 +2729,22 @@ impl Heap {
         }
     }
 
+    fn opens(&self, kind: u32, size: u64) -> bool {
+        let need = size.max(self.ctx.host().pool.caller_min_block(false, true, size));
+        let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        self.ctx.measured_heap(heap).is_none_or(|room| room.free >= need)
+    }
+
+    fn clear_card(&self, kind: u32) -> bool {
+        let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        let mut cleared = crate::console_side::trim_heap(heap, true);
+        cleared |= reclaim_card_spares();
+        if cleared {
+            locked(&self.kinds[kind as usize]).refused = None;
+        }
+        cleared
+    }
+
     fn ours(&self, kind: u32) -> bool {
         self.title == Some(kind) || kind >= self.pages
     }
@@ -2818,7 +2872,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None, target_in_ram: false })
     }
 
     fn finish_packed_take(

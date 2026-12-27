@@ -87,7 +87,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (space.map_or(0, |s| s.0), u32::MAX as usize),
+        _ => return (space.map_or(0, |s| s.0).max(pengvin_gpu::lowest_descriptor_heap()), u32::MAX as usize),
     };
     (
         1 << 32,
@@ -730,10 +730,22 @@ struct Home {
 
 impl Section {
     fn allocate(pages: usize, cpu_only: bool) -> Option<Arc<Self>> {
+        Self::allocate_with(pages, cpu_only, None)
+    }
+
+    fn allocate_dense(pages: usize, phase: u64) -> Option<Arc<Self>> {
+        Self::allocate_with(pages, false, Some(phase))
+    }
+
+    fn allocate_with(pages: usize, cpu_only: bool, dense_phase: Option<u64>) -> Option<Arc<Self>> {
         let bytes = (pages * PAGE) as u64;
         let origin = pengvin_gpu::um::Origin::TitlePages;
-        let plain = cpu_only.then(|| pengvin_gpu::um::plain_pool(bytes, origin)).flatten();
-        let (id, window) = plain.or_else(|| pengvin_gpu::um::pool(bytes, false, true, origin))?;
+        let (id, window) = if cpu_only {
+            pengvin_gpu::um::plain_pool(bytes, origin)
+        } else {
+            dense_phase.and_then(|phase| pengvin_gpu::um::dense_pool(bytes, phase, origin))
+        }
+        .or_else(|| pengvin_gpu::um::pool(bytes, false, true, origin))?;
         Some(Arc::new(Self {
             handle: (UNIFIED_HANDLE | id as usize) as HANDLE,
             um: id,
@@ -883,9 +895,26 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     };
     let stock = n.min(pengvin_game::ultrawide::STOCK_POOL_PAGES);
     const STEP: usize = 16 * MIB / PAGE;
-    let sizes = pengvin_gpu::um::graphics_heap_parts(stock * PAGE).map(|bytes| bytes / PAGE).into_iter().filter(|&pages| pages != 0)
-        .chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
-    let Some(sections) = sizes.map(|pages| Section::allocate(pages, flags == SPARSE_ARRAY_PAGES)).collect::<Option<Vec<_>>>() else {
+    let parts = pengvin_gpu::um::graphics_heap_parts(stock * PAGE);
+    let cpu_only = flags == SPARSE_ARRAY_PAGES;
+    let dense_arena = !cpu_only && parts[1] != 0;
+    let dense_phase = (parts[0] as u64) & ((2 * MIB as u64) - 1);
+    let sizes = parts
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, bytes)| bytes != 0)
+        .map(|(i, bytes)| (bytes / PAGE, dense_arena && i == 1))
+        .chain((stock..n).step_by(STEP).map(|i| ((n - i).min(STEP), false)));
+    let Some(sections) = sizes
+        .map(|(pages, dense)| {
+            if dense {
+                Section::allocate_dense(pages, dense_phase)
+            } else {
+                Section::allocate(pages, cpu_only)
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
         pengvin_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,

@@ -619,7 +619,8 @@ impl<const N: usize> Constants<N> {
             });
         }
         let regs = effects::sgprs(&fields, name, wave64);
-        let written = Sgprs(regs.write.0 & Sgprs::ALLOCATABLE.0);
+        let tracked = if N == 0 { Sgprs::ALLOCATABLE } else { Sgprs::ALLOCATABLE.or(Sgprs::VCC) };
+        let written = Sgprs(regs.write.0 & tracked.0);
         if !written.any() {
             return None;
         }
@@ -646,7 +647,7 @@ impl<const N: usize> Constants<N> {
 }
 
 pub(super) fn samplers<const N: usize>(cfg: &Cfg, wave64: bool) -> std::collections::HashMap<usize, Sampler> {
-    const { assert!(N == 0 || N == 106) }
+    const { assert!(N == 0 || N == 108) }
     let initial = Constants { built: Sgprs::NONE, words: [None; N] };
     let inputs = cfg.propagate(initial, |state, block| {
         for inst in &block.insts {

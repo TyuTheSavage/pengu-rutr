@@ -316,7 +316,9 @@ pub(super) fn hud_offset(
 fn constants(table: usize, textures: usize, batch_rows: Option<u32>) -> Option<usize> {
     // Scaleform's packed shapes use a colour transform followed by two
     // clip-space rows. The texture descriptors precede the constant buffer.
-    let cb = read::<[u32; 4]>(table + textures * 32)?;
+    let slot = table + textures * 32;
+    let rest = read::<[u32; 4]>(slot + 16);
+    let cb = super::descriptors::mirror::buffer::view(read(slot)?, || rest.unwrap_or_default());
     let valid_rows = batch_rows.map_or(matches!(cb[2], 4 | 6), |rows| cb[2] == rows);
     // Word 3 is in the card's numbering where our recoded shaders read it so.
     if cb[3] != encode_cbv_vsharp(0, 16)[3] || !valid_rows {

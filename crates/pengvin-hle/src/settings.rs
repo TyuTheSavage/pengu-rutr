@@ -42,7 +42,7 @@ pub enum Speakers {
 
 pengvin_core::choices!(Speakers {
     Speakers::Auto => "Auto",
-    Speakers::Stereo => "stereo",
+    Speakers::Stereo => "Stereo",
     Speakers::Surround51 => "5.1",
     Speakers::Surround71 => "7.1",
 });

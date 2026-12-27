@@ -21,7 +21,7 @@ use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
 use crate::vk::image::{NativeImage, NativeImageDesc, dxgi_format_info};
 use crate::vk::retile::{writes_directly, writes_staged};
-use crate::vk::texture_heap::{HeapImage, TextureHeap};
+use crate::vk::texture_heap::{HeapImage, MoveTo, TextureHeap};
 
 pub type Model = Streamed<HostTexture, Staged, Option<Box<super::streamed::Shaped>>>;
 pub type HostOp = Op<HostTexture, Staged>;
@@ -96,6 +96,7 @@ pub struct HostTexture {
     placed: OnceLock<Option<Placed>>,
     first: u32,
     id: u64,
+    born: u64,
     inited: AtomicBool,
     shown: AtomicU8,
     unwritten: AtomicU8,
@@ -193,12 +194,30 @@ impl HostTextures {
         if !writes_staged(&info) {
             return Err(neither(&desc));
         }
+        let id = self.ids.fetch_add(1, Relaxed);
         Ok(Arc::new(HostTexture {
             owner: self.clone(),
             desc,
             placed: OnceLock::new(),
             first,
+            id,
+            born: id,
+            inited: AtomicBool::new(false),
+            shown: AtomicU8::new(Shown::No as u8),
+            unwritten: AtomicU8::new(WRITTEN),
+            ready: Mutex::new(Ready::default()),
+        }))
+    }
+
+    pub fn moved(self: &Arc<Self>, from: &HostTexture, to: MoveTo) -> Result<Arc<HostTexture>, VkError> {
+        let placed = self.place(from.desc, Some(to))?;
+        Ok(Arc::new(HostTexture {
+            owner: self.clone(),
+            desc: from.desc,
+            placed: OnceLock::from(Some(placed)),
+            first: from.first,
             id: self.ids.fetch_add(1, Relaxed),
+            born: from.born,
             inited: AtomicBool::new(false),
             shown: AtomicU8::new(Shown::No as u8),
             unwritten: AtomicU8::new(WRITTEN),
@@ -207,11 +226,12 @@ impl HostTextures {
     }
 
     fn destroy_view(&self, view: VkImageView) {
+        crate::d3d12x::descriptors::indexed::heap::unviewed(view);
         unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
     }
 
-    fn place(&self, desc: NativeImageDesc) -> Option<Placed> {
-        let made = NativeImage::create_in_heap(self.ctx, desc, &self.heap).and_then(
+    fn place(&self, desc: NativeImageDesc, to: Option<MoveTo>) -> Result<Placed, VkError> {
+        let made = NativeImage::create_in_heap(self.ctx, desc, &self.heap, to).and_then(
             |(mut image, heap_image)| {
                 if writes_directly(&image) || writes_staged(&image.format_info) {
                     return Ok(Placed { image, heap_image });
@@ -226,12 +246,14 @@ impl HostTextures {
             Ok(placed) => {
                 self.count(MADE, 1);
                 self.count(TEXTURE_BYTES, placed.heap_image.requirements.size);
-                Some(placed)
+                Ok(placed)
             }
             Err(why) => {
-                self.count(REFUSED, 1);
-                tracing::debug!(%why, "streamed: the card refused a texture");
-                None
+                if to.is_none() {
+                    self.count(REFUSED, 1);
+                    tracing::debug!(%why, "streamed: the card refused a texture");
+                }
+                Err(why)
             }
         }
     }
@@ -352,7 +374,7 @@ fn shifted(full: &NativeImageDesc, first: u32) -> Option<NativeImageDesc> {
 impl HostTexture {
     pub fn image(&self) -> Option<&NativeImage> {
         self.placed
-            .get_or_init(|| self.owner.place(self.desc))
+            .get_or_init(|| self.owner.place(self.desc, None).ok())
             .as_ref()
             .map(|placed| &placed.image)
     }
@@ -373,6 +395,10 @@ impl HostTexture {
         self.id
     }
 
+    pub fn born(&self) -> u64 {
+        self.born
+    }
+
     pub fn bytes(&self) -> u64 {
         self.placed
             .get()
@@ -380,11 +406,26 @@ impl HostTexture {
             .map_or(0, |p| p.heap_image.requirements.size)
     }
 
+    pub fn fits_by(&self) -> (u64, u32) {
+        self.placed
+            .get()
+            .and_then(Option::as_ref)
+            .map_or((0, 0), |p| (p.heap_image.requirements.alignment, p.heap_image.requirements.memoryTypeBits))
+    }
+
     pub fn spilled(&self) -> bool {
         self.placed
             .get()
             .and_then(Option::as_ref)
             .is_some_and(|p| p.heap_image.spilled)
+    }
+
+    pub fn block(&self) -> Option<usize> {
+        self.placed.get().and_then(Option::as_ref).and_then(|p| p.heap_image.block())
+    }
+
+    pub fn settled(&self) -> bool {
+        self.shown() == Shown::Made && !self.left_out() && self.bytes() != 0
     }
 
     pub fn shown(&self) -> Shown {

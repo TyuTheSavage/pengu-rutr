@@ -7,6 +7,9 @@
 #include "halved.h"
 #include "enlarge.h"
 #include "whole.h"
+#include "part.h"
+#include "partpick.h"
+#include "stretch.h"
 #include "panes.h"
 #include "unveil.h"
 #include "rays.h"
@@ -22,6 +25,12 @@
 #include "relight.h"
 #include "shadow.h"
 #include "visibility.h"
+#include "frost.h"
+#include "haze.h"
+#include "glazing.h"
+#include "window.h"
+#include "bare.h"
+#include "paint.h"
 
 namespace rr {
 struct Api {
@@ -45,8 +54,14 @@ struct Frame {
     // What bringing half size reflections to full size reads besides: the depth, and the title's own light. For indirect
     // light the last is that in thin surfaces, if the title has it.
     VkImageView sceneDepth, title;
+    // How strong the look of real glass is, 0 for none, and from how many meters on what it shows gets all of it.
+    float strength, meters;
+    // Where the camera is, or NaN.
+    float camera[3];
+    // How strong the look of real clear coat is, 0 for none.
+    float painted;
 };
-static_assert(sizeof(Api) == 32 && sizeof(Frame) == 320);
+static_assert(sizeof(Api) == 32 && sizeof(Frame) == 344);
 static_assert(offsetof(Frame, output) == 64);
 static_assert(offsetof(Frame, view) == 72);
 static_assert(offsetof(Frame, projection) == 136);
@@ -58,6 +73,7 @@ static_assert(offsetof(Frame, pattern) == 272);
 static_assert(offsetof(Frame, exposure) == 280);
 static_assert(offsetof(Frame, glare) == 288);
 static_assert(offsetof(Frame, sceneDepth) == 304);
+static_assert(offsetof(Frame, strength) == 320);
 
 struct Geometry {
     float projection[4], previousX[4], previousY[4], previousZ[4], right[4], up[4], forward[4];
@@ -87,7 +103,7 @@ struct Traced {
 };
 static_assert(sizeof(Traced) == 128);
 
-// `Picked` is `Rays`, filtered at half size.
+// `Picked` is `Rays`, filtered at less than full size.
 enum class Signal : u32 { Reflections, Diffuse, Shadows, Rays, Water, Glass, Panes, Picked };
 
 struct Context {
@@ -95,33 +111,48 @@ struct Context {
     FfxApiDimensions2D size;
     // The rays of opaque surfaces, one for each pixel or one for four.
     bool opaque() const { return signal == Signal::Rays || enlarged(); }
-    // Those of them the network filters at half size.
+    // Those of them the network filters at less than full size.
     bool enlarged() const { return signal == Signal::Reflections || signal == Signal::Picked; }
     static bool sparse(Signal signal) { return signal >= Signal::Rays || signal == Signal::Reflections; }
     bool half() const { return enlarged() || signal == Signal::Panes; }
     bool layered() const { return signal == Signal::Water || signal == Signal::Glass; }
-    static FfxApiDimensions2D filteredSize(Signal signal, u32 width, u32 height) {
+    bool panes() const { return signal == Signal::Glass || signal == Signal::Panes; }
+    FfxApiDimensions2D pane() const { return signal == Signal::Panes ? full : size; }
+    static FfxApiDimensions2D filteredSize(Signal signal, u32 width, u32 height, float scale) {
         if (signal != Signal::Diffuse && signal != Signal::Picked) return {width, height};
-        return {(width + 1) / 2, (height + 1) / 2};
+        if (signal == Signal::Diffuse || scale == HALF) return {(width + 1) / 2, (height + 1) / 2};
+        // In whole groups, or the filter's smaller maps would be cut off at the edges.
+        const auto part = [&](u32 full) { return std::min((u32(std::ceil(float(full) * scale)) + 7) / 8 * 8, full); };
+        return {part(width), part(height)};
     }
+    static constexpr float HALF = 0.5f;
+    // Its pixels are not the squares of four that the title's are taken by at half size. The filter's picture is stretched.
+    bool parted() const { return signal == Signal::Picked && scale != HALF; }
+    float scale;
     Device device;
     Api api;
     ffxContext context{};
     FfxApiDimensions2D full;
-    Pipeline prepare, compose, mark, spread, list, pick;
+    Pipeline prepare, compose, mark, spread, list, pick, frost, haze, glazing, window, bare, paint;
     Resource *depths[2]{}, *lights[2]{}, *pictures[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{}, *lit{};
     // The ray, depth, distance and light of one pixel of each four.
     Resource *picked[4]{};
+    // What glass shows at an eighth of the size, and two to spread it with.
+    Resource *hazes[3]{};
+    // What the glass itself is like, at the same size.
+    Resource *panels[2]{};
+    // The reflections as car paint reads them, where neither of `pictures` holds them.
+    Resource *bared{};
     u32 index{}, stride, rows;
 
-    Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal, bool matrices, const Context *sibling)
-        : signal(signal), size(filteredSize(signal, width, height)),
+    Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal, float scale, bool matrices, const Context *sibling)
+        : signal(signal), size(filteredSize(signal, width, height, scale)), scale(scale),
           device(gpu, vk, matrices, sparse(signal),
                  sibling && sparse(signal) && sparse(sibling->signal) && sibling->device.matrices == matrices &&
                          sibling->size.width == size.width && sibling->size.height == size.height
                      ? sibling->device.pool
                      : std::make_shared<Pool>()),
-          api(api), full{width * 2, height * 2}, prepare(vk), compose(vk), mark(vk), spread(vk), list(vk), pick(vk),
+          api(api), full{width * 2, height * 2}, prepare(vk), compose(vk), mark(vk), spread(vk), list(vk), pick(vk), frost(vk), haze(vk), glazing(vk), window(vk), bare(vk), paint(vk),
           stride((size.width + 511) / 512), rows((size.height + 7) / 8) {
         if (signal == Signal::Picked) full = {width, height};
     }
@@ -172,7 +203,8 @@ struct Context {
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             for (u32 i = 0; i < 6; ++i) prepare.bindings.push_back({i != 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
             if (half()) {
-                for (auto &picture : pictures) picture = device.allocate({3, 0, full.width, full.height, 1, 1, 10, 1, 0, 0, 4});
+                if (!parted())
+                    for (auto &picture : pictures) picture = device.allocate({3, 0, full.width, full.height, 1, 1, 10, 1, 0, 0, 4});
                 for (u32 i = 0; i < 2; ++i) compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
                 if (enlarged()) compose.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
                 compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
@@ -193,17 +225,40 @@ struct Context {
                 const u32 formats[] = {42, 41, 54, 26};
                 for (u32 i = 0; i < 4; ++i) picked[i] = device.allocate({3, 0, size.width, size.height, 1, 1, formats[i], 1, 0, 0, 4});
                 for (u32 i = 0; i < 9; ++i) pick.bindings.push_back({i < 4 || i == 8 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
-                pick.init(pick_spv, sizeof(pick_spv), 0, sizeof(Picking));
+                if (parted()) pick.init(partpick_spv, sizeof(partpick_spv), 0, sizeof(Picking));
+                else pick.init(pick_spv, sizeof(pick_spv), 0, sizeof(Picking));
+            }
+            if (panes()) {
+                const auto whole = pane();
+                for (auto &image : hazes) image = device.allocate({3, 0, (whole.width + 7) / 8, (whole.height + 7) / 8, 1, 1, 10, 1, 0, 0, 4});
+                for (u32 i = 0; i < 2; ++i) panels[i] = device.allocate({3, 0, (whole.width + 7) / 8, (whole.height + 7) / 8, 1, 1, i ? 2u : 10u, 1, 0, 0, 4});
+                glazing.bindings = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}};
+                frost.bindings = haze.bindings = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}};
+                for (u32 i = 0; i < 10; ++i)
+                    window.bindings.push_back({i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : i == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
+                frost.init(frost_spv, sizeof(frost_spv), 0, sizeof(u64));
+                haze.init(haze_spv, sizeof(haze_spv), 0, 2 * sizeof(u32));
+                glazing.init(glazing_spv, sizeof(glazing_spv), 0, sizeof(Traced));
+                window.init(window_spv, sizeof(window_spv), 0, sizeof(Traced));
+            }
+            if (opaque()) {
+                bared = parted() ? device.allocate({3, 0, full.width, full.height, 1, 1, 10, 1, 0, 0, 4}) : motion;
+                bare.bindings = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}};
+                for (u32 i = 0; i < 7; ++i)
+                    paint.bindings.push_back({i == 0 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : i == 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
+                bare.init(bare_spv, sizeof(bare_spv), 0, sizeof(Traced));
+                paint.init(paint_spv, sizeof(paint_spv), 0, sizeof(Traced));
             }
         } else if (shadows || diffuse) {
             for (auto &light : lights) light = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
-            if (diffuse) prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+            if (diffuse)
+                for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}) prepare.bindings.push_back({type});
         }
         if (diffuse) {
-            prepare.init(diffuse_spv, sizeof(diffuse_spv), 0, sizeof(Geometry));
-            compose.init(relight_spv, sizeof(relight_spv), 0, sizeof(Geometry));
+            prepare.init(diffuse_spv, sizeof(diffuse_spv), 32, sizeof(Geometry));
+            compose.init(relight_spv, sizeof(relight_spv), 32, sizeof(Geometry));
         } else if (shadows) {
             prepare.init(shadow_spv, sizeof(shadow_spv), 0, sizeof(Geometry));
             compose.init(visibility_spv, sizeof(visibility_spv), 0);
@@ -212,10 +267,12 @@ struct Context {
             if (signal == Signal::Water) build(water_spv);
             else if (signal == Signal::Glass) build(glass_spv);
             // They hold much for each pixel: with half as many a wave, more waves fit.
+            else if (parted()) prepare.init(part_spv, sizeof(part_spv), 32, sizeof(Traced));
             else if (enlarged()) prepare.init(halved_spv, sizeof(halved_spv), 32, sizeof(Traced));
             else if (signal == Signal::Panes) prepare.init(panes_spv, sizeof(panes_spv), 32, sizeof(Traced));
             else prepare.init(rays_spv, sizeof(rays_spv), 0, sizeof(Traced));
             if (signal == Signal::Reflections) compose.init(enlarge_spv, sizeof(enlarge_spv), 32, sizeof(Traced));
+            else if (parted()) compose.init(stretch_spv, sizeof(stretch_spv), 0, sizeof(Traced));
             else if (signal == Signal::Picked) compose.init(whole_spv, sizeof(whole_spv), 32, sizeof(Traced));
             else if (signal == Signal::Panes) compose.init(unveil_spv, sizeof(unveil_spv), 32, sizeof(Traced));
             else compose.init(reflection_spv, sizeof(reflection_spv), 0, sizeof(Compose));
@@ -422,8 +479,10 @@ struct Context {
         else if (!shadows)
             desc.specularAlbedo = texture(albedo);
         desc.motionVectorScale = {1, 1, 1};
-        float scale = diffuse || signal == Signal::Picked ? 0.5f : 1.0f;
-        desc.jitterOffsets = {frame.jitter[0] * scale, frame.jitter[1] * scale};
+        const bool part = parted();
+        const float half = diffuse || signal == Signal::Picked ? 0.5f : 1.0f;
+        desc.jitterOffsets = {frame.jitter[0] * (part ? float(size.width) / full.width : half),
+                              frame.jitter[1] * (part ? float(size.height) / full.height : half)};
         std::memcpy(&desc.cameraPositionDelta, frame.cameraDelta, sizeof(frame.cameraDelta));
         std::memcpy(&desc.view, frame.view, sizeof(frame.view));
         std::memcpy(&desc.projection, frame.projection, sizeof(frame.projection));
@@ -457,7 +516,7 @@ struct Context {
         device.planTransitions();
         return commands.dispatches.size();
     }
-    // From here on the frame is one of half size reflections.
+    // From here on the frame is one of reflections of the size the filter works at.
     void choose(VkCommandBuffer cmd, Frame &frame) noexcept {
         Descriptors images;
         const u32 slots[] = {0, 2, 5, 6};
@@ -544,7 +603,8 @@ struct Context {
         const bool kept = shadows || signal == Signal::Diffuse;
         guides.images[at] = {nullptr, kept ? lights[!now]->view : frame.inputs[7], VK_IMAGE_LAYOUT_GENERAL};
         if (kept) guides.images[++at] = {nullptr, lights[now]->view, VK_IMAGE_LAYOUT_GENERAL};
-        if (lit) guides.images[++at] = {nullptr, lit->view, VK_IMAGE_LAYOUT_GENERAL};
+        if (lit)
+            for (auto *r : {lit, filtered}) guides.images[++at] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
         if (device.sparse) {
             guides.images[++at] = {nullptr, frame.glare, VK_IMAGE_LAYOUT_GENERAL};
             for (u32 i = 0; i < 4; ++i) guides.images[++at] = {nullptr, commands.first->resources[i]->view, VK_IMAGE_LAYOUT_GENERAL};
@@ -577,7 +637,7 @@ struct Context {
             show(normals->view);
             show(depth->view);
             show(frame.inputs[0]);
-            show(half() ? pictures[!now]->view : frame.inputs[opaque() ? 6 : 4]);
+            show(half() && !parted() ? pictures[!now]->view : frame.inputs[opaque() ? 6 : 4]);
         } else {
             show(lights[now]->view);
             show(depth->view);
@@ -594,9 +654,10 @@ struct Context {
         }
         if (device.sparse) {
             const bool kept = signal == Signal::Rays;
-            show(half() ? frame.inputs[7] : (kept ? lights[!now] : motion)->view);
-            show((half() ? pictures[now] : kept ? lights[now] : motion)->view);
-            show(half() ? frame.sceneDepth : motion->view);
+            // Glass keeps nothing: what it reads and writes in `motion` it reads there alone.
+            show(half() ? frame.inputs[7] : (kept ? lights[!now] : depth)->view);
+            show((half() && !parted() ? pictures[now] : kept ? lights[now] : motion)->view);
+            show(half() ? frame.sceneDepth : (kept ? motion : depth)->view);
             show((half() ? noisy : depths[!now])->view);
             show(frame.glare);
             if (enlarged()) show(frame.inputs[2]);
@@ -611,14 +672,62 @@ struct Context {
         if (half()) {
             vkCmdPushConstants(cmd, compose.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(traced), &traced);
         } else if (device.sparse) {
-            const Compose constants{frame.exposure, frame.weight, !opaque(), 0};
+            const Compose constants{frame.exposure, frame.weight, opaque() ? 0u : panes() && frame.strength > 0 ? 2u : 1u, 0};
             vkCmdPushConstants(cmd, compose.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
         } else if (diffuse)
             vkCmdPushConstants(cmd, compose.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(geometry), &geometry);
-        const u32 width = diffuse ? full.width : size.width;
-        const u32 height = diffuse ? full.height >> frame.pattern : size.height;
+        const u32 width = diffuse || parted() ? full.width : size.width;
+        const u32 height = diffuse ? full.height >> frame.pattern : parted() ? full.height : size.height;
         vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+        if (panes() && frame.strength > 0) glaze(cmd, frame, traced, (signal == Signal::Panes ? pictures[now] : motion)->view);
+        if (opaque() && frame.painted > 0) coat(cmd, frame, traced, half() && !parted() ? pictures[now] : nullptr);
         barrier(cmd);
+    }
+    void over(VkCommandBuffer cmd, FfxApiDimensions2D whole, const Pipeline &pass, std::initializer_list<VkImageView> views, const void *constants, u32 bytes, u32 step) noexcept {
+        Descriptors images;
+        u32 at = 0;
+        for (auto view : views) {
+            images.images[at] = {pass.bindings[at].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ? device.sampler : nullptr, view, VK_IMAGE_LAYOUT_GENERAL};
+            ++at;
+        }
+        images.bind(cmd, device.push, pass);
+        vkCmdPushConstants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes, constants);
+        vkCmdDispatch(cmd, (whole.width + step - 1) / step, (whole.height + step - 1) / step, 1);
+    }
+    static void place(Geometry &geometry, const Frame &frame) {
+        geometry.right[3] = frame.camera[0], geometry.up[3] = frame.camera[1], geometry.forward[3] = frame.camera[2];
+    }
+    // Real glass is not flat, and not clean.
+    void glaze(VkCommandBuffer cmd, const Frame &frame, Traced traced, VkImageView shown) noexcept {
+        const auto whole = pane();
+        auto &geometry = traced.geometry;
+        place(geometry, frame);
+        std::memcpy(&geometry.pattern, &frame.strength, sizeof(u32));
+        std::memcpy(&geometry.restarted, &frame.meters, sizeof(u32));
+        passBarrier(cmd);
+        over(cmd, whole, frost, {shown, hazes[0]->view}, &frame.exposure, sizeof(u64), 16);
+        const bool half = signal == Signal::Panes;
+        over(cmd, whole, glazing, {shown, panels[0]->view, panels[1]->view, frame.inputs[2], frame.inputs[half ? 3 : 5]}, &traced, sizeof(traced), 64);
+        const u32 across[] = {1, 0}, down[] = {0, 1};
+        passBarrier(cmd);
+        over(cmd, whole, haze, {hazes[0]->view, hazes[1]->view}, across, sizeof(across), 64);
+        passBarrier(cmd);
+        over(cmd, whole, haze, {hazes[1]->view, hazes[2]->view}, down, sizeof(down), 64);
+        passBarrier(cmd);
+        over(cmd, whole, window, {shown, hazes[0]->view, hazes[2]->view, panels[0]->view, panels[1]->view, frame.output, frame.inputs[half ? 5 : 3], frame.inputs[2], frame.inputs[half ? 3 : 5], frame.inputs[0]}, &traced, sizeof(traced), 8);
+    }
+    // The clear coat of paint is bumpy and scatters a little.
+    void coat(VkCommandBuffer cmd, const Frame &frame, Traced traced, const Resource *shown) noexcept {
+        const auto whole = enlarged() ? full : size;
+        place(traced.geometry, frame);
+        std::memcpy(&traced.geometry.pattern, &frame.painted, sizeof(u32));
+        passBarrier(cmd);
+        if (!shown) {
+            shown = bared;
+            over(cmd, whole, bare, {frame.output, parted() ? frame.sceneDepth : frame.inputs[2], shown->view}, &traced, sizeof(traced), 8);
+            passBarrier(cmd);
+        }
+        over(cmd, whole, paint, {shown->view, frame.inputs[7], frame.inputs[4], frame.inputs[5], frame.inputs[0], frame.inputs[3], frame.output}, &traced, sizeof(traced), 8);
     }
 };
 
@@ -636,13 +745,13 @@ template <class F> const char *run(F body) noexcept {
 }
 
 extern "C" const char *rr_create(VkPhysicalDevice gpu, VkDevice vk, const Api *api, u32 width, u32 height,
-                                 Signal signal, u32 matrices, const Context *sibling, Context **out) {
+                                 Signal signal, float scale, u32 matrices, const Context *sibling, Context **out) {
     if (out) *out = nullptr;
     if (!gpu || !vk || !api || !api->create || !api->destroy || !api->dispatch || !api->configure || !width || !height || !out ||
-        signal > Signal::Picked)
+        signal > Signal::Picked || !(scale >= 0.33f && scale <= 1.0f))
         return "Invalid denoiser context parameters";
     return run([&] {
-        auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal, matrices != 0, sibling);
+        auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal, scale, matrices != 0, sibling);
         ctx->init();
         *out = ctx.release();
     });

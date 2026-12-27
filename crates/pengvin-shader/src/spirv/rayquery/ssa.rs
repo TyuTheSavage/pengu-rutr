@@ -10,7 +10,7 @@ pub(super) const VCC: u8 = 106;
 pub(super) const EXEC: u8 = 126;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Reg {
+pub(crate) enum Reg {
     S(u8),
     V(u8),
     Scc,
@@ -301,7 +301,8 @@ fn inst_rw(fields: &Fields, name: &str, wave64: bool) -> (Vec<Reg>, Vec<Reg>) {
             for s in &v.src {
                 push_op(&mut reads, s);
             }
-            if let Some(d) = &v.dst {
+            // A `v_cmpx` writes exec alone (below), whatever destination it names.
+            if let Some(d) = v.dst.as_ref().filter(|_| !name.starts_with("v_cmpx_")) {
                 if rmw {
                     push_op(&mut reads, d);
                 }

@@ -18,7 +18,7 @@ pub enum Affinity {
 
 pengvin_core::choices!(Affinity {
     Affinity::Split => "Split",
-    Affinity::All => "All cores",
+    Affinity::All => "All Cores",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,16 @@ impl Plan {
         self.render_workers = host.cores(&render).first_chunk().copied();
     }
 
+    /// Every worker may use its whole side of the processor, not one core.
+    fn free_workers(&mut self) {
+        if let (Some(side), Some(workers)) = (self.sim, &mut self.sim_workers) {
+            workers.fill(side);
+        }
+        if let (Some(side), Some(workers)) = (self.render, &mut self.render_workers) {
+            workers.fill(side);
+        }
+    }
+
     fn split_small_caches(&mut self, host: &cpu::Topology, placement: &Placement) {
         if self.affinity != Affinity::Split || self.why != Why::TooSmall || host.l3.len() < 4 {
             return;
@@ -116,8 +126,11 @@ impl Plan {
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cpus = |set: Option<CpuSet>| set.map_or_else(|| "unpinned".to_string(), |set| set.to_string());
-        let each = |cores: Option<&[CpuSet]>| {
+        let each = |cores: Option<&[CpuSet]>, side: Option<CpuSet>| {
             cores.map_or_else(String::new, |cores| {
+                if cores.iter().all(|&cpus| Some(cpus) == side) {
+                    return " (each worker on all of them)".to_string();
+                }
                 let cores: Vec<_> = cores.iter().map(CpuSet::to_string).collect();
                 format!(" (one worker on each of {})", cores.join(" "))
             })
@@ -128,21 +141,40 @@ impl fmt::Display for Plan {
             self.affinity,
             self.why,
             cpus(self.sim),
-            each(self.sim_workers.as_ref().map(|cores| &cores[..])),
+            each(self.sim_workers.as_ref().map(|cores| &cores[..]), self.sim),
             cpus(self.render),
-            each(self.render_workers.as_ref().map(|cores| &cores[..])),
+            each(self.render_workers.as_ref().map(|cores| &cores[..]), self.render),
             cpus(self.feed),
             cpus(self.workers),
         )
     }
 }
 
+/// scx_lavd can keep a thread that may use only one core waiting for half a second while a busy
+/// thread has that core (sched-ext/scx issue 3879), and a low priority of the busy one does not
+/// help (issue 4024). Its name in the kernel has its version behind it.
+fn starves_tied_threads(scheduler: &str) -> bool {
+    scheduler.trim().split('_').next() == Some("lavd")
+}
+
+/// Made once: a scheduler that is started or stopped later counts at the next launch.
 pub fn plan() -> &'static Plan {
     static PLAN: OnceLock<Plan> = OnceLock::new();
     PLAN.get_or_init(|| {
         let (host, placement) = cpu::host();
+        let scheduler = std::fs::read_to_string("/sys/kernel/sched_ext/root/ops").ok();
+        let scheduler = scheduler.as_deref().map(str::trim);
         let mut plan = Plan::from(crate::settings::settings().affinity, placement);
         plan.give_each_worker_a_core(host);
+        if let Some(scheduler) = scheduler.filter(|name| starves_tied_threads(name)) {
+            plan.free_workers();
+            if matches!(plan.why, Why::Domains { .. }) && plan.sim_workers.is_some() {
+                tracing::info!(
+                    scheduler,
+                    "this CPU scheduler can keep threads tied to one core waiting: the title's workers are not tied"
+                );
+            }
+        }
         plan.split_small_caches(host, placement);
         plan
     })

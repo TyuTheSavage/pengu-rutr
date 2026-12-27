@@ -50,6 +50,10 @@ pub(crate) fn fed_mesh(opts: &ShaderOptions) -> bool {
     opts.stage == ShaderStage::Mesh && opts.payload_bytes > 0
 }
 
+pub(crate) fn amplified(opts: &ShaderOptions) -> bool {
+    opts.stage == ShaderStage::Amplification || fed_mesh(opts)
+}
+
 pub(crate) fn mesh_payload_dword(opts: &ShaderOptions, user: u8) -> bool {
     fed_mesh(opts) && matches!(user, MESH_PAYLOAD_HIGH | MESH_PAYLOAD_LOW)
 }

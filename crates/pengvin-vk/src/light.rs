@@ -213,7 +213,7 @@ pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
         output: [width, height],
         at_us: now / 1000,
         timing: (!first).then_some(timing),
-        generated: crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames(),
+        generated: crate::generated_frames(),
         confirmed: COUNTERS[Confirmed as usize].load(Relaxed),
     }, now));
 }
@@ -221,7 +221,7 @@ pub(crate) fn rendered(width: u32, height: u32, hdr: bool) {
 pub(crate) fn history() {
     use pengvin_core::diagnostics::perf::shared::Gauge;
     use pengvin_core::diagnostics::perf::title;
-    let generated = crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames();
+    let generated = crate::generated_frames();
     let Some(frame) = title::frame(generated) else {
         return;
     };
@@ -230,7 +230,7 @@ pub(crate) fn history() {
     title::gauge(Gauge::VramTotal, budget.vram_total);
     title::gauge(Gauge::GttUsed, budget.gtt_used);
     title::gauge(Gauge::GttTotal, budget.gtt_total);
-    title::gauge(Gauge::Evicted, budget.evicted_vram);
+    title::gauge(Gauge::Evicted, crate::residency::kept_in_ram(&budget));
     title::gauge(Gauge::Draws, crate::frame::drawn());
     title::gauge(Gauge::Frames, frame);
     title::gauges_done();

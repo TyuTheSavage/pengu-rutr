@@ -1,0 +1,48 @@
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index a65fbba..f9d95c2 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -67,6 +67,35 @@ nouveau_channel_fault(struct work_struct *work)
+ 	nouveau_uvmm_fault(chan->cli);
+ }
+ 
++static void
++nouveau_channel_tell_ring(struct nouveau_channel *chan)
++{
++	struct nvif_chan *ring = &chan->chan;
++	char text[128];
++	int used = 0;
++	u32 done, at, i;
++
++	if (chan->user.oclass < VOLTA_CHANNEL_GPFIFO_A || !ring->func)
++		return;
++
++	done = ring->func->gpfifo.read_get(ring) & ring->gpfifo.max;
++	at = nvif_rd32(&ring->userd, 0x88) & ring->gpfifo.max;
++
++	for (i = 0; i < 4; i++) {
++		u32 entry = (at + ring->gpfifo.max + i) & ring->gpfifo.max;
++		u32 lo = nvif_rd32(&ring->gpfifo, (entry << 3) + 0);
++		u32 hi = nvif_rd32(&ring->gpfifo, (entry << 3) + 4);
++
++		used += scnprintf(text + used, sizeof(text) - used, " %02x%08x+%x%s",
++				  hi & 0xff, lo, (hi >> 10) & 0x1fffff,
++				  hi & BIT(9) ? "" : "k");
++	}
++
++	NV_PRINTK(warn, chan->cli, "channel %d ring: at %u, done %u, put %u, from %u:%s\n",
++		  chan->chid, at, done, ring->gpfifo.cur,
++		  (at + ring->gpfifo.max) & ring->gpfifo.max, text);
++}
++
+ static int
+ nouveau_channel_killed(struct nvif_event *event, void *repv, u32 repc)
+ {
+@@ -74,6 +103,7 @@ nouveau_channel_killed(struct nvif_event *event, void *repv, u32 repc)
+ 	struct nouveau_cli *cli = chan->cli;
+ 
+ 	NV_PRINTK(warn, cli, "channel %d killed!\n", chan->chid);
++	nouveau_channel_tell_ring(chan);
+ 	queue_work(system_highpri_wq, &chan->fault);
+ 
+ 	if (unlikely(!atomic_read(&chan->killed)))

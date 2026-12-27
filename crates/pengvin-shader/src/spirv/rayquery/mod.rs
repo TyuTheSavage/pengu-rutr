@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::gfx10::effects::{self, Sgprs, Vgprs};
 use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand};
 
-use super::cfg::{BasicBlock, Cfg, Terminator};
+use super::cfg::{BasicBlock, Cfg, LiveScalars, Terminator};
 use super::tsharp::{self, Tsharps};
 
 mod attrs;
@@ -23,8 +23,9 @@ use attrs::*;
 use callback::*;
 use detect::*;
 use ssa::*;
+pub(crate) use ssa::Reg;
 
-pub(super) mod ray_flag {
+pub(crate) mod ray_flag {
     pub const NONE: u32 = 0x00;
     pub const FORCE_OPAQUE: u32 = 0x01;
     pub const FORCE_NON_OPAQUE: u32 = 0x02;
@@ -37,38 +38,38 @@ pub(super) mod ray_flag {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InputSrc {
+pub(crate) enum InputSrc {
     Reg(Reg),
     Const(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum TMin {
+pub(crate) enum TMin {
     Zero,
     Reg(Reg),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum InstanceMask {
+pub(crate) enum InstanceMask {
     Const(u8),
     Reg(Reg),
     RegShr24(Reg),
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TlasVaSrc {
-    base_lo: InputSrc,
-    base_hi: InputSrc,
+pub(crate) struct TlasVaSrc {
+    pub(crate) base_lo: InputSrc,
+    pub(crate) base_hi: InputSrc,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PreboundLane {
+pub(crate) enum PreboundLane {
     Const(bool),
     CandFrontFace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LiveOutKind {
+pub(crate) enum LiveOutKind {
     CommittedRayT,
     CommittedHitSentinel,
     CommittedBaryU,
@@ -79,23 +80,23 @@ enum LiveOutKind {
 }
 
 #[derive(Debug, Clone)]
-struct Accumulator {
-    header_reg: Reg,
-    next_reg: Reg,
-    in_loop_regs: Vec<Reg>,
-    out_regs: Vec<Reg>,
+pub(crate) struct Accumulator {
+    pub(crate) header_reg: Reg,
+    pub(crate) next_reg: Reg,
+    pub(crate) in_loop_regs: Vec<Reg>,
+    pub(crate) out_regs: Vec<Reg>,
 }
 
 #[derive(Debug, Clone)]
-struct CallbackSubCfg {
-    cfg: Cfg,
-    orig_block_ids: Vec<usize>,
+pub(crate) struct CallbackSubCfg {
+    pub(crate) cfg: Cfg,
+    pub(crate) orig_block_ids: Vec<usize>,
     /// The blocks of `cfg` whose branch each lane decides by its own candidate.
-    lane_branches: HashSet<usize>,
+    pub(crate) lane_branches: HashSet<usize>,
 }
 
 #[derive(Debug, Clone)]
-enum CallbackBody {
+pub(crate) enum CallbackBody {
     Inline {
         orig_block: usize,
         insts: Vec<Instruction>,
@@ -104,7 +105,7 @@ enum CallbackBody {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum CommitDecision {
+pub(crate) enum CommitDecision {
     Always,
     Never,
     Mask {
@@ -115,43 +116,43 @@ enum CommitDecision {
 }
 
 #[derive(Debug, Clone)]
-struct Callback {
-    body: CallbackBody,
-    cand_t_reg: Reg,
-    cand_inv_d_reg: Reg,
-    cand_u_reg: Option<Reg>,
-    cand_v_reg: Option<Reg>,
-    cand_ff_reg: Option<Reg>,
-    cand_tri_regs: Vec<Reg>,
-    cand_inst_regs: Vec<Reg>,
-    cand_flag_regs: Vec<Reg>,
-    cand_flag_init: u32,
-    committed_t_old_reg: Reg,
-    committed_old_regs: [Option<Reg>; 5],
-    commit_decision: CommitDecision,
-    abort_on_commit: bool,
-    prebound_sgpr_masks: Vec<(u8, PreboundLane)>,
-    saved_invariants: Vec<Reg>,
-    forwarded_regs: Vec<(Reg, Reg)>,
+pub(crate) struct Callback {
+    pub(crate) body: CallbackBody,
+    pub(crate) cand_t_reg: Reg,
+    pub(crate) cand_inv_d_reg: Reg,
+    pub(crate) cand_u_reg: Option<Reg>,
+    pub(crate) cand_v_reg: Option<Reg>,
+    pub(crate) cand_ff_reg: Option<Reg>,
+    pub(crate) cand_tri_regs: Vec<Reg>,
+    pub(crate) cand_inst_regs: Vec<Reg>,
+    pub(crate) cand_flag_regs: Vec<Reg>,
+    pub(crate) cand_flag_init: u32,
+    pub(crate) committed_t_old_reg: Reg,
+    pub(crate) committed_old_regs: [Option<Reg>; 5],
+    pub(crate) commit_decision: CommitDecision,
+    pub(crate) abort_on_commit: bool,
+    pub(crate) prebound_sgpr_masks: Vec<(u8, PreboundLane)>,
+    pub(crate) saved_invariants: Vec<Reg>,
+    pub(crate) forwarded_regs: Vec<(Reg, Reg)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttrSource {
+pub(crate) enum AttrSource {
     Single(usize),
     Merged(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct AttrLoad {
-    source: AttrSource,
-    candidate: bool,
-    kind: AttrKind,
+pub(crate) struct AttrLoad {
+    pub(crate) source: AttrSource,
+    pub(crate) candidate: bool,
+    pub(crate) kind: AttrKind,
 }
 
 #[derive(Debug, Clone)]
-struct MergedQuery {
-    inst_reg: u8,
-    queries: Vec<usize>,
+pub(crate) struct MergedQuery {
+    pub(crate) inst_reg: u8,
+    pub(crate) queries: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,38 +168,38 @@ pub(crate) enum AttrKind {
 }
 
 #[derive(Debug, Clone)]
-struct Query {
-    stack: usize,
-    header: usize,
-    exit: usize,
-    loop_blocks: HashSet<usize>,
-    tlas: TlasVaSrc,
-    origin_srcs: [InputSrc; 3],
-    dir_srcs: [InputSrc; 3],
-    tmax_src: InputSrc,
-    active_mask_sgpr: Option<u8>,
-    tmin: TMin,
-    instance_mask: InstanceMask,
-    const_ray_flags: u32,
-    dyn_ray_flags: Option<Reg>,
-    callback: Option<Callback>,
-    accumulators: Vec<Accumulator>,
-    live_outs: Vec<(Reg, LiveOutKind)>,
+pub(crate) struct Query {
+    pub(crate) stack: usize,
+    pub(crate) header: usize,
+    pub(crate) exit: usize,
+    pub(crate) loop_blocks: HashSet<usize>,
+    pub(crate) tlas: TlasVaSrc,
+    pub(crate) origin_srcs: [InputSrc; 3],
+    pub(crate) dir_srcs: [InputSrc; 3],
+    pub(crate) tmax_src: InputSrc,
+    pub(crate) active_mask_sgpr: Option<u8>,
+    pub(crate) tmin: TMin,
+    pub(crate) instance_mask: InstanceMask,
+    pub(crate) const_ray_flags: u32,
+    pub(crate) dyn_ray_flags: Option<Reg>,
+    pub(crate) callback: Option<Callback>,
+    pub(crate) accumulators: Vec<Accumulator>,
+    pub(crate) live_outs: Vec<(Reg, LiveOutKind)>,
 }
 
 #[derive(Default, Clone)]
 pub(crate) struct Plan {
-    query_list: Vec<Query>,
-    pub(super) by_header: HashMap<usize, usize>,
-    dead_sites: HashMap<(usize, usize), u32>,
-    pub(super) attr_loads: HashMap<(usize, usize), AttrLoad>,
-    merged_queries: Vec<MergedQuery>,
-    pub(super) merged_by_block: HashMap<usize, Vec<usize>>,
+    pub(crate) query_list: Vec<Query>,
+    pub(crate) by_header: HashMap<usize, usize>,
+    pub(crate) dead_sites: HashMap<(usize, usize), u32>,
+    pub(crate) attr_loads: HashMap<(usize, usize), AttrLoad>,
+    pub(crate) merged_queries: Vec<MergedQuery>,
+    pub(crate) merged_by_block: HashMap<usize, Vec<usize>>,
     pub(crate) unrewritten_hit_loads: Vec<(usize, usize, String)>,
     /// The RayQuery variable each walk uses, from `apply_to_cfg`.
-    query_slot: Vec<usize>,
+    pub(crate) query_slot: Vec<usize>,
     /// The image descriptors of the whole program, callbacks with it, from `follow_tsharps`.
-    pub(super) tsharps: Option<Tsharps>,
+    pub(crate) tsharps: Option<Tsharps>,
 }
 
 fn vector_regs(op: &Operand) -> Vec<u8> {
@@ -215,8 +216,18 @@ fn is_bvh(name: Option<&str>) -> bool {
     )
 }
 
-fn query_sentinel(qidx: usize) -> u32 {
+pub(crate) fn query_sentinel(qidx: usize) -> u32 {
     ((qidx as u32) + 1) << 3
+}
+
+impl Query {
+    /// Nothing one lane's candidates leave behind is read by another, so the lanes at a candidate are a wave of their own.
+    fn lanes_stand_alone(&self) -> bool {
+        let accumulated = self.accumulators.iter().flat_map(|acc| {
+            [acc.header_reg, acc.next_reg].into_iter().chain(acc.in_loop_regs.iter().chain(&acc.out_regs).copied())
+        });
+        accumulated.chain(self.live_outs.iter().map(|&(r, _)| r)).all(|r| matches!(r, Reg::V(_)))
+    }
 }
 
 impl CallbackBody {
@@ -256,13 +267,13 @@ impl CallbackBody {
         inline.chain(blocks)
     }
 
-    fn instructions(&self) -> impl Iterator<Item = &Instruction> {
+    pub(crate) fn instructions(&self) -> impl Iterator<Item = &Instruction> {
         self.sites().map(|(_, inst)| inst)
     }
 }
 
 impl Callback {
-    fn bound_regs(&self, wave64: bool) -> impl Iterator<Item = Reg> {
+    pub(crate) fn bound_regs(&self, wave64: bool) -> impl Iterator<Item = Reg> {
         let prebound = self.prebound_sgpr_masks.iter().flat_map(move |&(c, _)| {
             [Reg::S(c), Reg::S(c.saturating_add(1))]
                 .into_iter()
@@ -309,6 +320,50 @@ impl Plan {
             }
         }
         out
+    }
+
+    pub(crate) fn any_hit_answers(&self, qidx: usize) -> bool {
+        self.query_list[qidx].callback.is_none() && self.only_visibility(qidx, false)
+    }
+
+    pub(crate) fn stops_at_hit(&self, qidx: usize, wave64: bool) -> bool {
+        let q = &self.query_list[qidx];
+        self.only_visibility(qidx, true)
+            && q.callback.as_ref().is_none_or(|callback| {
+                if !emit::cb_exec_within_entry(callback, wave64) {
+                    return false;
+                }
+                callback.body.instructions().all(|inst| {
+                    let Some(name) = inst.name() else { return false };
+                    let fields = inst.fields(wave64);
+                    let effects = effects::Effects::of(inst, &fields, wave64);
+                    !effects.memory.write.any()
+                        && !effects.fence.barrier
+                        && !effects.fence.message
+                        && !effects.fence.mode
+                        && !effects.fence.cache
+                        && !effects.lanes.cross
+                        && !effects.lanes.quad
+                        && !name.starts_with("v_mbcnt")
+                        && !matches!(fields, Fields::Image { op, .. } if op.implicit_lod())
+                })
+            })
+    }
+
+    fn only_visibility(&self, qidx: usize, allow_candidates: bool) -> bool {
+        let q = &self.query_list[qidx];
+        let hit_only = |&(_, kind): &(Reg, LiveOutKind)| {
+            matches!(kind, LiveOutKind::CommittedHitSentinel | LiveOutKind::IterOverflowZero)
+        };
+        let reads = |load: &AttrLoad| match (load.kind, load.source) {
+            (AttrKind::ConstU32(_), _) => false,
+            (_, AttrSource::Single(read)) => read == qidx && !(allow_candidates && load.candidate),
+            (_, AttrSource::Merged(m)) => self.merged_queries[m].queries.contains(&qidx),
+        };
+        q.accumulators.is_empty()
+            && q.live_outs.iter().all(hit_only)
+            && !self.attr_loads.values().any(reads)
+            && self.unrewritten_hit_loads.is_empty()
     }
 
     /// Which walk of a sun trace `qidx` is, where they come in near / continuation / far triples and only the far ones
@@ -405,6 +460,54 @@ impl Plan {
                 reads = reads.or(input);
             }
         }
+        reads
+    }
+
+    pub(super) fn scalar_inputs(&self, block: usize, wave64: bool) -> LiveScalars {
+        let mut reads = LiveScalars::default();
+        let Some(&idx) = self.by_header.get(&block) else { return reads };
+        let q = &self.query_list[idx];
+        let mut mark = |r| match r {
+            Reg::S(c) => reads.regs = reads.regs.or(Sgprs::pair(c, false)),
+            Reg::Scc => reads.scc = true,
+            Reg::V(_) => {}
+        };
+        for src in [q.tlas.base_lo, q.tlas.base_hi, q.tmax_src].into_iter().chain(q.origin_srcs).chain(q.dir_srcs) {
+            if let InputSrc::Reg(r) = src {
+                mark(r);
+            }
+        }
+        if let TMin::Reg(r) = q.tmin {
+            mark(r);
+        }
+        if let InstanceMask::Reg(r) | InstanceMask::RegShr24(r) = q.instance_mask {
+            mark(r);
+        }
+        if let Some(r) = q.dyn_ray_flags {
+            mark(r);
+        }
+        for acc in &q.accumulators {
+            mark(acc.header_reg);
+            mark(acc.next_reg);
+        }
+        if let Some(cb) = &q.callback {
+            for &r in cb.saved_invariants.iter().chain(cb.forwarded_regs.iter().map(|(_, src)| src)) {
+                mark(r);
+            }
+            for inst in cb.body.instructions() {
+                let e = effects::Effects::of(inst, &inst.fields(wave64), wave64);
+                reads = reads.or(LiveScalars { regs: e.live_sgprs(), scc: e.scc.read });
+            }
+            if let CallbackBody::Blocks { sub_cfg } = &cb.body {
+                for block in &sub_cfg.cfg.blocks {
+                    reads = reads.or(block.term.scalars(wave64).0);
+                }
+            }
+        }
+        if let Some(c) = q.active_mask_sgpr {
+            reads.regs = reads.regs.or(Sgprs::pair(c, wave64));
+        }
+        reads.regs = reads.regs.or(Sgprs::pair(126, wave64));
         reads
     }
 
@@ -634,7 +737,7 @@ fn flood(n: usize, mut starts: Vec<usize>, next: impl Fn(usize) -> Vec<usize>) -
     seen
 }
 
-fn make_stub_inst(orig: &Instruction, val: u32, wave64: bool) -> Instruction {
+pub(crate) fn make_stub_inst(orig: &Instruction, val: u32, wave64: bool) -> Instruction {
     let name = orig.name().unwrap_or("");
     let (encoding, opcode, mov) = match orig.fields(wave64) {
         Fields::Smem {
@@ -1256,6 +1359,7 @@ fn build_callback_sub_cfg(cfg: &Cfg, blocks: &[usize], merge_block: usize) -> Ca
         read_sgprs: cfg.read_sgprs,
         read_vgprs: cfg.read_vgprs,
         live_in_sgprs: cfg.live_in_sgprs,
+        lane_images: cfg.lane_images.clone(),
     };
     CallbackSubCfg {
         cfg: sub_cfg,

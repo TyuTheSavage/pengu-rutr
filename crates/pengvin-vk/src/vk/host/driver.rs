@@ -38,6 +38,10 @@ pub(super) struct DriverRules {
     /// Residency never moves a buffer that shaders write to RAM.
     pub keeps_written_buffers: bool,
     pub compile: CompilePolicy,
+    /// The card can use the title's RAM itself, imported into the arena.
+    pub imports_title_memory: bool,
+    /// The most queues to take from a compute-only family while the title's memory is copied to the card, then while it is shared.
+    pub compute_queues: [u32; 2],
     /// Measure whether 32-bit denormals are flushed when the driver reports neither mode.
     pub probes_f32_flush: bool,
     /// The driver can run the neural reconstruction network (the card still has to qualify).
@@ -59,6 +63,7 @@ pub(super) struct ShaderRules {
     pub split_utof: bool,
     pub log2: bool,
     pub abs_as_select: bool,
+    pub constant_phi_as_select: bool,
 }
 
 pub(super) const fn rules(driver_id: u32) -> &'static DriverRules {

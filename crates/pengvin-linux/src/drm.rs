@@ -22,24 +22,73 @@ const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_PROP_NAME_LEN: usize = 32;
 const DRM_DISPLAY_MODE_LEN: usize = 32;
 
-pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
+fn nouveau_parameter(fd: RawFd, param: u64, value: u64) -> Result<u64, i32> {
     const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
-    const NOUVEAU_GETPARAM_VRAM_USED: u64 = 19;
-    let mut query = [NOUVEAU_GETPARAM_VRAM_USED, 0];
+    let mut query = [param, value];
+    // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
     let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
-    (result == 0).then_some(query[1])
+    if result == 0 { Ok(query[1]) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
+}
+
+fn nouveau_getparam(fd: RawFd, param: u64) -> Result<u64, i32> {
+    nouveau_parameter(fd, param, 0)
+}
+
+const NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS: u64 = 0x5056_4707;
+
+pub fn nouveau_keep_page_tables(fd: RawFd) -> bool {
+    nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS, 1) == Ok(1)
+}
+
+pub fn nouveau_keep_ram_in_l2(fd: RawFd) -> bool {
+    const NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2: u64 = 0x5056_470a;
+    nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2, 1) == Ok(1)
+}
+
+pub fn nouveau_lost_channels(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS: u64 = 0x5056_470b;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS).ok()
+}
+
+pub fn nouveau_reused_bytes(fd: RawFd) -> Option<u64> {
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS).ok()
+}
+
+pub fn nouveau_stray_bytes(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_PENGVIN_STRAYS: u64 = 0x5056_4709;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_STRAYS).ok()
+}
+
+pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_VRAM_USED: u64 = 19;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_VRAM_USED).ok()
+}
+
+pub fn nouveau_hold_max_clocks(fd: RawFd) -> bool {
+    const NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS: u64 = 0x5056_4703;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS) == Ok(1)
+}
+
+pub fn nouveau_page_bytes(fd: RawFd) -> Option<[u64; 3]> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    const NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES: u64 = 0x5056_4702;
+    let mut bytes = [21, 16, 12];
+    for page in &mut bytes {
+        let mut query = [NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES, *page];
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        *page = query[1];
+    }
+    Some(bytes)
 }
 
 /// Asks the Nouveau module behind `fd` for PengVIn's placement version (`patches/nvidia/nouveau.patch`).
 /// `Ok` means the module is the patched one: it answers 0 until the client sets up its address space.
 /// The standard module refuses the query with `EINVAL`. Any other error is returned as its errno.
 pub fn nouveau_place_version(fd: RawFd) -> Result<u64, i32> {
-    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
     const NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE: u64 = 0x5056_4701;
-    let mut query = [NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE, 0];
-    // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
-    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
-    if result == 0 { Ok(query[1]) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE)
 }
 
 #[repr(C)]

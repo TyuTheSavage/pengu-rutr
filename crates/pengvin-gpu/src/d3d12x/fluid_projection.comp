@@ -2,9 +2,21 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(push_constant, std430) uniform Root { uint word[64]; } root;
+
+#ifdef PENGVIN_NVK
+#include "nvk.glsl"
+#define View uint
+#define Table uint
+#define volume(table, index) tableImage(table, (index) * 16)
+#define readVolume(flags, view, coord, lod) fetch3F(view, (coord).xyz)
+#define readStored(flags, view, coord, lod) read3F(view, (coord).xyz)
+#define writeVolume(flags, view, coord, lod, value) write3F(view, (coord).xyz, value)
+#define spacingOf(table) field1(fieldsOf(tableRow(table, 0u)), 168u)
+#else
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uvec4 data[]; };
 
 #define View spirv_type(id = 23, uint, 8)
@@ -19,6 +31,16 @@ View volume(Table table, int index) {
     return viewOf(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 
+#define readStored readVolume
+#define spacingOf(table) wordAt(0x80009u, table.data[0], 0, 168, 0, 0)
+#endif
+
+#ifdef PENGVIN_NVK
+#define tableAt(word) (word)
+#else
+#define tableAt(word) Table(uint64_t((word) & ~3u))
+#endif
+
 shared float pressure[216];
 
 int cell(ivec3 p) {
@@ -31,7 +53,7 @@ float neighbor(int index, float center) {
 }
 
 void main() {
-    Table table = Table(uint64_t(root.word[5] & ~3u));
+    Table table = tableAt(root.word[5]);
     View source = volume(table, 4);
     ivec3 base = ivec3(gl_WorkGroupID) * 4;
     ivec3 local = ivec3(gl_LocalInvocationID) + 1;
@@ -52,8 +74,8 @@ void main() {
     if (isnan(center.x)) return;
 
     View destination = volume(table, 2);
-    float keep = readVolume(2u, destination, pos, 0).y;
-    float spacing = uintBitsToFloat(wordAt(0x80009u, table.data[0], 0, 168, 0, 0));
+    float keep = readStored(2u, destination, pos, 0).y;
+    float spacing = uintBitsToFloat(spacingOf(table));
     precise float sum = neighbor(i + 1, center.x) + neighbor(i - 1, center.x);
     sum += neighbor(i + 6, center.x);
     sum += neighbor(i - 6, center.x);

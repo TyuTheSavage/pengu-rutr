@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pengvin_linux::input::audio::{Backend, Player, usb_card};
+use pengvin_linux::input::steam::grips;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -181,11 +182,13 @@ unsafe extern "win64" fn output_step(group: usize) {
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
     unsafe {
-        if PLAYING.load(Ordering::Acquire) {
+        let usb = PLAYING.load(Ordering::Acquire);
+        let steam = grips::capturing();
+        if usb || steam {
             if pad_haptics_group(base) == Some(group) {
-                take(group, &RING_STATE);
-            } else if speaker_active() && crate::pad_speaker::group() == Some(group) {
-                take(group, &SPEAKER_RING);
+                take(group, &RING_STATE, steam);
+            } else if usb && speaker_active() && crate::pad_speaker::group() == Some(group) {
+                take(group, &SPEAKER_RING, false);
             }
         }
         let original = TRAMPOLINE.load(Ordering::Relaxed);
@@ -195,7 +198,7 @@ unsafe extern "win64" fn output_step(group: usize) {
 
 /// # Safety
 /// `group` is the title's `PadHaptics` or "Pad" group, during its output step.
-unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>) {
+unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>, steam: bool) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -210,6 +213,12 @@ unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
+        if steam {
+            grips::submit(left, right);
+        }
+        if !PLAYING.load(Ordering::Acquire) {
+            return;
+        }
         let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
         if PLAYING.load(Ordering::Acquire)
             && let Some(ring) = ring.as_mut()

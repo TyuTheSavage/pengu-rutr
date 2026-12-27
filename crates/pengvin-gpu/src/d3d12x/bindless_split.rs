@@ -3,11 +3,13 @@
 //! Urgent worker never takes `clocks.prologue` and drops `ENGINE` before `clocks.urgent_pool` or urgent lane lock.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
 pub(crate) use crate::d3d12x::sync::UrgentSlotCopy;
+use crate::d3d12x::descriptors::indexed::heap::{self, Heap};
+use pengvin_shader::indexed_abi::{HEAP_POOL_AT, HEAP_POOL_SLOTS};
 use crate::d3d12x::backend::{
     self, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -322,6 +324,18 @@ impl CardBuffers {
                 buffer
             }
         };
+        let ring = Mutex::new(Ring::new(STAGING_BYTES));
+        if let Some(heap) = heap::current() {
+            return Ok(Self {
+                card_buf: heap.images(),
+                card_mem: 0,
+                card_cpu: std::ptr::null_mut(),
+                staging_buf: staging.buffer,
+                mapped: staging.mapped,
+                _staging: Some(staging),
+                ring,
+            });
+        }
         let kept = crate::um::memory_for_keep_cpu(BINDLESS_POOL_BYTES as usize, crate::footprint::Site::BindlessPool)
             .ok_or("no memory for the copy the shaders read")?;
         let Some(card_buf) = kept.buffer(BINDLESS_POOL_BYTES, usage) else {
@@ -370,6 +384,24 @@ impl Drop for RingLease {
 pub(crate) struct Commits {
     _lease: Option<RingLease>,
     _spilled: Option<crate::vk::VkBufferAlloc>,
+    commit: u64,
+    copied: Vec<VkBufferCopy>,
+    pool_at: u64,
+}
+
+impl Commits {
+    pub(crate) fn give_back(mut self) {
+        self.commit = 0;
+        for copy in &self.copied {
+            DIRTY.put_back(copy.dstOffset - self.pool_at, copy.size);
+        }
+    }
+}
+
+impl Drop for Commits {
+    fn drop(&mut self) {
+        COMMITTED.fetch_max(self.commit, Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for RingLease {
@@ -392,6 +424,8 @@ struct Stats {
 struct Engine {
     pool_start: u64,
     bufs: Arc<CardBuffers>,
+    /// The copy the card has is of what the slots show, in the driver's own table.
+    heap: Option<&'static Heap>,
     redirected: bool,
     stats: Stats,
 }
@@ -401,27 +435,47 @@ struct Prepared {
     spilled: Option<(crate::vk::VkBufferAlloc, Vec<VkBufferCopy>)>,
     bytes: u64,
     lease: Option<RingLease>,
+    commit: u64,
 }
 
 impl Engine {
+    fn pool_at(&self) -> u64 {
+        if self.heap.is_some() { u64::from(HEAP_POOL_AT) * SLOT } else { 0 }
+    }
+
+    unsafe fn copy_out(&self, at: u64, to: *mut u8, len: u64) {
+        let from = (self.pool_start + at) as *const u8;
+        match self.heap {
+            Some(heap) => {
+                let slots = (0..(len / SLOT) as usize).map(|i| unsafe { from.cast::<[u32; 8]>().add(i).read_unaligned() });
+                heap.mirror(slots, |i, shown| unsafe { to.cast::<[u32; 8]>().add(i).write_unaligned(shown) });
+            }
+            None => unsafe { std::ptr::copy_nonoverlapping(from, to, len as usize) },
+        }
+    }
+
     fn prepare(&mut self, dirty: &Dirty, spill: impl FnOnce(u64) -> Option<crate::vk::VkBufferAlloc>) -> Prepared {
-        let taken = dirty.take();
-        let spans = spans_of(&taken);
         let mut out = Prepared {
-            regions: Vec::with_capacity(spans.len()),
+            regions: Vec::new(),
             spilled: None,
             bytes: 0,
             lease: None,
+            commit: 0,
         };
-        if spans.is_empty() {
+        if !dirty.any() {
             return out;
         }
+        let commit = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        let taken = dirty.take();
+        let spans = spans_of(&taken);
+        out.regions.reserve(spans.len());
         let total: u64 = spans.iter().map(|s| s.1).sum();
         let mut ring = self.bufs.ring();
         let room = (ring.room(REGION_ALIGN).min(total) >> BLOCK_SHIFT) << BLOCK_SHIFT;
         let got = if room == 0 { None } else { ring.alloc(room, REGION_ALIGN) };
         drop(ring);
         let (base, room) = got.map_or((0, 0), |(base, _)| (base, room));
+        let first = self.pool_at();
         let mut used = 0u64;
         let mut rest = Vec::new();
         for &(at, len) in &spans {
@@ -430,14 +484,8 @@ impl Engine {
                 // SAFETY: `[pool_start + at, + take)` lies in the pool, which the title keeps mapped
                 // while the heap lives (`heap_gone` runs under `ENGINE`). The ring region
                 // `[base, base + room)` is ours alone until the lease is given back.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        (self.pool_start + at) as *const u8,
-                        self.bufs.mapped.add((base + used) as usize),
-                        take as usize,
-                    );
-                }
-                out.regions.push(VkBufferCopy { srcOffset: base + used, dstOffset: at, size: take });
+                unsafe { self.copy_out(at, self.bufs.mapped.add((base + used) as usize), take) };
+                out.regions.push(VkBufferCopy { srcOffset: base + used, dstOffset: first + at, size: take });
                 used += take;
             }
             if take < len {
@@ -446,25 +494,22 @@ impl Engine {
         }
         out.bytes = used;
         out.lease = got.map(|(_, ticket)| RingLease { bufs: Arc::clone(&self.bufs), ticket });
-        if !rest.is_empty() {
+        if rest.is_empty() {
+            out.commit = commit;
+        } else {
             let left = total - used;
             match spill(left) {
                 Some(buffer) => {
                     let mut to = 0u64;
                     let regions = rest.iter().map(|&(at, len)| {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (self.pool_start + at) as *const u8,
-                                buffer.mapped.add(to as usize),
-                                len as usize,
-                            );
-                        }
+                        unsafe { self.copy_out(at, buffer.mapped.add(to as usize), len) };
                         to += len;
-                        VkBufferCopy { srcOffset: to - len, dstOffset: at, size: len }
+                        VkBufferCopy { srcOffset: to - len, dstOffset: first + at, size: len }
                     });
                     let regions = regions.collect();
                     out.spilled = Some((buffer, regions));
                     out.bytes += left;
+                    out.commit = commit;
                     self.stats.spilled += left;
                 }
                 None => {
@@ -508,9 +553,13 @@ impl Engine {
 
 static DIRTY: Dirty = Dirty::new();
 static POOL_START: AtomicU64 = AtomicU64::new(0);
+/// Whether shaders read the pool from the card's copy of its bytes.
+static SPLIT: AtomicBool = AtomicBool::new(false);
 /// The commit order. Taken by prologues and by urgent staging and submission, never by markers.
 /// A leaf.
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+static STARTED: AtomicU64 = AtomicU64::new(0);
+static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn engine() -> MutexGuard<'static, Option<Engine>> {
     ENGINE.lock().unwrap_or_else(|e| e.into_inner())
@@ -518,13 +567,18 @@ fn engine() -> MutexGuard<'static, Option<Engine>> {
 
 #[inline]
 pub(crate) fn mirrored() -> bool {
+    SPLIT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn followed() -> bool {
     POOL_START.load(Ordering::Acquire) != 0
 }
 
 #[inline]
 pub(crate) fn contains(va: u64) -> bool {
     let start = POOL_START.load(Ordering::Acquire);
-    start != 0 && va.wrapping_sub(start) < BINDLESS_POOL_BYTES
+    start != 0 && mirrored() && va.wrapping_sub(start) < BINDLESS_POOL_BYTES
 }
 
 #[inline]
@@ -600,6 +654,28 @@ pub(crate) fn scan_table_writes_ahead() {
     }
 }
 
+pub(crate) fn next_commit() -> u64 {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    STARTED.load(Ordering::SeqCst) + 1
+}
+
+pub(crate) fn committed() -> u64 {
+    if POOL_START.load(Ordering::Acquire) == 0 {
+        return u64::MAX;
+    }
+    let Ok(_order) = ENGINE.try_lock() else {
+        return COMMITTED.load(Ordering::Acquire);
+    };
+    let done = COMMITTED.load(Ordering::Acquire);
+    if done == STARTED.load(Ordering::Acquire) && !DIRTY.any() { u64::MAX } else { done }
+}
+
+pub(crate) fn slot_reads() -> crate::vk::ffi::VkFlags64 {
+    const DESCRIPTOR_BUFFER_READ: crate::vk::ffi::VkFlags64 = 1 << 41;
+    let headers = if crate::d3d12x::descriptors::mirror::is_open() { DESCRIPTOR_BUFFER_READ } else { 0 };
+    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | headers
+}
+
 #[inline]
 pub(crate) fn any_dirty() -> bool {
     if POOL_START.load(Ordering::Acquire) == 0 {
@@ -634,7 +710,8 @@ pub(crate) fn heap_made(start: u64, size: u64, placed: bool) {
 }
 
 fn engage(start: u64, size: u64, provider: ProviderFacts, make: impl FnOnce() -> Result<CardBuffers, String>) {
-    if !provider.shows_device_memory {
+    let heap = heap::current();
+    if heap.is_none() && !provider.shows_device_memory {
         tracing::info!(
             start = format_args!("{start:#x}"),
             "split bindless heap not engaged: the provider shows no memory of ours at title addresses, so no shader could read a card copy"
@@ -662,29 +739,40 @@ fn engage(start: u64, size: u64, provider: ProviderFacts, make: impl FnOnce() ->
     // store, so every write is in the card copy, or marked, or both.
     let (memory, cpu) = (bufs.card_mem, bufs.card_cpu);
     POOL_START.store(start, Ordering::Release);
-    // SAFETY: the pool is the title's mapped heap and `cpu` maps the whole 10 MiB card copy, which
-    // no card work reads or writes yet.
-    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, cpu, BINDLESS_POOL_BYTES as usize) };
-    // Drains the write-combined BAR writes before the card can read through the new mapping.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    let redirected = redirect(memory, start);
-    if !redirected {
+    SPLIT.store(heap.is_none(), Ordering::Release);
+    let redirected = heap.is_none() && {
+        // SAFETY: the pool is the title's mapped heap and `cpu` maps the whole 10 MiB card copy, which
+        // no card work reads or writes yet.
+        unsafe { std::ptr::copy_nonoverlapping(start as *const u8, cpu, BINDLESS_POOL_BYTES as usize) };
+        // Drains the write-combined BAR writes before the card can read through the new mapping.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        redirect(memory, start)
+    };
+    if heap.is_some() {
+        DIRTY.mark_all();
+    } else if !redirected {
         POOL_START.store(0, Ordering::Release);
+        SPLIT.store(false, Ordering::Release);
         DIRTY.clear();
+    }
+    if let Some(heap) = heap {
+        heap.mirrored_pool(start, HEAP_POOL_SLOTS);
     }
     *e = Some(Engine {
         pool_start: start,
         bufs,
+        heap,
         redirected,
         stats: Stats::default(),
     });
     drop(e);
-    if redirected {
+    if redirected || heap.is_some() {
         tracing::info!(
             start = format_args!("{start:#x}"),
             pool_mib = BINDLESS_POOL_BYTES >> 20,
             heap_mib = size >> 20,
             staging_mib = STAGING_BYTES >> 20,
+            in_the_descriptor_heap = heap.is_some(),
             "split bindless heap: the pool is mirrored on the card"
         );
     }
@@ -726,8 +814,12 @@ pub(crate) fn heap_gone(start: u64) {
         return;
     }
     POOL_START.store(0, Ordering::Release);
+    SPLIT.store(false, Ordering::Release);
     DIRTY.clear();
     let gone = e.take().expect("checked above");
+    if let Some(heap) = gone.heap {
+        heap.mirrored_pool(0, 0);
+    }
     if gone.redirected {
         restore(start);
     }
@@ -756,7 +848,11 @@ pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCom
     }
     let (staging, card) = (g.bufs.staging_buf, g.bufs.card_buf);
     let stats = g.stats;
+    let pool_at = g.pool_at();
     drop(e);
+    super::pass_time::about(|| "descriptors".to_owned());
+    super::pass_time::inner(cmd, super::pass_time::Inner::Uploads);
+    super::pass_time::copied(cmd, prepared.bytes);
     let copy = |from: VkBuffer, regions: &[VkBufferCopy]| {
         if !regions.is_empty() {
             unsafe { (vk.ctx.dev.cmd_copy_buffer)(cmd, from, card, regions.len() as u32, regions.as_ptr()) };
@@ -780,13 +876,18 @@ pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCom
         );
     }
     tracing::trace!(spans = prepared.regions.len(), bytes = prepared.bytes, "split bindless heap: a prologue's commits");
-    Some(Commits { _lease: prepared.lease, _spilled: prepared.spilled.map(|(buffer, _)| buffer) })
+    let mut copied = prepared.regions;
+    let spilled = prepared.spilled.map(|(buffer, regions)| {
+        copied.extend(regions);
+        buffer
+    });
+    Some(Commits { _lease: prepared.lease, _spilled: spilled, commit: prepared.commit, copied, pool_at })
 }
 
 fn commit_barrier() -> VkMemoryBarrier2 {
     VkMemoryBarrier2::between(
         (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
-        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT),
+        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot_reads()),
     )
 }
 
@@ -850,6 +951,7 @@ mod tests {
         Engine {
             pool_start: pool.as_ptr() as u64,
             bufs: fake_bufs(staging),
+            heap: None,
             redirected: false,
             stats: Stats::default(),
         }

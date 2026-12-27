@@ -1,14 +1,18 @@
 pub(crate) mod alignment;
 pub(crate) mod builder;
 mod canonical;
+mod constant_phis;
 mod dead_code;
 pub(crate) mod flow;
+pub(crate) mod graph;
 mod gvn;
 mod invariants;
 mod lane_values;
+pub mod lift;
 mod masks;
 mod mem2reg;
 pub(crate) mod nir;
+pub mod numbered;
 mod nvk;
 pub(crate) mod ops;
 pub(crate) mod predicates;
@@ -136,6 +140,7 @@ pub(crate) struct Passes {
     registers: Option<(u32, Box<Registers>)>,
     masks: Option<masks::Types>,
     reuse_inputs: bool,
+    constant_phis: bool,
 }
 
 impl Module {
@@ -147,7 +152,8 @@ impl Module {
             apart &= !matches!(
                 inst.op,
                 OP_CONTROL_BARRIER..=OP_ATOMIC_XOR | 333..=366 | OP_UAV_ATOMIC | OP_BUFFER_ATOMIC | OP_BVH64_INTERSECT_RAY
-                    | OP_READ_CLOCK_KHR | OP_RAY_QUERY_INITIALIZE_KHR
+                    | OP_READ_CLOCK_KHR | OP_RAY_QUERY_INITIALIZE_KHR | numbered::IMAGE_ATOMIC
+                    | OP_GROUP_NON_UNIFORM_QUAD_ALL | OP_GROUP_NON_UNIFORM_QUAD_ANY | OP_DPDX_FINE..=OP_DPDY_COARSE
             );
         }
         for (inst, args) in self.annotations.iter() {
@@ -177,7 +183,7 @@ impl Module {
     }
 
     pub(crate) fn optimize(&mut self, passes: Passes) {
-        let Passes { promote, registers, masks, reuse_inputs } = passes;
+        let Passes { promote, registers, masks, reuse_inputs, constant_phis } = passes;
         if registers.is_none() {
             simplify::run(self);
         }
@@ -198,6 +204,9 @@ impl Module {
             if masks.is_some() && lane_values::run(self) {
                 simplify::run(self);
             }
+        }
+        if constant_phis {
+            constant_phis::run(self);
         }
         dead_code::run(self, reuse_inputs);
     }
@@ -232,9 +241,17 @@ pub(crate) const fn pure(op: u32) -> u8 {
             _ => UNREAD,
         },
         OP_TEX_SAMPLE | OP_TEX_FETCH | OP_TEX_QUERY | OP_UAV_LOAD | OP_BUFFER_LOAD => UNREAD,
+        OP_NVK_ALIGN_BYTE | OP_NVK_I_MAD | OP_NVK_IMAGE_SLOT | OP_NVK_HALF_RTZ | OP_NVK_TYPED_HALF => {
+            IN_BLOCK | DOMINATED | UNREAD
+        }
+        OP_NVK_HEAP_IMAGE | OP_NVK_HEAP_SAMPLER | OP_NVK_LOAD_SCALAR..=OP_NVK_LOAD_BOUNDED | OP_NVK_WARP_BLOCK
+        | OP_NVK_READ_BLOCK | OP_NVK_INDEXED_ROW | OP_NVK_RAW_WORDS | OP_NVK_CONSTANT | OP_NVK_READ | OP_NVK_SHARED_READ => UNREAD,
         OP_SIN_TURNS | OP_COS_TURNS | OP_MIX_F16 | OP_F2I_SAT | OP_F2U_SAT | OP_F_ADD_RTZ | OP_F_MUL_RTZ => {
             IN_BLOCK | DOMINATED | UNREAD
         }
+        numbered::CONSTANTS | numbered::FMULZ..=numbered::SHIFT_PAIR => IN_BLOCK | DOMINATED | UNREAD,
+        OP_DPDX_FINE | OP_DPDY_FINE | OP_DPDX_COARSE | OP_DPDY_COARSE | numbered::LOAD_AT
+        | numbered::SAMPLE..=numbered::IMAGE_LOAD => UNREAD,
         _ => 0,
     }
 }
@@ -257,13 +274,18 @@ pub(crate) fn value_operands(op: u32, n: usize) -> Option<impl Iterator<Item = u
         | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR | OP_LOAD | OP_COMPOSITE_EXTRACT => (0..1, n, 1),
         OP_STORE | OP_MEMORY_BARRIER | OP_SET_MESH_OUTPUTS_EXT | OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE => (0..2, n, 1),
         OP_CONTROL_BARRIER => (0..3, n, 1),
+        numbered::FIRST..=numbered::LAST => {
+            let (head, tail) = numbered::head(op);
+            (head, tail.min(n), 1)
+        }
         OP_BUFFER_LOAD | OP_BUFFER_STORE | OP_BUFFER_ATOMIC => (0..0, 2, 1),
         OP_VARIABLE | OP_FUNCTION_CALL | OP_TEX_SAMPLE | OP_TEX_FETCH | OP_TEX_QUERY | OP_UAV_LOAD | OP_UAV_STORE | OP_UAV_ATOMIC | OP_MIX_F16 => (0..0, 1, 1),
         OP_PHI => (0..0, 0, 2),
         OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT | OP_GROUP_NON_UNIFORM_I_ADD | OP_GROUP_NON_UNIFORM_S_MIN
         | OP_GROUP_NON_UNIFORM_U_MIN | OP_GROUP_NON_UNIFORM_S_MAX | OP_GROUP_NON_UNIFORM_U_MAX
         | OP_GROUP_NON_UNIFORM_BITWISE_AND | OP_GROUP_NON_UNIFORM_BITWISE_OR
-        | OP_GROUP_NON_UNIFORM_BITWISE_XOR => (0..1, 2, 1),
+        | OP_GROUP_NON_UNIFORM_BITWISE_XOR | OP_GROUP_NON_UNIFORM_F_ADD | OP_GROUP_NON_UNIFORM_F_MIN
+        | OP_GROUP_NON_UNIFORM_F_MAX => (0..1, 2, 1),
         OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_FETCH | OP_IMAGE_READ => (0..2, 3, 1),
         OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD | OP_IMAGE_GATHER
         | OP_IMAGE_DREF_GATHER => (0..3, 4, 1),
@@ -281,7 +303,9 @@ pub(crate) fn value_operands(op: u32, n: usize) -> Option<impl Iterator<Item = u
         | OP_NOT | OP_BITFIELD_INSERT | OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT | OP_BIT_REVERSE
         | OP_BIT_COUNT | OP_ATOMIC_EXCHANGE | OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_I_ADD | OP_ATOMIC_I_SUB
         | OP_ATOMIC_S_MIN | OP_ATOMIC_U_MIN | OP_ATOMIC_S_MAX | OP_ATOMIC_U_MAX | OP_ATOMIC_AND | OP_ATOMIC_OR
-        | OP_ATOMIC_XOR | OP_GROUP_NON_UNIFORM_ANY | OP_GROUP_NON_UNIFORM_BROADCAST
+        | OP_ATOMIC_XOR | OP_GROUP_NON_UNIFORM_ANY | OP_GROUP_NON_UNIFORM_ALL | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+        | OP_GROUP_NON_UNIFORM_QUAD_ANY | OP_GROUP_NON_UNIFORM_QUAD_ALL | OP_DPDX_FINE | OP_DPDY_FINE
+        | OP_DPDX_COARSE | OP_DPDY_COARSE | OP_GROUP_NON_UNIFORM_BROADCAST
         | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST | OP_GROUP_NON_UNIFORM_BALLOT | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
         | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
         | OP_GROUP_NON_UNIFORM_SHUFFLE | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST

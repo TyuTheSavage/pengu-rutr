@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 pub mod actions;
 pub mod audio;
+pub mod calls;
 pub mod code;
 pub mod commands;
 pub mod config;
@@ -56,7 +57,7 @@ pub const ABI_VERSION: u32 = 1;
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
 /// names the interface it needs as `abi = "1.8"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 8;
+pub const ABI_MINOR: u32 = 9;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -229,6 +230,8 @@ pub struct HostApi {
     pub phone: phone::PhoneApi,
     // ABI v1.8
     pub files: files::FilesApi,
+    // ABI v1.9
+    pub calls: calls::CallsApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -322,7 +325,10 @@ impl Host {
         let v1_5 = std::mem::offset_of!(HostApi, title_dir);
         let v1_6 = std::mem::offset_of!(HostApi, phone);
         let v1_7 = std::mem::offset_of!(HostApi, files);
-        let known = if size >= v1_7 {
+        let v1_8 = std::mem::offset_of!(HostApi, calls);
+        let known = if size >= v1_8 {
+            v1_8
+        } else if size >= v1_7 {
             v1_7
         } else if size >= v1_6 {
             v1_6
@@ -368,7 +374,10 @@ impl Host {
             if known < v1_7 {
                 (&raw mut (*full).phone).write(phone::PhoneApi::unsupported(0));
             }
-            (&raw mut (*full).files).write(files::FilesApi::unsupported(0));
+            if known < v1_8 {
+                (&raw mut (*full).files).write(files::FilesApi::unsupported(0));
+            }
+            (&raw mut (*full).calls).write(calls::CallsApi::unsupported(0));
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -507,6 +516,11 @@ impl Host {
 
     pub fn files(&self) -> files::Files<'_> {
         files::Files { api: &self.raw().files }
+    }
+
+    /// ABI v1.9: calls to and from the player on the in-game phone.
+    pub fn calls(&self) -> calls::Calls<'_> {
+        calls::Calls { api: &self.raw().calls }
     }
 }
 
@@ -729,7 +743,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 8);
+        assert_eq!(ABI_MINOR, 9);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -750,7 +764,7 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1728,
+        layout!(HostApi, pengvin_host_api_t, 1752,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
@@ -759,17 +773,22 @@ mod tests {
             programs: 1200, register_command: 1216, title_dir: 1224, session: 1240, regions: 1280,
             detours: 1296, code: 1336, input_more: 1392, pause_menu: 1432, native_watch: 1456,
             keyboard: 1480, net: 1512, saves: 1528, detours_more: 1560, window: 1576, http: 1600,
-            phone: 1624, files: 1704,
+            phone: 1624, files: 1704, calls: 1728,
+        );
+        layout!(calls::CallsApi, pengvin_calls_api_t, 24, start: 8, end: 16);
+        layout!(calls::CallDesc, pengvin_call_t, 64,
+            size: 0, flags: 4, name: 8, picture: 24, picture_width: 32, picture_height: 36,
+            title_picture: 40, on_news: 48, user: 56,
         );
         layout!(files::FilesApi, pengvin_files_api_t, 24, overlay: 8, remove: 16);
         layout!(phone::PhoneApi, pengvin_phone_api_t, 80,
             prepare: 8, add: 16, remove: 24, mark: 32, paint: 40, open: 48, close: 56, state: 64,
             tiles: 72,
         );
-        layout!(phone::PhoneApp, pengvin_phone_app_t, 120,
+        layout!(phone::PhoneApp, pengvin_phone_app_t, 128,
             size: 0, flags: 4, key: 8, name: 24, icon: 40, icon_width: 48, icon_height: 52,
             title_icon: 56, title_app: 64, reserved: 68, on_chosen: 72, on_opened: 80,
-            on_press: 88, on_wheel: 96, on_closed: 104, user: 112,
+            on_press: 88, on_wheel: 96, on_closed: 104, user: 112, on_rotated: 120,
         );
         layout!(phone::PhoneState, pengvin_phone_state_t, 24,
             size: 0, flags: 4, selected: 8, slot: 12, open: 16, reserved: 20,
@@ -798,13 +817,26 @@ mod tests {
             ("PENGVIN_PHONE_APP_LOCKED", phone::PhoneApp::LOCKED),
             ("PENGVIN_PHONE_APP_MARK", phone::PhoneApp::MARK),
             ("PENGVIN_PHONE_APP_OVERLAY", phone::PhoneApp::OVERLAY),
+            ("PENGVIN_PHONE_APP_LANDSCAPE", phone::PhoneApp::LANDSCAPE),
+            ("PENGVIN_PHONE_APP_ROTATES", phone::PhoneApp::ROTATES),
             ("PENGVIN_PHONE_STATE_HOME", phone::PhoneState::HOME),
             ("PENGVIN_PHONE_STATE_FREE", phone::PhoneState::FREE),
+            ("PENGVIN_PHONE_STATE_LANDSCAPE", phone::PhoneState::LANDSCAPE),
             ("PENGVIN_PHONE_TILE_MOD", phone::PhoneTile::MOD),
             ("PENGVIN_PHONE_TILE_FOLDER", phone::PhoneTile::FOLDER),
             ("PENGVIN_PHONE_TILE_LOCKED", phone::PhoneTile::LOCKED),
             ("PENGVIN_PHONE_TILE_MARK", phone::PhoneTile::MARK),
             ("PENGVIN_PHONE_TILE_SHOWN", phone::PhoneTile::SHOWN),
+            ("PENGVIN_PHONE_TILE_LANDSCAPE", phone::PhoneTile::LANDSCAPE),
+            ("PENGVIN_CALL_SIZE_V1_9", calls::CallDesc::SIZE_V1_9),
+            ("PENGVIN_CALL_DIALS", calls::CallDesc::DIALS),
+            ("PENGVIN_CALL_RINGS", calls::CALL_RINGS),
+            ("PENGVIN_CALL_ANSWERED", calls::CALL_ANSWERED),
+            ("PENGVIN_CALL_HUNG_UP", calls::CALL_HUNG_UP),
+            ("PENGVIN_CALL_DECLINED", calls::CALL_DECLINED),
+            ("PENGVIN_CALL_MISSED", calls::CALL_MISSED),
+            ("PENGVIN_CALL_OVER", calls::CALL_OVER),
+            ("PENGVIN_CALL_REFUSED", calls::CALL_REFUSED),
         ] {
             check(name, value as usize);
         }

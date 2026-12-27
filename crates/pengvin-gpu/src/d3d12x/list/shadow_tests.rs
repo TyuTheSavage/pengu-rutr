@@ -96,6 +96,7 @@ fn shared_shadow_preserves_depth_tests_and_compute_writes_in_one_submission() {
             twin: Some(handle(&storage)),
             stencil_twin: None,
             shared_shadow: true,
+            tested_in_twin: false,
             packed4: None,
         };
         let count = (width * height) as usize;

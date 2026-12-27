@@ -3,6 +3,7 @@
 mod btf;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
 
 static OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probes.bpf.o"));
@@ -137,6 +138,61 @@ fn symbols(link: *mut Link) -> Option<c_int> {
     (memory >= 0).then_some(memory)
 }
 
+/// The four IDs (`real`, `effective`, `saved`, `fs`) from a `/proc/PID/status` `Uid:` or `Gid:`
+/// line. Reading `status` works even when the process is non-dumpable (and `/proc/PID` is owned
+/// by root).
+fn status_ids(status: &str, key: &str) -> Option<[u32; 4]> {
+    let mut fields = status.lines().find_map(|line| line.strip_prefix(key))?.split_ascii_whitespace();
+    let ids = [fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?];
+    fields.next().is_none().then_some(ids)
+}
+
+/// Refuses to target a TGID the caller does not own (for the BPF probes and per-process perf
+/// events). All four UIDs and GIDs must match the caller so a setuid or setgid process started
+/// by the caller (which keeps the caller's real UID/GID) is still refused. CPU-wide perf
+/// events (`pid == -1`) are still accepted by `perf()` because `Plan::wide` (`benchmark
+/// --profiling`) and AMD IBS op sampling require them.
+fn may_watch(caller_uid: u32, caller_gid: u32, status: &str) -> bool {
+    caller_uid == 0 || (status_ids(status, "Uid:") == Some([caller_uid; 4]) && status_ids(status, "Gid:") == Some([caller_gid; 4]))
+}
+
+fn pidfd_open(tgid: u32) -> Result<OwnedFd, String> {
+    // SAFETY: `pidfd_open` takes a `pid_t` and flags (0); it does not dereference pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, tgid as libc::pid_t, 0u32) as c_int };
+    if fd < 0 {
+        return Err(error(&format!("opening process {tgid}")));
+    }
+    // SAFETY: `fd` is a newly created pidfd owned solely by this function.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn pidfd_alive(fd: c_int) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: `pfd` is one live, writable `pollfd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ready == 0;
+    }
+}
+
+fn verify_target(caller_uid: u32, caller_gid: u32, tgid: u32, pidfd: Option<&OwnedFd>) -> Result<(), String> {
+    if caller_uid == 0 {
+        return Ok(());
+    }
+    if pidfd.is_some_and(|fd| !pidfd_alive(fd.as_raw_fd())) {
+        return Err(format!("process {tgid} exited"));
+    }
+    let status = std::fs::read_to_string(format!("/proc/{tgid}/status"))
+        .map_err(|why| format!("reading /proc/{tgid}/status: {why}"))?;
+    if !may_watch(caller_uid, caller_gid, &status) {
+        return Err(format!("process {tgid} is not one of user {caller_uid}'s"));
+    }
+    Ok(())
+}
+
 fn load(tgid: u32) -> Result<(String, Vec<c_int>), String> {
     // SAFETY: `OBJECT` is `OBJECT.len()` bytes and `'static`; null options mean the defaults.
     let object = unsafe { bpf_object__open_mem(OBJECT.as_ptr().cast(), OBJECT.len(), std::ptr::null()) };
@@ -221,18 +277,29 @@ fn load(tgid: u32) -> Result<(String, Vec<c_int>), String> {
 
 fn main() -> ExitCode {
     let tgid = std::env::args().nth(1).and_then(|text| text.parse::<u32>().ok());
-    let Some(tgid) = tgid.filter(|&tgid| tgid > 0) else {
+    let Some(tgid) = tgid.filter(|&tgid| tgid > 0 && tgid <= i32::MAX as u32) else {
         eprintln!("pengvin-kernel TGID: run by `pengvin run --profiling`, with the recorder's socket at fd 3");
         return ExitCode::FAILURE;
     };
+    // SAFETY: `getuid` and `getgid` take nothing and cannot fail.
+    let (caller_uid, caller_gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let pidfd = if caller_uid == 0 { Ok(None) } else { pidfd_open(tgid).map(Some) };
     let mut asks = asked();
-    let sent = match load(tgid) {
-        Ok((mut text, fds)) => {
-            let (opened, failed) = perf(tgid, &mut asks);
-            text.push_str(&format!(" perf_asked={} perf_failed={}", asks.len() / ASK, failed.join(",")));
+    let sent = match pidfd.and_then(|pidfd| {
+        verify_target(caller_uid, caller_gid, tgid, pidfd.as_ref())?;
+        let (mut text, fds) = load(tgid)?;
+        let (opened, failed) = perf(tgid, &mut asks);
+        verify_target(caller_uid, caller_gid, tgid, pidfd.as_ref())?;
+        text.push_str(&format!(" perf_asked={} perf_failed={}", asks.len() / ASK, failed.join(",")));
+        Ok((text, fds, opened))
+    }) {
+        Ok((text, fds, opened)) => {
             send(&text, &fds).and_then(|()| opened.chunks(FDS_A_MESSAGE).try_for_each(|chunk| send("fds", chunk))).and_then(|()| send("end", &[]))
         }
-        Err(why) => send(&format!("error {why}"), &[]).and(Err(why)),
+        Err(why) => {
+            let _ = send(&format!("error {why}"), &[]);
+            Err(why)
+        }
     };
     match sent {
         Ok(()) => ExitCode::SUCCESS,

@@ -106,6 +106,10 @@ impl Metric {
         self.record_at((self.1.clock)(), None, value);
     }
 
+    pub fn record_of(self, subject: u32, value: f64) {
+        self.record_at((self.1.clock)(), Some(subject), value);
+    }
+
     pub fn record_at(self, at_us: u64, subject: Option<u32>, value: f64) {
         let Self(metric, recorder) = self;
         let mut rows = recorder.rows.lock().unwrap_or_else(|e| e.into_inner());

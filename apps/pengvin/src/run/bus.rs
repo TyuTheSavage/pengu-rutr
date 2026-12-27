@@ -13,8 +13,11 @@ pub struct Bus {
     /// The CPU's largest window onto the card's memory, in bytes.
     pub window: u64,
     /// The card's memory: amdgpu's count, else the largest window the card can be given (its resizable BAR's top
-    /// size, which every vendor's card lists). Unknown on a card with neither.
+    /// size, which every vendor's card lists) when that is larger than the window. Unknown on a card with neither.
     pub memory: Option<u64>,
+    /// The largest window the card can be given, when it has a resizable BAR: 256 MiB on an RTX 20, whose window can't
+    /// grow, so turning resizable BAR on in the BIOS changes nothing for it.
+    pub largest: Option<u64>,
     /// Lanes on the narrowest link between the card and the CPU, the card's internal one aside.
     pub lanes: Option<u32>,
     /// The narrowest link that runs on fewer lanes than the device below it can use: `(lanes, its lanes)`.
@@ -168,10 +171,13 @@ impl Bus {
                 },
             }
         });
+        let window = pengvin_core::gpu::pci_window(device)?;
+        let largest = pengvin_core::gpu::resizable_bar(device);
         Some(Self {
             vendor,
-            window: pengvin_core::gpu::pci_window(device)?,
-            memory: memory(device),
+            window,
+            memory: vram(device).or(largest.filter(|&largest| largest > window)),
+            largest,
             lanes: shown.iter().map(|(_, (lanes, _))| *lanes).min(),
             narrowed: narrowed.map(|&(_, link)| link),
             link,
@@ -179,12 +185,23 @@ impl Bus {
     }
 
     /// Whether resizable BAR is on: the CPU reaches the runtime's least of the card's memory, or all of a card with
-    /// less than that. Unknown when the window is short of the least and the card's memory is unknown.
+    /// less than that. Unknown when the window is short of the least and the card's memory is unknown, except on
+    /// NVIDIA: every NVIDIA card the title runs on has more memory than that least.
     pub fn rebar(&self) -> Option<bool> {
         if self.window >= CARD_REACH_MIN {
             return Some(true);
         }
-        Some(self.window >= self.memory?)
+        match self.memory {
+            Some(memory) => Some(self.window >= memory),
+            None => (self.vendor == pengvin_core::gpu::NVIDIA).then_some(false),
+        }
+    }
+
+    /// Whether the BIOS can give the CPU the window the runtime needs: not on a card whose resizable BAR stops short
+    /// of it, such as every RTX 20 and GTX 16. A card that lists no resizable BAR may get one from a VBIOS update, as
+    /// early RTX 30 cards do, so it counts as one that can.
+    pub fn bar_grows(&self) -> bool {
+        self.largest.is_none_or(|largest| largest >= CARD_REACH_MIN)
     }
 
     /// Whether a run on this card can fill the kernel's RAM side for it and lose the GPU: amdgpu's, when the title's
@@ -259,6 +276,6 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
 }
 
 /// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to.
-fn memory(device: &Path) -> Option<u64> {
-    number(&device.join("mem_info_vram_total")).or_else(|| pengvin_core::gpu::resizable_bar(device))
+fn vram(device: &Path) -> Option<u64> {
+    number(&device.join("mem_info_vram_total"))
 }

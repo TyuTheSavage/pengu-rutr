@@ -15,6 +15,9 @@ impl<'a> LoweringCtx<'a> {
         src: &[Operand],
         imm: Option<u16>,
     ) -> Result<(), SpirvError> {
+        if self.lane_masks() && self.lower_mask_op(inst, name, dst, src)? {
+            return Ok(());
+        }
         let u32_ty = self.b.ty_u32();
         let u64_ty = self.b.ty_u64();
         let bool_ty = self.b.ty_bool();
@@ -36,58 +39,15 @@ impl<'a> LoweringCtx<'a> {
             && !self.in_region
             && let Some(kind) = classify_salu_bool(name, self.wave64)
         {
-            let can_use_exec_bit = self.can_use_exec_lane_bool();
-            let resolve = |ctx: &mut Self, op: &Operand| -> Option<(u32, bool)> {
-                match *op {
-                    Operand::Scalar { code, .. } if code == 126 && can_use_exec_bit => {
-                        Some((ctx.exec_active(), true))
-                    }
-                    Operand::Scalar { code, .. } if code < 108 && (!ctx.wave64 || code < 107) => {
-                        ctx.lane_bool_cache.get(&code).copied().map(|b| (b, true))
-                    }
-                    Operand::Const(128) | Operand::Literal(0) => {
-                        Some((ctx.b.const_bool(false), false))
-                    }
-                    Operand::Const(193) => Some((ctx.b.const_bool(true), false)),
-                    Operand::Literal(u32::MAX) if !ctx.wave64 => {
-                        Some((ctx.b.const_bool(true), false))
-                    }
-                    _ => None,
+            if self.w64.folded {
+                let elide = self.salu_mask == SaluMask::Elide;
+                let halves = self.lane_bool_halves(elide, dst_code, |ctx| ctx.lane_bool_op(inst, kind, src))?;
+                if elide {
+                    return Ok(());
                 }
-            };
-            let s0 = src.first().and_then(|o| resolve(self, o));
-            let s1 = if kind.is_unary() {
-                Some((0, false))
+                Some(halves)
             } else {
-                src.get(1).and_then(|o| resolve(self, o))
-            };
-            if let (Some((b0, u0)), Some((b1, u1))) = (s0, s1)
-                && (u0 || u1)
-            {
-                let res_b = match kind {
-                    SaluBoolKind::Mov => b0,
-                    SaluBoolKind::Not => self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b0]),
-                    SaluBoolKind::And => self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, b1]),
-                    SaluBoolKind::Or => self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]),
-                    SaluBoolKind::Xor => self.b.emit_res(OP_LOGICAL_NOT_EQUAL, bool_ty, &[b0, b1]),
-                    SaluBoolKind::AndN2 => {
-                        let nb1 = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b1]);
-                        self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, nb1])
-                    }
-                    SaluBoolKind::OrN2 => {
-                        let nb1 = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b1]);
-                        self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, nb1])
-                    }
-                    SaluBoolKind::Nand => {
-                        let a = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, b1]);
-                        self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[a])
-                    }
-                    SaluBoolKind::Nor => {
-                        let o = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]);
-                        self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[o])
-                    }
-                    SaluBoolKind::Xnor => self.b.emit_res(OP_LOGICAL_EQUAL, bool_ty, &[b0, b1]),
-                };
+                let res = self.lane_bool_op(inst, kind, src)?;
                 if self.salu_mask == SaluMask::Elide {
                     if self.wave64 && dst_code > 0 {
                         self.lane_bool_cache.remove(&(dst_code - 1));
@@ -95,15 +55,10 @@ impl<'a> LoweringCtx<'a> {
                     if self.wave64 {
                         self.lane_bool_cache.remove(&(dst_code + 1));
                     }
-                    self.lane_bool_cache.insert(dst_code, res_b);
+                    self.lane_bool_cache.insert(dst_code, res);
                     return Ok(());
                 }
-                Some(res_b)
-            } else {
-                return Err(SpirvError::Lowering(format!(
-                    "planned lane-bool SALU op `{name}` at +{:#x} missed cached operand(s)",
-                    inst.offset
-                )));
+                Some([res; 2])
             }
         } else {
             None
@@ -278,6 +233,12 @@ impl<'a> LoweringCtx<'a> {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_QUAD);
                 let s0 = self.read_op_w(&src[0], wide);
                 let (lo_in, hi_in) = if wide { self.unpack_u64(s0) } else { (s0, zero32) };
+                if self.w64.folded {
+                    let [lo, hi] = [lo_in, hi_in].map(|word| self.quads_with_a_lane(word));
+                    let res = self.pack_u64(lo, hi);
+                    self.write_sgpr_nz(dst_code, res, wide);
+                    return Ok(());
+                }
                 let bit = self.lane_bit_from_mask(lo_in, hi_in);
                 let scope = self.b.const_u32(SCOPE_SUBGROUP);
                 let dir_h = self.b.const_u32(0);
@@ -321,6 +282,11 @@ impl<'a> LoweringCtx<'a> {
                 let sh = self.bit_index(sh_raw, wide);
                 let res = self.b.emit_res(shift_op(name), ty, &[a, sh]);
                 self.write_sgpr_nz(dst_code, res, wide);
+            }
+
+            "s_bfe_u32" if self.known_strides.contains_key(&inst.offset) => {
+                let stride = self.b.const_u32(self.known_strides[&inst.offset]);
+                self.write_sgpr_nz(dst_code, stride, wide);
             }
 
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -643,10 +609,92 @@ impl<'a> LoweringCtx<'a> {
             }
             _ => return Err(unsupported(inst, name)),
         }
-        if let Some(res_b) = propagated_bool {
-            self.lane_bool_cache.insert(dst_code, res_b);
+        if let Some(halves) = propagated_bool {
+            if self.w64.folded {
+                self.keep_lane_bools(dst_code, halves);
+            } else {
+                self.lane_bool_cache.insert(dst_code, halves[0]);
+            }
         }
         Ok(())
+    }
+
+    fn quads_with_a_lane(&mut self, mask: u32) -> u32 {
+        let ty = self.b.ty_u32();
+        let mut bits = mask;
+        for shift in [1, 2] {
+            let by = self.b.const_u32(shift);
+            let next = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty, &[bits, by]);
+            bits = self.b.emit_res(OP_BITWISE_OR, ty, &[bits, next]);
+        }
+        let first = self.b.const_u32(0x1111_1111);
+        let all = self.b.const_u32(15);
+        let bits = self.b.emit_res(OP_BITWISE_AND, ty, &[bits, first]);
+        self.b.emit_res(OP_I_MUL, ty, &[bits, all])
+    }
+
+    fn lane_bool_op(&mut self, inst: &Instruction, kind: SaluBoolKind, src: &[Operand]) -> Result<u32, SpirvError> {
+        let bool_ty = self.b.ty_bool();
+        let can_use_exec_bit = self.can_use_exec_lane_bool();
+        let resolve = |ctx: &mut Self, op: &Operand| -> Option<(u32, bool)> {
+            match *op {
+                Operand::Scalar { code, .. } if code == 126 && can_use_exec_bit => {
+                    Some((ctx.exec_active(), true))
+                }
+                Operand::Scalar { code, .. } if code < 108 && (!ctx.wave64 || code < 107) => {
+                    ctx.lane_bool_cache.get(&code).copied().map(|b| (b, true))
+                }
+                Operand::Const(128) | Operand::Literal(0) => {
+                    Some((ctx.b.const_bool(false), false))
+                }
+                Operand::Const(193) => Some((ctx.b.const_bool(true), false)),
+                Operand::Literal(u32::MAX) if !ctx.wave64 => {
+                    Some((ctx.b.const_bool(true), false))
+                }
+                _ => None,
+            }
+        };
+        let s0 = src.first().and_then(|o| resolve(self, o));
+        let s1 = if kind.is_unary() {
+            Some((0, false))
+        } else {
+            src.get(1).and_then(|o| resolve(self, o))
+        };
+        if let (Some((b0, u0)), Some((b1, u1))) = (s0, s1)
+            && (u0 || u1)
+        {
+            let res_b = match kind {
+                SaluBoolKind::Mov => b0,
+                SaluBoolKind::Not => self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b0]),
+                SaluBoolKind::And => self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, b1]),
+                SaluBoolKind::Or => self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]),
+                SaluBoolKind::Xor => self.b.emit_res(OP_LOGICAL_NOT_EQUAL, bool_ty, &[b0, b1]),
+                SaluBoolKind::AndN2 => {
+                    let nb1 = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b1]);
+                    self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, nb1])
+                }
+                SaluBoolKind::OrN2 => {
+                    let nb1 = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[b1]);
+                    self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, nb1])
+                }
+                SaluBoolKind::Nand => {
+                    let a = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[b0, b1]);
+                    self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[a])
+                }
+                SaluBoolKind::Nor => {
+                    let o = self.b.emit_res(OP_LOGICAL_OR, bool_ty, &[b0, b1]);
+                    self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[o])
+                }
+                SaluBoolKind::Xnor => self.b.emit_res(OP_LOGICAL_EQUAL, bool_ty, &[b0, b1]),
+            };
+            Ok(res_b)
+        } else {
+            Err(SpirvError::Lowering(format!(
+                "planned lane-bool SALU op `{}` at +{:#x} missed cached operand(s)",
+                inst.name().unwrap_or(""),
+                inst.offset
+            )))
+        }
     }
 
     /// The 32-bit integer absolute value of `x`, which stays `i32::MIN` for `i32::MIN`, as `SAbs` and the card do.
@@ -862,6 +910,30 @@ impl<'a> LoweringCtx<'a> {
         }
         let tag = if read_only { 4 | READ_ONLY_BLOCK } else { 4 };
         let mut vals = Vec::with_capacity(usize::from(dwords));
+        if self.opts.target.nvidia_shapes {
+            for (k, n) in Self::word_chunks(usize::from(dwords)) {
+                let ends: Vec<u32> = (k..k + n)
+                    .map(|k| {
+                        let end = self.b.const_u64(4 * (k as u64 + 1));
+                        self.b.emit_res(OP_I_ADD, u64_ty, &[total, end])
+                    })
+                    .collect();
+                let valid: Vec<u32> =
+                    ends.into_iter().map(|end| self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[end, valid_limit])).collect();
+                let off = if k == 0 {
+                    total
+                } else {
+                    let delta = self.b.const_u64(4 * k as u64);
+                    self.b.emit_res(OP_I_ADD, u64_ty, &[total, delta])
+                };
+                let off = self.b.emit_res(OP_I_ADD, u64_ty, &[base_off, off]);
+                let off = self.vector_load_address(off, n, valid[0], arena_size, zero64);
+                let at = self.b.emit_res(OP_I_ADD, u64_ty, &[arena, off]);
+                let words = self.load_word_chunks(at, n, tag, read_only);
+                vals.extend(words.into_iter().zip(valid).map(|(word, valid)| self.b.select(u32_ty, valid, word, zero)));
+            }
+            return vals;
+        }
         for k in 0..u64::from(dwords) {
             let off = if k == 0 {
                 total
@@ -885,7 +957,7 @@ impl<'a> LoweringCtx<'a> {
         vals
     }
 
-    fn draw_word(&mut self, index: u32) -> u32 {
+    pub(super) fn draw_word(&mut self, index: u32) -> u32 {
         let u32_ty = self.b.ty_u32();
         let pc = self.b.push_constants_var();
         self.b.add_interface_var(pc);
@@ -936,6 +1008,23 @@ impl<'a> LoweringCtx<'a> {
         let bool_ty = self.b.ty_bool();
 
         if name.starts_with("s_buffer_") {
+            if name.starts_with("s_buffer_load_dword")
+                && let Some(words) = self.root_scalar_words(inst, soffset, offset, dwords)
+            {
+                self.write_loaded(inst.offset, dst_code, words);
+                return Ok(());
+            }
+            if name.starts_with("s_buffer_load_dword")
+                && let Operand::Scalar { code, .. } = base
+                && self.opts.null_window()
+                && self.opts.mesh_offset.and_then(|o| o.delta(inst.offset, offset)).is_none()
+            {
+                let words = [0, 1, 2].map(|k| self.read_sgpr(code.saturating_add(k)));
+                if let Some(words) = self.guarded_scalar_words(inst.offset, words, &soffset, offset, dwords) {
+                    self.write_loaded(inst.offset, dst_code, words);
+                    return Ok(());
+                }
+            }
             if name.starts_with("s_buffer_load_dword")
                 && let Some(&slot) = self.table_cbv.buffer_loads.get(&inst.offset)
                 && let Some(words) = self.load_table_cbv_words(slot, (offset as u32) & !3, dwords)
@@ -1231,9 +1320,11 @@ impl<'a> LoweringCtx<'a> {
         let soff64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[soff]);
         let addr0 = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, soff64]);
         let mut subtracted_from = None;
+        let mut more = None;
         let imm64 = if let Some((site, value)) = self.selected_addend
             && site == inst.offset
         {
+            more = Some(value);
             self.b.emit_res(OP_U_CONVERT, u64_ty, &[value])
         } else if let Some(shift) = self.opts.pixel_offsets.and_then(|o| o.shift(inst, offset)) {
             let word = self.draw_word(super::PIXEL_OFFSETS);
@@ -1242,6 +1333,7 @@ impl<'a> LoweringCtx<'a> {
             let slot = self.b.emit_res(OP_BITFIELD_U_EXTRACT, u32_ty, &[word, start, width]);
             let five = self.b.const_u32(5);
             let bytes = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[slot, five]);
+            more = Some(bytes);
             self.b.emit_res(OP_U_CONVERT, u64_ty, &[bytes])
         } else {
             subtracted_from = (offset < 0).then_some(addr0);
@@ -1255,7 +1347,62 @@ impl<'a> LoweringCtx<'a> {
             let vals: Vec<u32> = (0..dwords).map(|k| self.read_sgpr(dst_code.saturating_add(k))).collect();
             self.store_words(addr_base, &vals);
         } else {
-            let mut words = self.direct_scalar_words(addr_base, usize::from(dwords), subtracted_from);
+            if self.mirror.tags.loads.contains_key(&inst.offset) {
+                let table = self.read_table(&base);
+                let from = self.read_op_u32(&soffset);
+                let bytes = if more.is_some() { 0 } else { i64::from(offset) };
+                let parts = [Some(table), Some(from), more].into_iter().flatten().collect::<smallvec::SmallVec<[u32; 3]>>();
+                self.tag_load(inst.offset, &parts, bytes);
+            }
+            let plain = subtracted_from.is_none()
+                && self.selected_addend.is_none_or(|(site, _)| site != inst.offset)
+                && self.opts.pixel_offsets.and_then(|o| o.shift(inst, offset)).is_none();
+            let replaced = self.holds_only_views(inst.offset, dwords);
+            let guarded = if plain && !replaced && !self.mirrored_load(inst.offset) && name.starts_with("s_load_dword") {
+                self.guarded_pointer_words(inst.offset, &base, [addr0, addr_base], offset, &soffset, dwords, false)
+            } else {
+                None
+            };
+            let mut words = if replaced {
+                vec![self.b.const_u32(0); usize::from(dwords)]
+            } else if self.mirrored_load(inst.offset) {
+                let table = self.read_table(&base);
+                let from = self.read_op_u32(&soffset);
+                let bytes = if more.is_some() { 0 } else { i64::from(offset) };
+                let parts = [Some(table), Some(from), more].into_iter().flatten().collect::<smallvec::SmallVec<[u32; 3]>>();
+                self.mirrored_words(inst.offset, &parts, bytes, addr_base, dwords, subtracted_from)
+            } else if let Some(words) = guarded {
+                words
+            } else if let Some(words) = self.root_table_words(inst, dwords) {
+                words
+            } else if subtracted_from.is_none() && !self.coherent && self.descriptor_loads.contains(&inst.offset) && self.windowed() {
+                self.window_descriptors(addr_base, usize::from(dwords))
+            } else {
+                self.direct_scalar_words(addr_base, usize::from(dwords), subtracted_from)
+            };
+            let pointer = super::mirror::buffers::Pointer {
+                site: inst.offset,
+                base: &base,
+                start: addr0,
+                address: addr_base,
+                offset,
+                soffset: &soffset,
+                subtracted_from,
+                plain,
+            };
+            self.place_views(&pointer, &mut words);
+            let cells = self.cells_of(inst.offset);
+            for view in (0..2).filter(|view| cells >> view & 1 != 0) {
+                let near = usize::from(view) * 8 + 4;
+                let tail = match words.get(near..near + 3) {
+                    Some(tail) => tail.to_vec(),
+                    None => self.root_view_tail(inst, view).unwrap_or_else(|| {
+                        let at = self.word_address(addr_base, near);
+                        self.direct_scalar_words(at, 4, None)
+                    }),
+                };
+                self.hold_cell(inst.offset, view, [tail[0], tail[1], tail[2]]);
+            }
             self.loaded_tsharps(inst.offset, dst_code, &mut words);
             for (k, val) in words.iter().copied().enumerate() {
                 let reg = dst_code.saturating_add(k as u8);

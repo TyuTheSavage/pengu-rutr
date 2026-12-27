@@ -14,7 +14,7 @@ impl<'a> LoweringCtx<'a> {
         sample: impl FnOnce(&mut Self) -> u32,
     ) -> u32 {
         let divergent = self.cfg.modifies_exec && !self.exec_all;
-        if !wanted || !divergent || !self.quads || self.entry_quads || self.harness.is_some() {
+        if !wanted || !divergent || !self.quads || self.entry_quads || self.whole_quads_hold() || self.harness.is_some() {
             return sample(self);
         }
         let u32_ty = self.b.ty_u32();
@@ -105,7 +105,7 @@ impl<'a> LoweringCtx<'a> {
 
         let addr_words: Vec<u32> = flatten_addr_vgprs(addr).map(|r| self.read_vgpr(r)).collect();
         let desc = if indexed {
-            self.indexed_image_desc(inst, op, rsrc, sampler, dim, d16)
+            self.indexed_image_desc(inst, op, rsrc, sampler, dim, d16, dmask)
         } else {
             self.raw_image_desc(inst, rsrc, sampler, r128)
         };
@@ -366,7 +366,7 @@ impl<'a> LoweringCtx<'a> {
             let (coord_arr, sample) = self.texel_operands(&addr_words, coord_cnt, a16, false, is_ms);
 
             let is_cmpswap = op_kind == RAW_DESC_ATOMIC_CMPSWAP;
-            let wide = !indexed && dmask == if is_cmpswap { 0xf } else { 0x3 };
+            let wide = wide_atomic(name, dmask) && (!indexed || self.has_wide_atomics());
             let words = if wide { 2 } else { 1 };
             let value = |ctx: &mut Self, at: u8| {
                 let lo = ctx.read_vgpr(data_reg.saturating_add(at));
@@ -413,6 +413,11 @@ impl<'a> LoweringCtx<'a> {
                         });
                     }
                     (value_ty, res_var)
+                }
+                ImageDesc::Indexed(bound) if wide => {
+                    let zero_v = self.b.const_u64(0);
+                    let (data0, data1) = operands(self, zero_v);
+                    (self.b.ty_u64(), self.indexed_wide_atomic(&bound, rsrc, coord_arr, op_kind, data0, data1))
                 }
                 ImageDesc::Indexed(bound) => {
                     let sample = if is_ms { self.b.bitcast(u32_ty, sample) } else { zero_u };
@@ -804,11 +809,11 @@ impl<'a> LoweringCtx<'a> {
         let zero_u = self.b.const_u32(0);
         let zero_f = self.b.const_f32(0.0);
         let offset = filter.offset.then(|| words.split_off_first().copied().unwrap_or(zero_u));
-        let mut scalar = |present| if present {
-            self.components(&mut words, 1, false, false, Component::Float).0[0]
+        let mut scalar = |present, halves| if present {
+            self.components(&mut words, 1, false, halves, Component::Float).0[0]
         } else { zero_f };
-        let bias = scalar(filter.lod == Lod::Bias);
-        let dref = scalar(filter.shadow);
+        let bias = scalar(filter.lod == Lod::Bias, a16);
+        let dref = scalar(filter.shadow, false);
         let mut gradient = || if filter.lod == Lod::Gradients {
             self.components(&mut words, grads, false, a16 || filter.g16, Component::Float).0
         } else { [zero_f; 4] };
@@ -1058,6 +1063,10 @@ fn gfx10_dim_to_raw_desc(dim: u8) -> u32 {
         7 => RAW_DESC_DIM_2D_MS_ARRAY,
         _ => RAW_DESC_DIM_2D,
     }
+}
+
+pub(super) fn wide_atomic(name: &str, dmask: u8) -> bool {
+    dmask == if name == "image_atomic_cmpswap" { 0xf } else { 0x3 }
 }
 
 fn image_atomic_op_kind(name: &str) -> Option<u32> {

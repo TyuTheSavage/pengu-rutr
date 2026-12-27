@@ -226,16 +226,15 @@ pub struct Found {
 
 impl Found {
     pub fn state(&self, thread: usize, waiting: String) -> String {
-        let notes = self.notes.get(&thread).into_iter().flatten().cloned();
-        let parts: Vec<String> = std::iter::once(waiting)
-            .filter(|waiting| !waiting.is_empty())
-            .chain(notes)
-            .collect();
-        let whole = parts.join(", ");
-        match safe::label(&whole) {
-            fits if fits.is_empty() => parts.into_iter().next().unwrap_or_default(),
-            fits => fits,
+        let notes = self.notes.get(&thread).into_iter().flatten();
+        let mut told = waiting;
+        for note in notes {
+            let longer = if told.is_empty() { note.clone() } else { format!("{told}, {note}") };
+            if !safe::label(&longer).is_empty() {
+                told = longer;
+            }
         }
+        told
     }
 
     fn note(&mut self, thread: usize, text: String) {
@@ -655,6 +654,20 @@ fn told(
     text
 }
 
+fn wrapped(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in text.split(", ").filter(|part| !part.is_empty()) {
+        match lines.last_mut().filter(|line| line.len() + 2 + part.len() <= LINE) {
+            Some(line) => {
+                line.push_str(", ");
+                line.push_str(part);
+            }
+            None => lines.push(part.chars().take(LINE).collect()),
+        }
+    }
+    lines
+}
+
 fn polls(host: &Host, modules: &Modules, traces: &[Trace], found: &mut Found) {
     let polled = host.polled();
     for (thread, trace) in traces.iter().enumerate() {
@@ -667,6 +680,8 @@ fn polls(host: &Host, modules: &Modules, traces: &[Trace], found: &mut Found) {
         };
         let (address, target) = (step.registers.gpr[RDI], step.registers.gpr[RSI]);
         let state = polled.filter(|polled| polled.address == address && polled.target == target);
+        let unsent = state.and_then(|polled| host.unsent(&polled)).unwrap_or_default();
+        found.lines.extend(wrapped(&unsent));
         found.note(
             thread,
             match state {

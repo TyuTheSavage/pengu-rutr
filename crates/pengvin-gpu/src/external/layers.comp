@@ -9,10 +9,18 @@ layout(binding = 2) uniform texture2D depth;
 layout(binding = 3) uniform utexture2D opaqueGuide;
 layout(binding = 4) uniform utexture2D waterGuide;
 layout(binding = 5) uniform utexture2D glassGuide;
+#ifdef DECODED
+layout(binding = 6) uniform texture2D diffuseMaterial;
+layout(binding = 7, rgba16f) uniform writeonly image2D normalsOut;
+layout(binding = 8, rgba8) uniform writeonly image2D diffuseOut;
+layout(binding = 9, rgba8) uniform writeonly image2D specularOut;
+layout(binding = 10, r16f) uniform writeonly image2D distanceOut;
+#else
 layout(binding = 6, rgba8) uniform writeonly image2D normalGlossOut;
 layout(binding = 7, rgba8) uniform writeonly image2D specularOut;
 layout(binding = 8, r16f) uniform writeonly image2D distanceOut;
 layout(binding = 9, r32f) uniform writeonly image2D depthOut;
+#endif
 layout(push_constant) uniform Push {
     vec4 right;
     vec4 up;
@@ -72,8 +80,17 @@ void main() {
         specular.rgb = encode(f);
         distance = uintBitsToFloat(word.z);
     }
+#ifdef DECODED
+    vec3 squared = specular.rgb * specular.rgb;
+    vec3 f = squared * (2.0 - squared);
+    bool sky = surface == vec4(0.0) && f == vec3(0.0);
+    imageStore(normalsOut, p, sky ? vec4(0.0) : vec4(octahedral(bytes(surface.gba)), 1.0 - surface.r));
+    imageStore(diffuseOut, p, vec4(sky ? vec3(0.5) : texelFetch(diffuseMaterial, p, 0).rgb, 1.0));
+    specular = vec4(f, 1.0);
+#else
     imageStore(normalGlossOut, p, surface);
+    imageStore(depthOut, p, vec4(scene));
+#endif
     imageStore(specularOut, p, specular);
     imageStore(distanceOut, p, vec4(distance));
-    imageStore(depthOut, p, vec4(scene));
 }

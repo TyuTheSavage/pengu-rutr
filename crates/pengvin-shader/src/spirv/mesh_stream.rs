@@ -8,6 +8,9 @@ pub const STREAM_ADDRESS: u32 = 32;
 pub const STREAM_FIRST_GROUP: u32 = STREAM_ADDRESS + 2;
 /// The address, two words, of the word holding where in the stream the dispatch's first group goes.
 pub const STREAM_BASE: u32 = STREAM_ADDRESS + 3;
+pub const STREAM_STEP: u32 = STREAM_BASE + 2;
+pub const STREAM_RECORD: u32 = 36;
+pub const STREAM_INDEXED: u32 = 1 << 15;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MeshStream {
@@ -18,7 +21,15 @@ pub struct MeshStream {
     cull: u32,
     params: u32,
     writes_memory: bool,
+    reads_images: bool,
     indexed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    group: u32,
+    vertices: u32,
+    first: u32,
 }
 
 impl MeshStream {
@@ -36,13 +47,12 @@ impl MeshStream {
         };
         let mut params = 0u32;
         let mut writes = false;
+        let mut images = false;
         for inst in gfx10::decode(code)? {
             writes |= writes_memory(&inst);
+            images |= inst.encoding == Encoding::Mimg;
             if inst.encoding == Encoding::Exp
-                && let Fields::Exp {
-                    target: t @ 32..=63,
-                    ..
-                } = inst.fields(opts.wave64)
+                && let Fields::Exp { target: t @ 32..=63, .. } = inst.fields(opts.wave64)
             {
                 params |= 1 << (t - 32);
             }
@@ -59,12 +69,12 @@ impl MeshStream {
                 }
             }
         }
-        let indexed = opts.nvk_mesh() && opts.target.mesh_via_compute
+        let indexed = opts.target.nvk_ir
             && opts.mesh_topology == MeshTopology::Triangles
-            && (0..32).all(|param| params & (1 << param) == 0
-                || !super::lower::param_places(opts, param).iter().any(|p| p.read && p.per_primitive));
+            && (0..32u8).filter(|&k| params >> k & 1 != 0).all(|k| {
+                super::lower::param_places(opts, k).iter().all(|place| !(place.per_primitive && place.read))
+            });
         Ok(Self {
-            indexed,
             topology: opts.mesh_topology,
             primitives: opts.mesh_max_primitives.clamp(1, 256),
             vertices: opts.mesh_max_vertices.clamp(1, 256),
@@ -72,7 +82,19 @@ impl MeshStream {
             cull,
             params,
             writes_memory: writes,
+            reads_images: images,
+            indexed,
         })
+    }
+
+    pub fn whole(self, code: &[u8], opts: &ShaderOptions) -> Result<Self, SpirvError> {
+        let mut opts = opts.clone();
+        opts.pixel_reads.0 = None;
+        Ok(Self { params: Self::new(code, &opts)?.params, ..self })
+    }
+
+    pub fn indexed(self) -> bool {
+        self.indexed
     }
 
     fn corners(self) -> u32 {
@@ -87,7 +109,11 @@ impl MeshStream {
         self.primitives * self.corners()
     }
 
-    pub(super) fn lanes(self) -> u32 {
+    pub fn record_vertices(self) -> u32 {
+        self.draw_vertices() | if self.indexed { STREAM_INDEXED } else { 0 }
+    }
+
+    pub(crate) fn lanes(self) -> u32 {
         self.vertices.max(self.primitives)
     }
 
@@ -95,24 +121,31 @@ impl MeshStream {
         1 + (self.clip + self.cull).div_ceil(4)
     }
 
-    fn array(self, slot: u32) -> u32 {
-        let header = if self.indexed { 0 } else { self.primitives.next_multiple_of(4) * 4 };
-        header + slot * self.lanes() * 16
+    fn array(self, words: u32) -> u32 {
+        self.primitives.next_multiple_of(4) * 4 + words * self.lanes() * 4
     }
 
-    pub fn indexed(self) -> bool {
-        self.indexed
+    fn words(self, before: u32) -> u32 {
+        4 * (self.vectors() + (self.params & before).count_ones())
     }
 
-    pub fn vertex_bytes(self) -> u32 {
-        self.array(self.vectors() + self.params.count_ones())
+    pub(crate) fn channels(self, param: u8) -> u8 {
+        if self.params >> param & 1 != 0 { 15 } else { 0 }
+    }
+
+    fn vertex_bytes(self) -> u32 {
+        4 * self.words(u32::MAX)
     }
 
     pub fn group_bytes(self) -> u32 {
-        self.vertex_bytes() + if self.indexed { self.draw_vertices().next_multiple_of(4) * 4 } else { 0 }
+        if self.indexed {
+            4 * self.draw_vertices() + (self.lanes() + 1) * self.vertex_bytes()
+        } else {
+            self.array(self.words(u32::MAX))
+        }
     }
 
-    pub(super) fn advance(b: &mut Builder, base: u32, element: u32, step: u32) -> u32 {
+    pub(crate) fn advance(b: &mut Builder, base: u32, element: u32, step: u32) -> u32 {
         let word = b.ty_u32();
         let long = b.ty_u64();
         let stride = b.const_u32(step);
@@ -121,50 +154,13 @@ impl MeshStream {
         b.emit_res(OP_I_ADD, long, &[base, offset])
     }
 
-    pub(super) fn emit_triangle(self, b: &mut Builder, indices: u32, group: u32, lane: u32, packed: Option<u32>) {
-        let ty = b.ty_uvec3();
-        let word = b.ty_u32();
-        let value = if let Some(packed) = packed {
-            let boolean = b.ty_bool();
-            let kill = b.const_u32(1 << 31);
-            let mut live = b.emit_res(OP_U_LESS_THAN, boolean, &[packed, kill]);
-            let width = b.const_u32(9);
-            let limit = b.const_u32(self.vertices);
-            let shift = b.const_u32(8);
-            let first = b.emit_res(OP_SHIFT_LEFT_LOGICAL, word, &[group, shift]);
-            let one = b.const_u32(1);
-            let first = b.emit_res(OP_I_ADD, word, &[first, one]);
-            let mut corners = [0; 3];
-            for (n, corner) in corners.iter_mut().enumerate() {
-                let pos = b.const_u32(n as u32 * 10);
-                let index = b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, pos, width]);
-                let valid = b.emit_res(OP_U_LESS_THAN, boolean, &[index, limit]);
-                live = b.emit_res(OP_LOGICAL_AND, boolean, &[live, valid]);
-                *corner = b.emit_res(OP_I_ADD, word, &[first, index]);
-            }
-            let zero = b.const_u32(0);
-            for corner in &mut corners { *corner = b.select(word, live, *corner, zero); }
-            b.composite_construct(ty, &corners)
-        } else {
-            b.const_null(ty)
-        };
-        let addr = Self::advance(b, indices, lane, 12);
-        let block = b.ty_phys_buf_block(ty, 12);
-        let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, block);
-        let block = b.emit_res(OP_CONVERT_U_TO_PTR, ptr, &[addr]);
-        let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty);
-        let zero = b.const_u32(0);
-        let ptr = b.access_chain(ptr, block, &[zero]);
-        b.store_aligned(ptr, value, 4);
-    }
-
-    pub(super) fn slot(self, target: u8) -> Option<u32> {
+    pub(crate) fn slot(self, target: u8) -> Option<u32> {
         match target {
-            12..=14 if u32::from(target - 12) < self.vectors() => Some(u32::from(target - 12)),
+            12..=14 if u32::from(target - 12) < self.vectors() => Some(4 * u32::from(target - 12)),
             32..=63 => {
                 let bit = 1 << (target - 32);
                 (self.params & bit != 0)
-                    .then(|| self.vectors() + (self.params & (bit - 1)).count_ones())
+                    .then(|| self.words(bit - 1))
             }
             _ => None,
         }
@@ -175,42 +171,116 @@ impl MeshStream {
         self.writes_memory
     }
 
-    pub(super) fn group(self, b: &mut Builder, pc: u32, group: u32) -> u32 {
+    pub fn reads_images(self) -> bool {
+        self.reads_images
+    }
+
+    fn start(b: &mut Builder, pc: u32) -> u32 {
         let lo = push(b, pc);
         let hi = push(b, pc + 1);
         let pair = b.ty_uvec2();
         let address = b.composite_construct(pair, &[lo, hi]);
         let long = b.ty_u64();
-        let base = b.bitcast(long, address);
-        Self::advance(b, base, group, self.group_bytes())
+        b.bitcast(long, address)
     }
 
-    pub(super) fn pointer(
-        self,
-        b: &mut Builder,
-        group: u32,
-        lane: u32,
-        target: u8,
-    ) -> Option<u32> {
+    pub(crate) fn open(self, b: &mut Builder, group: u32) -> Place {
+        let word = b.ty_u32();
+        let base = record(b, STREAM_RECORD - 4);
+        let stream = Self::start(b, STREAM_ADDRESS);
+        if !self.indexed {
+            let start = Self::advance(b, stream, base, self.group_bytes());
+            let group = Self::advance(b, start, group, self.group_bytes());
+            return Place { group, vertices: group, first: 0 };
+        }
+        let groups = record(b, 0);
+        let bytes = b.const_u32(self.group_bytes());
+        let start = b.emit_res(OP_I_MUL, word, &[base, bytes]);
+        let listed = b.const_u32(4 * self.draw_vertices());
+        let lists = b.emit_res(OP_I_MUL, word, &[groups, listed]);
+        let end = b.emit_res(OP_I_ADD, word, &[start, lists]);
+        let round = b.const_u32(self.vertex_bytes() - 1);
+        let end = b.emit_res(OP_I_ADD, word, &[end, round]);
+        let size = b.const_u32(self.vertex_bytes());
+        let ahead = b.emit_res(OP_U_DIV, word, &[end, size]);
+        let lanes = b.const_u32(self.lanes());
+        let own = b.emit_res(OP_I_MUL, word, &[group, lanes]);
+        let first = b.emit_res(OP_I_ADD, word, &[ahead, own]);
+        let list = b.emit_res(OP_I_MUL, word, &[group, listed]);
+        let list = b.emit_res(OP_I_ADD, word, &[start, list]);
+        let group = Self::advance(b, stream, list, 1);
+        let vertices = Self::advance(b, stream, first, self.vertex_bytes());
+        Place { group, vertices, first }
+    }
+
+    fn at(b: &mut Builder, base: u32, element: u32, stride: u32, start: u32, ty: u32, align: u32) -> u32 {
         let word = b.ty_u32();
         let long = b.ty_u64();
-        let (start, size, ty) = if target == 20 {
-            (0, 4, word)
-        } else {
-            (self.array(self.slot(target)?), 16, b.ty_vec4_f32())
-        };
-        let stride = b.const_u32(size);
-        let offset = b.emit_res(OP_I_MUL, word, &[lane, stride]);
+        let stride = b.const_u32(stride);
+        let offset = b.emit_res(OP_I_MUL, word, &[element, stride]);
         let start = b.const_u32(start);
         let offset = b.emit_res(OP_I_ADD, word, &[offset, start]);
         let offset = b.emit_res(OP_U_CONVERT, long, &[offset]);
-        let address = b.emit_res(OP_I_ADD, long, &[group, offset]);
-        let block = b.ty_phys_buf_block(ty, size);
+        let address = b.emit_res(OP_I_ADD, long, &[base, offset]);
+        let block = b.ty_phys_buf_block(ty, align);
         let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, block);
         let block = b.emit_res(OP_CONVERT_U_TO_PTR, ptr, &[address]);
         let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty);
         let zero = b.const_u32(0);
-        Some(b.access_chain(ptr, block, &[zero]))
+        b.access_chain(ptr, block, &[zero])
+    }
+
+    pub(crate) fn pointer(self, b: &mut Builder, place: Place, lane: u32, target: u8) -> Option<u32> {
+        let slot = self.slot(target)?;
+        let four = b.ty_vec4_f32();
+        Some(if self.indexed {
+            Self::at(b, place.vertices, lane, self.vertex_bytes(), 4 * slot, four, 16)
+        } else {
+            Self::at(b, place.group, lane, 16, self.array(slot), four, 16)
+        })
+    }
+
+    pub(crate) fn store_primitive(self, b: &mut Builder, place: Place, lane: u32, corners: &[u32], alive: u32) {
+        let word = b.ty_u32();
+        if self.indexed {
+            let last = b.const_u32(self.vertices - 1);
+            for (k, &corner) in corners.iter().enumerate() {
+                let corner = b.glsl(word, GLSL_U_MIN, &[corner, last]);
+                let vertex = b.emit_res(OP_I_ADD, word, &[place.first, corner]);
+                let vertex = b.select(word, alive, vertex, place.first);
+                let to = Self::at(b, place.group, lane, 12, 4 * k as u32, word, 4);
+                b.store_aligned(to, vertex, 4);
+            }
+            return;
+        }
+        let mut packed = corners[0];
+        for (k, &corner) in corners[1..].iter().enumerate() {
+            let at = b.const_u32(10 * (k as u32 + 1));
+            let moved = b.emit_res(OP_SHIFT_LEFT_LOGICAL, word, &[corner, at]);
+            packed = b.emit_res(OP_BITWISE_OR, word, &[packed, moved]);
+        }
+        let gone = b.const_u32(1 << 31);
+        let packed = b.select(word, alive, packed, gone);
+        let to = Self::at(b, place.group, lane, 4, 0, word, 4);
+        b.store_aligned(to, packed, 4);
+    }
+
+    pub(crate) fn store_packed(self, b: &mut Builder, place: Place, lane: u32, packed: u32) {
+        let word = b.ty_u32();
+        if !self.indexed {
+            let to = Self::at(b, place.group, lane, 4, 0, word, 4);
+            b.store_aligned(to, packed, 4);
+            return;
+        }
+        let nine = b.const_u32(9);
+        let corners = [0, 10, 20].map(|at| {
+            let at = b.const_u32(at);
+            b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, at, nine])
+        });
+        let boolean = b.ty_bool();
+        let gone = b.const_u32(1 << 31);
+        let alive = b.emit_res(OP_U_LESS_THAN, boolean, &[packed, gone]);
+        self.store_primitive(b, place, lane, &corners, alive);
     }
 
     pub fn vertex(self, opts: &ShaderOptions) -> Vec<u32> {
@@ -221,24 +291,20 @@ impl MeshStream {
         let boolean = b.ty_bool();
         let vec4 = b.ty_vec4_f32();
         let vertex = input(&mut b, BUILTIN_VERTEX_INDEX);
+        let stream = Self::start(&mut b, 0);
+        if self.indexed {
+            let pos = output(&mut b, vec4, DEC_BUILTIN, BUILTIN_POSITION);
+            let place = Place { group: stream, vertices: stream, first: 0 };
+            self.pass_on(&mut b, opts, place, vertex, vertex, pos);
+            b.ret();
+            return b.finish(entry);
+        }
         let instance = input(&mut b, BUILTIN_INSTANCE_INDEX);
-        let group = self.group(&mut b, 0, instance);
-        let (group, primitive, idx, live) = if self.indexed {
-            let zero = b.const_u32(0);
-            let live = b.emit_res(OP_I_NOT_EQUAL, boolean, &[vertex, zero]);
-            let one = b.const_u32(1);
-            let v = b.emit_res(OP_I_SUB, word, &[vertex, one]);
-            let shift = b.const_u32(8);
-            let group_id = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, word, &[v, shift]);
-            let group = Self::advance(&mut b, group, group_id, self.vertex_bytes());
-            let mask = b.const_u32(255);
-            let idx = b.emit_res(OP_BITWISE_AND, word, &[v, mask]);
-            (group, zero, idx, live)
-        } else {
+        let group = Self::advance(&mut b, stream, instance, self.group_bytes());
         let corners = b.const_u32(self.corners());
         let primitive = b.emit_res(OP_U_DIV, word, &[vertex, corners]);
         let corner = b.emit_res(OP_U_MOD, word, &[vertex, corners]);
-        let ptr = self.pointer(&mut b, group, primitive, 20).unwrap();
+        let ptr = Self::at(&mut b, group, primitive, 4, 0, word, 4);
         let packed = b.load_aligned(word, ptr, 4);
         let cull = b.const_u32(1 << 31);
         let mut live = b.emit_res(OP_U_LESS_THAN, boolean, &[packed, cull]);
@@ -250,11 +316,9 @@ impl MeshStream {
             let valid = b.emit_res(OP_U_LESS_THAN, boolean, &[idx, limit]);
             live = b.emit_res(OP_LOGICAL_AND, boolean, &[live, valid]);
         }
-            let ten = b.const_u32(10);
-            let shift = b.emit_res(OP_I_MUL, word, &[corner, ten]);
-            let idx = b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, shift, width]);
-            (group, primitive, idx, live)
-        };
+        let ten = b.const_u32(10);
+        let shift = b.emit_res(OP_I_MUL, word, &[corner, ten]);
+        let idx = b.emit_res(OP_BITFIELD_U_EXTRACT, word, &[packed, shift, width]);
         let pos = output(&mut b, vec4, DEC_BUILTIN, BUILTIN_POSITION);
         let draw = b.alloc_id();
         let skip = b.alloc_id();
@@ -268,14 +332,23 @@ impl MeshStream {
         b.store(pos, outside);
         b.branch(done);
         b.label(draw);
+        self.pass_on(&mut b, opts, Place { group, vertices: group, first: 0 }, idx, primitive, pos);
+        b.branch(done);
+        b.label(done);
+        b.ret();
+        b.finish(entry)
+    }
+
+    fn pass_on(self, b: &mut Builder, opts: &ShaderOptions, place: Place, idx: u32, primitive: u32, pos: u32) {
+        let vec4 = b.ty_vec4_f32();
         let read = |b: &mut Builder, lane, target| {
-            let ptr = self.pointer(b, group, lane, target).unwrap();
+            let ptr = self.pointer(b, place, lane, target).unwrap();
             b.load_aligned(vec4, ptr, 16)
         };
-        let position = read(&mut b, idx, 12);
+        let position = read(b, idx, 12);
         b.store(pos, position);
         let distances: Vec<_> = (1..self.vectors())
-            .map(|k| read(&mut b, idx, 12 + k as u8))
+            .map(|k| read(b, idx, 12 + k as u8))
             .collect();
         for (len, first, cap, builtin) in [
             (self.clip, 0, CAP_CLIP_DISTANCE, BUILTIN_CLIP_DISTANCE),
@@ -292,7 +365,7 @@ impl MeshStream {
             b.add_capability(cap);
             let float = b.ty_f32();
             let array = b.ty_array(float, len);
-            let out = output(&mut b, array, DEC_BUILTIN, builtin);
+            let out = output(b, array, DEC_BUILTIN, builtin);
             let values: Vec<_> = (first..first + len)
                 .map(|n| b.composite_extract(float, distances[n as usize / 4], n % 4))
                 .collect();
@@ -307,12 +380,12 @@ impl MeshStream {
             let mut halves = None;
             for place in super::lower::param_places(opts, param).into_iter().filter(|p| p.read) {
                 let lane = if place.per_primitive { primitive } else { idx };
-                let val = *value.get_or_insert_with(|| read(&mut b, lane, 32 + param));
+                let val = *value.get_or_insert_with(|| read(b, lane, 32 + param));
                 let (ty, stored) = match place.half {
                     None => (vec4, val),
                     Some(high) => {
                         let narrow = opts.target.storage_input_output16;
-                        let (lo, hi) = *halves.get_or_insert_with(|| super::lower::unpack_halves(&mut b, val, narrow));
+                        let (lo, hi) = *halves.get_or_insert_with(|| super::lower::unpack_halves(b, val, narrow));
                         let ty = if narrow {
                             let half = b.ty_f16();
                             b.ty_vec(half, 4)
@@ -322,17 +395,13 @@ impl MeshStream {
                         (ty, if high { hi } else { lo })
                     }
                 };
-                let out = output(&mut b, ty, DEC_LOCATION, place.location);
+                let out = output(b, ty, DEC_LOCATION, place.location);
                 if place.per_primitive {
                     b.decorate(out, DEC_FLAT, &[]);
                 }
                 b.store(out, stored);
             }
         }
-        b.branch(done);
-        b.label(done);
-        b.ret();
-        b.finish(entry)
     }
 }
 
@@ -343,14 +412,11 @@ pub(crate) fn writes_memory(inst: &gfx10::Instruction) -> bool {
     effects::memory(inst, &inst.fields(false), name).write.has(Spaces::GLOBAL.or(Spaces::SCALAR))
 }
 
-/// The dispatch's first group in the stream, read from the word [`STREAM_BASE`] points at.
-pub(super) fn base(b: &mut Builder) -> u32 {
-    let lo = push(b, STREAM_BASE);
-    let hi = push(b, STREAM_BASE + 1);
-    let pair = b.ty_uvec2();
-    let address = b.composite_construct(pair, &[lo, hi]);
+fn record(b: &mut Builder, at: u32) -> u32 {
+    let last = MeshStream::start(b, STREAM_BASE);
     let long = b.ty_u64();
-    let address = b.bitcast(long, address);
+    let back = b.const_u64(u64::from(STREAM_RECORD - 4 - at));
+    let address = b.emit_res(OP_I_SUB, long, &[last, back]);
     let word = b.ty_u32();
     let block = b.ty_phys_buf_block(word, 4);
     let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, block);
@@ -361,7 +427,7 @@ pub(super) fn base(b: &mut Builder) -> u32 {
     b.load_aligned(word, at, 4)
 }
 
-pub(super) fn push(b: &mut Builder, index: u32) -> u32 {
+pub(crate) fn push(b: &mut Builder, index: u32) -> u32 {
     let word = b.ty_u32();
     let ty = b.ty_ptr(SC_PUSH_CONSTANT, word);
     let pc = b.push_constants_var();

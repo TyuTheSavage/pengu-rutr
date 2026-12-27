@@ -1,0 +1,151 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h b/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h
+index eef1788..dfb93bd 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/engine/fifo.h
+@@ -84,6 +84,7 @@ struct nvkm_fifo {
+ 
+ 	struct {
+ 		u32 mthdbuf_size;
++		bool preempts_groups;
+ 	} rm;
+ 
+ 	spinlock_t lock;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index 177f006..04c2f1b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -28,6 +28,7 @@
+ #include <nvif/class.h>
+ #include <nvif/cl0002.h>
+ #include <nvif/unpack.h>
++#include <nvkm/engine/fifo.h>
+ 
+ #include "nouveau_drv.h"
+ #include "nouveau_dma.h"
+@@ -358,6 +359,10 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 	case NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS:
+ 		getparam->value = !nvkm_gsp_perf_boost(nvkm_device->gsp);
+ 		break;
++	case NOUVEAU_GETPARAM_PENGVIN_PREEMPTS_GROUPS:
++		getparam->value = nvkm_device->fifo &&
++				  READ_ONCE(nvkm_device->fifo->rm.preempts_groups);
++		break;
+ 	case NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE:
+ 		getparam->value = nouveau_channel_group_supported(cli);
+ 		break;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+index 4b1866c..33fb5c1 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
+@@ -26,6 +26,7 @@
+ #include <engine/fifo/runl.h>
+ 
+ #include <core/gpuobj.h>
++#include <core/option.h>
+ #include <subdev/gsp.h>
+ #include <subdev/mmu.h>
+ #include <subdev/vfn.h>
+@@ -37,6 +38,7 @@
+ 
+ #include <nvhw/drf.h>
+ 
++#include "nvrm/gr.h"
+ #include "nvrm/fifo.h"
+ #include "nvrm/engine.h"
+ 
+@@ -166,6 +168,35 @@ r535_chan_alloc(struct nvkm_gsp_device *device, u32 handle, u32 nv2080_engine_ty
+ 	return nvkm_gsp_rm_alloc_wr(chan, args);
+ }
+ 
++static void
++r535_fifo_preempt_groups(struct nvkm_runl *runl, struct nvkm_vmm *vmm, u32 handle)
++{
++	struct nvkm_fifo *fifo = runl->fifo;
++	struct nvkm_subdev *subdev = &fifo->engine.subdev;
++	NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS *ctrl;
++	struct nvkm_engn *engn;
++	int ret;
++
++	if (!nvkm_runl_find_engn(engn, runl, engn->engine->subdev.type == NVKM_ENGINE_GR) ||
++	    !nvkm_boolopt(subdev->device->cfgopt, "NvPreemptGroups", true))
++		return;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&vmm->rm.device.subdevice,
++				    NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return;
++
++	ctrl->flags = NVDEF(NV2080_CTRL_GR, SET_CTXSW_PREEMPTION_MODE_FLAGS, CILP, SET);
++	ctrl->hChannel = handle;
++	ctrl->cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA;
++
++	ret = nvkm_gsp_rm_ctrl_wr(&vmm->rm.device.subdevice, ctrl);
++	if (ret)
++		nvkm_warn(subdev, "compute is only switched out once idle: %d\n", ret);
++	WRITE_ONCE(fifo->rm.preempts_groups, !ret);
++}
++
+ static void
+ r535_cgrp_del(struct nvkm_cgrp *cgrp)
+ {
+@@ -210,6 +241,8 @@ r535_cgrp_join(struct nvkm_cgrp *cgrp, struct nvkm_chan *chan, u32 eT)
+ 					      cgrp->vmm, cgrp->rm.mthdbuf.addr, &cgrp->rm.object);
+ 		if (ret)
+ 			return ret;
++
++		r535_fifo_preempt_groups(cgrp->runl, cgrp->vmm, cgrp->rm.object.handle);
+ 	}
+ 
+ 	ret = rmapi->fifo->cgrp.share(&cgrp->rm.object, NVKM_RM_SHARE(chan->id), chan->vmm,
+@@ -299,6 +332,8 @@ r535_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm,
+ 
+ 	if (chan->cgrp->hw)
+ 		r535_cgrp_nonstall(chan->cgrp, chan);
++	else if (!priv)
++		r535_fifo_preempt_groups(chan->cgrp->runl, chan->vmm, chan->rm.object.handle);
+ 
+ 	if (1) {
+ 		NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS *ctrl;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/gr.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/gr.h
+index 82c5ec7..53fe73d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/gr.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/nvrm/gr.h
+@@ -69,5 +69,25 @@ typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS {
+ #define NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_UNRESTRICTED_PRIV_ACCESS_MAP 11U
+ #define NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_GLOBAL_PRIV_ACCESS_MAP       12U
+ 
++#define NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE (0x20801210U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GR_INTERFACE_ID << 8) | NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS_MESSAGE_ID" */
++
++typedef struct NV2080_CTRL_GR_ROUTE_INFO {
++    NvU32 flags;
++    NV_DECLARE_ALIGNED(NvU64 route, 8);
++} NV2080_CTRL_GR_ROUTE_INFO;
++
++typedef struct NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS {
++    NvU32    flags;
++    NvHandle hChannel;
++    NvU32    gfxpPreemptMode;
++    NvU32    cilpPreemptMode;
++    NV_DECLARE_ALIGNED(NV2080_CTRL_GR_ROUTE_INFO grRouteInfo, 8);
++} NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS;
++
++#define NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS_CILP                0:0
++#define NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS_CILP_SET    (0x00000001U)
++
++#define NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA          (0x00000001U)
++
+ #include "fifo.h"
+ #endif
+diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
+index ed74d29..e2ef7dc 100644
+--- a/include/uapi/drm/nouveau_drm.h
++++ b/include/uapi/drm/nouveau_drm.h
+@@ -84,6 +84,7 @@ extern "C" {
+ #define NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS 0x50564707
+ #define NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS 0x50564703
+ #define NOUVEAU_GETPARAM_PENGVIN_COMPUTE_BESIDE 0x50564704
++#define NOUVEAU_GETPARAM_PENGVIN_PREEMPTS_GROUPS 0x50564708
+ #define NOUVEAU_GEM_PLACE_MAX 32
+ 
+ struct drm_nouveau_getparam {

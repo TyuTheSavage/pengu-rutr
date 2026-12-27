@@ -15,6 +15,11 @@ use pengvin_probe::MutexGuard;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pengvin_core::switch!(
+    ONE_GUIDE_PASS = "dev.gpu.rr_one_guide_pass", NvidiaAndNvk, Live,
+    "Ray Reconstruction's materials are laid over each other and decoded in one pass instead of two."
+);
+
 static USERS: AtomicUsize = AtomicUsize::new(0);
 static MATERIALS: Mutex<VecDeque<Material>> = Mutex::new(VecDeque::new());
 const VIEWS: usize = 4;
@@ -97,7 +102,7 @@ pub(super) struct Resources {
     sources: [Option<Arc<NativeImage>>; 3],
 }
 
-fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
+pub(in crate::external) fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
     let desc = &native.desc;
     if [desc.width, desc.height] != size
         || desc.image_type != VK_IMAGE_TYPE_2D
@@ -232,17 +237,21 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
 }
 
 impl Inputs {
-    pub(super) fn merge(&mut self, u: &Upscale, frame: &Frame) -> Result<Option<Arc<OwnImage>>, String> {
-        let (Some(camera), Some([_, _, depth])) = (frame.camera, &u.inputs) else {
-            return Ok(None);
-        };
+    fn scene(&self, u: &Upscale, frame: &Frame) -> Option<reflections::Scene> {
+        let [_, _, depth] = u.inputs.as_ref()?;
         let tall = (0.5 * frame.fov).tan();
-        let scene = reflections::Scene {
+        Some(reflections::Scene {
             normal: self.images[1].view,
             specular: self.images[2].view,
             depth: depth.clone(),
-            camera,
+            camera: frame.camera?,
             scale: [tall * frame.output[0] as f32 / frame.output[1] as f32, tall],
+        })
+    }
+
+    pub(super) fn merge(&mut self, u: &Upscale, frame: &Frame) -> Result<Option<Arc<OwnImage>>, String> {
+        let Some(scene) = self.scene(u, frame) else {
+            return Ok(None);
         };
         let Some(merged) = reflections::merge(u.cmd, frame.render, scene)? else {
             return Ok(None);
@@ -394,6 +403,7 @@ pub(crate) fn capture_hit(
 pub(super) struct Native {
     _tracking: Tracking,
     materials: Option<([u32; 2], [Arc<OwnImage>; 3])>,
+    distance: Option<([u32; 2], Arc<OwnImage>)>,
 }
 
 impl Native {
@@ -401,7 +411,53 @@ impl Native {
         Self {
             _tracking: track(),
             materials: None,
+            distance: None,
         }
+    }
+
+    fn outputs(&mut self, ctx: &'static VkContext, size: [u32; 2]) -> Result<[Arc<OwnImage>; 3], String> {
+        if let Some((held, outputs)) = &self.materials
+            && *held == size
+        {
+            return Ok(outputs.clone());
+        }
+        let normals = guide(ctx, size, VK_FORMAT_R16G16B16A16_SFLOAT)?;
+        let albedo = || guide(ctx, size, VK_FORMAT_R8G8B8A8_UNORM);
+        let outputs = [normals, albedo()?, albedo()?];
+        self.materials = Some((size, outputs.clone()));
+        Ok(outputs)
+    }
+
+    fn distance(&mut self, ctx: &'static VkContext, size: [u32; 2]) -> Result<Arc<OwnImage>, String> {
+        if let Some((held, distance)) = &self.distance
+            && *held == size
+        {
+            return Ok(distance.clone());
+        }
+        let distance = guide(ctx, size, VK_FORMAT_R16_SFLOAT)?;
+        self.distance = Some((size, distance.clone()));
+        Ok(distance)
+    }
+
+    fn in_one_pass(&mut self, u: &Upscale, frame: &Frame, inputs: &Inputs) -> Result<Option<Reconstruction>, String> {
+        let Some(scene) = inputs.scene(u, frame).filter(|_| ONE_GUIDE_PASS.on()) else {
+            return Ok(None);
+        };
+        let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
+        let outputs = self.outputs(ctx, frame.render)?;
+        let distance = self.distance(ctx, frame.render)?;
+        let [normals, albedo, specular] = &outputs;
+        let into = [normals, albedo, specular, &distance];
+        if !reflections::merge_decoded(u.cmd, frame.render, scene, inputs.images[0].view, into)? {
+            return Ok(None);
+        }
+        Ok(Some(Reconstruction {
+            materials: outputs.each_ref().map(|image| NgxImageViewInfoVk::from(image.as_ref())),
+            hit_distance: Some(NgxImageViewInfoVk::from(distance.as_ref())),
+            guide_bytes: into.iter().map(|image| image.allocation_bytes).sum(),
+            view: inputs.view,
+            projection: inputs.projection,
+        }))
     }
 
     pub(super) fn prepare(
@@ -416,6 +472,10 @@ impl Native {
             let Some(mut inputs) = materials() else {
                 return Ok(None);
             };
+            if let Some(data) = self.in_one_pass(u, frame, &inputs)? {
+                sync::hold(u.cmd, inputs);
+                return Ok(Some(data));
+            }
             let hit = inputs.merge(u, frame)?;
             (inputs, hit)
         } else if rr::active(Part::Reflections) && !reflections::full() {
@@ -444,12 +504,7 @@ impl Native {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        if self.materials.as_ref().is_none_or(|(old, _)| *old != size) {
-            let normals = guide(ctx, size, VK_FORMAT_R16G16B16A16_SFLOAT)?;
-            let albedo = || guide(ctx, size, VK_FORMAT_R8G8B8A8_UNORM);
-            self.materials = Some((size, [normals, albedo()?, albedo()?]));
-        }
-        let (_, outputs) = self.materials.as_ref().unwrap();
+        let outputs = self.outputs(ctx, size)?;
         let fresh: smallvec::SmallVec<[_; 3]> =
             outputs.iter().filter_map(|i| i.to_general()).collect();
         dlssg::barrier(ctx, u.cmd, &fresh);
@@ -471,7 +526,7 @@ impl Native {
             view: inputs.view,
             projection: inputs.projection,
         };
-        sync::hold(u.cmd, (inputs, hit, outputs.clone()));
+        sync::hold(u.cmd, (inputs, hit, outputs));
         Ok(Some(data))
     }
 }

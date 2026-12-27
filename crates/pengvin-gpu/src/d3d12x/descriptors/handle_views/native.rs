@@ -12,7 +12,8 @@ use smallvec::SmallVec;
 use pengvin_linux::title::{self, Bits};
 
 use super::seam::{Entry, Gone};
-use crate::d3d12x::descriptors::create_view;
+use crate::d3d12x::descriptors::{create_view, null_words};
+use crate::d3d12x::descriptors::indexed::IndexedDescriptors;
 use crate::d3d12x::descriptors::native::NativeDescriptors;
 use crate::d3d12x::host_textures::{HostTexture, PreparedView};
 use crate::d3d12x::slot_map::{self, FastMap, HandleSlot, HeldSlot};
@@ -59,9 +60,14 @@ struct Pin {
     since: u64,
 }
 
+enum Words {
+    Driver(&'static NativeDescriptors),
+    Slots(Arc<IndexedDescriptors>),
+}
+
 pub(crate) struct NativeViews {
     pub(super) ctx: &'static VkContext,
-    native: &'static NativeDescriptors,
+    from: Words,
     placeholders: Mutex<Placeholders>,
     pins: Mutex<FastMap<u64, Vec<Pin>>>,
     pins_len: AtomicUsize,
@@ -78,9 +84,17 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl NativeViews {
     pub(crate) fn new(ctx: &'static VkContext, native: &'static NativeDescriptors) -> Self {
+        Self::of(ctx, Words::Driver(native))
+    }
+
+    pub(crate) fn numbered(ctx: &'static VkContext, slots: Arc<IndexedDescriptors>) -> Self {
+        Self::of(ctx, Words::Slots(slots))
+    }
+
+    fn of(ctx: &'static VkContext, from: Words) -> Self {
         Self {
             ctx,
-            native,
+            from,
             placeholders: Mutex::new(Placeholders::default()),
             pins: Mutex::new(FastMap::default()),
             pins_len: AtomicUsize::new(0),
@@ -93,7 +107,19 @@ impl NativeViews {
     }
 
     pub(super) fn words(&self, view: VkImageView) -> Option<[u32; 8]> {
-        self.native.sampled_image_tsharp(view)
+        match &self.from {
+            Words::Driver(native) => native.sampled_image_tsharp(view),
+            Words::Slots(_) => None,
+        }
+    }
+
+    pub(super) fn slotted(&self, made: PreparedView, key: &ImageViewKey, extent: [u32; 3]) -> Option<PreparedView> {
+        let Words::Slots(slots) = &self.from else {
+            return Some(made);
+        };
+        let format = dxgi_format_info(key.dxgi_format).map_or(0, |f| f.vk_format);
+        let words = slots.sampled_image_slot(made.view, *key, format, 1, extent)?.slot;
+        Some(PreparedView { words: Some(words), ..made })
     }
 
     pub(super) fn apply(&self, handle: u64, sources: &[Source], live: Option<&Entry>) -> usize {
@@ -122,7 +148,7 @@ impl NativeViews {
         let mut done = 0;
         for old in holders {
             let at = old.at;
-            let slot = now.map_or([0; 8], |s| s.words);
+            let slot = now.map_or_else(null_words, |s| s.words);
             let wrote = slot_map::rewrite_handle_slot(
                 old,
                 now,
@@ -134,7 +160,7 @@ impl NativeViews {
                 continue;
             }
             done += 1;
-            if crate::d3d12x::bindless_split::mirrored() {
+            if crate::d3d12x::bindless_split::followed() {
                 crate::d3d12x::bindless_split::mark_dirty_slot(at);
             } else {
                 self.count(UNMIRRORED, 1);
@@ -249,6 +275,10 @@ impl NativeViews {
     }
 
     pub(super) fn placeholder(&self, key: &ImageViewKey) -> Option<PreparedView> {
+        if let Words::Slots(slots) = &self.from {
+            let format = dxgi_format_info(key.dxgi_format).map_or(0, |f| f.vk_format);
+            return Some(PreparedView { view: slots.placeholder(*key, format, 1)?, words: None });
+        }
         let reuse_key = PlaceholderKey::from_view_key(key);
         let view = {
             let mut placeholders = locked(&self.placeholders);
@@ -276,6 +306,10 @@ impl NativeViews {
     }
 
     pub(super) fn recycle(&self, prepared: PreparedView) -> bool {
+        if let Words::Slots(slots) = &self.from {
+            slots.unregister_image_view(prepared.view);
+            return false;
+        }
         let mut placeholders = locked(&self.placeholders);
         placeholders.shared.contains(&prepared.view) || placeholders.recycle(prepared)
     }

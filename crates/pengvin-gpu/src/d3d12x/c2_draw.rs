@@ -54,6 +54,7 @@ fn c2_attachment(
         height: side,
         twin: None,
         shared_shadow: false,
+        tested_in_twin: false,
         stencil_twin: None,
         packed4: None,
         ..atlas
@@ -105,7 +106,7 @@ impl CommandList {
     ) {
         // Record even the first clear through this list's regular pending-clear path.
         // Another list may select the same attachment before this one is submitted.
-        barriers::full_barrier(self.cmd);
+        self.private_barrier();
         if clear_attachment(self, private, true, VK_IMAGE_ASPECT_DEPTH_BIT, value, mapped) {
             let side = private.width;
             if side == 8192
@@ -124,7 +125,16 @@ impl CommandList {
             FIRST[cascade(side)]
                 .call_once(|| tracing::info!(side, ?mapped, "shadow private clear"));
         }
-        barriers::full_barrier(self.cmd);
+        self.private_barrier();
+    }
+
+    fn private_barrier(&mut self) {
+        if self.planned() {
+            self.stray();
+            self.full_ask();
+        } else {
+            barriers::full_barrier(self.cmd);
+        }
     }
 
     fn c2_draw_target(&self) -> Option<BoundAttachment> {

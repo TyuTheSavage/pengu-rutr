@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use crate::d3d12x::sync;
 use crate::host_rt::gone::Holds;
@@ -61,8 +62,13 @@ pub(crate) trait Card {
 enum Step<S, T> {
     Built(u64, S),
     Unbuilt(u64),
-    Tlas(u64, T, u64),
+    Tlas(u64, T, u64, Weak<Named>),
+    Sent(Arc<AtomicBool>),
 }
+
+/// The snapshot a top tree's instances were resolved from, 0 before its list is submitted. What stood in it is kept as long as this is.
+#[derive(Default)]
+pub(crate) struct Named(AtomicU64);
 
 struct Recording<S, T> {
     turn: u64,
@@ -305,17 +311,18 @@ impl<S: Structure> FillCache<S> {
         }
     }
 
-    fn collect<T>(&mut self, pending: &[Entry<T>], dropped: &mut Vec<S>) {
+    fn collect<T>(&mut self, pending: &[Entry<T>], tops: &[Weak<Named>], dropped: &mut Vec<S>) {
         if self.retired.is_empty() {
             return;
         }
-        if pending.is_empty() {
+        if pending.is_empty() && tops.is_empty() {
             dropped.extend(self.retired.drain(..).map(|(old, _)| old.structure));
             return;
         }
         let active = &mut self.active;
         active.clear();
         active.extend(pending.iter().map(|e| e.resolved));
+        active.extend(tops.iter().filter_map(|top| Some(top.upgrade()?.0.load(Ordering::Relaxed))));
         active.sort_unstable();
         let mut i = 0;
         while i < self.retired.len() {
@@ -383,6 +390,8 @@ impl<S: Structure> FillCache<S> {
 /// A table is filled at submission with BLASes submitted before it and those recorded earlier in its own submission.
 pub(crate) struct Ledger<S, T> {
     pending: Vec<Entry<T>>,
+    /// The top trees that keep what they name: rays reach it through them long after their build.
+    tops: Vec<Weak<Named>>,
     left: BTreeMap<u64, S>,
     recorded: HashMap<VkCommandBuffer, Recording<S, T>>,
     unplaced: u64,
@@ -396,6 +405,7 @@ impl<S, T> Default for Ledger<S, T> {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
+            tops: Vec::new(),
             left: BTreeMap::new(),
             recorded: HashMap::new(),
             unplaced: 0,
@@ -405,6 +415,13 @@ impl<S, T> Default for Ledger<S, T> {
             clock: 0,
         }
     }
+}
+
+fn named(top: &Weak<Named>, resolved: u64) -> u64 {
+    if let Some(top) = top.upgrade() {
+        top.0.store(resolved, Ordering::Relaxed);
+    }
+    resolved
 }
 
 fn ended<S: Structure>(left: &mut BTreeMap<u64, S>, va: u64, old: &S, dead: &mut Vec<S>) {
@@ -435,6 +452,14 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             self.cache.built(va, &s, &mut self.left, &mut self.dead);
         }
         recorded
+    }
+
+    /// Sets `sent` once the list is submitted.
+    pub(super) fn when_sent(&mut self, cmd: VkCommandBuffer, turn: u64, sent: Arc<AtomicBool>) {
+        if turn != 0 {
+            return self.note(cmd, turn, Step::Sent(sent));
+        }
+        sent.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn unbuilt(&mut self, cmd: VkCommandBuffer, turn: u64, va: u64) {
@@ -470,6 +495,25 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         self.cache.visible.len()
     }
 
+    pub(super) fn standing(&self, cmd: VkCommandBuffer, turn: u64) -> impl Fn(u64) -> bool + '_ {
+        let mut own = HashMap::new();
+        if let Some(r) = self.recorded.get(&cmd).filter(|r| turn != 0 && r.turn == turn) {
+            for step in &r.steps {
+                match step {
+                    Step::Built(va, _) => own.insert(*va, true),
+                    Step::Unbuilt(va) => own.insert(*va, false),
+                    Step::Tlas(..) | Step::Sent(_) => None,
+                };
+            }
+        }
+        let cache = &self.cache;
+        move |va| {
+            own.get(&va).copied().unwrap_or_else(|| {
+                if cache.valid { remap_row(&cache.slots, va).is_some() } else { cache.visible.contains_key(&va) }
+            })
+        }
+    }
+
     pub(crate) fn restamp(&mut self, va: u64, s: &S) {
         if self.cache.has(va, s)
             && let Some(r) = self.cache.visible.get_mut(&va)
@@ -482,19 +526,26 @@ impl<S: Structure, T: Table> Ledger<S, T> {
 
     pub(super) fn previous_tlas(&self, cmd: VkCommandBuffer, turn: u64) -> Option<&T> {
         let r = self.recorded.get(&cmd)?;
-        match r.steps.last()? {
-            Step::Tlas(_, table, _) if turn != 0 && r.turn == turn => Some(table),
+        match r.steps.iter().rfind(|step| !matches!(step, Step::Sent(_)))? {
+            Step::Tlas(_, table, ..) if turn != 0 && r.turn == turn => Some(table),
             _ => None,
         }
     }
 
     /// Called once nothing in the build's recording can fail; the table is filled at submission and holds what it resolves until it ran.
-    pub(crate) fn tlas(&mut self, cmd: VkCommandBuffer, turn: u64, tlas_va: u64, table: T) {
+    pub(crate) fn tlas(&mut self, cmd: VkCommandBuffer, turn: u64, tlas_va: u64, table: T, top: Option<&Arc<Named>>) {
         let recorded = self.tick();
+        let top = top.map_or_else(Weak::new, |top| {
+            let top = Arc::downgrade(top);
+            if !self.tops.iter().any(|kept| kept.ptr_eq(&top)) {
+                self.tops.push(Weak::clone(&top));
+            }
+            top
+        });
         if turn != 0 {
-            return self.note(cmd, turn, Step::Tlas(tlas_va, table, recorded));
+            return self.note(cmd, turn, Step::Tlas(tlas_va, table, recorded, top));
         }
-        let resolved = self.cache.fill(&self.left, &mut self.unplaced, &table);
+        let resolved = named(&top, self.cache.fill(&self.left, &mut self.unplaced, &table));
         self.pending.push(Entry {
             tlas_va,
             cmd,
@@ -548,6 +599,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
     ) {
         let Self {
             pending,
+            tops: _,
             left,
             recorded,
             unplaced,
@@ -568,7 +620,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                 match step {
                     Step::Built(va, s) => cache.built(*va, s, left, dead),
                     Step::Unbuilt(va) => cache.unbuilt(*va, left, dead),
-                    Step::Tlas(tlas_va, table, at_recording) => {
+                    Step::Sent(sent) => sent.store(true, Ordering::Relaxed),
+                    Step::Tlas(tlas_va, table, at_recording, top) => {
                         match pending.iter_mut().find(|e| e.recorded == *at_recording) {
                             // Sent again while the card may still read the table: it stays as
                             // it is, and this execution counts into the same tail, read after it.
@@ -579,7 +632,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                                 // The last execution finished and was not collected yet: its
                                 // tail is read now, before the fill zeroes it.
                                 read.push(e.tail());
-                                e.resolved = cache.fill(left, unplaced, table);
+                                e.resolved = named(top, cache.fill(left, unplaced, table));
                                 e.readers = readers;
                                 *clock += 1;
                                 e.filled = *clock;
@@ -593,7 +646,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
                                     cmd,
                                     turn: r.turn,
                                     table: table.clone(),
-                                    resolved: cache.fill(left, unplaced, table),
+                                    resolved: named(top, cache.fill(left, unplaced, table)),
                                     readers,
                                     recorded: *at_recording,
                                     filled: *clock,
@@ -639,7 +692,8 @@ impl<S: Structure, T: Table> Ledger<S, T> {
             read.push(e.tail());
             tables.push(e.table);
         }
-        self.cache.collect(&self.pending, &mut dropped);
+        self.tops.retain(|top| top.strong_count() > 0);
+        self.cache.collect(&self.pending, &self.tops, &mut dropped);
         (read, tables, dropped)
     }
 
@@ -796,7 +850,7 @@ mod tests {
         let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
         let table = Fake::default();
         let pinned = table.clone();
-        ledger.tlas(CMD, 1, TLAS, table.clone());
+        ledger.tlas(CMD, 1, TLAS, table.clone(), None);
         drop(pinned);
         let mut card = Done::default();
         card.rec(CMD, 1);
@@ -818,7 +872,7 @@ mod tests {
         let blas = Arc::new(0x1_0000_0000u64);
         let freed = Arc::downgrade(&blas);
         ledger.built(CMD, 0, 0x1_0000_0000, Arc::clone(&blas));
-        ledger.tlas(CMD, 1, TLAS, Fake::default());
+        ledger.tlas(CMD, 1, TLAS, Fake::default(), None);
         let mut card = Done::default();
         card.rec(CMD, 1);
         ledger.submitting(0, &[CMD], 1, &card);
@@ -844,7 +898,7 @@ mod tests {
     fn a_blas_recorded_after_the_tlas_but_submitted_before_it_is_in_its_table() {
         let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
         let table = Fake::default();
-        ledger.tlas(LIST_A, 1, TLAS, table.clone());
+        ledger.tlas(LIST_A, 1, TLAS, table.clone(), None);
         ledger.built(LIST_B, 2, X, blas(X));
         let mut card = Done::default();
         card.rec(LIST_A, 1).rec(LIST_B, 2);
@@ -858,7 +912,7 @@ mod tests {
         let mut ledger: Ledger<Arc<u64>, Fake> = Ledger::default();
         let table = Fake::default();
         ledger.built(LIST_B, 1, X, blas(X));
-        ledger.tlas(LIST_A, 2, TLAS, table.clone());
+        ledger.tlas(LIST_A, 2, TLAS, table.clone(), None);
         let mut card = Done::default();
         card.rec(LIST_B, 1).rec(LIST_A, 2);
         ledger.submitting(0, &[LIST_A], 1, &card);
@@ -875,7 +929,7 @@ mod tests {
         ledger.built(LIST_B, 1, Y, blas(Y));
         ledger.submitting(0, &[LIST_B], 1, &card);
         let table = Fake::default();
-        ledger.tlas(LIST_A, 2, TLAS, table.clone());
+        ledger.tlas(LIST_A, 2, TLAS, table.clone(), None);
         ledger.freed(X, 1);
         ledger.unbuilt(LIST_B, 3, Y);
         card.rec(LIST_B, 3);

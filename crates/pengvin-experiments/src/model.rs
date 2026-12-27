@@ -1,6 +1,7 @@
 use crate::study::{DispatchPlan, Metric, Phase, Precompile, Scalar};
 use anyhow::{Result, ensure};
 use pengvin_core::measurement::Readings;
+use pengvin_core::mesa::Driver;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -10,7 +11,9 @@ pub const BUILD_DETAILS: u16 = 5;
 pub const SHADER_DETAILS: u16 = 6;
 pub const RUSH_HOUR: u16 = 7;
 pub const FULL_RUSH_HOUR: u16 = 8;
-pub const PROTOCOL: u16 = FULL_RUSH_HOUR;
+pub const UDEV_SOURCES: u16 = 9;
+pub const NVK_BUILDS: u16 = 10;
+pub const PROTOCOL: u16 = NVK_BUILDS;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
@@ -42,6 +45,16 @@ pub enum Vendor {
     Other,
 }
 
+impl Vendor {
+    /// Whose cards a Mesa driver runs.
+    pub fn of(driver: Driver) -> Self {
+        match driver {
+            Driver::Radv => Self::Amd,
+            Driver::Nvk => Self::Nvidia,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 #[derive(PartialOrd, Ord)]
@@ -49,9 +62,19 @@ pub enum Architecture {
     Rdna2,
     Rdna3,
     Rdna4,
+    Turing,
     Ampere,
     Ada,
     Blackwell,
+}
+
+impl Architecture {
+    pub fn vendor(self) -> Vendor {
+        match self {
+            Self::Rdna2 | Self::Rdna3 | Self::Rdna4 => Vendor::Amd,
+            Self::Turing | Self::Ampere | Self::Ada | Self::Blackwell => Vendor::Nvidia,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -106,6 +129,11 @@ pub struct Hardware {
 impl Target {
     pub fn allows(&self, peer: &str) -> bool {
         self.machines.is_empty() || self.machines.iter().any(|m| m == peer)
+    }
+    /// The vendor this is limited to, by name or by its architectures.
+    pub fn only(&self) -> Option<Vendor> {
+        let mut vendors = self.architectures.iter().map(|architecture| architecture.vendor());
+        self.vendor.or_else(|| vendors.next().filter(|first| vendors.all(|vendor| vendor == *first)))
     }
     pub fn matches(&self, hw: &Hardware) -> bool {
         self.vendor.is_none_or(|v| v == hw.vendor)
@@ -373,8 +401,9 @@ pub enum Policy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub radv: Option<crate::radv::Plan>,
+    /// The driver built from each setup's Mesa patch. Its name in the files is from when that was always RADV.
+    #[serde(rename = "radv", skip_serializing_if = "Option::is_none")]
+    pub mesa: Option<crate::mesa::Plan>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub configuration: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -399,7 +428,7 @@ impl Default for Settings {
         Self {
             preset: None,
             resolution: None,
-            radv: None,
+            mesa: None,
             configuration: false,
             shots: vec![],
             points: vec![],
@@ -542,10 +571,17 @@ impl Experiment {
             self.save.as_deref() == seeded.then_some(crate::save::ID),
             "unsupported benchmark save or protocol"
         );
-        if let Some(plan) = &s.radv {
+        if let Some(plan) = &s.mesa {
             ensure!(
-                self.target.vendor == Some(Vendor::Amd) && plan.valid(self.plan.variants.len()),
-                "invalid RADV study"
+                self.target.vendor == Some(Vendor::of(plan.driver)) && plan.valid(self.plan.variants.len()),
+                "invalid {} study",
+                plan.driver.name()
+            );
+            ensure!(
+                self.min_protocol >= plan.protocol(),
+                "a comparison of {} builds requires protocol {}",
+                plan.driver.name(),
+                plan.protocol()
             );
         }
         ensure!(
@@ -692,8 +728,9 @@ impl Experiment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radv: Option<String>,
+    /// The recipe of the driver this PC can build, which also says which driver that is.
+    #[serde(rename = "radv", default, skip_serializing_if = "Option::is_none")]
+    pub mesa: Option<String>,
     pub protocol: u16,
     pub hardware: Hardware,
     pub bases: Vec<String>,
@@ -736,7 +773,7 @@ impl Capabilities {
         );
         ensure!(
             PROTOCOLS.contains(&self.protocol)
-                && self.radv.as_ref().is_none_or(|r| hex(r, 64))
+                && self.mesa.as_ref().is_none_or(|r| hex(r, 64))
                 && self.bases.len() <= Self::BASE_LIMIT
                 && self.bases.iter().chain(&self.cached).all(|b| hex(b, 40))
                 && self.cached.len() <= 32
@@ -765,9 +802,9 @@ impl Capabilities {
         self.protocol >= exp.min_protocol
             && exp
                 .settings
-                .radv
+                .mesa
                 .as_ref()
-                .is_none_or(|r| self.radv.as_ref() == Some(&r.recipe))
+                .is_none_or(|r| self.mesa.as_ref() == Some(&r.recipe))
             && exp.target.matches(&self.hardware)
     }
     pub fn matches(&self, listing: &Listing) -> bool {
@@ -838,7 +875,7 @@ impl Stage {
             Self::Reserving => "Reserving a spot",
             Self::Downloading => "Downloading changes",
             Self::Building => "Building PengVIn",
-            Self::BuildingDriver => "Building RADV",
+            Self::BuildingDriver => "Building the graphics driver",
             Self::PreparingShaders => "Preparing shaders",
             Self::Benchmarking => "Running benchmark",
             Self::Uploading => "Sending results",
@@ -939,8 +976,8 @@ pub struct Effective {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radv_binary: Option<String>,
+    #[serde(rename = "radv_binary", default, skip_serializing_if = "Option::is_none")]
+    pub driver_binary: Option<String>,
     #[serde(default, skip_serializing_if = "Readings::is_empty")]
     pub readings: Readings,
     #[serde(default)]
@@ -1079,7 +1116,7 @@ impl Failure {
         match self {
             Self::Source => "Source unavailable",
             Self::Build => "Build failed",
-            Self::Driver => "RADV build failed",
+            Self::Driver => "Graphics driver build failed",
             Self::Shaders => "Shader preparation failed",
             Self::Benchmark => "Benchmark failed",
             Self::Incomplete => "Route or capture incomplete",
@@ -1246,6 +1283,22 @@ impl Execution {
 
     pub fn measured_ms(&self) -> u64 {
         self.measurements.iter().map(|m| m.measured_ms).sum()
+    }
+
+    /// True when the failure was a transient network drop or timeout while downloading
+    /// experiment payloads, rather than a local disk/setup error.
+    pub fn transient_download(&self) -> bool {
+        matches!(self.failure, Some(Failure::Source))
+            && !self.gpu_failed()
+            && self.stopped.as_ref().is_some_and(|s| {
+                s.stage == Stage::Downloading
+                    && s.reason.as_deref().is_some_and(|r| {
+                        r.starts_with("Download interrupted after ")
+                            || r == "The download reached its 90-second limit"
+                            || r == "The connection dropped during download"
+                            || r.starts_with("The host closed the connection during download")
+                    })
+            })
     }
 
     pub fn pass_mismatch(&self, exp: &Experiment, pass: usize) -> Option<([u32; 2], [u32; 2])> {
@@ -1451,7 +1504,7 @@ impl Execution {
             let variant = if warm { i } else { order[i] };
             ensure!(
                 p.variant == variant
-                    && match (&s.radv, &p.radv_binary) {
+                    && match (&s.mesa, &p.driver_binary) {
                         (Some(_), Some(h)) => hex(h, 64),
                         (None, None) => true,
                         _ => false,

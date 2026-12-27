@@ -12,6 +12,7 @@ const UFFD_API: u64 = 0xAA;
 const UFFD_FEATURE_SIGBUS: u64 = 1 << 7;
 const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
 const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1;
 const IS_WPALLOWED: u64 = 1;
@@ -39,6 +40,15 @@ struct UffdioWriteprotect {
     start: u64,
     len: u64,
     mode: u64,
+}
+
+#[repr(C)]
+struct UffdioCopy {
+    dst: u64,
+    src: u64,
+    len: u64,
+    mode: u64,
+    copied: i64,
 }
 
 #[repr(C)]
@@ -74,6 +84,7 @@ const fn iowr<T>(kind: u8, nr: u8) -> libc::c_ulong {
 
 const UFFDIO_API: libc::c_ulong = iowr::<UffdioApi>(0xAA, 0x3F);
 const UFFDIO_REGISTER: libc::c_ulong = iowr::<UffdioRegister>(0xAA, 0x00);
+const UFFDIO_COPY: libc::c_ulong = iowr::<UffdioCopy>(0xAA, 0x03);
 const UFFDIO_WRITEPROTECT: libc::c_ulong = iowr::<UffdioWriteprotect>(0xAA, 0x06);
 const PAGEMAP_SCAN: libc::c_ulong = iowr::<PmScanArg>(b'f', 16);
 
@@ -195,6 +206,50 @@ pub fn signalled_write(at: usize, end: usize, away: bool) -> bool {
     let uffd = SIGNALLED.load(Ordering::Acquire);
     // SAFETY: SIGNALLED keeps the descriptor open, and arg is writable with the layout this ioctl expects.
     uffd >= 0 && unsafe { libc::ioctl(uffd, UFFDIO_WRITEPROTECT, &mut arg) } == 0
+}
+
+static FILLED: AtomicI32 = AtomicI32::new(-1);
+
+/// The userfaultfd whose missing pages the thread that touches them fills, on `SIGBUS`. Kept open for the life of the
+/// process.
+pub fn filled() -> io::Result<()> {
+    static OPENED: OnceLock<Result<(), i32>> = OnceLock::new();
+    OPENED
+        .get_or_init(|| {
+            FILLED.store(userfaultfd(UFFD_FEATURE_SIGBUS)?.into_raw_fd(), Ordering::Release);
+            Ok(())
+        })
+        .map_err(io::Error::from_raw_os_error)
+}
+
+/// Has a touch of a missing page of `[at, at + len)` be a `SIGBUS`, for [`fill`].
+pub fn fill_missing(at: usize, len: usize) -> io::Result<()> {
+    let mut arg = UffdioRegister {
+        start: at as u64,
+        len: len as u64,
+        mode: UFFDIO_REGISTER_MODE_MISSING,
+        ioctls: 0,
+    };
+    // SAFETY: the argument is the struct the request names.
+    if unsafe { libc::ioctl(FILLED.load(Ordering::Acquire), UFFDIO_REGISTER, &mut arg) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Puts a copy of the page at `from` at `at`, all at once. True as well where the touch is to be tried again: another
+/// thread filled it, or its mapping is changing.
+pub fn fill(at: usize, from: usize) -> bool {
+    let mut arg = UffdioCopy {
+        dst: at as u64,
+        src: from as u64,
+        len: PAGE as u64,
+        mode: 0,
+        copied: 0,
+    };
+    // SAFETY: the argument is the struct the request names, and `from` is a page the caller holds.
+    let done = unsafe { libc::ioctl(FILLED.load(Ordering::Acquire), UFFDIO_COPY, &mut arg) };
+    done == 0 || matches!(errno(), libc::EEXIST | libc::EAGAIN | libc::ENOENT)
 }
 
 fn scan(

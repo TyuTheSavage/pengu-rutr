@@ -63,6 +63,7 @@ fn a_store(bytes: usize, grain: usize, whole: bool) -> Store {
             .collect(),
         whole,
         window: true,
+        homed: false,
     })
     .unwrap()
 }

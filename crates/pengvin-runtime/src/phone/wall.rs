@@ -82,6 +82,12 @@ pub(super) fn title_key(t: Title, home: Home) -> Option<u64> {
     }
 }
 
+/// Whether the player's own is to go over what is behind the grid of `home` now.
+pub(super) fn covers(t: Title, home: Home) -> bool {
+    let now = t.background(home);
+    wall().choice.is_some() && now.is_some_and(|now| !picture::is_ours(now))
+}
+
 /// Whether [`show`] has something to do.
 pub(super) fn changed() -> bool {
     CHANGED.load(Ordering::Acquire)

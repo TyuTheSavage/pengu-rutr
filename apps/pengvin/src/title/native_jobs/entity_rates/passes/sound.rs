@@ -1,5 +1,5 @@
 use super::super::same;
-use super::{Turn, at};
+use super::{BASE, Turn, at};
 use pengvin_loader::replace::{Call, ReplaceError, patch_group, replace_all};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
@@ -7,10 +7,33 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static PACE: Turn = Turn::new(1);
 
+const GAME_CLOCK: usize = 0xabb_ef40;
 const GAME_STEP: usize = 0xabb_ef4c;
 const GAME_MILLISECONDS: usize = 0xabb_ef50;
 const GAME_RATE: usize = 0xabb_ef54;
 const REAL_STEP: usize = 0xa94_3794;
+
+const SCRIPT_SOUNDS: usize = 0xaa4_e820;
+const SCRIPT_SOUND_SIZE: usize = 0xa0;
+const SCRIPT_SOUND_COUNT: usize = 100;
+const SCRIPT_SOUND_NAME: usize = 0x10;
+const SCRIPT_SOUND_ASKED: usize = 0x89;
+const SCRIPT_SOUND_ASKED_AT: usize = 0x90;
+const SCRIPT_SOUND_STARTS_WITHIN: u32 = 1000;
+const SCRIPT_SET_SOUNDS: usize = 0xaa5_2808;
+const SCRIPT_SET_SOUND_SIZE: usize = 0x80;
+const SCRIPT_SET_SOUND_COUNT: usize = 16;
+const SCRIPT_SET_SOUND_VOICE: usize = 0x28;
+const SCRIPT_SET_SOUND_ASKED: usize = 0x79;
+const SCRIPT_SET_SOUND_STOPPED: usize = 0x7b;
+const SCRIPT_ITEMS: usize = 0xaa5_3888;
+const SCRIPT_ITEM_SIZE: usize = 0x60;
+const SCRIPT_ITEM_COUNT: usize = 32;
+const SCRIPT_ITEM_ASKED: std::ops::RangeInclusive<usize> = 0x31..=0x36;
+const SCRIPT_ITEM_ACTIVE: usize = 0x38;
+const SCRIPT_ITEM_ASSET: usize = 0x18;
+const SCRIPT_ASSET_KIND: usize = 0x28;
+const SCRIPT_ASSET_MIX: u32 = 6;
 
 const STEP: usize = 0;
 const MILLISECONDS: usize = 4;
@@ -41,6 +64,7 @@ struct Title {
     start: unsafe extern "win64" fn(),
     direct: unsafe extern "win64" fn(u32),
     state: unsafe extern "win64" fn(*mut f32),
+    playing: unsafe extern "win64" fn(*const u8) -> bool,
     signals: [unsafe extern "win64" fn(*mut u8); 3],
 }
 
@@ -82,11 +106,46 @@ fn pay(clock: &Clock) {
         .store((whole - now).max(0.0).to_bits(), Ordering::Release);
 }
 
+unsafe fn script_sound_busy(title: &Title) -> bool {
+    let now = unsafe { at::<u32>(GAME_CLOCK) };
+    let set = |at_byte| unsafe { at::<u8>(at_byte) == 1 };
+    let banked = |sound| unsafe {
+        let sound = SCRIPT_SOUNDS + sound * SCRIPT_SOUND_SIZE;
+        let asked_at = at::<u32>(sound + SCRIPT_SOUND_ASKED_AT);
+        at::<u32>(sound + SCRIPT_SOUND_NAME) != 0
+            && (set(sound + SCRIPT_SOUND_ASKED)
+                || asked_at != 0 && now.wrapping_sub(asked_at) < SCRIPT_SOUND_STARTS_WITHIN
+                || (title.playing)((BASE.get().unwrap() + sound) as *const u8))
+    };
+    let from_set = |sound| unsafe {
+        let sound = SCRIPT_SET_SOUNDS + sound * SCRIPT_SET_SOUND_SIZE;
+        at::<usize>(sound + SCRIPT_SET_SOUND_VOICE) != 0
+            || set(sound + SCRIPT_SET_SOUND_ASKED)
+            || set(sound + SCRIPT_SET_SOUND_STOPPED)
+    };
+    let sounds = |item| unsafe {
+        let asset = at::<*const u8>(item + SCRIPT_ITEM_ASSET);
+        !asset.is_null()
+            && asset.add(SCRIPT_ASSET_KIND).cast::<u32>().read_volatile() != SCRIPT_ASSET_MIX
+    };
+    let item = |item| {
+        let item = SCRIPT_ITEMS + item * SCRIPT_ITEM_SIZE;
+        SCRIPT_ITEM_ASKED.into_iter().any(|asked| set(item + asked))
+            || set(item + SCRIPT_ITEM_ACTIVE) && sounds(item)
+    };
+    (0..SCRIPT_SOUND_COUNT).any(banked)
+        || (0..SCRIPT_SET_SOUND_COUNT).any(from_set)
+        || (0..SCRIPT_ITEM_COUNT).any(item)
+}
+
 unsafe extern "win64" fn start() {
     let title = SOUND_TITLE.get().unwrap();
     owe();
-    let ran =
-        unsafe { PACE.due() | (at::<f32>(GAME_STEP) <= 0.0) } || !OWN_CLOCK.load(Ordering::Relaxed);
+    let ran = unsafe {
+        PACE.due() | (at::<f32>(GAME_STEP) <= 0.0)
+            || !OWN_CLOCK.load(Ordering::Relaxed)
+            || script_sound_busy(title)
+    };
     RUNNING.store(ran, Ordering::Release);
     if ran {
         pay(clock(title));
@@ -209,6 +268,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         0x274_2050,
         0x274_2066,
         "5bfca02b5fdb3be3c7195b7a06cfedd86f767e8e216ad4b0ca863efb7dbbac15",
+    ) && same(
+        0x586_25c0,
+        0x586_261f,
+        "2c2cc43569bfd7187213a2761cf171309e3ade9ee091b1bad35d250381a41e4a",
     );
     let clock = known
         .then(|| {
@@ -232,6 +295,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
             direct: std::mem::transmute::<usize, unsafe extern "win64" fn(u32)>(base + 0x242_fbf0),
             state: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut f32)>(
                 base + 0x53e_bea0,
+            ),
+            playing: std::mem::transmute::<usize, unsafe extern "win64" fn(*const u8) -> bool>(
+                base + 0x586_25c0,
             ),
             signals: [0x54_7b00, 0x274_2050, 0x67_ec50].map(|at| {
                 std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u8)>(base + at)

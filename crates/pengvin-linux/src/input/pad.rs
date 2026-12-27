@@ -189,6 +189,17 @@ pub struct SteamClient {
 }
 
 pub fn steam_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
+    steam_interfaces(dev, sys, false).0
+}
+
+pub(super) fn steam_grip_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
+    steam_interfaces(dev, sys, true).0
+}
+
+// Steam Input can leave the physical controller on hid-generic. Notice it
+// during the normal scan without opening a device or reading its descriptor.
+pub(super) fn steam_interfaces(dev: &Path, sys: &Path, grips: bool) -> (Vec<SteamClient>, bool) {
+    let mut has_grips = false;
     let mut clients: Vec<SteamClient> = fs::read_dir(sys.join("class/hidraw"))
         .into_iter()
         .flatten()
@@ -201,11 +212,25 @@ pub fn steam_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
                 .find_map(|line| line.strip_prefix("MODALIAS=hid:b"))
                 .and_then(|alias| alias.get(5..9))
                 .and_then(|group| u16::from_str_radix(group, 16).ok());
-            if group != Some(HID_GROUP_STEAM) {
+            let (bus, vendor, product) = parse_hid_id(&uevent)?;
+            if Kind::of(vendor, product) != Kind::SteamController2026 {
                 return None;
             }
-            let (bus, vendor, product) = parse_hid_id(&uevent)?;
-            (Kind::of(vendor, product) == Kind::SteamController2026).then(|| SteamClient {
+            let supported = bus == BUS_USB && matches!(product, 0x1302 | 0x1304 | 0x1305);
+            has_grips |= supported;
+            if grips {
+                // A Puck also has a management interface. Only the controller slots
+                // advertise the PCM output report. Leave Steam's input driver alone.
+                if !supported
+                    || !(group == Some(HID_GROUP_STEAM) || uevent.lines().any(|s| s == "DRIVER=hid-generic"))
+                    || !fs::read(hid.join("report_descriptor")).ok()?.windows(2).any(|w| w == [0x85, 0x88])
+                {
+                    return None;
+                }
+            } else if group != Some(HID_GROUP_STEAM) {
+                return None;
+            }
+            Some(SteamClient {
                 node: dev.join(entry.file_name()),
                 bus,
                 vendor,
@@ -214,7 +239,7 @@ pub fn steam_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
         })
         .collect();
     clients.sort_by(|a, b| a.node.cmp(&b.node));
-    clients
+    (clients, has_grips)
 }
 
 pub fn scan(dev: &Path, sys: &Path) -> Vec<Found> {

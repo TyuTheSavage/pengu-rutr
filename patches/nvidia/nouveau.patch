@@ -98,19 +98,17 @@ diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouv
  	struct nouveau_drm_tile *new_tile = NULL;
  	int ret = 0;
 
-@@ -1160,11 +1183,30 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+@@ -1160,11 +1183,28 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
  			return ret;
  	}
 
 +	/* Let whatever still uses the old memory finish before its mappings
-+	 * change below: a running job would fault on them.
++	 * change below: a running job would fault on them. Nothing uses a new
++	 * BO yet, but a NO_SHARE one carries the fences of every job in its VM,
++	 * so it waits only for the moves that may still be copying out of the
++	 * memory it was given, even when it is placed without waiting.
 +	 */
 +	if (!old_reg) {
-+		/* Nothing uses a new BO yet, but a NO_SHARE one carries the
-+		 * fences of every job in its VM. Only wait for pending moves,
-+		 * which may still be copying out of the memory it was given.
-+		 * That holds for one placed without waiting as well.
-+		 */
 +		long left = dma_resv_wait_timeout(bo->base.resv,
 +						  DMA_RESV_USAGE_KERNEL,
 +						  ctx->interruptible,
@@ -132,7 +130,7 @@ diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouv
 
  	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {
  		ret = nouveau_bo_vm_bind(bo, new_reg, &new_tile);
-@@ -1210,7 +1252,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+@@ -1210,7 +1250,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
  	} else
  		ret = -ENODEV;
 
@@ -141,7 +139,7 @@ diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouv
  		/* Fallback to software copy. */
  		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
  	}
-@@ -1226,6 +1268,8 @@ out_ntfy:
+@@ -1226,6 +1266,8 @@ out_ntfy:
  	if (ret) {
  		nouveau_bo_move_ntfy(bo, bo->resource);
  		drm_gpuvm_bo_gem_evict(obj, !evict);

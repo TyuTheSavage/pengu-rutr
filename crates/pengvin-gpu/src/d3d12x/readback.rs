@@ -11,15 +11,20 @@ use crate::d3d12x::backend::{
     VkBufferImageCopy2, VkCommandBuffer, VkCopyDeviceMemoryInfo,
     VkDeviceAddressRange, VkDeviceMemoryCopy, VkImage, VkImageSubresourceLayers,
     VkSemaphore, TITLE_ADDRESS,
-    VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR, VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+    VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR, VkDeviceMemoryImageCopy, VkExtent3D, VkOffset3D,
+    VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR, VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
 };
 use crate::resource::{ConsoleLinearLayout, ResourceDesc};
-use crate::vk::dlssg::capture::{Pending, capture_images};
+use crate::vk::dlssg::capture::capture_images;
 use crate::vk::ffi::{
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_ACCESS_2_HOST_READ_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
 };
 use crate::vk::NativeImage;
 use super::buffer_pool::{Pool, Pooled, Usage};
+
+mod kept;
+use kept::{COPY_CHANGED_ROWS, Kept};
 
 #[derive(Clone)]
 struct RegisteredTarget {
@@ -30,6 +35,11 @@ struct RegisteredTarget {
     layout: ConsoleLinearLayout,
     image: Weak<NativeImage>,
     direct: bool,
+    audited: u64,
+    missed: bool,
+    kept: Option<Arc<Kept>>,
+    /// See [`set_retired`].
+    retired: bool,
 }
 
 /// The title memory a readback lands in.
@@ -43,6 +53,7 @@ struct TargetCopy {
     va: u64,
     layout: ConsoleLinearLayout,
     image: Weak<NativeImage>,
+    audit: bool,
 }
 
 impl Lands for TargetCopy {
@@ -271,13 +282,41 @@ impl<T: Lands + 'static> Readbacks<T> {
         drop(ready);
         landed
     }
+
+    /// Removes every in-flight entry naming `sem` unconditionally, bypassing `take_ready`'s
+    /// per-VA FIFO blocking so dropping a test semaphore cannot leave its handle queued behind
+    /// another semaphore's entry on the same VA.
+    #[cfg(test)]
+    fn purge_semaphore(&self, sem: VkSemaphore) {
+        let serial = self.drain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = Vec::new();
+        {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < in_flight.len() {
+                if in_flight[i].sem == sem {
+                    removed.push(in_flight.remove(i).unwrap());
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for item in &removed {
+            item.staged.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !removed.is_empty() {
+            self.in_flight_count.fetch_sub(removed.len(), Ordering::Release);
+        }
+        drop(serial);
+        drop(removed);
+    }
 }
 
-type CaptureFrame = Pending<{ crate::external::capture::FrameMeta::SIZE }>;
+type Land = Box<dyn FnOnce(&[u8]) + Send>;
 
 struct Capture {
-    pending: Mutex<Option<CaptureFrame>>,
-    _buffer: Arc<()>,
+    pending: Mutex<Option<Land>>,
+    bytes: u64,
 }
 
 impl Lands for Capture {
@@ -286,7 +325,7 @@ impl Lands for Capture {
     }
 }
 
-static FRAMES: Readbacks<Capture> = Readbacks::new("upscaler frames", Usage::Readback);
+static FRAMES: Readbacks<Capture> = Readbacks::new("captured images", Usage::Readback);
 static COPIES: Readbacks<TargetCopy> = Readbacks::new("target copies", Usage::Readback);
 static VALUES: Readbacks<Vec<ValueSpan>> = Readbacks::new("value writes", Usage::Values);
 
@@ -311,6 +350,7 @@ static LAST_REPORT_AT: LazyLock<Mutex<Option<std::time::Instant>>> = LazyLock::n
 
 
 static COPIES_RECORDED: AtomicU64 = AtomicU64::new(0);
+static COPIES_STRAIGHT: AtomicU64 = AtomicU64::new(0);
 static COPIES_DRAINED: AtomicU64 = AtomicU64::new(0);
 static COPIES_SKIPPED_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 static COPIES_DISPATCH_NO_BARRIER: AtomicU64 = AtomicU64::new(0);
@@ -371,6 +411,7 @@ pub(crate) fn report() {
     tracing::info!(
         targets,
         copies_recorded = recorded,
+        copies_straight = COPIES_STRAIGHT.load(Ordering::Relaxed),
         copies_drained = drained,
         copies_skipped_unmapped = skipped,
         copies_only_from_dispatch_marking = dispatch_only,
@@ -430,6 +471,10 @@ fn register_target(
         layout,
         image: Arc::downgrade(image),
         direct,
+        audited: 0,
+        missed: false,
+        kept: None,
+        retired: false,
     };
     {
         let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,6 +510,23 @@ pub(crate) fn unregister(image: VkImage) {
     }
 }
 
+/// Marks whether a target's texture has given up its image (released or retired), though the image
+/// may still live on while earlier lists use it. A retired target is no longer returned by VA or
+/// global UAV scans, so its rows cannot overwrite a new surface at the same address; lists that
+/// already marked it still copy it.
+pub(crate) fn set_retired(image: VkImage, retired: bool) {
+    if image == 0 || TARGET_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(target) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&image) {
+        target.retired = retired;
+    }
+}
+
+pub(crate) fn retired(image: VkImage) {
+    set_retired(image, true);
+}
+
 pub(crate) fn image_for_uav_descriptor(words: &[u32; 8]) -> Option<VkImage> {
     if words.iter().all(|&w| w == 0) || TARGET_COUNT.load(Ordering::Acquire) == 0 {
         return None;
@@ -494,7 +556,7 @@ pub(crate) fn image_at_va(va: u64) -> Option<VkImage> {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     targets
         .iter()
-        .filter(|(_, t)| t.va == va && t.image.strong_count() > 0)
+        .filter(|(_, t)| t.va == va && !t.retired && t.image.strong_count() > 0)
         .max_by_key(|(_, t)| t.seq)
         .map(|(&img, _)| img)
 }
@@ -506,21 +568,120 @@ pub(crate) fn uav_targets() -> Vec<VkImage> {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     targets
         .iter()
-        .filter(|(_, t)| (t.flags & 0x4) != 0 && t.image.strong_count() > 0)
+        .filter(|(_, t)| (t.flags & 0x4) != 0 && !t.retired && t.image.strong_count() > 0)
         .map(|(&img, _)| img)
         .collect()
 }
 
+/// Whether the card may write a target's rows to the title's memory itself. Not where something else has to hear of the
+/// write: another texture there, or a copy in RAM that the title reads.
+fn written_straight(va: u64, len: u64, image: &NativeImage) -> bool {
+    crate::um::shared()
+        && crate::um::holds(va as usize, len as usize)
+        && !super::textures::fills_another(va, len, image)
+        && !pengvin_linux::mem::far::covers(va as usize, len as usize)
+}
+
+const AUDITS: usize = 2;
+
+fn audited(targets: &mut HashMap<VkImage, RegisteredTarget>, seen: &[VkImage]) -> Vec<(RegisteredTarget, Arc<NativeImage>, bool)> {
+    static TURN: AtomicU64 = AtomicU64::new(1);
+    for target in targets.values_mut() {
+        if !target.retired && !target.missed && target.kept.as_ref().is_some_and(|kept| kept.told()) {
+            unrecognized(target);
+        }
+    }
+    let mut due: Vec<_> = targets
+        .iter()
+        .filter(|(image, t)| t.flags & 0x4 != 0 && !t.retired && !seen.contains(image) && t.image.strong_count() > 0)
+        .map(|(&image, t)| (!t.missed, t.audited, image))
+        .collect();
+    due.sort_unstable();
+    let missed = due.iter().take_while(|d| !d.0).count();
+    due.truncate(missed + AUDITS);
+    due.into_iter()
+        .filter_map(|(audit, _, image)| {
+            let target = targets.get_mut(&image)?;
+            let known = std::mem::replace(&mut target.audited, TURN.fetch_add(1, Ordering::Relaxed)) != 0;
+            Some((target.clone(), target.image.upgrade()?, audit && known))
+        })
+        .collect()
+}
+
+fn check_audit(copy: &TargetCopy, src: &[u8]) {
+    let total = copy.layout.copy_bytes as usize;
+    let Ok(pinned) = pengvin_linux::mem::pin(copy.va as usize, total, pengvin_linux::mem::Access::Read) else {
+        return;
+    };
+    let held = unsafe { std::slice::from_raw_parts(copy.va as *const u8, total) };
+    let row = copy.layout.width as usize * copy.layout.element_bytes as usize;
+    let pitch = copy.layout.pitch_bytes as usize;
+    let same = (0..copy.layout.height as usize).map(|y| y * pitch).all(|at| held[at..at + row] == src[at..at + row]);
+    drop(pinned);
+    if same {
+        return;
+    }
+    let Some(image) = copy.image.upgrade() else { return };
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(target) = targets.get_mut(&image.image)
+        && !target.missed
+    {
+        unrecognized(target);
+    }
+}
+
+fn unrecognized(target: &mut RegisteredTarget) {
+    target.missed = true;
+    tracing::warn!(
+        va = format_args!("{:#x}", target.va),
+        width = target.layout.width,
+        height = target.layout.height,
+        format = target.format,
+        "a linear target changed without a write its lists showed: it is copied back at every barrier from now on"
+    );
+}
+
+fn uncompared(image: VkImage) {
+    if let Some(target) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&image) {
+        target.missed = true;
+    }
+}
+
+fn kept_of(image: VkImage, wanted: bool, make: impl FnOnce() -> Option<Arc<Kept>>) -> Option<Arc<Kept>> {
+    let held = |keep: Option<Option<Arc<Kept>>>| {
+        let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        let target = targets.get_mut(&image)?;
+        if let Some(keep) = keep {
+            target.kept = keep;
+        }
+        target.kept.clone()
+    };
+    if !wanted {
+        return held(Some(None));
+    }
+    held(None).or_else(|| held(Some(make())))
+}
+
+pub(super) fn memory_of(image: VkImage) -> Option<(u64, u64)> {
+    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    targets.get(&image).map(|target| (target.va, target.va.saturating_add(target.layout.copy_bytes)))
+}
+
 pub(crate) fn record_copies_marked_for_cmd(
-    vk: &VkBackend,
+    vk: &'static VkBackend,
     cmd: VkCommandBuffer,
     images: &[(VkImage, bool)],
+    audit: bool,
+    compute: bool,
+    known: &[VkImage],
 ) -> usize {
-    if cmd == 0 || images.is_empty() || TARGET_COUNT.load(Ordering::Acquire) == 0 {
+    if cmd == 0 || (images.is_empty() && !audit) || TARGET_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
 
+    let audited_here = audit;
     let mut resolved: Vec<(RegisteredTarget, Arc<NativeImage>, bool)> = Vec::new();
+    let mut audits = Vec::new();
     let mut seen: Vec<VkImage> = Vec::with_capacity(images.len());
     {
         let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -537,21 +698,38 @@ pub(crate) fn record_copies_marked_for_cmd(
                 None => {}
             }
         }
+        if audit {
+            audits = audited(&mut targets, &seen);
+        }
         TARGET_COUNT.store(targets.len(), Ordering::Release);
     }
-    if resolved.is_empty() {
+    if resolved.is_empty() && audits.is_empty() {
         return 0;
     }
+    let resolved = resolved
+        .into_iter()
+        .map(|(target, image, dispatch_only)| (target, image, dispatch_only, false))
+        .chain(audits.into_iter().map(|(target, image, audit)| (target, image, false, audit)));
 
     enum CopyDest {
         Staged,
         Direct { buffer: u64, offset: u64 },
     }
 
-    let mut pending = Vec::with_capacity(resolved.len());
-    let mut targets_to_copy = Vec::with_capacity(resolved.len());
+    let mut pending = Vec::new();
+    let mut targets_to_copy = Vec::new();
     let mut recorded_dispatch_only = 0u64;
-    for (target, arc, dispatch_only) in resolved {
+    let mut straight = Vec::new();
+    for (target, arc, dispatch_only, audit) in resolved {
+        if written_straight(target.va, target.layout.copy_bytes, &arc) {
+            if compute || !audit {
+                straight.push((target, arc, audit));
+            }
+            continue;
+        }
+        if target.kept.is_some() {
+            kept_of(arc.image, false, || None);
+        }
         let (staged, dest) = if target.direct {
             let Some((buffer, offset)) = crate::um::identity_buffer_at(target.va, target.layout.copy_bytes) else {
                 tracing::warn!(
@@ -565,6 +743,7 @@ pub(crate) fn record_copies_marked_for_cmd(
                     va: target.va,
                     layout: target.layout,
                     image: Arc::downgrade(&arc),
+                    audit: false,
                 }),
                 CopyDest::Direct { buffer, offset },
             )
@@ -584,6 +763,7 @@ pub(crate) fn record_copies_marked_for_cmd(
                         va: target.va,
                         layout: target.layout,
                         image: Arc::downgrade(&arc),
+                        audit,
                     },
                     staging,
                 ),
@@ -596,11 +776,61 @@ pub(crate) fn record_copies_marked_for_cmd(
         pending.push(staged);
         targets_to_copy.push((arc, dest));
     }
-    if pending.is_empty() {
+    if pending.is_empty() && straight.is_empty() {
         return 0;
     }
 
-    before_copy(vk, cmd);
+    let only_changed = COPY_CHANGED_ROWS.on();
+    let compared = compute && (only_changed || audited_here || super::list::EXACT_READBACKS.on());
+    let straight: Vec<_> = straight
+        .into_iter()
+        .map(|(target, image, audit)| {
+            let kept = if compared || target.kept.is_some() {
+                kept_of(image.image, compared, || Kept::of(vk, &image, &target.layout))
+            } else {
+                None
+            };
+            (target, image, kept, audit)
+        })
+        .collect();
+    if straight.iter().any(|(_, _, kept, _)| kept.is_some()) {
+        around_compare(vk, cmd, true);
+    } else {
+        before_copy(vk, cmd);
+    }
+
+    let mut given = Vec::new();
+    for (target, image, kept, audit) in straight {
+        let layout = target.layout;
+        if let Some(kept) = kept {
+            let all = !audit && (!only_changed || known.contains(&image.image));
+            if kept.record(vk, cmd, &image, &layout, crate::um::to_gpu_va(target.va), all, audit) {
+                given.push(Arc::clone(&kept));
+                super::sync::hold(cmd, (image, kept));
+                tally(&COPIES_STRAIGHT, 1);
+                continue;
+            }
+            kept_of(image.image, false, || None);
+        }
+        if compute && audited_here && !seen.contains(&image.image) {
+            uncompared(image.image);
+        }
+        let region = VkDeviceMemoryImageCopy {
+            sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
+            pNext: std::ptr::null(),
+            range: VkDeviceAddressRange { address: crate::um::to_gpu_va(target.va), size: layout.copy_bytes },
+            flags: TITLE_ADDRESS,
+            rowLength: layout.pitch_texels,
+            imageHeight: layout.height,
+            subresource: VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0),
+            layout: VK_IMAGE_LAYOUT_GENERAL,
+            offset: VkOffset3D { x: 0, y: 0, z: 0 },
+            extent: VkExtent3D { width: layout.width, height: layout.height, depth: 1 },
+        };
+        super::list::copy_memory_image(vk, cmd, image.image, &[region], false);
+        super::sync::hold(cmd, image);
+        tally(&COPIES_STRAIGHT, 1);
+    }
 
     for (item, (img, dest)) in pending.iter().zip(&targets_to_copy) {
         let layout = item.what.layout;
@@ -632,7 +862,12 @@ pub(crate) fn record_copies_marked_for_cmd(
     }
     drop(targets_to_copy);
 
-    after_copy(vk, cmd);
+    if given.is_empty() {
+        after_copy(vk, cmd);
+    } else {
+        around_compare(vk, cmd, false);
+        GIVEN.record(cmd, given);
+    }
 
     let count = pending.len();
     tally(&COPIES_RECORDED, count as u64);
@@ -651,16 +886,32 @@ pub(crate) fn record_copies_marked_for_cmd(
 }
 
 pub(crate) fn capture(
-    vk: &VkBackend, cmd: VkCommandBuffer, frame: CaptureFrame, buffer: Arc<()>,
+    vk: &VkBackend, cmd: VkCommandBuffer, bytes: usize, land: Land,
     images: &[(VkImage, usize, u32, [u32; 2])],
 ) -> bool {
-    let Some(staging) = FRAMES.pool.take(vk.ctx, frame.bytes as u64) else { return false };
+    let Some(staging) = FRAMES.pool.take(vk.ctx, bytes as u64) else { return false };
     before_copy(vk, cmd);
     capture_images(vk.ctx, cmd, staging.buffer, images);
     after_copy(vk, cmd);
-    let capture = Capture { pending: Mutex::new(Some(frame)), _buffer: buffer };
+    let capture = Capture { pending: Mutex::new(Some(land)), bytes: bytes as u64 };
     FRAMES.record(cmd, [FRAMES.stage(capture, staging)]);
     true
+}
+
+fn around_compare(vk: &VkBackend, cmd: VkCommandBuffer, before: bool) {
+    if before {
+        super::pass_time::inner(cmd, super::pass_time::Inner::Readbacks);
+    }
+    let all = (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    let copies = (
+        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT
+            | VK_ACCESS_2_TRANSFER_WRITE_BIT
+            | VK_ACCESS_2_SHADER_READ_BIT
+            | VK_ACCESS_2_SHADER_WRITE_BIT,
+    );
+    let host = (all.0 | VK_PIPELINE_STAGE_2_HOST_BIT, all.1 | VK_ACCESS_2_HOST_READ_BIT);
+    unsafe { if before { vk.ctx.order(cmd, all, copies) } else { vk.ctx.order(cmd, copies, host) } }
 }
 
 pub(crate) fn submitting(cmds: &[VkCommandBuffer]) {
@@ -676,6 +927,7 @@ pub(crate) fn submitting(cmds: &[VkCommandBuffer]) {
 }
 
 fn before_copy(vk: &VkBackend, cmd: VkCommandBuffer) {
+    super::pass_time::inner(cmd, super::pass_time::Inner::Readbacks);
     unsafe {
         vk.ctx.order(
             cmd,
@@ -692,7 +944,7 @@ fn after_copy(vk: &VkBackend, cmd: VkCommandBuffer) {
             (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
             (
                 VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                VK_ACCESS_2_HOST_READ_BIT,
+                VK_ACCESS_2_HOST_READ_BIT | if crate::um::shared() { VK_ACCESS_2_MEMORY_READ_BIT } else { 0 },
             ),
         )
     }
@@ -701,12 +953,13 @@ fn after_copy(vk: &VkBackend, cmd: VkCommandBuffer) {
 pub(crate) struct DiscardedReadbacks {
     _copies: Vec<Arc<Staged<TargetCopy>>>,
     _frames: Vec<Arc<Staged<Capture>>>,
+    _given: Vec<Arc<Kept>>,
     values: Vec<Arc<Staged<Vec<ValueSpan>>>>,
 }
 
 impl DiscardedReadbacks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty() && self._copies.is_empty() && self._frames.is_empty()
+        self.values.is_empty() && self._copies.is_empty() && self._frames.is_empty() && self._given.is_empty()
     }
 }
 
@@ -721,14 +974,49 @@ impl Drop for DiscardedReadbacks {
 }
 
 pub(crate) fn take_discarded_cmds(cmds: &[VkCommandBuffer]) -> DiscardedReadbacks {
-    DiscardedReadbacks { values: VALUES.take(cmds), _copies: COPIES.take(cmds), _frames: FRAMES.take(cmds) }
+    DiscardedReadbacks { values: VALUES.take(cmds), _copies: COPIES.take(cmds), _frames: FRAMES.take(cmds), _given: GIVEN.take(cmds) }
 }
 
 pub(crate) fn recorded_on(cmds: &[VkCommandBuffer]) -> bool {
     VALUES.recorded_on(cmds) || COPIES.recorded_on(cmds) || FRAMES.recorded_on(cmds)
 }
 
+#[derive(Default)]
+struct Given {
+    lists: Mutex<HashMap<VkCommandBuffer, Vec<Arc<Kept>>>>,
+    count: AtomicUsize,
+}
+
+static GIVEN: LazyLock<Given> = LazyLock::new(Given::default);
+
+impl Given {
+    fn record(&self, cmd: VkCommandBuffer, kept: Vec<Arc<Kept>>) {
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        lists.insert(cmd, kept);
+        self.count.store(lists.len(), Ordering::Release);
+    }
+
+    fn take(&self, cmds: &[VkCommandBuffer]) -> Vec<Arc<Kept>> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = cmds.iter().filter_map(|cmd| lists.remove(cmd)).flatten().collect();
+        self.count.store(lists.len(), Ordering::Release);
+        taken
+    }
+
+    fn sent(&self, cmds: &[VkCommandBuffer]) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        cmds.iter().filter_map(|cmd| lists.get(cmd)).flatten().for_each(|kept| kept.sent());
+    }
+}
+
 pub(crate) fn on_submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
+    GIVEN.sent(cmds);
     FRAMES.submitted(cmds, point, |_| None);
     VALUES.submitted(cmds, point, |_| None);
     COPIES.submitted(cmds, point, |copy| copy.image.upgrade());
@@ -756,8 +1044,10 @@ fn write_to_title_ram(va: u64, layout: ConsoleLinearLayout, src: &[u8]) -> bool 
     };
     let tight = layout.copy_bytes == layout.buffer_bytes;
     // Compare before opening so an identical readback does not dirty watched pages for the feed.
+    // Shared memory has no feed, and may be the card's, which the CPU reads far too slowly.
     // The title's own write watch must still observe same-value stores.
     if tight
+        && !crate::um::shared()
         && pengvin_linux::mem::reservation(va as usize).is_some_and(|held| {
             (va as usize)
                 .checked_add(total)
@@ -800,10 +1090,10 @@ fn drain_frames(reached: impl FnMut(VkSemaphore, u64) -> bool) {
     FRAMES.drain(reached, |ready| {
         for item in ready {
             let mut pending = item.staged.what.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(frame) = pending.take()
-                && let Some(pixels) = item.bytes(0, frame.bytes as u64)
+            if let Some(land) = pending.take()
+                && let Some(pixels) = item.bytes(0, item.staged.what.bytes)
             {
-                frame.send(pixels);
+                land(pixels);
             }
         }
         ready.len()
@@ -819,6 +1109,12 @@ fn drain_with(
         for item in ready {
             let copy = &item.staged.what;
             if let Some(src) = item.bytes(0, copy.layout.copy_bytes) {
+                if super::readback_probe::active() && let Some(image) = copy.image.upgrade() {
+                    super::readback_probe::record(copy.va, image.image, copy.layout, src);
+                }
+                if copy.audit {
+                    check_audit(copy, src);
+                }
                 if write_rows(copy.va, copy.layout, src) {
                     tally(&COPIES_DRAINED, 1);
                     drained += 1;
@@ -857,7 +1153,7 @@ pub(crate) fn values_copied() -> bool {
         return false;
     };
     *COPIED.get_or_init(|| {
-        let copied = !vk.ctx.host().provider.shows_device_memory;
+        let copied = !vk.ctx.host().provider.shows_device_memory && !crate::um::shared();
         if copied {
             tracing::info!("value writes (markers, the card's clock, query answers) are copied back and stored in title RAM when their submission has run: this host does not show the card's memory at the title's addresses (#1592 D16)");
         }
@@ -1025,6 +1321,44 @@ fn report_values() {
 }
 
 #[cfg(test)]
+pub(crate) struct TestSemaphore(VkSemaphore);
+
+#[cfg(test)]
+impl TestSemaphore {
+    /// A real Vulkan timeline semaphore at value 0.
+    ///
+    /// Tests that insert into the global `COPIES` / `VALUES` / `FRAMES` in-flight queues must not
+    /// use made-up integers: once the Vulkan backend is initialized, the retirement reaper polls
+    /// `drain_completed()` -> `vkGetSemaphoreCounterValue` on every queued handle.
+    pub(crate) fn new() -> Self {
+        let sem = crate::vk::VkContext::global()
+            .unwrap()
+            .create_timeline_semaphore(0)
+            .unwrap();
+        Self(sem)
+    }
+
+    pub(crate) fn handle(&self) -> VkSemaphore {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSemaphore {
+    fn drop(&mut self) {
+        // `purge_semaphore` holds `self.drain` and removes every entry naming `self.0`
+        // regardless of per-VA FIFO order, so no reaper call can inspect `self.0` after
+        // it is destroyed.
+        COPIES.purge_semaphore(self.0);
+        VALUES.purge_semaphore(self.0);
+        FRAMES.purge_semaphore(self.0);
+        if let Ok(ctx) = crate::vk::VkContext::global() {
+            ctx.destroy_semaphore(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 fn filled(pool: &'static Pool, bytes: &[u8]) -> Pooled {
     let buffer = pool.take(crate::vk::VkContext::global().unwrap(), bytes.len() as u64).unwrap();
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
@@ -1036,7 +1370,7 @@ pub(crate) fn record_pair(cmd: VkCommandBuffer, copy_va: u64, val_va: u64) {
     let layout = ConsoleLinearLayout {
         width: 1, height: 1, element_bytes: 4, pitch_texels: 1, pitch_bytes: 4, copy_bytes: 4, buffer_bytes: 16,
     };
-    let copy = TargetCopy { va: copy_va, layout, image: Weak::new() };
+    let copy = TargetCopy { va: copy_va, layout, image: Weak::new(), audit: false };
     let values = vec![ValueSpan { va: val_va, offset: 0, len: 4 }];
     COPIES.record(cmd, [COPIES.stage(copy, filled(&COPIES.pool, &[0x55; 16]))]);
     VALUES.record(cmd, [VALUES.stage(values, filled(&VALUES.pool, &[0x77; 16]))]);
@@ -1120,8 +1454,10 @@ mod tests {
             buffer_bytes: 512,
         };
         let staging = filled(&COPIES.pool, &[0x5a; 512]);
+        let sem = TestSemaphore::new();
+        let handle = sem.handle();
         let test_va = 0x7777_0000u64;
-        fly(&COPIES, 42, 1, TargetCopy { va: test_va, layout, image: Weak::new() }, staging);
+        fly(&COPIES, handle, 1, TargetCopy { va: test_va, layout, image: Weak::new(), audit: false }, staging);
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1130,7 +1466,7 @@ mod tests {
         let wrote = Arc::clone(&rows_written);
         let t1 = std::thread::spawn(move || {
             drain_with(
-                |sem, pt| sem == 42 && pt == 1,
+                |sem, pt| sem == handle && pt == 1,
                 |va, l, src| {
                     assert_eq!(va, test_va);
                     entered_tx.send(()).unwrap();
@@ -1177,13 +1513,15 @@ mod tests {
     #[test]
     fn values_are_stored_once_their_point_is_reached_and_never_an_older_over_a_newer() {
         let (x, y) = (0x5151_0000u64, 0x5151_1000u64);
-        for (sem, point, va, byte) in [(0x51, 1, x, 1), (0x51, 2, x, 2), (0x52, 1, y, 3)] {
+        let (sem_a, sem_b) = (TestSemaphore::new(), TestSemaphore::new());
+        let (a, b) = (sem_a.handle(), sem_b.handle());
+        for (sem, point, va, byte) in [(a, 1, x, 1), (a, 2, x, 2), (b, 1, y, 3)] {
             let span = vec![ValueSpan { va, offset: 0, len: 4 }];
             fly(&VALUES, sem, point, span, filled(&VALUES.pool, &[byte; 8]));
         }
         let mut stores = Vec::new();
         let stored = drain_values_with(
-            |sem, point| (sem, point) == (0x51, 2) || sem == 0x52,
+            |sem, point| (sem, point) == (a, 2) || sem == b,
             |spans| {
                 for &(va, src) in spans {
                     stores.push((va, src.to_vec()));
@@ -1195,7 +1533,7 @@ mod tests {
         assert_eq!(stores, [(y, vec![3; 4])]);
         stores.clear();
         let stored = drain_values_with(
-            |sem, _| sem == 0x51,
+            |sem, _| sem == a,
             |spans| {
                 for &(va, src) in spans {
                     stores.push((va, src.to_vec()));

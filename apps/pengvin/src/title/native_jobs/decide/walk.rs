@@ -33,6 +33,7 @@ struct Functions {
     pass: Pass,
     release: Release,
     compose: Step,
+    plain_compose: usize,
 }
 
 static TITLE: OnceLock<Functions> = OnceLock::new();
@@ -184,16 +185,26 @@ unsafe fn tell(node: *mut Node, walker: &*mut Walker, code: u32) {
 }
 
 #[inline(always)]
-unsafe fn fresh(title: &Functions) -> *mut Frame {
+unsafe fn thread_frame_list() -> *mut u8 {
     unsafe {
         let threads: *const *mut u8;
         asm!("mov {}, gs:[0x58]", out(reg) threads, options(nostack, pure, readonly, preserves_flags));
-        let list = threads.read().add(0x1240).cast::<*mut u8>().read();
-        if list.is_null() {
-            return (title.fresh)();
+        threads.read().add(0x1240).cast::<*mut u8>().read()
+    }
+}
+
+#[inline(always)]
+unsafe fn fresh(title: &Functions, list: &mut *mut u8) -> *mut Frame {
+    unsafe {
+        if (*list).is_null() {
+            *list = thread_frame_list();
+            if (*list).is_null() {
+                return (title.fresh)();
+            }
         }
-        let used = list.add(8).cast::<u32>();
-        let start = list.cast::<*mut u8>().read();
+        let l = *list;
+        let used = l.add(8).cast::<u32>();
+        let start = l.cast::<*mut u8>().read();
         if used.read() == used.add(1).read() || start.is_null() {
             return (title.fresh)();
         }
@@ -222,13 +233,16 @@ impl Walker {
 }
 
 #[inline(always)]
-unsafe fn enter(title: &Functions, pools: Pools, walker: *mut Walker, node: *mut Node) {
+unsafe fn enter(title: &Functions, pools: Pools, walker: *mut Walker, node: *mut Node, frame_list: &mut *mut u8) {
     unsafe {
-        for link in [(*node).first, (*node).next] {
-            _mm_prefetch::<_MM_HINT_T0>(pools.at(link).cast::<i8>().wrapping_add(0x10));
-        }
         let state = (*node).state;
-        (*state).frame = fresh(title);
+        _mm_prefetch::<_MM_HINT_T0>(state.cast());
+        for link in [(*node).first, (*node).next] {
+            let target = pools.at(link).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(target);
+            _mm_prefetch::<_MM_HINT_T0>(target.wrapping_add(0x28));
+        }
+        (*state).frame = fresh(title, frame_list);
         (*state).stage = 2;
         if (*node).kind == TIMED && (*node).timer != 0 {
             (title.before)(walker, node);
@@ -244,13 +258,17 @@ unsafe fn gather(pools: Pools, list: &mut Children, first: *mut Node, end: *mut 
     unsafe {
         let mut node = first;
         while !node.is_null() && node != end {
+            let next_node = pools.at((*node).next);
+            if !next_node.is_null() {
+                _mm_prefetch::<_MM_HINT_T0>(next_node.cast());
+            }
             let child = (*(*node).state).frame;
             list.put(if (*child).counts & PRESENT == 0 {
                 ptr::null_mut()
             } else {
                 child
             });
-            node = pools.at((*node).next);
+            node = next_node;
         }
     }
 }
@@ -355,7 +373,7 @@ unsafe fn compose(title: &Functions, walker: *mut Walker, node: *mut Node, kind:
             0x14 | 0x1c | 0x1e => (title.compose)(walker, node),
             _ => {
                 let slots = usize::from((*node).slots);
-                let plain = (*node).calls.add(7).read() == base() + 0x4f5_d990
+                let plain = (*node).calls.add(7).read() == title.plain_compose
                     && (slots == 1 || kind == PAIR && (1..=8).contains(&slots));
                 if !plain || !alone(title, state, slots) {
                     (title.compose)(walker, node);
@@ -467,7 +485,11 @@ unsafe fn let_go(node: *mut Node) {
 
 #[inline(always)]
 fn fetch(node: *const Node) {
-    unsafe { _mm_prefetch::<_MM_HINT_NTA>(node.cast()) }
+    unsafe {
+        let base = node.cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T0>(base);
+        _mm_prefetch::<_MM_HINT_T0>(base.wrapping_add(0x28));
+    }
 }
 
 enum Next {
@@ -484,6 +506,7 @@ unsafe fn walk(title: &Functions, walker: *mut Walker, saved: *mut Saved, whole:
             near: ((base() + NEAR_POOL) as *const *mut u8).read(),
             far: ((base() + FAR_POOL) as *const *mut u8).read(),
         };
+        let mut frame_list = thread_frame_list();
         (*walker).busy = 1;
         (*walker).time = (*saved).time;
         (*walker).stack = (*saved).stack;
@@ -522,7 +545,7 @@ unsafe fn walk(title: &Functions, walker: *mut Walker, saved: *mut Saved, whole:
                 flags = (*node).flags;
                 wants = (*node).wants;
                 kind = (*node).kind;
-                enter(title, pools, walker, node);
+                enter(title, pools, walker, node, &mut frame_list);
                 if wants & 8 != 0 {
                     tell(node, &walker, 0x1_0003);
                 }
@@ -679,6 +702,7 @@ pub(super) fn install() {
             pass: std::mem::transmute::<usize, Pass>(base + 0x4e4_9280),
             release: std::mem::transmute::<usize, Release>(base + 0x4dd_5ae0),
             compose: std::mem::transmute::<usize, Step>(base + 0x4e4_8ed0),
+            plain_compose: base + 0x4f5_d990,
         }
     };
     if TITLE.set(functions).is_err() {

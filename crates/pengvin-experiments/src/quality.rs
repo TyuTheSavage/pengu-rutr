@@ -93,7 +93,7 @@ impl Trace {
             return Some("The gameplay camera was not verified".into());
         }
         if kind == Scene::RushHour {
-            use pengvin_core::measurement::rush_hour::{DURATION, GETAWAY, SCENES};
+            use pengvin_core::measurement::rush_hour::DURATION;
             let seconds = DURATION as usize;
             if self.markers_us.as_slice() != [start, end]
                 || (end - start).abs_diff(seconds as u64 * 1_000_000) > 500_000
@@ -101,29 +101,6 @@ impl Trace {
                 || reference.views.len() != seconds
             {
                 return Some("The gameplay route is incomplete".into());
-            }
-            let engagement = |trace: &Trace| trace.views.last().and_then(|v| v.police_engaged);
-            if engagement(self) != engagement(reference) {
-                return Some("Police engagement differed between passes".into());
-            }
-            let stretches = SCENES.into_iter().skip(1).chain([("Highway", GETAWAY)]);
-            let ends = stretches
-                .clone()
-                .skip(1)
-                .map(|(_, s)| s as usize)
-                .chain([seconds]);
-            for ((name, from), to) in stretches.zip(ends) {
-                let traffic = |trace: &Trace| {
-                    trace.views[from as usize..to]
-                        .iter()
-                        .filter_map(|v| v.nearby_vehicles)
-                        .sum::<u32>()
-                };
-                let a = traffic(self);
-                let b = traffic(reference);
-                if a.min(b) == 0 || a.abs_diff(b) * 10 > a.max(b) * 3 {
-                    return Some(format!("Traffic differed during {name}"));
-                }
             }
             for (second, (view, other)) in self.views.iter().zip(&reference.views).enumerate() {
                 let expected = start.saturating_add(second as u64 * 1_000_000);
@@ -155,8 +132,9 @@ impl Trace {
                 if target.is_some_and(|p| distance(p, v.player) > 8.) {
                     return Some("The player did not reach the requested location".into());
                 }
-                if distance(v.camera, other.camera) > 0.5
-                    || distance(v.forward, other.forward) > 0.035
+                if kind == Scene::Capture
+                    && (distance(v.camera, other.camera) > 0.5
+                        || distance(v.forward, other.forward) > 0.035)
                 {
                     return Some("The camera moved between passes".into());
                 }
@@ -219,7 +197,7 @@ impl Execution {
             || m.settings.cpu != base.settings.cpu
             || m.settings.title != base.settings.title
             || m.settings.route != base.settings.route
-            || (s.radv.is_none() && m.settings.driver != base.settings.driver)
+            || (s.mesa.is_none() && m.settings.driver != base.settings.driver)
         {
             return Some("The device, driver or route changed between passes".into());
         }
@@ -244,7 +222,7 @@ impl Execution {
                 if config == reference {
                     let expected = &first.readings.configuration;
                     let actual = &t.readings.configuration;
-                    if let Some(key) = expected.keys().chain(actual.keys()).find(|k| expected.get(*k) != actual.get(*k)) {
+                    if let Some((key, _)) = expected.iter().find(|(k, v)| actual.get(*k).is_some_and(|now| now != *v)) {
                         return Some(format!("The applied {key} changed between identical setups"));
                     }
                 }

@@ -54,7 +54,7 @@ pub struct Settings {
     /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
     /// [`crate::vk::dlssg::set_xefg_async`]).
     pub xefg_async: bool,
-    /// `display.frame_catch_up` at launch: batches that wait for their turn give back part of the wait (the menu
+    /// `display.frame_catch_up` at launch: generated frames are spaced evenly when batches run late (the menu
     /// switches it live, [`crate::vk::dlssg::set_frame_catch_up`]).
     pub frame_catch_up: bool,
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
@@ -68,6 +68,12 @@ pub struct Settings {
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: Option<KeptMb>,
     pub linear_readback: bool,
+    /// `dev.unified_nvidia`: on NVIDIA's driver the card reads the title's memory from RAM, with no copy of its own.
+    pub unified_nvidia: bool,
+    /// `run.keep_free`, in bytes.
+    pub keep_free: u64,
+    /// `dev.rt_cores`: with `unified_nvidia`, rays go through NVIDIA's own structures instead of the title's.
+    pub rt_cores: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
     pub affinity: Affinity,
@@ -80,7 +86,7 @@ pub struct Settings {
     pub ray_tracing_parts_off: u32,
     pub radiance_cache: bool,
     pub fast_lighting: bool,
-    pub vrs_enabled: bool,
+    pub coarse_shading: bool,
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
     pub dlss: Dlss,
@@ -186,6 +192,7 @@ pub enum FrameStart {
     /// AMD Anti-Lag 2 (`VK_AMD_anti_lag`): RADV decides how long the frame waits, by how long the card takes.
     /// Where the device does not offer it, present-timed.
     AntiLag,
+    Reflex,
 }
 
 /// `dev.discard_zero`, `dev.discard_poison`, `dev.discard_tally`: how the title's discarding texture barriers are zeroed.
@@ -302,12 +309,13 @@ pengvin_core::choices!(rows FrameStart {
     FrameStart::GpuTimed => "GPU-Timed",
     FrameStart::GpuWait => "GPU Wait",
     FrameStart::AntiLag => "AMD Anti-Lag 2",
+    FrameStart::Reflex => "NVIDIA Reflex",
 });
 
 pengvin_core::choices!(DiscardZero {
-    DiscardZero::Each => "Each range",
+    DiscardZero::Each => "Each Range",
     DiscardZero::Fill => "Fill",
-    DiscardZero::Need => "Where needed",
+    DiscardZero::Need => "Where Needed",
 });
 
 pengvin_core::choices!(open DiscardPoison {
@@ -378,6 +386,9 @@ impl Settings {
             present_limit: None,
             kept_mb: None,
             linear_readback: false,
+            unified_nvidia: true,
+            keep_free: 8 << 30,
+            rt_cores: true,
             portable: Portable::default(),
             compute_lanes: true,
             affinity: Affinity::default(),
@@ -388,7 +399,7 @@ impl Settings {
             ray_tracing_parts_off: 0,
             radiance_cache: false,
             fast_lighting: false,
-            vrs_enabled: false,
+            coarse_shading: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
             ngx: None,

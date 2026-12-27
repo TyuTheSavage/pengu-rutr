@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use super::COLUMNS;
 use super::folder::{Entry, Picture, State, Target, Window};
@@ -13,7 +13,8 @@ use super::lock;
 use super::open::{DOWN, RIGHT, UP};
 use super::penguins::Look;
 use super::places::{self, Place, Places};
-use super::state::{MAX_APPS, folder_id};
+use super::side::Item;
+use super::state::folder_id;
 
 #[derive(Default)]
 pub(super) struct Desk {
@@ -24,6 +25,8 @@ pub(super) struct Desk {
     file: Option<PathBuf>,
     unsaved: bool,
     grid: Option<Grid>,
+    /// The title's words for an app that cannot be opened.
+    pub locked: String,
 }
 
 /// The phone's grid while its home is up.
@@ -150,11 +153,6 @@ impl Desk {
         self.unsaved = true;
     }
 
-    /// Whether PengVIn's apps are as many as there can be.
-    pub(super) fn full(&self) -> bool {
-        self.own.len() >= MAX_APPS
-    }
-
     pub(super) fn change(&mut self, change: impl FnOnce(&mut Places)) {
         change(&mut self.places);
         self.unsaved = true;
@@ -226,6 +224,13 @@ impl Desk {
         })
     }
 
+    /// Has the grid show `tile`; its place there.
+    pub(super) fn show(&mut self, tile: Tile) -> Option<usize> {
+        self.look(Some(tile));
+        let mut tiles = self.grid.as_ref()?.tiles().iter();
+        tiles.position(|&t| t == tile)
+    }
+
     /// Shows one more row under the ones that show, or over them, for the arrows `asked`. The answer
     /// is where the focus goes from `slot`: up or down a row, to the last tile when that row is too
     /// short, or to the tile before or after.
@@ -266,6 +271,21 @@ impl Desk {
             .collect()
     }
 
+    /// The same of the title's apps that show.
+    pub(super) fn outside(&self) -> Vec<(usize, u32, bool)> {
+        let Some(Grid { board, .. }) = &self.grid else {
+            return Vec::new();
+        };
+        let slots = board.slots.iter().take(board.shown).enumerate();
+        slots
+            .filter(|(_, slot)| {
+                let own = |t: usize| slot.cell.id() == board.title[t].id();
+                slot.title.is_some_and(own)
+            })
+            .map(|(at, slot)| (at, slot.cell.id(), slot.cell.dot()))
+            .collect()
+    }
+
     /// The script changed the mark of the object at `at`: that of the app it was made for, whatever
     /// tile it shows.
     pub(super) fn set_dot(&mut self, at: usize, dot: bool) {
@@ -282,19 +302,12 @@ impl Desk {
     /// None while there is no grid that can be changed.
     pub(super) fn wanted(&self) -> Option<Wanted> {
         let grid = self.grid.as_ref().filter(|g| !g.stuck)?;
-        let marked = |tile: &Tile| match *tile {
-            Tile::App(id) => super::apps::marked(id),
-            tile => self.cell(tile).is_some_and(|c| c.dot()),
-        };
         let tiles = grid.tiles().iter().map(|&tile| {
             let Tile::Folder(number) = tile else {
                 return (tile, None);
             };
             let look = self.places.folder(number).map(|f| f.setup.icon);
-            let mut folders = grid.layout.folders.iter();
-            let inside = folders.find(|(n, _)| *n == number);
-            let dot = inside.is_some_and(|(_, apps)| apps.iter().any(marked));
-            (tile, Some((look.unwrap_or_default(), dot)))
+            (tile, Some((look.unwrap_or_default(), self.marked(tile))))
         });
         Some(Wanted {
             tiles: tiles.collect(),
@@ -352,6 +365,43 @@ impl Desk {
         }
     }
 
+    /// Every tile of the home, for the phone on its side.
+    pub(super) fn items(&self) -> Vec<Item> {
+        let tiles = self.grid.iter().flat_map(|g| &g.layout.tiles);
+        let item = |&tile: &Tile| {
+            let entry = match tile {
+                Tile::Folder(number) => {
+                    let folder = self.places.folder(number)?;
+                    Entry {
+                        app: tile,
+                        name: folder.name().to_owned(),
+                        icon: Picture::Own(Arc::new(folder.setup.icon.icon())),
+                        enabled: true,
+                    }
+                }
+                _ => self.entry(tile)?,
+            };
+            let locked = matches!(tile, Tile::App(_)) && !entry.enabled && !self.locked.is_empty();
+            let says = locked.then(|| self.locked.clone());
+            let mark = self.marked(tile);
+            Some(Item { entry, says, mark })
+        };
+        tiles.filter_map(item).collect()
+    }
+
+    /// Whether `tile` has the mark of something new, or an app in it does.
+    fn marked(&self, tile: Tile) -> bool {
+        match tile {
+            Tile::App(id) => super::apps::marked(id),
+            Tile::Title(_) => self.cell(tile).is_some_and(|c| c.dot()),
+            Tile::Folder(number) => {
+                let mut folders = self.grid.iter().flat_map(|g| &g.layout.folders);
+                let inside = folders.find(|(n, _)| *n == number);
+                inside.is_some_and(|(_, apps)| apps.iter().any(|&app| self.marked(app)))
+            }
+        }
+    }
+
     /// The folders on the grid as their windows show them.
     pub(super) fn windows(&self) -> Vec<Window> {
         let folders = self.grid.iter().flat_map(|g| &g.layout.folders);
@@ -370,8 +420,6 @@ impl Desk {
         let Some(grid) = &self.grid else {
             return Vec::new();
         };
-        let title = Self::title(grid);
-        let apps = self.apps(&title, grid);
         let here = grid.layout.place(app);
         let folders = grid.layout.folders.iter().filter_map(|&(number, _)| {
             let name = self.places.folder(number)?.name();
@@ -386,10 +434,8 @@ impl Desk {
                 name,
                 state: if here == Some(place) {
                     State::Here
-                } else if apps.moved(&self.places, app, place).is_some() {
-                    State::Free
                 } else {
-                    State::Full
+                    State::Free
                 },
             })
             .collect()

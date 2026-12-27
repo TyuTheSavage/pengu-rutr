@@ -25,10 +25,10 @@ pub enum SkipBink {
 }
 
 pengvin_core::choices!(SkipBink {
-    SkipBink::Off => "Play all videos",
-    SkipBink::Intro => "Skip intro",
-    SkipBink::NotLooping => "Skip non-looping videos",
-    SkipBink::All => "Skip all videos",
+    SkipBink::Off => "Play All Videos",
+    SkipBink::Intro => "Skip Intro",
+    SkipBink::NotLooping => "Skip Non-Looping Videos",
+    SkipBink::All => "Skip All Videos",
 });
 
 fn asked_mode() -> SkipBink {

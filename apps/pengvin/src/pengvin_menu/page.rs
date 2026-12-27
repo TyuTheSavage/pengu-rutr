@@ -5,6 +5,7 @@ mod item;
 mod mods;
 mod rows;
 mod tabs;
+pub(super) use tabs::reconstructs_rays;
 
 use super::config::{self, draft};
 use super::gameplay_fov;
@@ -14,7 +15,7 @@ use super::hook::{hook_inline_n, hook_vtable_slot, read32};
 use super::menu::restart;
 use super::save_names;
 use pengvin_probe::Mutex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -35,6 +36,9 @@ const SETTINGS_APP_STATE: usize = 0x22;
 const SETTINGS_APP_ACTIVE: u8 = 2;
 const SETTINGS_VM: usize = 0x80;
 const SETTINGS_VM_FOCUSED_ROW: usize = 0x1b70;
+
+/// Set in a row's second description hash, which names the same text.
+const OTHER_HASH: u32 = 0x4000;
 
 const FN_CTEXT_GET_RVA: usize = 0x375d280;
 const FN_UIFLOW_TRIGGER_EVENT_RVA: usize = 0x4043390;
@@ -133,17 +137,14 @@ menu_text! {
     H_END_CONTROLS = 0x5056_0616, c"Finish Recording";
     H_DESC_CONTROLS = 0x5056_0617, c"Records what your buttons do in the title for up to 60 seconds, never what you type.";
     H_SEC_BENCHMARK = 0x5056_010c, c"BENCHMARK";
-    H_DIS_PERF_HUD_OFF = 0x5056_0712, c"Requires the performance overlay.";
     H_DIS_PERF_HUD_NO_PANEL = 0x5056_0713, c"Mini has no background.";
     H_DIS_PINNED = 0x5056_0716, c"Set by a launch option.";
     H_SEC_MODS_EMPTY = 0x5056_0116, c"MODS";
     H_OPT_MODS_EMPTY = 0x5056_0610, c"No mod settings or hotkeys registered.";
     H_DESC_MODS_EMPTY = 0x5056_0611, c"Mods can register settings and hotkeys when the title starts.";
-    H_OPT_RUN_BENCHMARK = 0x5056_060b, c"Run benchmark";
+    H_OPT_RUN_BENCHMARK = 0x5056_060b, c"Run Benchmark";
     H_DESC_RUN_BENCHMARK = 0x5056_060c, c"Plays a fixed scene and records performance.";
     H_DIS_BENCHMARK = 0x5056_070e, c"Benchmark unavailable.";
-    H_OPT_FRAME_GEN = 0x5056_0325, c"Frame Generation";
-    H_DESC_FRAME_GEN = 0x5056_0326, c"Adds a generated frame between rendered frames. Disabled during benchmarks.";
     H_OPT_ABOUT_VER = 0x5056_0601, c"PengVIn Version";
     H_OPT_ABOUT_BUILD = 0x5056_0603, c"Build";
     H_OPT_ABOUT_TITLE = 0x5056_0607, c"Console";
@@ -155,19 +156,48 @@ menu_text! {
     H_DESC_DIAG = 0x5056_060a, c"Writes system and settings details to pengvin-menu.log.";
     H_DIS_NEED_DLSS_ACTIVE = 0x5056_0704, c"Requires NVIDIA DLSS.";
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
-    H_DIS_NEED_MBLUR = 0x5056_0708, c"Requires Motion Blur.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
     H_DIS_NR_SETUP = 0x5056_0720, c"Install DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
-    H_DIS_FG_OFF = 0x5056_070a, c"Requires Frame Generation.";
+    H_DIS_NR_ORIGINAL = 0x5056_0722, c"Requires an optimized model.";
+    H_DIS_NR_UPDATE = 0x5056_0723, c"Update DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
+    H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"DLSS Ray Reconstruction already does this.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
+    H_DIS_NEED_TAAU = 0x5056_071a, c"Requires Built-in TAAU.";
+    H_DIS_FSR_NOT_PACED = 0x5056_071b, c"Requires 3x, or Paced FSR 2x in the PengVIn launcher.";
     H_DIS_FRAME_GEN = 0x5056_070f, c"Choose FSR, DLSS or XeSS upscaling.";
     H_DIS_UPS_ACTIVE_AA = 0x5056_070d, c"Controlled by the upscaler.";
-    H_DIS_RT_NOT_LOADED = 0x5056_0710, c"Requires Load Ray Tracing in the PengVIn launcher.";
-    H_DIS_NEED_RT_CUSTOM = 0x5056_0711, c"Requires Ray Tracing set to Custom.";
+}
+
+/// Why a row is locked until another setting is on, naming that setting as its own row does.
+macro_rules! required_settings {
+    ($($name:ident = $id:literal, $key:literal, $state:literal;)+) => {
+        $(const $name: u32 = $id;)+
+
+        fn required_setting(hash: u32) -> Option<String> {
+            let (key, state) = match hash {
+                $($name => ($key, $state),)+
+                _ => return None,
+            };
+            Some(format!("Requires {}{state}.", crate::settings::title(key)))
+        }
+    };
+}
+
+required_settings! {
+    H_DIS_PERF_HUD_OFF = 0x5056_0712, "display.perf_hud", "";
+    H_DIS_NEED_MBLUR = 0x5056_0708, "graphics.motion_blur", "";
+    H_DIS_FG_OFF = 0x5056_070a, "display.frame_generation", "";
+    H_DIS_NEED_RT = 0x5056_0724, "display.ray_tracing", "";
+    H_DIS_NEED_REGENERATION = 0x5056_0725, "display.ray_regeneration", "";
+    H_DIS_NEED_FULL_REFLECTIONS = 0x5056_0726, "display.full_reflections", "";
+    H_DIS_NEED_REFLECTIONS = 0x5056_0727, "display.ray_traced_reflections", "";
+    H_DIS_NEED_GLASS = 0x5056_0728, "display.window_glass", "";
+    H_DIS_NEED_PAINT = 0x5056_0730, "display.car_paint", "";
+    H_DIS_NEED_RT_CUSTOM = 0x5056_0711, "display.ray_tracing", " set to Custom";
 }
 
 /// The strings the title keeps a pointer to beyond the static table: one copy of each text, never moved or freed.
@@ -204,6 +234,15 @@ fn graphics_hash(hash: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// The name and the description the setting `key` declares, as the title reads text.
+fn setting_words(key: &str) -> Option<[&'static [u8]; 2]> {
+    static WORDS: OnceLock<HashMap<String, [&'static [u8]; 2]>> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        graphics::entries(&crate::settings::Settings::default()).into_iter().map(|entry| (entry.key, [leak_cstr(entry.title), leak_cstr(entry.help.to_owned())])).collect()
+    });
+    words.get(key).copied()
+}
+
 fn graphics_text(hash: u32) -> Option<&'static [u8]> {
     let (base, index) = graphics_hash(hash)?;
     let text = match base {
@@ -226,6 +265,18 @@ fn is_graphics_sid(sid: u32) -> bool {
 
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
+    let raw = source_text(hash)?;
+    match hash & 0xffff_0000 {
+        0x5056_0000 | H_GFX_GROUP | H_GFX_TITLE | H_GFX_DESC | H_SECTION | save_names::TEXT => {
+            Some(zh::label(raw))
+        }
+        _ => Some(raw),
+    }
+}
+
+mod zh;
+
+fn source_text(hash: u32) -> Option<&'static [u8]> {
     if hash == H_DESC_MARK && let Some(key) = marker::key() {
         return Some(intern(&format!("Saves this moment for a problem report you review after playing. {key} marks during play.")));
     }
@@ -234,7 +285,7 @@ fn own_text(hash: u32) -> Option<&'static [u8]> {
         mods::H_MOD_HOTKEY_TITLE_BASE => mods::mod_hotkey_title_bytes(hash),
         mods::H_MOD_TEXT_BASE => mods::mod_text_bytes(hash),
         pengvin_runtime::phone::LABEL_BASE => pengvin_runtime::phone::label(hash),
-        0x5056_0000 => gameplay_fov::text(hash).map(|text| intern(&text)).or_else(|| built_in(hash)),
+        0x5056_0000 => gameplay_fov::text(hash).or_else(|| required_setting(hash)).map(|text| intern(&text)).or_else(|| built_in(hash)),
         _ => graphics_text(hash),
     }
 }
@@ -358,6 +409,7 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
     let restart_now = was_pengvin && restart::take_now();
     if was_pengvin {
+        super::ultrawide::page_closed();
         mods::leave();
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
         pengvin_hle::capture_settings_accept(None);
@@ -679,6 +731,7 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             unsafe { item::repoll_active_tab_steppers() };
         }
         if reread {
+            swap_noted_hashes();
             let base = GAME_BASE.load(Ordering::Relaxed);
             let refresh_info: extern "win64" fn(usize) =
                 unsafe { std::mem::transmute(base + FN_REFRESH_INFO_RVA) };
@@ -688,11 +741,23 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
     }
 }
 
+/// Gives every row with a note its other description hash, since the panel skips a hash it holds.
+fn swap_noted_hashes() {
+    let Ok(items) = ACTIVE_TAB_ITEMS.lock() else { return };
+    for &(_, ptr, _) in items.iter() {
+        let hdr = unsafe { &mut *(ptr as *mut PengItemHeader) };
+        let noted = |setting: &tabs::Setting| setting.note.is_some() && setting.desc.hash() == hdr.desc_hash & !OTHER_HASH;
+        if tabs::settings().any(noted) {
+            hdr.desc_hash ^= OTHER_HASH;
+        }
+    }
+}
+
 fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
     let pinned = setting.keys().iter().any(|key| config::pinned(key));
-    focused_help(setting, note, pinned).map(|text| intern(&text).as_ptr())
+    focused_help(setting, note, pinned).map(|text| intern(&zh::translate(&text)).as_ptr())
 }
 
 fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
@@ -704,7 +769,7 @@ fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> 
         .unwrap_or("");
     let impact = graphics::impact_help(key, native);
     let mut notes = Vec::new();
-    if impact.is_some() && graphics_ui::next_launch(key) {
+    if graphics_ui::next_launch(key) {
         notes.push(graphics_ui::NEXT_LAUNCH.to_owned());
     }
     notes.extend(note);
@@ -728,6 +793,7 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
     {
         return reason;
     }
+    let hash = if hash & (0xffff_0000 | OTHER_HASH) == 0x5056_0000 | OTHER_HASH { hash & !OTHER_HASH } else { hash };
     if (hash & 0xffff_0000) == 0x5056_0000 {
         match hash {
             H_DESC_ABOUT_VER => return about_strings().ver_desc.as_ptr(),

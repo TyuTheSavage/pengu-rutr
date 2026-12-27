@@ -33,6 +33,7 @@ pub(crate) enum Step {
     Empty(bool),
     Population(bool),
     HidePlayer(bool),
+    Task(u32),
     Take(String, u32),
     Soon,
 }
@@ -111,12 +112,13 @@ fn step(words: &[&str]) -> Result<Step, String> {
             ["off"] => Ok(Step::Population(false)),
             _ => Err("`population` takes on or off".into()),
         },
+        "task" => one("NUMBER")?.parse().map(Step::Task).map_err(|why| format!("`task`: {why}")),
         "empty" => match rest {
             [] | ["on"] => Ok(Step::Empty(true)),
             ["off"] => Ok(Step::Empty(false)),
             _ => Err("`empty` takes nothing, on or off".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: soon, go, clock, weather, wait, shot, take, freeze, empty, population or player")),
+        _ => Err(format!("`{verb}` is not a step: soon, go, clock, weather, wait, shot, task, take, freeze, empty, population or player")),
     }
 }
 
@@ -277,6 +279,7 @@ enum Doing {
     Next,
     Go(Box<Machine>),
     Wait { until_ms: u128 },
+    Task(u32),
     Shot { name: String, since_ms: u128 },
     Take { name: String, since_ms: u128 },
     Done,
@@ -293,6 +296,72 @@ static DWELL: OnceLock<fn(bool)> = OnceLock::new();
 
 pub fn on_dwell(listener: fn(bool)) {
     let _ = DWELL.set(listener);
+}
+
+pub struct Tick<'a> {
+    pub task: u32,
+    pub camera: Option<[[f32; 3]; 2]>,
+    world: &'a dyn World,
+}
+
+static WALK_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn walking() -> Option<pengvin_mod::input::Pad> {
+    let until = WALK_UNTIL.load(Ordering::Relaxed);
+    if until == 0 || super::over() || crate::script_hook::process_ms() >= u128::from(until) {
+        return None;
+    }
+    Some(pengvin_mod::input::Pad { left_y: 1.0, ..Default::default() })
+}
+
+pub struct Walk {
+    player: super::Ped,
+    at: [f32; 3],
+}
+
+impl Walk {
+    pub fn start(tick: &Tick<'_>) -> Option<Self> {
+        let player = tick.world.player();
+        if !tick.world.on_foot(player) {
+            return None;
+        }
+        let at = tick.world.coords(player);
+        let walk = Self { player, at };
+        walk.keep();
+        Some(walk)
+    }
+
+    pub fn keep(&self) {
+        WALK_UNTIL.store(crate::script_hook::process_ms() as u64 + 1000, Ordering::Relaxed);
+    }
+
+    pub fn advance(&mut self, tick: &Tick<'_>) -> Option<f32> {
+        if self.player[0] != tick.world.player()[0] || !tick.world.on_foot(self.player) {
+            return None;
+        }
+        let [x, y, _] = self.at;
+        self.at = tick.world.coords(self.player);
+        Some((self.at[0] - x).hypot(self.at[1] - y)).filter(|metres| metres.is_finite())
+    }
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        WALK_UNTIL.store(0, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    Measuring,
+    Between,
+    Done,
+}
+
+static TASK: OnceLock<fn(Tick<'_>) -> Result<At, String>> = OnceLock::new();
+
+pub fn on_task(run: fn(Tick<'_>) -> Result<At, String>) {
+    let _ = TASK.set(run);
 }
 
 pub(crate) struct Scene {
@@ -396,6 +465,10 @@ impl Scene {
                             self.waited_ms += ms;
                             self.doing = Doing::Wait { until_ms: now + ms };
                         }
+                        Step::Task(task) => {
+                            tracing::info!("script scene: task {task}, {}", stamp(frame));
+                            self.doing = Doing::Task(task);
+                        }
                         Step::Take(name, amount) => match pengvin_core::takes::start(&name, amount) {
                             Ok(()) => {
                                 tracing::info!("script scene: take {name} {amount} asked, {}", stamp(frame));
@@ -464,6 +537,27 @@ impl Scene {
                         listener(false);
                     }
                     self.doing = Doing::Next;
+                }
+                Doing::Task(task) => {
+                    if walking().is_none() {
+                        world.cam_relative(0.0, -0.15, 1.0);
+                    }
+                    let Some(run) = TASK.get() else {
+                        return Some(End::Lost(format!("task {task}: this run has no tasks")));
+                    };
+                    match run(Tick { task: *task, camera: world.camera(), world }) {
+                        Ok(At::Done) => self.doing = Doing::Next,
+                        Ok(At::Measuring) => return None,
+                        Ok(At::Between) => {
+                            let stop = (self.ms)() + super::CAMERA_NUDGE_MS;
+                            let previous = nudge_until.load(Ordering::Relaxed);
+                            if stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {
+                                nudge_until.store(stop as u64, Ordering::Relaxed);
+                            }
+                            return None;
+                        }
+                        Err(why) => return Some(End::Lost(why)),
+                    }
                 }
                 Doing::Shot { name, since_ms } => {
                     match self.asks.result() {

@@ -15,12 +15,23 @@ fn show(x: Option<f64>) -> String {
     x.map_or_else(|| "-".to_owned(), |x| format!("{x:.2}"))
 }
 
+const HELD_BACK_BY: [(u32, &str); 8] = [
+    (1, "a clock setting"),
+    (2, "the power limit"),
+    (3, "a hardware slowdown"),
+    (4, "sync boost"),
+    (5, "temperature"),
+    (6, "the hardware temperature limit"),
+    (7, "the power brake"),
+    (8, "the display clock"),
+];
+
 fn sensors(recording: &Recording, from: u64, to: u64, out: &mut String) -> Vec<Value> {
     let mut result = Vec::new();
     for (name, unit, mut values) in recording.system() {
         if !matches!(
             unit.as_str(),
-            "kHz" | "Hz" | "µW" | "m°C" | "%" | "rpm" | "bytes" | "MiB"
+            "kHz" | "Hz" | "µW" | "m°C" | "%" | "rpm" | "bytes" | "MiB" | "P" | "mask"
         ) || name.starts_with("title io")
         {
             continue;
@@ -29,6 +40,7 @@ fn sensors(recording: &Recording, from: u64, to: u64, out: &mut String) -> Vec<V
         let mut duration = 0;
         let mut integral = 0u128;
         let (mut low, mut high) = (u64::MAX, 0);
+        let mut held = [0; HELD_BACK_BY.len()];
         for (i, &(at, value)) in values.iter().enumerate() {
             if at >= to {
                 break;
@@ -42,12 +54,24 @@ fn sensors(recording: &Recording, from: u64, to: u64, out: &mut String) -> Vec<V
             integral += u128::from(value) * u128::from(elapsed);
             low = low.min(value);
             high = high.max(value);
+            for (held, (bit, _)) in held.iter_mut().zip(HELD_BACK_BY) {
+                *held += if value >> bit & 1 == 1 { elapsed } else { 0 };
+            }
         }
         if duration == 0 {
             continue;
         }
+        if unit == "mask" {
+            for (held, (_, reason)) in held.into_iter().zip(HELD_BACK_BY).filter(|(held, _)| *held != 0) {
+                let share = 100.0 * held as f64 / duration as f64;
+                let _ = writeln!(out, "  clock held back by {reason} · {share:.0}% of the interval");
+                result.push(json!({"sensor":name,"held_back_by":reason,"percent":share,"covered_ns":duration}));
+            }
+            continue;
+        }
         let avg = integral as f64 / duration as f64;
-        if name.starts_with("amdgpu ") && unit == "Hz" {
+        let card = name.strip_prefix("amdgpu ").or_else(|| name.strip_prefix("nouveau "));
+        if card.is_some() && unit == "Hz" {
             let _ = writeln!(
                 out,
                 "  {name} · {:.0} MHz time-weighted ({} to {})",
@@ -56,7 +80,10 @@ fn sensors(recording: &Recording, from: u64, to: u64, out: &mut String) -> Vec<V
                 high / 1_000_000
             );
         }
-        if name == "amdgpu power" && unit == "µW" {
+        if unit == "P" {
+            let _ = writeln!(out, "  {name} · P{avg:.1} time-weighted (P{low} to P{high})");
+        }
+        if card == Some("power") && unit == "µW" {
             let _ = writeln!(
                 out,
                 "  board sensor · {:.1} W time-weighted · ~{:.1} J in the interval",

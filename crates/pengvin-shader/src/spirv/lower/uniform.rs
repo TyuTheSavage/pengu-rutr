@@ -106,6 +106,7 @@ impl LoweringCtx<'_> {
             {
                 let value = self.read_op_u32(&v.src[0]);
                 self.write_sgpr(code, value);
+                self.rebuild_masks(inst.offset);
             } else {
                 self.lower_inst(inst)?;
             }

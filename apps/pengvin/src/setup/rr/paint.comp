@@ -1,0 +1,109 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "glare.glsl"
+#define MORE_CONSTANTS Exposure exposure;
+#include "geometry.glsl"
+#include "light.glsl"
+#include "pattern.glsl"
+#include "coat.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+// What opaque surfaces show, with how far away they are.
+layout(binding = 0) uniform sampler2D shown;
+layout(binding = 1) uniform texture2D reflecting;
+layout(binding = 2) uniform texture2D normalGloss;
+layout(binding = 3) uniform texture2D hits;
+layout(binding = 4) uniform utexture2D rays;
+layout(binding = 5) uniform texture2D motion;
+layout(binding = 6, r32ui) writeonly uniform uimage2D reflection;
+
+const uint UNTRACED = 1u << 29;
+const float FAR = 65504.0;
+// At full strength: how far clear coat scatters what it mirrors, as an angle. Sprayed on, it dries with bumps like those of an orange peel:
+// how steep they are, and their size in meters.
+const float SOFT = 0.0032, STEEP = 0.0040, PEEL = 0.013;
+// How far a bump moves the picture before it would fold it, as a share of the bump's size.
+const float FOLD = 0.12;
+const float TURN = 2.39996323;
+const int TAPS = 12;
+
+// How far from the paint what it shows at a pixel is, in meters.
+float distanceAt(ivec2 p, ivec2 size) {
+    ivec2 few = textureSize(hits, 0);
+    vec2 sum = vec2(0.0);
+    [[unroll]] for (int i = 0; i < 9; ++i) {
+        ivec2 q = clamp(p * few / size + ivec2(i % 3, i / 3) - 1, ivec2(0), few - 1);
+        float hit = texelFetch(hits, q, 0).x;
+        if ((texelFetch(rays, q, 0).x & UNTRACED) == 0u) sum += vec2(hit > 0.0 && hit < FAR ? 1.0 / max(hit, 0.01) : 1.0 / FAR, 1.0);
+    }
+    return sum.y > 0.0 ? sum.y / sum.x : FAR;
+}
+
+vec3 normalAt(ivec2 q, ivec2 size) { return direction(octahedron(texelFetch(reflecting, clamp(q, ivec2(0), size - 1), 0).argb)); }
+
+// Where what a pixel shows is, if all of it were so far away.
+vec3 mirrored(vec3 ray, vec3 normal, float z, float far) { return ray * z + reflect(ray, normal) * far; }
+
+// If a surface faces almost the same way.
+bool alike(vec4 material, vec3 normal) {
+    vec2 xy = octahedron(material) * 2.0 - 1.0;
+    vec3 n = vec3(xy, 1.0 - abs(xy.x) - abs(xy.y));
+    n.xy += mix(vec2(1.0), vec2(-1.0), greaterThanEqual(xy, vec2(0.0))) * max(-n.z, 0.0);
+    float along = dot(n, normal);
+    return along > 0.0 && along * along > 0.97 * 0.97 * dot(n, n);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(reflection);
+    if (any(greaterThanEqual(p, size))) return;
+    vec4 top = texelFetch(reflecting, p, 0);
+    if (top.a >= 0.08) return;
+    float gloss = texelFetch(normalGloss, p, 0).r;
+    vec4 own = texelFetch(shown, p, 0);
+    vec2 drift = texelFetch(motion, p, 0).xy;
+    if (abs(1.0 - top.a - gloss) <= 0.02 || own.a <= 0.0) return;
+    vec2 invSize = 1.0 / vec2(size), uv = (vec2(p) + 0.5) * invSize;
+    float z = own.a, beyond = min(distanceAt(p, size), 200.0), pixels = 0.5 * float(size.y) / (projection.y * z);
+    vec3 ray = viewRay(uv), normal = direction(octahedron(top.argb));
+
+    // How far a step of a pixel gets where the picture is. A bent panel shows more in less room, and blurs it less.
+    const int STEP = 3;
+    // Rays so close together are of about one length.
+    float far = beyond * inversesqrt(dot(ray, ray));
+    vec2 reach;
+    [[unroll]] for (int i = 0; i < 2; ++i) {
+        ivec2 to = i == 0 ? ivec2(STEP, 0) : ivec2(0, STEP);
+        vec3 aside = (i == 0 ? right.xyz : up.xyz) * (float(2 * STEP) * invSize[i] * (i == 0 ? 1.0 : -1.0));
+        vec3 one = normalAt(p + to, size), two = normalAt(p - to, size);
+        reach[i] = max(length(mirrored(ray + aside, one, z, far) - mirrored(ray - aside, two, z, far)) / float(2 * STEP), (beyond + z) / (pixels * z));
+    }
+    // Pixels for each part of an angle, by the strength.
+    vec2 perAngle = uintBitsToFloat(pattern) * beyond / reach;
+
+    vec2 went = drift - steady(uv, z) * vec2(size);
+    // The bumps would stay behind on a car that drives. The faster the stored motion, the less exact it is.
+    float inexact = 0.002 * length(drift), still = 1.0 - smoothstep(0.05 + inexact, 0.3 + inexact, length(went)), bump = PEEL * pixels;
+    vec2 most = 2.0 * STEEP * perAngle, shift = min(most, FOLD * bump) * smoothstep(3.0, 6.0, bump) * still;
+    vec3 at = vec3(right.w, up.w, forward.w) + ray * z;
+    if (any(isnan(at))) shift = vec2(0.0);
+    vec2 moved = max(shift.x, shift.y) > 0.1 ? (pattern4(at / PEEL, 31u).xy * 2.0 - 1.0) * shift : vec2(0.0);
+    // Bumps that move nothing still scatter.
+    vec2 wide = sqrt(SOFT * SOFT * perAngle * perAngle + 0.16 * (most * most - shift * shift));
+    if (max(wide.x, wide.y) < 0.15 && dot(moved, moved) < 0.01) return;
+    vec4 sum = vec4(0.0);
+    [[unroll]] for (int i = 0; i <= TAPS; ++i) {
+        float radius = 2.2 * sqrt(float(i) / float(TAPS));
+        vec2 at = vec2(p) + 0.5 + moved + radius * wide * vec2(cos(float(i) * TURN), sin(float(i) * TURN));
+        vec4 tap = textureLod(shown, at * invSize, 0.0), there = texelFetch(reflecting, clamp(ivec2(at), ivec2(0), size - 1), 0);
+        // Not what trim or the next panel shows.
+        if (abs(tap.a - z) <= 0.02 * z && abs(there.a - top.a) < 0.03 && alike(there.argb, normal))
+            sum += vec4(tap.rgb, 1.0) * exp(-0.5 * radius * radius);
+    }
+    if (sum.a <= 0.0) return;
+    float scale = exposure.read * exposure.write;
+    if (!(scale > 0.0 && scale < 1e30)) scale = 1.0;
+    imageStore(reflection, p, uvec4(packLight(sum.rgb / sum.a * scale)));
+}

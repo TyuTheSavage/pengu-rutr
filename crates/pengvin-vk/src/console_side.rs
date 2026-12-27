@@ -57,6 +57,8 @@ pub trait ConsoleSide {
     fn hold(&self, cmd: VkCommandBuffer, thing: Box<dyn Send>);
     fn retire_since(&self, thing: Box<dyn Send>, born: u64);
     fn quiet(&self, timeout: Duration) -> bool;
+    fn past_card_waits(&self, timeout: Duration, work: &mut dyn FnMut());
+    fn with_lists_held(&self, work: &mut dyn FnMut()) -> bool;
     fn shift(&self, force: bool, place: &mut dyn FnMut() -> bool, timeout: Duration) -> Shift;
     fn notify_mapped(&self, at: u64, len: u64);
     fn notify_unmapped(&self, at: u64, len: u64);
@@ -145,6 +147,16 @@ pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
 
 pub(crate) fn quiet(timeout: Duration) -> bool {
     pengvin_console_side().quiet(timeout)
+}
+
+pub(crate) fn past_card_waits<T>(timeout: Duration, work: impl FnOnce() -> T) -> Option<T> {
+    let (mut work, mut done) = (Some(work), None);
+    pengvin_console_side().past_card_waits(timeout, &mut || done = work.take().map(|work| work()));
+    done
+}
+
+pub(crate) fn with_lists_held(mut work: impl FnMut()) -> bool {
+    pengvin_console_side().with_lists_held(&mut work)
 }
 
 pub(crate) fn shift(force: bool, mut place: impl FnMut() -> bool, timeout: Duration) -> Shift {
@@ -268,6 +280,15 @@ mod no_console {
         fn retire_since(&self, _: Box<dyn Send>, _: u64) {}
 
         fn quiet(&self, _: Duration) -> bool {
+            true
+        }
+
+        fn past_card_waits(&self, _: Duration, work: &mut dyn FnMut()) {
+            work();
+        }
+
+        fn with_lists_held(&self, work: &mut dyn FnMut()) -> bool {
+            work();
             true
         }
 

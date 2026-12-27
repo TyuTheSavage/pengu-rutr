@@ -81,7 +81,11 @@ extern "win64" fn hle_ctor(
         // SAFETY: title allocates the 24-byte XboxBvhBuilder object.
         unsafe { *this = [0, 0, 0] };
     }
-    tracing::info!(rehydrate_only, "host_rt: HLE XboxBvhBuilder constructed");
+    tracing::info!(
+        loaded = host_rt::ray_tracing_loaded(),
+        rehydrate_only,
+        "host_rt: HLE XboxBvhBuilder constructed"
+    );
     this
 }
 
@@ -120,6 +124,11 @@ extern "win64" fn hle_build_single(
     num_postbuild: u32,
     postbuild: *const XboxPostbuildDesc,
 ) {
+    if !host_rt::ray_tracing_loaded() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("host_rt: unloaded, skipping hle_build_single"));
+        return;
+    }
     if let Some(build) = host_rt::read_build_desc(desc, num_postbuild, postbuild, false) {
         host_rt::join_builds_runtime(list, vec![build]);
     }
@@ -132,6 +141,11 @@ extern "win64" fn hle_build_batched2(
     count: u32,
     descs: *const u8,
 ) {
+    if !host_rt::ray_tracing_loaded() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("host_rt: unloaded, skipping hle_build_batched2"));
+        return;
+    }
     if count == 0 {
         return;
     }
@@ -146,6 +160,11 @@ extern "win64" fn hle_build_batched2(
 
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure(...)`.
 extern "win64" fn hle_copy(_this: *mut c_void, list: *mut c_void, dest: u64, src: u64, mode: u32) {
+    if !host_rt::ray_tracing_loaded() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("host_rt: unloaded, skipping hle_copy"));
+        return;
+    }
     host_rt::record_copy_runtime(list, dest, src, mode);
 }
 
@@ -157,6 +176,11 @@ extern "win64" fn hle_rehydrate_batched2(
     descs: *const u8,
     _sizes: *const u64,
 ) -> i32 {
+    if !host_rt::ray_tracing_loaded() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("host_rt: unloaded, skipping hle_rehydrate_batched2"));
+        return S_OK;
+    }
     if count == 0 {
         return S_OK;
     }
@@ -181,6 +205,11 @@ extern "win64" fn hle_rehydrate_batched(
     count: u32,
     descs: *const u8,
 ) -> i32 {
+    if !host_rt::ray_tracing_loaded() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("host_rt: unloaded, skipping hle_rehydrate_batched"));
+        return S_OK;
+    }
     if count == 0 {
         return S_OK;
     }
@@ -204,6 +233,11 @@ extern "win64" fn hle_rehydrate_cpu(
     _device: *mut c_void,
     desc: *const XboxBuildDesc,
 ) -> i32 {
+    if !host_rt::ray_tracing_loaded() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("host_rt: unloaded, skipping hle_rehydrate_cpu"));
+        return S_OK;
+    }
     let Some(build) = host_rt::read_build_desc(desc, 0, std::ptr::null(), true) else {
         return E_INVALIDARG;
     };

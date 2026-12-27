@@ -10,6 +10,9 @@ use crate::um::{ORIGINS, Origin};
 const MIB: u64 = 1 << 20;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 const BUDGET_REFRESH_EVERY: Duration = Duration::from_millis(250);
+
+pengvin_core::switch!(HOLD_MAX_CLOCKS = "dev.gpu.hold_max_clocks", NvidiaAndNvk, Live, "Holds the card at its highest clocks on the patched Nouveau module.");
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSample {
     pub vram_used: u64,
@@ -44,6 +47,17 @@ fn kib(value: &str) -> Option<u64> {
     n.checked_mul(unit).filter(|&b| i64::try_from(b).is_ok())
 }
 
+fn kernel_ram_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
+            .ok()
+            .and_then(|pages| pages.trim().parse::<u64>().ok())
+            .filter(|&pages| pages != 0)
+            .map_or(pengvin_linux::mem::total() as u64 / 2, |pages| pages.saturating_mul(4096))
+    })
+}
+
 fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process {
     let mut seen = std::collections::BTreeSet::new();
     let mut p = Process::default();
@@ -71,7 +85,7 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
                 vram_used: used,
                 vram_total: total,
                 gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
-                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(0),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(u64::MAX).min(kernel_ram_limit()),
                 evicted_vram: 0,
             });
         }
@@ -185,6 +199,7 @@ fn process_timed() -> (Process, bool, usize) {
 static CACHED_BUDGET: LazyLock<arc_swap::ArcSwap<BudgetSample>> =
     LazyLock::new(|| arc_swap::ArcSwap::from_pointee(BudgetSample::default()));
 static REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+static CLOCKS_REFUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn cached_budget_sample() -> BudgetSample {
     **CACHED_BUDGET.load()
@@ -207,6 +222,12 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
         .then(|| ctx.title_provider().ok()?.drm_fd())
         .flatten();
+    if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on())
+        && !pengvin_linux::drm::nouveau_hold_max_clocks(fd)
+        && !CLOCKS_REFUSED.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("card pace: the Nouveau module can't hold the card at its highest clocks: that takes PengVIn's module and the card's firmware, 570.144 or newer");
+    }
     let pdev = ctx.host().pci_pdev.as_deref();
     let sysfs = pdev.and_then(device);
     if sysfs.is_none() && fd.is_none() {
@@ -264,6 +285,11 @@ pub fn refresh_budget() -> BudgetSample {
     *budget_snapshot()
 }
 
+/// Has the next reader measure again: memory just moved on or off the card.
+pub(crate) fn outdated() {
+    *REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn ram_side_budget() -> BudgetSample {
     let sample = refresh_budget();
     if sample.ram_side_room() >= 0 {
@@ -272,19 +298,18 @@ pub fn ram_side_budget() -> BudgetSample {
     refresh_budget_sample(Duration::from_millis(50))
 }
 
+fn card_dir_with(pdev: &str, file: &str) -> Option<PathBuf> {
+    let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+    dir.filter_map(Result::ok).map(|e| e.path().join("device")).find(|d| {
+        std::fs::read_to_string(d.join("uevent"))
+            .is_ok_and(|u| u.lines().any(|l| l.strip_prefix("PCI_SLOT_NAME=") == Some(pdev)))
+            && d.join(file).exists()
+    })
+}
+
 pub(crate) fn card_dir(pdev: &str) -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = std::fs::read_dir("/sys/class/drm").ok()?;
-        dir.filter_map(Result::ok)
-            .map(|e| e.path().join("device"))
-            .find(|d| {
-                std::fs::read_to_string(d.join("uevent"))
-                    .is_ok_and(|u| u.lines().any(|l| l.strip_prefix("PCI_SLOT_NAME=") == Some(pdev)))
-                    && d.join("mem_info_gtt_total").exists()
-            })
-    })
-    .as_deref()
+    DIR.get_or_init(|| card_dir_with(pdev, "mem_info_gtt_total")).as_deref()
 }
 
 fn device(pdev: &str) -> Option<BudgetSample> {
@@ -313,7 +338,8 @@ pub(crate) struct Sensors {
 }
 
 pub(crate) fn sensors(pdev: &str) -> Option<Sensors> {
-    let dir = card_dir(pdev)?;
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| card_dir_with(pdev, "gpu_busy_percent")).as_deref()?;
     let hw = std::fs::read_dir(dir.join("hwmon")).ok().and_then(|mut d| d.next()?.ok()).map(|e| e.path());
     let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
     let sensor = |file: &str| read(hw.as_ref()?.join(file));
@@ -396,7 +422,70 @@ pub fn start() -> std::io::Result<impl Drop> {
     Clock::start(TELL_EVERY, sample)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Metrics {
+    core_mhz: u16,
+    memory_mhz: u16,
+    hotspot: u16,
+    watts: u16,
+    held_back: u64,
+    link_lanes: u16,
+    link_tenths: u16,
+}
+
+fn metrics(table: &[u8]) -> Option<Metrics> {
+    let [_, _, 1, content @ 1..=3, ..] = *table else {
+        return None;
+    };
+    let half = |at: usize| Some(u16::from_le_bytes(table.get(at..at + 2)?.try_into().ok()?));
+    Some(Metrics {
+        core_mhz: half(54)?,
+        memory_mhz: half(58)?,
+        hotspot: half(6)?,
+        watts: half(22)?,
+        held_back: if content == 3 {
+            u64::from_le_bytes(table.get(112..120)?.try_into().ok()?)
+        } else {
+            u32::from_le_bytes(table.get(68..72)?.try_into().ok()?).into()
+        },
+        link_lanes: half(74)?,
+        link_tenths: half(76)?,
+    })
+}
+
+const CRAWL_FPS: f64 = 8.0;
+const PACE_EVERY: u32 = 12;
+
+fn tell_pace() {
+    static LAST: Mutex<Option<(Instant, u64, u32)>> = Mutex::new(None);
+    let (now, frame) = (Instant::now(), crate::frame::current());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((then, before, quiet)) = last.replace((now, frame, 0)) else {
+        return;
+    };
+    let fps = frame.saturating_sub(before) as f64 / now.duration_since(then).as_secs_f64();
+    let crawls = fps > 0.0 && fps < CRAWL_FPS;
+    if !crawls && quiet + 1 < PACE_EVERY {
+        *last = Some((now, frame, quiet + 1));
+        return;
+    }
+    let Some(pdev) = opened_pdev() else {
+        return;
+    };
+    let card = sensors(pdev);
+    let table = card_dir(pdev).and_then(|dir| metrics(&std::fs::read(dir.join("gpu_metrics")).ok()?));
+    tracing::info!(
+        fps = format_args!("{fps:.1}"),
+        crawls,
+        busy = ?card.as_ref().and_then(|card| card.busy),
+        mhz = ?card.as_ref().and_then(|card| card.mhz),
+        table = ?table,
+        "card pace: its clocks, what holds them back and its link, said every minute and every 5 s while the title crawls"
+    );
+}
+
 fn sample(when: &str) {
+    tell_pace();
     // memory snapshots release their locks before querying the physical device.
     // the accounts take no compile permits, pipeline cache locks or submission locks.
     if cfg!(feature = "diagnostics") || pengvin_probe::ON {
@@ -696,6 +785,29 @@ pub(crate) fn allocation_sample() -> [[Option<u64>; 2]; 8] {
     result
 }
 
+fn nvk_fd() -> Option<std::ffi::c_int> {
+    let ctx = crate::console_side::context().filter(|ctx| ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)?;
+    ctx.title_provider().ok()?.drm_fd()
+}
+
+pub fn nvk_page_bytes() -> Option<[u64; 3]> {
+    pengvin_linux::drm::nouveau_page_bytes(nvk_fd()?)
+}
+
+fn told_pages(when: &str) {
+    let Some(fd) = nvk_fd() else { return };
+    match pengvin_linux::drm::nouveau_page_bytes(fd) {
+        Some([huge, big, small]) => tracing::info!(
+            when,
+            huge_mb = mb(huge),
+            big_mb = mb(big),
+            small_mb = mb(small),
+            "card memory: mapped with pages of 2 MiB, 64 KiB and 4 KiB"
+        ),
+        None => tracing::info!(when, "card memory: this Nouveau module maps the title's memory with 4 KiB pages"),
+    }
+}
+
 pub fn tell(when: &str) {
     let (kernel, fds_rescanned, fds_read, card, kernel_read_ms) = kernel_now();
     let rss = process_rss();
@@ -724,6 +836,7 @@ pub fn tell(when: &str) {
         )
     });
     let driver_mb = |field: fn(&DriverMemory) -> u64| driver.as_ref().map_or(-1, |d| mb(field(d)) as i64);
+    told_pages(when);
     if pengvin_probe::wired() {
         use pengvin_probe::facts::{Owner, Place};
         let held = [

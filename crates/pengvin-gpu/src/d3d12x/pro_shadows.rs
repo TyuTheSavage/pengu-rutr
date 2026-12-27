@@ -20,12 +20,12 @@ pub enum Skip {
 
 pengvin_core::choices!(Skip {
     Skip::None => "None",
-    Skip::Lights => "Local light limit",
-    Skip::Lod => "Distant light shadows",
-    Skip::Gi => "Indirect lighting",
-    Skip::Denoise => "Shadow filtering",
-    Skip::Hair => "Hair shadows",
-    Skip::Sun => "Sun shadow alpha test",
+    Skip::Lights => "Local Light Limit",
+    Skip::Lod => "Distant Light Shadows",
+    Skip::Gi => "Indirect Lighting",
+    Skip::Denoise => "Shadow Filtering",
+    Skip::Hair => "Hair Shadows",
+    Skip::Sun => "Sun Shadow Alpha Test",
     Skip::All => "All",
 });
 
@@ -44,6 +44,10 @@ pub struct Passes {
 }
 
 static PASSES: OnceLock<Passes> = OnceLock::new();
+
+pub(super) fn shader_key() -> [u8; 6] {
+    PASSES.get().copied().map_or([0; 6], Passes::shader_key)
+}
 
 impl Passes {
     pub fn configure(self) {

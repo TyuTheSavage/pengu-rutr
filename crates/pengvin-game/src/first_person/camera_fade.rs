@@ -25,6 +25,11 @@
 //! a few updates of it (the phone's in the normal view in the same update, first person's own two
 //! updates after View's step into it, seen in play): their fade stays, and so does every switch's.
 //!
+//! A phone taken out in the normal view brings first person with it and takes it away again
+//! ([`super::phone_view`]), and nothing of that fades: while [`hush`] has it so, the cameras that
+//! come up play no switch's effect, and neither do the switches themselves (their two calls of
+//! "play an effect", +0x420f421 and +0x420f4ab, go to [`switch_play`]).
+//!
 //! Before anything is written: the object's function from its start to the end of the call (its
 //! update count and the call's target with it), the first bytes of "play an effect", the
 //! manager's getter, the switch's read of its effect and the call that hands it the manager.
@@ -32,8 +37,8 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
-use pengvin_loader::detour::DetourError;
 use crate::frame_rate::Patched;
+use pengvin_loader::detour::DetourError;
 
 /// The camera's object playing its effect (image offset), and its bytes from there to the end of
 /// the call of "play an effect".
@@ -109,6 +114,16 @@ const START: usize = 0x70;
 /// fades no more: past the few in which the cameras of a switch come up.
 const HELD: u32 = 30;
 
+/// The two switches' calls of "play an effect" with the switch's effect (image offsets, bytes).
+pub(super) const SWITCHES: [(usize, [u8; 5]); 2] = [
+    (0x420_f421, [0xe8, 0xda, 0xd6, 0x91, 0xfc]), // into first person
+    (0x420_f4ab, [0xe8, 0x50, 0xd6, 0x91, 0xfc]), // out of it
+];
+
+/// The update counts from and to which nothing of a switch fades: `NONE` from, never; `NONE` to,
+/// until told.
+static HUSHED: [AtomicU64; 2] = [AtomicU64::new(NONE), AtomicU64::new(NONE)];
+
 /// `SINCE` with no first person of the view's own.
 const NONE: u64 = u64::MAX;
 /// The update count where the toggle's query first saw first person of the view's own (`NONE`:
@@ -151,6 +166,69 @@ pub(super) fn note(own: bool) {
     let was = SINCE.load(Relaxed);
     let was = (was != NONE).then_some(was as u32);
     SINCE.store(since(was, own, now).map_or(NONE, u64::from), Relaxed);
+}
+
+/// The title's update count; none before the call is patched.
+fn count() -> Option<u32> {
+    let at = COUNT_AT.load(Relaxed);
+    // SAFETY: the title's update count, a global of its mapped image.
+    (at != 0).then(|| unsafe { std::ptr::read_volatile(at as *const u32) })
+}
+
+/// From now on no switch between the views fades, nor a camera that comes up; or that ends, with
+/// the cameras of the switch there is now.
+pub(super) fn hush(on: bool) {
+    let Some(now) = count() else { return };
+    let [from, to] = &HUSHED;
+    if on {
+        from.store(u64::from(now), Relaxed);
+        to.store(NONE, Relaxed);
+    } else {
+        to.store(u64::from(now.wrapping_add(HELD)), Relaxed);
+    }
+}
+
+/// Whether what starts at the update count `start` is hushed, `from` and `to` as in [`HUSHED`].
+fn hushed(start: u32, from: u64, to: u64) -> bool {
+    let after = |than: u64| start.wrapping_sub(than as u32).cast_signed();
+    from != NONE && after(from) >= 0 && (to == NONE || after(to) < 0)
+}
+
+fn hushed_now(start: u32) -> bool {
+    hushed(start, HUSHED[0].load(Relaxed), HUSHED[1].load(Relaxed))
+}
+
+/// Where the two switches' calls go: the effect as the title plays it, unless hushed.
+unsafe extern "win64" fn switch_play(effect: u32, second: u32, third: u32, weight: f32, fifth: u8) {
+    if count().is_some_and(hushed_now) {
+        tracing::info!("first person: the phone's switch of the view does not fade");
+        return;
+    }
+    // SAFETY: the title's own call and arguments; its function, set before the calls were patched.
+    unsafe {
+        std::mem::transmute::<usize, Play>(TITLE_PLAY.load(Relaxed))(
+            effect, second, third, weight, fifth,
+        )
+    };
+}
+
+/// Has the switches call [`switch_play`] in place of "play an effect"; after [`apply`] is done.
+///
+/// # Safety
+/// The image at `base` is the one [`apply`] checked, stays mapped and no thread runs its code yet.
+pub(super) unsafe fn apply_switches(base: usize) -> Result<Patched, DetourError> {
+    let mut jump = [0u8; 12];
+    jump[..2].copy_from_slice(&[0x48, 0xb8]); // mov rax, the hook
+    jump[2..10].copy_from_slice(&(switch_play as *const () as u64).to_le_bytes());
+    jump[10..].copy_from_slice(&[0xff, 0xe0]); // jmp rax
+    for (at, call) in SWITCHES {
+        // SAFETY: the title's call, compared before it is written; the stub goes on in a hook of the
+        // called function's signature, which returns behind the call; nothing runs yet.
+        if let Err(error) = unsafe { pengvin_loader::detour::call_stub(base + at, &call, &jump) } {
+            return super::failed(error);
+        }
+    }
+    Ok(Patched::Done)
 }
 
 /// The effect the switch plays: the manager's settings' (none where either is not there yet).
@@ -217,7 +295,7 @@ unsafe fn play_with(
             switch_effect(manager),
         )
     };
-    if left_out(effect, switch, since, start) {
+    if left_out(effect, switch, since, start) || switch == Some(effect) && hushed_now(start) {
         if LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
             tracing::info!(
                 effect = format_args!("{effect:#x}"),

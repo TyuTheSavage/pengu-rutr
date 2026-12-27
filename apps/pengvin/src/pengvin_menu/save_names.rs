@@ -172,7 +172,7 @@ const STATIC: [(u32, &str); 23] = [
     (H_NEW_DESC, "Makes a new, empty playthrough."),
     (H_RENAME, "Rename Playthrough"),
     (H_RENAME_DESC, "Renames this playthrough."),
-    (H_EMPTY, "No Saves Yet"),
+    (H_EMPTY, "No saves yet"),
     (H_EMPTY_DESC, "Use Start Playthrough to begin its story here."),
     (H_LOAD_TITLE, "LOAD SAVE"),
     (H_LOAD_BODY, "Load this save? Progress since your last save is lost."),
@@ -283,6 +283,14 @@ fn saved_text(saved: i64) -> String {
 
 /// A save's line under its name: the title's label when it has a name, then when it was saved.
 fn detail(save: &StorySave) -> String {
+    if pengvin_core::hud::menu_zh_cn() {
+        let time = saved_text(save.saved);
+        return if save.name.is_some() {
+            format!("{}，保存于 {time}", save.label)
+        } else {
+            format!("保存于 {time}")
+        };
+    }
     match &save.name {
         Some(_) => format!("{}, saved {}", save.label, saved_text(save.saved)),
         None => format!("Saved {}", saved_text(save.saved)),
@@ -585,7 +593,7 @@ pub(super) fn take_boot_slot() -> Option<u32> {
 #[cfg(feature = "launcher")]
 fn boot_listing() -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let mut out = String::new();
+    let mut out = if pengvin_linux::input::switch_labels() { String::new() } else { "B\tposition\n".to_owned() };
     for (i, p) in xgamesave::playthroughs_list().iter().enumerate() {
         out += &format!("{}\t{}\n", if p.active { "A" } else { "P" }, clean(&p.name));
         for save in xgamesave::story_saves_of(i) {
@@ -631,6 +639,15 @@ fn ask(hash: u32) -> bool {
             }
         };
         (asked.0, asked.1, asked.2, asked.3, tab.shown)
+    };
+    let (heading, description) = if pengvin_core::hud::menu_zh_cn() {
+        match hash {
+            ACT_NEW => ("新建周目", "此周目的存档与其他周目分开保存。"),
+            ACT_RENAME => ("重命名周目", ""),
+            _ => ("命名存档", "留空则显示游戏原有的存档名称。"),
+        }
+    } else {
+        (heading, description)
     };
     let asked = pengvin_hle::settings::TextEntry {
         heading: heading.to_owned(),

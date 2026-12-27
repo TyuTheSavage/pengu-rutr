@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use pengvin_core::bench_stats::ShaderObjectCache;
 use pengvin_core::measurement::rush_hour::{COOLDOWN, DURATION, WARMUP};
 use pengvin_game::pad_effects::BenchmarkControl;
-use pengvin_gpu::hud::{BenchmarkLayer, Report, ResultsExport};
+use pengvin_gpu::hud::{BenchmarkLayer, Labels, Report, ResultsExport};
 use pengvin_probe::Mutex;
 
 use super::{Ped, Scene, World, call, flag, lock, put, rush_hour, stamp, turn_to, vector};
@@ -825,6 +825,10 @@ pub struct BenchmarkResults {
     pub windows: Vec<pengvin_core::bench_stats::SegmentWindow>,
     /// The run's HUD level changes, frozen with its samples.
     pub hud_changes: Vec<(u64, pengvin_core::hud::Level)>,
+    /// Whether the measured part had generated frames, when known.
+    pub frame_generation: Option<bool>,
+    /// The measured average with the generated frames counted, for a run that kept frame generation on.
+    pub shown_fps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -891,7 +895,7 @@ impl Screen {
             return Some(BenchmarkLayer::Curtain);
         }
         let card = self.card.as_ref()?;
-        Some(BenchmarkLayer::Results(card.report.clone(), card.export, card.focus))
+        Some(BenchmarkLayer::Results(card.report.clone(), card.export, card.focus, labels()))
     }
 }
 
@@ -958,6 +962,20 @@ pub fn set_landing_hint(availability: Option<BenchmarkAvailability>) {
     }
 }
 
+fn labels() -> Labels {
+    use rico::keyboard_events::{nintendo, pad_first, playstation};
+
+    if !pad_first() {
+        Labels::Keyboard
+    } else if playstation() {
+        Labels::PlayStation
+    } else if nintendo() {
+        Labels::Nintendo
+    } else {
+        Labels::Xbox
+    }
+}
+
 pub fn benchmark_layer() -> BenchmarkLayer {
     if requested() {
         if let Some(layer) = lock(&SCREEN).report(benchmark_curtain_active()) {
@@ -973,7 +991,7 @@ pub fn benchmark_layer() -> BenchmarkLayer {
     if title_menu_open()
         && let Some(hint) = &lock(&SCREEN).landing
     {
-        return BenchmarkLayer::Landing(hint.clone());
+        return BenchmarkLayer::Landing(hint.clone(), labels());
     }
     BenchmarkLayer::None
 }

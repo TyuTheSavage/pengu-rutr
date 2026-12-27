@@ -65,6 +65,32 @@ pub(crate) struct ShadowTarget {
 
 const ADDRESS_BITS: u64 = (1 << 48) - 1;
 
+/// The address as buffers and images carry it: sign-extended from bit 47, as the card reports a fault.
+fn canonical(address: u64) -> u64 {
+    if address & (1 << 47) != 0 { address | !ADDRESS_BITS } else { address & ADDRESS_BITS }
+}
+
+impl ShadowTarget {
+    /// Where the scalar load meant to read, in the form our tables name it.
+    pub(crate) fn source(&self) -> u64 {
+        canonical(self.start)
+    }
+}
+
+/// The ranges a fault is looked up at: the reported one, then the scalar load's meant address when the report
+/// decodes as an alias, since the reported one is then only the rewrite of it.
+pub(crate) fn lookups(
+    reported: u64,
+    precision: u64,
+    rewrite: Option<ShadowTarget>,
+) -> Vec<(u64, u64, Option<pengvin_core::diagnostics::gpu::Alias>)> {
+    let mut out = vec![(reported, precision, None)];
+    if let Some(t) = rewrite {
+        out.push((t.source(), t.len, Some(t.kind.fact())));
+    }
+    out
+}
+
 pub(crate) fn smem_shadow_target(at: u64, len: u64, mask: u64) -> Option<ShadowTarget> {
     let bit = smem_shadow_control_bit(mask)?;
     let (start, size) = super::context::fault_window(at, len);

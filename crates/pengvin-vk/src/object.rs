@@ -320,7 +320,7 @@ pub(crate) fn caller() -> String {
 }
 
 #[inline(never)]
-pub(crate) fn callers(n: usize) -> String {
+pub fn callers(n: usize) -> String {
     TITLE_CALLERS.get().map_or_else(String::new, |walk| walk(n))
 }
 

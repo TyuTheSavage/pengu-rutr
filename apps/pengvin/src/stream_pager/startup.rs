@@ -168,7 +168,16 @@ impl Runtime {
         let mut owner = owner;
         if self.drift == crate::settings::PagerDrift::Off && a == b {
             tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
-        } else if self.drift == crate::settings::PagerDrift::Off && shared.is_some() {
+        } else if pengvin_gpu::um::shared() {
+            assert!(
+                owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().home_on_card(),
+                "NV05 could not keep the card's blocks apart in card memory (a hand-out already made)"
+            );
+            if let Err(why) = pengvin_linux::mem::far::cover(a..a + size, b) {
+                tracing::warn!(%why, "NV05 pager: the title reads the card's blocks from the card, slowly");
+            }
+            tracing::info!("NV05 pager: the card's blocks live once, in card memory");
+        } else if self.drift == crate::settings::PagerDrift::Off && self.integrated && shared.is_some() {
             let apart = pengvin_gpu::um::cpu_only_is(a, size)
                 && owner.keep_cpu_chunks_apart()
                 && owner.pager.host_mut().keep_cpu_chunks_in_ram();
@@ -181,9 +190,20 @@ impl Runtime {
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
                 "NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
             );
+            let cpu_in_ram = self.drift == crate::settings::PagerDrift::Off
+                && shared.is_some_and(crate::shared_memory::Machine::tight_gtt)
+                && owner.keep_cpu_chunks_out_of_card()
+                && owner.pager.host_mut().keep_cpu_chunks_in_ram();
             super::ledger::set_switches(Switches { vram: true, drift: self.drift });
             println!("pager vram     placed chunks in card memory, the title's writes into them told");
-            tracing::info!("NV05 pager: placed chunks in card memory at window B");
+            if cpu_in_ram {
+                tracing::info!(
+                    gtt_mib = shared.map_or(0, |m| m.gtt >> 20),
+                    "NV05 pager: placed chunks in card memory at window B, and the CPU's chunks in plain RAM out of the card's GTT"
+                );
+            } else {
+                tracing::info!("NV05 pager: placed chunks in card memory at window B");
+            }
         }
         let _ = ARENA.set(a..a + size);
         let _ = ALLOCATIONS.set(owner.allocations.clone());
@@ -205,6 +225,9 @@ impl Runtime {
             let why = "pager vram: the card copies placed chunks from window A";
             pengvin_gpu::um::cpu_only_gone(a, size, why);
             super::ledger::set_context(self.streamed, a..a + size, b);
+            if pengvin_gpu::um::on_nvk() {
+                pengvin_hle::on_dstorage_pager_landing(super::vram::landed);
+            }
         }
         super::stats::start(stats_sample);
         start_trimmer();
@@ -257,7 +280,10 @@ const PREGROW: [(pengvin_game::pager::Kind, usize); 2] = [
 ];
 
 fn load_stock(runtime: &Runtime) -> usize {
-    if runtime.integrated || pengvin_gpu::device_vendor_id() != Some(0x1002) {
+    if runtime.integrated
+        || crate::shared_memory::machine().is_some_and(crate::shared_memory::Machine::tight_gtt)
+        || pengvin_gpu::device_vendor_id() != Some(0x1002)
+    {
         return 0;
     }
     let (backed, cap) = {
@@ -323,7 +349,8 @@ fn start_pool_maker() {
                         if grown[i] >= target || stopped[i] {
                             break;
                         }
-                        if vram && kind == pengvin_game::pager::Kind::Gpu && !pager_vram::can_pregrow() {
+                        let full = || vram && !pager_vram::can_pregrow() || super::backing::card_shortage() != 0;
+                        if kind == pengvin_game::pager::Kind::Gpu && full() {
                             stopped[i] = true;
                             break;
                         }
@@ -333,6 +360,9 @@ fn start_pool_maker() {
                                 break 'pregrow;
                             }
                             until_sample = pager_vram::SPARE_BLOCKS;
+                        }
+                        if vram && kind == pengvin_game::pager::Kind::Gpu {
+                            pager_vram::refill_if_low();
                         }
                         let mut owner = super::held::hold(Holder::Grow, &runtime.owner);
                         let Some(owner) = owner.as_mut() else { break };
@@ -378,16 +408,19 @@ const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
 const CARD_MAP_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 const RECLAIM_ROUND: std::time::Duration = std::time::Duration::from_millis(50);
+const RETURNS_PER_TICK: usize = 8;
 
-fn rest_showing_later(total: std::time::Duration) {
+fn rest_showing_later(total: std::time::Duration, woken: impl Fn()) {
     let until = std::time::Instant::now() + total;
-    while pengvin_gpu::um::show_one_later() {
-        std::thread::sleep(CARD_MAP_PAUSE);
-        if std::time::Instant::now() >= until {
+    loop {
+        let more = pengvin_gpu::um::show_one_later();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
             return;
         }
+        std::thread::park_timeout(if more { left.min(CARD_MAP_PAUSE) } else { left });
+        woken();
     }
-    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
 }
 
 fn reclaim_vram_now() -> bool {
@@ -422,9 +455,14 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
         .spawn(move || {
             let mut tick = 0u32;
             let mut prev_pressure = Pressure::Tight;
+            pager_vram::refills_here();
             let mut unfinished = false;
             loop {
-                rest_showing_later(RESERVE_EVERY);
+                rest_showing_later(RESERVE_EVERY, || {
+                    if prev_pressure == Pressure::Open {
+                        pager_vram::refill_if_low();
+                    }
+                });
                 // Return slabs whose blocks finished retiring since the last tick before sampling
                 // VRAM, so `refresh_budget` sees the freed memory right away.
                 if prev_pressure != Pressure::Open {
@@ -432,7 +470,7 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                 }
                 let pressure = pager_vram::refresh_budget(pager_card);
                 prev_pressure = pressure;
-                let keep = if pressure == Pressure::Open { pager_vram::SPARE_BLOCKS } else { 0 };
+                let keep = if pressure == Pressure::Open { pager_vram::spare_blocks() } else { 0 };
                 tick = (tick + 1) % RECLAIM_TICKS;
                 if pressure != Pressure::Open || tick == 0 || unfinished {
                     let until = std::time::Instant::now() + RECLAIM_ROUND;
@@ -443,7 +481,11 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                             unfinished = true;
                             break;
                         }
-                        let most = left.min(if pressure == Pressure::Drain { 2 } else { 1 });
+                        let most = left.min(match pressure {
+                            _ if pengvin_gpu::um::joins_binds() => RECLAIM_PER_HOLD,
+                            Pressure::Drain => 2,
+                            _ => 1,
+                        });
                         let unbound = {
                             let mut owner = super::held::hold(Holder::Reclaim, &runtime.owner);
                             let Some(owner) = owner.as_mut() else { break };
@@ -457,6 +499,21 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                     }
                     pager_vram::release_free_slabs(keep, usize::MAX);
                 }
+                let mut returns = RETURNS_PER_TICK;
+                let waiting = loop {
+                    {
+                        let mut owner = super::held::hold(Holder::Reclaim, &runtime.owner);
+                        let Some(owner) = owner.as_mut() else { break 0 };
+                        let host = owner.pager.host_mut();
+                        let waiting = host.blocks_in_ram();
+                        if waiting == 0 || returns == 0 || !pager_vram::returns_one() || !host.return_block() {
+                            break waiting;
+                        }
+                    }
+                    returns -= 1;
+                    std::thread::sleep(CARD_MAP_PAUSE);
+                };
+                pager_vram::wait_in_ram(waiting);
                 if keep != 0 {
                     pager_vram::keep_free(keep);
                 }
@@ -488,14 +545,18 @@ fn start_trimmer() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let over_cap = over(10);
                 let ram_short = crate::shared_memory::ram_short();
+                let gtt_short = crate::shared_memory::gtt_short();
                 let limit = if over_cap {
                     0
-                } else if ram_short {
+                } else if ram_short || gtt_short {
                     pager_vram::SPARE_BLOCKS
                 } else {
                     pager_vram::cold_pool_limit(runtime.integrated)
                 };
-                if !over_cap && limit == 0 {
+                let urgent = ram_short || gtt_short || (!runtime.integrated && limit != 0);
+                let card_limit = if over_cap { 0 } else { super::backing::card_shortage().div_ceil(super::backing::GRAIN) };
+                let stray_limit = if over_cap { 0 } else { super::backing::stray_limit() };
+                if !over_cap && limit == 0 && card_limit == 0 && stray_limit == 0 {
                     continue;
                 }
                 loop {
@@ -503,7 +564,14 @@ fn start_trimmer() {
                         let owner = super::held::hold(Holder::Trim, &runtime.owner);
                         let Some(owner) = owner.as_ref() else { break };
                         let backing = owner.pager.host();
-                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit, ram_short) }
+                        if over_cap {
+                            backing.trim_candidates(64)
+                        } else {
+                            let mut cold = backing.cold_blocks(limit, false, ram_short, urgent);
+                            cold.extend(backing.cold_blocks(card_limit, true, ram_short, false));
+                            cold.extend(backing.strays(stray_limit));
+                            cold
+                        }
                     };
                     if candidates.is_empty() {
                         break;
@@ -727,7 +795,7 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts_mut(map, len) };
     // The chunk an external request's or a texture dictionary's allocation announced on this
     // thread: the card never reads it from its own memory, so it goes to a CPU block.
-    let ram = if super::ledger::on() { super::external::takes_map(bytes) } else { None };
+    let ram = if super::external::on() { super::external::takes_map(bytes) } else { None };
     let in_ram = ram.is_some();
     let requested = super::external::takes_virtual_map(bytes);
     let given = RUNTIME
@@ -973,16 +1041,14 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     assert!(class <= 1, "NV05 received an unknown slab class");
     // An external request's or a texture dictionary's tiny chunk, announced on this thread: in a
     // CPU block, as its larger ones are (`alloc_map`).
-    let ram = if super::ledger::on() { super::external::takes_tiny(size, class != 0) } else { None };
+    let ram = if super::external::on() { super::external::takes_tiny(size, class != 0) } else { None };
     let in_ram = ram.is_some();
-    if class == 0 {
-        super::external::takes_virtual();
-    }
+    let requested = class == 0 && super::external::takes_virtual();
     let at = RUNTIME
         .get()
         .unwrap()
         .with_owner(Holder::Tiny, |owner, counters| {
-            owner.allocate_tiny(counters, size, class != 0, in_ram).unwrap_or(0)
+            owner.allocate_tiny(counters, size, class != 0, in_ram, requested).unwrap_or(0)
         });
     unsafe { slab.add(0x31).write(0) };
     if at != 0
@@ -1242,6 +1308,8 @@ struct ExternalPlan {
     store: usize,
     /// The texture dictionary store, whose requests' physical chunks go to RAM too.
     txd: usize,
+    /// The ray-tracing structure stores, routed to RAM the same way.
+    bvh: [usize; 2],
 }
 
 /// What [`install`] places, every byte of it checked against the image before anything is written.
@@ -1316,6 +1384,7 @@ fn plan(verified: pengvin_game::hooks::VerifiedHooks, image: &dyn pengvin_game::
         stock: base + entry.target(),
         store: base + p.external_maps.store(),
         txd: base + p.txd_store.store(),
+        bvh: [base + p.bvh_store.store(), base + p.bvh_store2.store()],
     };
     let vram = VramPlan {
         make_handle_index: base + p.post_fixup_calls[0].target(),
@@ -1344,7 +1413,7 @@ pub(crate) unsafe fn install(
     let v = &plan.vram;
     MAKE_HANDLE_INDEX.store(v.make_handle_index, std::sync::atomic::Ordering::Release);
     super::ledger::set_callers(v.families);
-    super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
+    super::external::set_stock(v.external.store, v.external.txd, v.external.bvh, v.external.stock);
     unsafe { pengvin_loader::replace::replace_all(&plan.entries, &plan.calls) }?;
     let test_al: &[u8] = &[0xa8, 0x01, 0x90];
     let check = base + plan.pager.nothing_to_drop_check.0;
@@ -1352,12 +1421,15 @@ pub(crate) unsafe fn install(
     tracing::info!(
         "pager vram: external allocations: the streaming allocator's first call at {:#x} \
          ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
-         {:#x}) and the texture dictionary store's (at {:#x}) go to RAM blocks",
+         {:#x}), the texture dictionary store's (at {:#x}) and the BVH stores' (at {:#x} and \
+         {:#x}) go to RAM blocks",
         v.external.call,
         v.external.stock,
         super::external::entry(),
         v.external.store,
-        v.external.txd
+        v.external.txd,
+        v.external.bvh[0],
+        v.external.bvh[1]
     );
     unsafe { place_slab_tripwire(base, plan.streamed) }?;
     // SAFETY: the verified retail image at base, before any title thread (this function's
@@ -1450,6 +1522,7 @@ mod tests {
             (0x501_420B, super::super::external::entry(), 0xF_7BD0, 0x764_A920)
         );
         assert_eq!(e.txd - base, 0xAB4_2E88, "the texture dictionary store");
+        assert_eq!(e.bvh.map(|b| b - base), [0x842_08C0, 0x842_0980], "the ray-tracing structure stores");
         // The image as `replace_all` leaves it, each call pointing elsewhere: checked only now, the
         // table refuses it (the launch stopped so before the check moved ahead of the writes).
         for c in &planned.calls {

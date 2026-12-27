@@ -53,13 +53,7 @@ impl Preset {
     /// verified retail executable and stays native on any other, so the step does too.
     pub(crate) fn for_precompile(graphics: &Graphics, exe: &std::path::Path) -> Self {
         let asked = Self::from_graphics(graphics);
-        let retail = || {
-            let mut hasher = blake3::Hasher::new();
-            std::fs::File::open(exe)
-                .and_then(|file| hasher.update_reader(file).map(|_| ()))
-                .is_ok_and(|()| hasher.finalize().to_hex().eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3))
-        };
-        if asked.needs_hooks() && retail() { asked } else { Self::default() }
+        if asked.needs_hooks() && retail(exe) { asked } else { Self::default() }
     }
 
     /// What a precompile's stamp records of the policy; none without the hooks.
@@ -454,5 +448,44 @@ pub(crate) unsafe fn small_light_occlusion(base: usize, size: usize) -> anyhow::
         })?;
     }
     tracing::info!("Small light visibility: mesh and box tests enabled");
+    Ok(())
+}
+
+/// Whether `exe` is the executable that the title hooks its shadows on.
+pub(crate) fn retail(exe: &std::path::Path) -> bool {
+    let mut hasher = blake3::Hasher::new();
+    std::fs::File::open(exe)
+        .and_then(|file| hasher.update_reader(file).map(|_| ()))
+        .is_ok_and(|()| hasher.finalize().to_hex().eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3))
+}
+
+static FIND_PLANES: AtomicUsize = AtomicUsize::new(0);
+
+/// The title leaves out what casts no shadow the camera sees, and with it shadows that fall on what a reflection shows.
+/// This is what it has where it finds no planes to leave things out by.
+unsafe extern "win64" fn find_no_planes(view: *mut [f32; 4], planes: *mut [[f32; 4]; 16], fit: *const [f32; 4]) -> u32 {
+    /// Where a line along the sun meets a plane that is not there.
+    const NEVER: f32 = -1.0e8;
+    // SAFETY: the title's own call and arguments. Its function writes all of these fields of the view, and the planes.
+    unsafe {
+        let find: unsafe extern "win64" fn(*mut [f32; 4], *mut [[f32; 4]; 16], *const [f32; 4]) -> u32 =
+            std::mem::transmute(FIND_PLANES.load(Ordering::Relaxed));
+        find(view, planes, fit);
+        *planes = [[0.0; 4]; 16];
+        *view.add(13).cast() = [[0.0f32; 4]; 16];
+        *view.add(29).cast::<u32>() = 0;
+        *view.add(30).cast() = [[NEVER; 4]; 4];
+    }
+    0
+}
+
+/// # Safety
+///
+/// `base` is the verified retail title and nothing of it has run yet.
+pub(crate) unsafe fn sharpen_reflected(base: usize) -> Result<(), DetourError> {
+    FIND_PLANES.store(base + 0x543_2eb0, Ordering::Relaxed);
+    // SAFETY: by the caller, and the call there is checked first.
+    unsafe { call_site(base + 0x97_f733, &[0xe8, 0x78, 0x37, 0xab, 0x04], find_no_planes as *const () as usize)? };
+    pengvin_shader::hit_sun::sharpen();
     Ok(())
 }

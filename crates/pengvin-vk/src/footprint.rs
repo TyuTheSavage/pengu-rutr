@@ -189,7 +189,10 @@ unsafe extern "system" fn allocate(device: VkDevice, info: *const VkMemoryAlloca
         if let Some(at) = real.address_of(device, memory) {
             note_held(at, info.allocationSize, tag);
         }
-        if ON && info.memoryTypeIndex < 32 && DEVICE_LOCAL_TYPES.load(Ordering::Relaxed) >> info.memoryTypeIndex & 1 != 0 {
+        let head = unsafe { info.pNext.cast::<VkStructureType>().as_ref() };
+        // Shared mode's second import is the same memory again.
+        let again = crate::um::shared() && head == Some(&VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR);
+        if ON && !again && info.memoryTypeIndex < 32 && DEVICE_LOCAL_TYPES.load(Ordering::Relaxed) >> info.memoryTypeIndex & 1 != 0 {
             LEDGER.lock().unwrap_or_else(|e| e.into_inner()).took(tag, memory, info.allocationSize);
         }
     }
@@ -318,7 +321,8 @@ fn top(by_bucket: &[[u64; 2]], n: usize) -> (Vec<(usize, [u64; 2])>, [u64; 2]) {
 fn tell_arena(when: &str) {
     const RANKED: usize = 20;
     let Some(ctx) = crate::console_side::context() else { return };
-    let Some(arena) = ctx.title_provider().ok().and_then(|provider| provider.arena()) else { return };
+    let Ok(provider) = ctx.title_provider() else { return };
+    let Some(arena) = provider.arena() else { return };
     let started = std::time::Instant::now();
     let split = arena.footprint();
     let ranges: Vec<_> = RANGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&key, label)| (key, label.clone())).collect();
@@ -337,6 +341,10 @@ fn tell_arena(when: &str) {
         arena_free_mb = pages_mb(split.free),
         arena_leaving_mb = pages_mb(split.leaving),
         arena_in_no_list_mb = pages_mb(split.in_no_list()),
+        arena_imports = split.imports,
+        arena_imported_mb = mb(split.imported_bytes),
+        arena_card_home_mb = mb(split.home_bytes),
+        arena_feed_mb = mb(provider.feed_bytes()),
         arena_ranges_held = ranked.len(),
         lock_wait_us = split.wait.as_micros() as u64,
         copy_us = split.copy.as_micros() as u64,

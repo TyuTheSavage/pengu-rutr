@@ -11,12 +11,12 @@
 //! | +0x63d96d0   | 32   | +0x3222d50  | derived from +0x65b60b0 (its ctor runs the base ctor), same FOV path |
 //!
 //! Each slot is pointed at a wrapper that calls the title's routine and then, when the row for that camera is not
-//! "Game default", rewrites `cam + 0x70` with [`remap`]. A slot is only patched when it still points at the routine
+//! "Title Default", rewrites `cam + 0x70` with [`remap`]. A slot is only patched when it still points at the routine
 //! and the routine starts with the bytes this build has. Scripted shots (cutscenes, the character mirror) use the
 //! lens routine (+0x4163180) of the older camera library, which is left stock.
 //!
 //! **Rows.** Four rows ([`Cam`]): third person on foot / in a vehicle, first person on foot / in a vehicle. Each holds
-//! a horizontal FOV at 16:9 in degrees (60 to 130 in [`STEP_DEG`] steps), or 0 for "Game default", which writes
+//! a horizontal FOV at 16:9 in degrees (60 to 130 in [`STEP_DEG`] steps), or 0 for "Title Default", which writes
 //! nothing at all. A camera's hipfire view is mapped exactly to the row's degrees; every other FOV the title gives
 //! that camera (aim, scope, sprint and speed kicks) keeps its `tan(vfov / 2)` ratio to hipfire.
 //!
@@ -58,11 +58,11 @@ pub const THIRD_FOOT_STOCK_VFOV: f32 = 49.55;
 /// Only used to carry an old Player FOV Scale over; the live baseline comes from the camera itself.
 const FIRST_STOCK_VFOV: f32 = 54.0;
 
-/// The rows' range, in horizontal degrees at 16:9; 0 is "Game default".
+/// The rows' range, in horizontal degrees at 16:9; 0 is "Title Default".
 pub const MIN_DEG: u32 = 60;
 pub const MAX_DEG: u32 = 130;
 pub const STEP_DEG: u32 = 2;
-/// Stepper positions: "Game default", then MIN_DEG..=MAX_DEG.
+/// Stepper positions: "Title Default", then MIN_DEG..=MAX_DEG.
 pub const OPTIONS: usize = 1 + ((MAX_DEG - MIN_DEG) / STEP_DEG) as usize + 1;
 
 /// The four FOV rows.
@@ -79,12 +79,7 @@ impl Cam {
 
     /// The row's title on the page.
     pub fn title(self) -> &'static str {
-        match self {
-            Cam::ThirdFoot => "Third-Person FOV on Foot",
-            Cam::ThirdVehicle => "Third-Person FOV in Vehicles",
-            Cam::FirstFoot => "First-Person FOV on Foot",
-            Cam::FirstVehicle => "First-Person FOV in Vehicles",
-        }
+        crate::settings::title(&format!("display.{}", self.key()))
     }
 
     /// The key the old pengvin-menu.ini kept this camera under, which the move to config.toml reads.
@@ -109,7 +104,7 @@ impl Cam {
 
 // ---- degrees, stepper positions and the remap (pure) ----
 
-/// `deg` on the rows' grid: 0 stays "Game default", anything else lands on a step inside MIN_DEG..=MAX_DEG.
+/// `deg` on the rows' grid: 0 stays "Title Default", anything else lands on a step inside MIN_DEG..=MAX_DEG.
 pub fn snap_degrees(deg: u32) -> u32 {
     if deg == 0 {
         return 0;
@@ -118,7 +113,7 @@ pub fn snap_degrees(deg: u32) -> u32 {
     MIN_DEG + ((d - MIN_DEG + STEP_DEG / 2) / STEP_DEG) * STEP_DEG
 }
 
-/// The degrees at stepper position `index` (0 = "Game default").
+/// The degrees at stepper position `index` (0 = "Title Default").
 pub fn degrees_of_index(index: i32) -> u32 {
     if index <= 0 {
         return 0;
@@ -126,7 +121,7 @@ pub fn degrees_of_index(index: i32) -> u32 {
     (MIN_DEG + (index as u32 - 1) * STEP_DEG).min(MAX_DEG)
 }
 
-/// The stepper position of `deg` (0 = "Game default").
+/// The stepper position of `deg` (0 = "Title Default").
 pub fn index_of_degrees(deg: u32) -> i32 {
     match snap_degrees(deg) {
         0 => 0,
@@ -149,7 +144,7 @@ fn tan_half(v: f32) -> f32 {
 }
 
 /// The FOV to store for a camera the title gave `vfov`, whose hipfire is `hip`, with the row at `target_deg`
-/// (horizontal at 16:9). `None` writes nothing: the row is at "Game default" (0), or the title's value is outside
+/// (horizontal at 16:9). `None` writes nothing: the row is at "Title Default" (0), or the title's value is outside
 /// its own range. Hipfire lands exactly on the target; any other FOV keeps its `tan` ratio to hipfire.
 pub fn remap(vfov: f32, hip: f32, target_deg: u32) -> Option<f32> {
     if target_deg == 0 || !vfov.is_finite() || !(MIN_VFOV..=MAX_VFOV).contains(&vfov) {
@@ -392,7 +387,7 @@ pub fn stepper_label(index: usize) -> Option<&'static [u8]> {
         (0..OPTIONS)
             .map(|i| {
                 let text = match degrees_of_index(i as i32) {
-                    0 => "Title default\0".to_owned(),
+                    0 => format!("{}\0", pengvin_core::config::TITLE_DEFAULT),
                     d => format!("{d}{DEG}\0"),
                 };
                 text.into_bytes().into_boxed_slice()
@@ -431,7 +426,7 @@ pub fn text(hash: u32) -> Option<String> {
 
 /// Logs a row's new value.
 pub fn note_changed(cam: Cam, deg: u32) {
-    let shown = if deg == 0 { "Game default (title's FOV, nothing written)".to_owned() } else { format!("{deg} deg horizontal at 16:9") };
+    let shown = if deg == 0 { "Title Default (title's FOV, nothing written)".to_owned() } else { format!("{deg} deg horizontal at 16:9") };
     super::log(&format!("gameplay fov: {} = {shown}", cam.title()));
 }
 

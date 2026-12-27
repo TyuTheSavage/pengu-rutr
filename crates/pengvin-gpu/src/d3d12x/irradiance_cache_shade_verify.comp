@@ -10,13 +10,12 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #include "buffer_format.glsl"
 
+#ifdef PENGVIN_NVK
+#define COMPACT
+#else
 #define COMPACT [[dont_unroll]]
-
-#ifdef REBASED
-#extension GL_GOOGLE_include_directive : require
-#extension GL_EXT_nonuniform_qualifier : require
-#extension GL_EXT_samplerless_texture_functions : require
 #endif
+
 
 #ifdef IRRADIANCE_CACHE_SHADE
 const uint CB_S5_SUN_OFF        = 0x01c0u;
@@ -28,19 +27,25 @@ const uint TEX_S5_PROJ_OFF      = 0x0180u;
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 #endif
 
+
 layout(push_constant, std430) uniform Inputs {
     uint p[64];
 } root;
 
-#ifdef REBASED
-#include "indexed_irradiance.glsl"
-#else
 #define lane_f1 sbuf_f1
 #define lane_f4 sbuf_f4
 #define lane_u1 sbuf_u1
 #define lane_u2 sbuf_u2
 #define lane_u4 sbuf_u4
 
+spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
+spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
+spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
+spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
+
+#ifdef PENGVIN_NVK
+#include "lighting_nvk.glsl"
+#else
 // ---------------------------------------------------------------------------
 // RADV raw descriptor and ALU intrinsics
 // ---------------------------------------------------------------------------
@@ -49,11 +54,6 @@ layout(push_constant, std430) uniform Inputs {
 
 spirv_instruction(id = 80) TSharp makeTSharp(
     uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
-
-spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
-spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
-spirv_instruction(set = "RADV.alu", id = 7) int f2iSat(float a);
-spirv_instruction(set = "RADV.alu", id = 8) uint f2uSat(float a);
 
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(
     uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
@@ -288,8 +288,66 @@ void storeScore(uvec4 d, uint idx, uint v) {
 #endif
 }
 #endif
+
+#ifndef IRRADIANCE_CACHE_SHADE
+uint addRecord(uvec4 d, uint idx, uint count) {
+#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
+    idx += bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+    d = uvec4(d.x, d.y & 0x3fffffffu, d.z, (d.w & 0x30000000u) | 0x00016facu);
+#endif
+    return rawBufAtomicAdd(F_BUF_ATOMIC_ADD, d, 0u, 0u, idx, 0u, count);
+}
 #endif
 
+#define Cell uvec4
+#define Cb uvec4
+#define Rows uvec4
+#define Pairs uvec4
+#define Picked TSharp
+#define table_cb table_vsharp
+#define table_cell table_vsharp
+#define table_rows table_vsharp
+#define table_pairs table_vsharp
+
+#define row_u4(d, at, k) lane_u4(d, at + k)
+#define row_u2(d, at, k) lane_u2(d, at + k)
+#define row_f4(d, at, k) lane_f4(d, at + k)
+#define half_row_u4 row_u4
+#define rec_u1(d, at, k) buf_u1(d, at + k)
+#define rec_u2(d, at, k) buf_u2(d, at + k)
+#define rec_u3(d, at, k) buf_u3(d, at + k)
+#define rec_u4(d, at, k) buf_u4(d, at + k)
+#define pair_u4(d, at, k) buf_u4(d, at + k)
+#define pair_u2(d, at, k) buf_u2(d, at + k)
+#define pair_f4(d, at, k) lane_f4(d, at + k)
+#define cell_u4(d, at, k) buf_u4(d, at + k)
+#define head_u2(d, at) lane_u2(d, at)
+#define head_u2b(d, at) buf_u2(d, at)
+#define plane_f4(d, at, i) lane_f4(d, at + 0xa0u + (i << 5))
+#define light_colour(d, i) lane_f4(d, (i) << 4)
+#define next_f4(d, at, k, c) lane_f4(d, at)
+#define cube_at cube_proj
+#define EACH_LIGHT(w, bit, first, mask, words, at)                         \
+    COMPACT for (uint w = 0u; w < 8u; w++) {                               \
+        uint bits = 0u;                                                    \
+        if (w == 0u) {                                                     \
+            bits = first;                                                  \
+        } else if (bitfieldExtract(mask, int(w - 1u), 1) != 0u) {          \
+            bits = fmt_u1(words, at + w);                                  \
+        }                                                                  \
+        uint wave_bits = subgroupOr(bits);                                 \
+        COMPACT while (wave_bits != 0u) {                                  \
+            uint bit = uint(findLSB(wave_bits));                           \
+            wave_bits ^= (1u << bit);                                      \
+            if (bitfieldExtract(bits, int(bit), 1) == 0u) continue;
+#define EACH_LIGHT_END }}
+#define EACH_VOLUME(bit, mask)                                             \
+    uint wave_mask = subgroupOr(mask);                                     \
+    COMPACT while (wave_mask != 0u) {                                      \
+        uint bit = uint(findLSB(wave_mask));                               \
+        wave_mask ^= (1u << bit);
+#define EACH_VOLUME_END }
+#endif
 
 // ---------------------------------------------------------------------------
 // Hardware-exact math helpers (matching RDNA 2 ISA instructions)
@@ -557,12 +615,12 @@ vec3 eval_sh9_sky_tex(vec2 world_xy, vec3 n, bool neg_n, uvec4 buf_280) {
 }
 
 // Shared water absorption/scattering media lookup (copy1/2/3 & lights_C)
-void eval_water_media(vec2 w_xy, uvec4 cb_bc0, out vec3 w_s, out vec3 w_t) {
+void eval_water_media(vec2 w_xy, Cb cb_bc0, out vec3 w_s, out vec3 w_t) {
     uvec4 w_p0 = sbuf_u4(cb_bc0, 0x0730u);
     vec4 w_p1 = sbuf_f4(cb_bc0, 0x0740u);
 
     if (((w_p0.w >> 3) & 1u) != 0u) {
-        uvec4 cb_c00 = table_vsharp(4u, 0x0c00u);
+        Cb cb_c00 = table_cb(4u, 0x0c00u);
         vec4 b0 = sbuf_f4(cb_c00, 0x0000u);
         vec4 b1 = sbuf_f4(cb_c00, 0x0010u);
         TSharp tex_840 = table_tsharp(4u, 0x0840u);
@@ -622,7 +680,7 @@ void find_fine_cascade(vec3 p, uvec4 buf_280, out uint out_c, out vec3 out_ndc, 
         uint off_s = 0x0650u + (c << 4);
         uint off_b = 0x0694u + (c << 4);
         sx = lane_f1(buf_280, off_s);
-        b = lane_f4(buf_280, off_b);
+        b = next_f4(buf_280, off_b, 0x0694u, c);
         c++;
         ndc = vec3(fma(sx, p.x, b.x), fma(sx, p.y, b.y), fma(b.w, p.z, b.z));
     }
@@ -644,7 +702,7 @@ void find_vis_cascade(vec3 p, uvec4 buf_280, out uint out_c, out vec3 out_ndc, o
             out_max = m;
             return;
         }
-        vec4 nb = lane_f4(buf_280, 0x0644u + (c << 4));
+        vec4 nb = next_f4(buf_280, 0x0644u + (c << 4), 0x0644u, c);
         float nsz = lane_f1(buf_280, 0x06a0u + (c << 4));
         c++;
         ndc = vec3(fma(nb.w, p.x, nb.x), fma(nb.w, p.y, nb.y), fma(nsz, p.z, nb.z));
@@ -658,10 +716,10 @@ vec3 eval_probe_pre_A(
     vec3 surf_albedo,
     uint interior_id,
     bool s35_ok,
-    uvec4 cb_s5_240,
+    Cb cb_s5_240,
     uvec4 buf_280,
     uvec4 raw_280,
-    uvec4 srv_2c0,
+    Cell srv_2c0,
     uint gx,
     uint gy,
     float inv_gx,
@@ -703,7 +761,7 @@ vec3 eval_probe_pre_A(
         float exposure = sbuf_f1(buf_220, 0x0008u);
         uint casc_off = c << 4;
         float spacing = uintBitsToFloat(buf_u1(raw_280, casc_off + 1440u));
-        vec4 cbounds = uintBitsToFloat(buf_u4(raw_280, casc_off + 1508u));
+        vec4 cbounds = uintBitsToFloat(cell_u4(raw_280, casc_off, 1508u));
 
         float w_best = 0.0;
         COMPACT for (uint step = 0u; step < 9u; step++) {
@@ -795,7 +853,7 @@ void eval_probe_indirect(
     vec2 sky_world_xy,
     uvec4 buf_280,
     uvec4 raw_280,
-    uvec4 srv_2c0,
+    Cell srv_2c0,
     uint gx,
     uint gy,
     float inv_gx,
@@ -827,7 +885,7 @@ void eval_probe_indirect(
         uint casc_stride = (c * gx) * gx * gy;
         int max_xy = int(gx - 1u);
         int max_z = int(gy - 1u);
-        uvec4 raw_400 = struct_to_raw(table_vsharp(4u, 0x0400u));
+        Pairs raw_400 = struct_to_raw(table_pairs(4u, 0x0400u));
         TSharp tex_a80 = table_tsharp(4u, 0x0a80u);
         TSharp tex_7c0 = table_tsharp(4u, 0x07c0u);
         uvec4 buf_220 = table_vsharp(4u, 0x0220u);
@@ -835,7 +893,7 @@ void eval_probe_indirect(
         float exposure = sbuf_f1(buf_220, 0x0008u);
         uint casc_off = c << 4;
         float spacing = uintBitsToFloat(buf_u1(raw_280, casc_off + 1440u));
-        vec4 cbounds = uintBitsToFloat(buf_u4(raw_280, casc_off + 1508u));
+        vec4 cbounds = uintBitsToFloat(cell_u4(raw_280, casc_off, 1508u));
         float max_d = (uintBitsToFloat(0x405db3d7u) * spacing) * inv_gx;
 
         float w_best = 0.0;
@@ -858,10 +916,10 @@ void eval_probe_indirect(
             if (pid != 0xffffffffu && (pid & 0x20000000u) == 0u) {
                 uint p_slot = pid & 0x0001ffffu;
                 uint sh_off = p_slot * 56u;
-                uvec4 q0 = buf_u4(raw_400, sh_off + 0u);
-                uvec4 q1 = buf_u4(raw_400, sh_off + 16u);
-                uvec4 q2 = buf_u4(raw_400, sh_off + 32u);
-                uvec2 q3 = buf_u2(raw_400, sh_off + 48u);
+                uvec4 q0 = pair_u4(raw_400, sh_off, 0u);
+                uvec4 q1 = pair_u4(raw_400, sh_off, 16u);
+                uvec4 q2 = pair_u4(raw_400, sh_off, 32u);
+                uvec2 q3 = pair_u2(raw_400, sh_off, 48u);
 
                 uint p_int = (int(pid) < 0) ? 0x1ffdu : bitfieldExtract(pid, 17, 12);
                 float px0 = float(((pid & 0x7fu) * 10u) | 1u);
@@ -957,7 +1015,7 @@ float eval_probe_vis(
     float hit_vis_atten,
     uvec4 buf_280,
     uvec4 raw_280,
-    uvec4 srv_040,
+    Cell srv_040,
     uint gx,
     uint gy,
     float inv_gx,
@@ -987,11 +1045,11 @@ float eval_probe_vis(
         uint casc_stride = (gx * gx * gy) * c;
         int max_xy = int(gx - 1u);
         int max_z = int(gy - 1u);
-        uvec4 srv_420 = table_vsharp(4u, 0x0420u);
+        Cell srv_420 = table_cell(4u, 0x0420u);
         TSharp tex_820 = table_tsharp(4u, 0x0820u);
         vec2 inv_atlas = sbuf_f2(buf_280, 0x06d4u);
         uint casc_off = c << 4;
-        vec4 cbounds = uintBitsToFloat(buf_u4(raw_280, casc_off + 1428u));
+        vec4 cbounds = uintBitsToFloat(cell_u4(raw_280, casc_off, 1428u));
         float z_ext = uintBitsToFloat(buf_u1(raw_280, casc_off + 1520u));
         float max_d = (uintBitsToFloat(0x405db3d7u) * cbounds.w) * inv_gx;
 
@@ -1095,6 +1153,7 @@ float eval_probe_vis(
 // Hardware-exact acos approximation (0x1402c..0x141d0): returns pi - acos(x) = acos(-x)
 float acos_neg_approx(float x);
 
+
 // Surface direct sun + clustered local lights + interior reflection volumes (0x05adc..0x08be8)
 void eval_surface_lights(
     vec3 hit_pos,
@@ -1118,7 +1177,7 @@ void eval_surface_lights(
     float s49_shadow_scale,
     vec3 world_origin,
     uvec4 buf_280,
-    uvec4 cb_bc0,
+    Cb cb_bc0,
     inout vec3 diff_acc
 ) {
     if (((s53_flags) & 1u) != 0u) {
@@ -1140,7 +1199,7 @@ void eval_surface_lights(
             cell_id = int(((lv * uint(dim) + cx) * uint(dim) + cy) * uint(dim) + cz);
         }
 
-        uvec4 buf_3e0 = table_vsharp(4u, 0x03e0u);
+        Cell buf_3e0 = table_cell(4u, 0x03e0u);
         uint base_idx = (cell_id == -1) ? 0xffffffffu : (uint(cell_id) << 3);
         bool sun_ok = true;
         bool has_lights = false;
@@ -1168,7 +1227,7 @@ void eval_surface_lights(
             }
             float cur_vis = back_lit ? sun_vis_back : sun_vis_front;
 
-            uvec4 cb_s5_200 = table_vsharp(5u, CB_S5_SUN_OFF);
+            Cb cb_s5_200 = table_cb(5u, CB_S5_SUN_OFF);
             vec4 m0 = sbuf_f4(cb_s5_200, 0x0210u);
             vec4 m1 = sbuf_f4(cb_s5_200, 0x0220u);
             vec4 m2 = sbuf_f4(cb_s5_200, 0x0230u);
@@ -1263,7 +1322,7 @@ void eval_surface_lights(
                     vec3 cp = (ci_sel == 0u) ? c0p : ((ci_sel == 1u) ? c1p : ((ci_sel == 2u) ? c2p : c3p));
                     float mp = (ci_sel == 0u) ? m0p : ((ci_sel == 1u) ? m1p : ((ci_sel == 2u) ? m2p : m3p));
 
-                    uvec4 raw_s5_200 = struct_to_raw(cb_s5_200);
+                    Cb raw_s5_200 = struct_to_raw(cb_s5_200);
                     uint coff = ci_sel << 2;
                     float b_const = uintBitsToFloat(buf_u1(raw_s5_200, coff + 272u));
                     float b_slope = uintBitsToFloat(buf_u1(raw_s5_200, coff + 288u));
@@ -1377,29 +1436,18 @@ void eval_surface_lights(
 
         // Clustered local lights on surface (0x069c4..0x083d4)
         if (has_lights && local_en && local_scale > 0.0) {
-            uvec4 buf_320 = table_vsharp(4u, 0x0320u);
-            uvec4 buf_360 = table_vsharp(4u, 0x0360u);
-            uvec4 buf_000 = table_vsharp(4u, 0x0000u);
+            Rows buf_320 = table_rows(4u, 0x0320u);
+            Rows buf_360 = table_rows(4u, 0x0360u);
+            Pairs buf_000 = table_pairs(4u, 0x0000u);
             TSharp tex_780 = table_tsharp(4u, 0x0780u);
 
-            COMPACT for (uint w = 0u; w < 8u; w++) {
-                uint bits = 0u;
-                if (w == 0u) {
-                    bits = w0_hi;
-                } else if (bitfieldExtract(word_mask, int(w - 1u), 1) != 0u) {
-                    bits = fmt_u1(buf_3e0, base_idx + w);
-                }
-                uint wave_bits = subgroupOr(bits);
-                COMPACT while (wave_bits != 0u) {
-                    uint bit = uint(findLSB(wave_bits));
-                    wave_bits ^= (1u << bit);
-                    if (bitfieldExtract(bits, int(bit), 1) == 0u) continue;
+            EACH_LIGHT(w, bit, w0_hi, word_mask, buf_3e0, base_idx)
 
                     uint lidx = (w << 5) + bit;
                     uint lbase = (lidx << 9) + 0xfffff000u;
-                    uvec4 ld0 = lane_u4(buf_320, lbase + 0x00u);
-                    uvec4 ld1 = lane_u4(buf_320, lbase + 0x10u);
-                    uvec4 ld2 = lane_u4(buf_320, lbase + 0x20u);
+                    uvec4 ld0 = row_u4(buf_320, lbase, 0x00u);
+                    uvec4 ld1 = row_u4(buf_320, lbase, 0x10u);
+                    uvec4 ld2 = row_u4(buf_320, lbase, 0x20u);
 
                     vec3 l_vec = uintBitsToFloat(ld0.xyz) - hit_pos;
                     float l_dist2 = fma(l_vec.z, l_vec.z, fma(l_vec.x, l_vec.x, l_vec.y * l_vec.y));
@@ -1422,7 +1470,7 @@ void eval_surface_lights(
 
                     float clip_w = 0.0;
                     if (((ld1.z >> 17) & 1u) == 0u) {
-                        uvec4 ld60 = lane_u4(buf_320, lbase + 0x60u);
+                        uvec4 ld60 = row_u4(buf_320, lbase, 0x60u);
                         if (((ld60.w >> 24) & 1u) == 0u) {
                             uint l_int = ld60.z >> 16;
                             bool int_mismatch = (interior_id != 0x1ffeu)
@@ -1449,7 +1497,7 @@ void eval_surface_lights(
                                     if (cnt > 0u) {
                                         uint n = min(cnt, 8u);
                                         COMPACT for (uint i = 0u; i < n; i++) {
-                                            vec4 pl = lane_f4(buf_320, lbase + 0xa0u + (i << 5));
+                                            vec4 pl = plane_f4(buf_320, lbase, i);
                                             float dp = clamp(fma(-pl.x, l_vec.x, fma(-pl.y, l_vec.y, fma(-pl.z, l_vec.z, pl.w))), 0.0, 1.0);
                                             float dp2 = dp * dp;
                                             mask = (i == 0u) ? dp2 : (dp2 * mask);
@@ -1473,15 +1521,15 @@ void eval_surface_lights(
                     float sh_vis = 1.0;
                     if (sh_idx != 0x1ffu) {
                         uint sb = sh_idx * 0x88u;
-                        uvec2 sh_h = lane_u2(buf_000, sb);
+                        uvec2 sh_h = head_u2(buf_000, sb);
                         float ndl_s = fma(surf_n.x, l_dir.x, fma(surf_n.y, l_dir.y, surf_n.z * l_dir.z));
                         float s_bias = (v43_sss_flag != 0u && ndl_s <= 0.0) ? uintBitsToFloat(0x3d99999au) : 0.0;
 
-                        TSharp sh_tex = bindless_tsharp(sh_h.y);
-                        vec4 sh_30 = lane_f4(buf_000, sb + 0x30u);
+                        Picked sh_tex = bindless_tsharp(sh_h.y);
+                        vec4 sh_30 = pair_f4(buf_000, sb, 0x30u);
                         vec4 sh_org = sbuf_f4(buf_280, 0x00d8u);
-                        vec4 sh_m0 = lane_f4(buf_000, sb + 0x10u);
-                        vec4 sh_m1 = lane_f4(buf_000, sb + 0x20u);
+                        vec4 sh_m0 = pair_f4(buf_000, sb, 0x10u);
+                        vec4 sh_m1 = pair_f4(buf_000, sb, 0x20u);
                         float sh_5c = lane_f1(buf_000, sb + 0x5cu);
                         float sh_64 = lane_f1(buf_000, sb + 0x64u);
 
@@ -1511,16 +1559,16 @@ void eval_surface_lights(
                         float sh_str = float(lane_u1(buf_320, lbase + 0x60u) >> 24);
                         sh_vis = fma((sh_vis - 1.0) * uintBitsToFloat(0x3b808081u), sh_str, 1.0);
                     }
-                    uvec2 ld60_2 = lane_u2(buf_320, lbase + 0x60u);
+                    uvec2 ld60_2 = row_u2(buf_320, lbase, 0x60u);
                     sh_vis = fma((sh_vis - 1.0) * uintBitsToFloat(0x3b808081u), float(ld60_2.x >> 24), 1.0);
                     float sh_w = sh_vis * clip_w;
                     if (sh_w == 0.0) continue;
 
                     // Local light BRDF + shape + gobo/cookie/IES (0x071f0..0x083bc)
-                    uvec4 ld50 = lane_u4(buf_320, lbase + 0x50u);
-                    uvec4 ld30 = lane_u4(buf_320, lbase + 0x30u);
-                    uvec4 ld40 = lane_u4(buf_320, lbase + 0x40u);
-                    uvec4 ld70 = lane_u4(buf_320, lbase + 0x70u);
+                    uvec4 ld50 = row_u4(buf_320, lbase, 0x50u);
+                    uvec4 ld30 = row_u4(buf_320, lbase, 0x30u);
+                    uvec4 ld40 = row_u4(buf_320, lbase, 0x40u);
+                    uvec4 ld70 = row_u4(buf_320, lbase, 0x70u);
 
                     uint ltype = ld1.z >> 30;
                     float rad_x2 = rad_x * rad_x;
@@ -1613,10 +1661,10 @@ void eval_surface_lights(
                             fma(l_dir.x, ax0.x, fma(l_dir.y, ax0.y, l_dir.z * ax0.z))
                         );
                         if (tex_gobo != 0u) {
-                            gobo_col = sampleCube_lz(bindless_tsharp(tex_gobo), S_CLAMP_LIN_14, cube_proj(cdir)).rgb;
+                            gobo_col = sampleCube_lz(bindless_tsharp(tex_gobo), S_CLAMP_LIN_14, cube_at(cdir)).rgb;
                         }
                         if (tex_ies != 0u) {
-                            ies_col = sampleCube_l(bindless_tsharp(tex_ies), S_WRAP_LIN_18, cube_proj(cdir), 40.0 * rad_x).rgb;
+                            ies_col = sampleCube_l(bindless_tsharp(tex_ies), S_WRAP_LIN_18, cube_at(cdir), 40.0 * rad_x).rgb;
                         }
                     } else if (ltype == 2u) {
                         float len_y = unpackHalf2x16(ld2.w).y;
@@ -1653,10 +1701,10 @@ void eval_surface_lights(
                             fma(c_v.x, ax0.x, fma(c_v.y, ax0.y, c_v.z * ax0.z))
                         );
                         if (tex_gobo != 0u) {
-                            gobo_col = sampleCube_lz(bindless_tsharp(tex_gobo), S_CLAMP_LIN_14, cube_proj(cdir)).rgb;
+                            gobo_col = sampleCube_lz(bindless_tsharp(tex_gobo), S_CLAMP_LIN_14, cube_at(cdir)).rgb;
                         }
                         if (tex_ies != 0u) {
-                            ies_col = sampleCube_l(bindless_tsharp(tex_ies), S_WRAP_LIN_18, cube_proj(cdir), 40.0 * rad_x).rgb;
+                            ies_col = sampleCube_l(bindless_tsharp(tex_ies), S_WRAP_LIN_18, cube_at(cdir), 40.0 * rad_x).rgb;
                         }
                     } else if (l_dot_ax0 < 0.0) {
                         float r_f = clamp(fma(-(inv_r2 * l_dist2), inv_r2 * l_dist2, 1.0), 0.0, 1.0);
@@ -1741,7 +1789,7 @@ void eval_surface_lights(
                     // Light color + gobo/IES blend + underwater attenuation (0x0810c..0x083bc)
                     float ies_w = float(bitfieldExtract(ld50.y, 9, 8)) * uintBitsToFloat(0x3b808081u);
                     ies_col = fma(ies_col, vec3(ies_w), vec3(1.0 - ies_w));
-                    vec4 c4 = lane_f4(buf_360, (ld1.x & 0x1ffu) << 4);
+                    vec4 c4 = light_colour(buf_360, ld1.x & 0x1ffu);
                     vec3 lcol = c4.rgb * c4.w;
 
                     if (tex_gobo != 0u) {
@@ -1787,8 +1835,7 @@ void eval_surface_lights(
                         float k_sss = use_sss ? (uintBitsToFloat(0x3f747643u) * v39_sss) : 0.0;
                         direct_acc = fma(vec3(fma(k_sss, w_sss, k_diff * w_diff)), lcol, direct_acc);
                     }
-                }
-            }
+            EACH_LIGHT_END
         }
 
         diff_acc += direct_acc;
@@ -1807,18 +1854,18 @@ void eval_surface_lights(
                     int best_id = -1;
                     float best_w = 0.0;
                     if (n_items != 0u) {
-                        uvec4 raw_080 = struct_to_raw(table_vsharp(4u, 0x0080u));
+                        Rows raw_080 = struct_to_raw(table_rows(4u, 0x0080u));
                         float best_score = 0.0;
                         uint cell5 = cell_u * 5u;
                         COMPACT for (uint i = 0u; i < n_items; i++) {
                             uint packed_id = buf_u1(raw_1c0, (cell5 + (i >> 1)) << 2);
                             uint id = bitfieldExtract(packed_id, int((i << 4) & 16u), 11);
                             uint off = id * 92u;
-                            vec4 f0 = uintBitsToFloat(buf_u4(raw_080, off + 0u));
-                            vec3 f1 = uintBitsToFloat(buf_u3(raw_080, off + 16u));
-                            float f44 = uintBitsToFloat(buf_u1(raw_080, off + 44u));
-                            vec2 f52 = uintBitsToFloat(buf_u2(raw_080, off + 52u));
-                            vec4 f64 = uintBitsToFloat(buf_u4(raw_080, off + 64u));
+                            vec4 f0 = uintBitsToFloat(rec_u4(raw_080, off, 0u));
+                            vec3 f1 = uintBitsToFloat(rec_u3(raw_080, off, 16u));
+                            float f44 = uintBitsToFloat(rec_u1(raw_080, off, 44u));
+                            vec2 f52 = uintBitsToFloat(rec_u2(raw_080, off, 52u));
+                            vec4 f64 = uintBitsToFloat(rec_u4(raw_080, off, 64u));
 
                             vec3 dv = f0.xyz - hit_pos;
                             float d2 = fma(dv.x, dv.x, fma(dv.z, dv.z, dv.y * dv.y));
@@ -1847,13 +1894,13 @@ void eval_surface_lights(
                     }
 
                     if (best_id != -1 && best_w != 0.0) {
-                        uvec4 raw_080 = struct_to_raw(table_vsharp(4u, 0x0080u));
+                        Rows raw_080 = struct_to_raw(table_rows(4u, 0x0080u));
                         TSharp tex_780 = table_tsharp(4u, 0x0780u);
                         uint off = uint(best_id) * 92u;
-                        vec3 lpos = uintBitsToFloat(buf_u3(raw_080, off + 0u));
-                        uvec3 d80 = buf_u3(raw_080, off + 80u);
-                        uint d28 = buf_u1(raw_080, off + 28u);
-                        float d56 = uintBitsToFloat(buf_u1(raw_080, off + 56u));
+                        vec3 lpos = uintBitsToFloat(rec_u3(raw_080, off, 0u));
+                        uvec3 d80 = rec_u3(raw_080, off, 80u);
+                        uint d28 = rec_u1(raw_080, off, 28u);
+                        float d56 = uintBitsToFloat(rec_u1(raw_080, off, 56u));
 
                         vec3 dv = lpos - hit_pos;
                         float d2 = fma(dv.x, dv.x, fma(dv.z, dv.z, dv.y * dv.y));
@@ -1874,9 +1921,9 @@ void eval_surface_lights(
 
                         if ((d28 & 0xffu) != 0xffu) {
                             TSharp tex_s5_180 = table_tsharp(5u, TEX_S5_PROJ_OFF);
-                            vec3 v70 = uintBitsToFloat(buf_u3(raw_080, off + 16u));
-                            vec4 v76 = uintBitsToFloat(buf_u4(raw_080, off + 32u));
-                            float v33_s = uintBitsToFloat(buf_u1(raw_080, off + 48u));
+                            vec3 v70 = uintBitsToFloat(rec_u3(raw_080, off, 16u));
+                            vec4 v76 = uintBitsToFloat(rec_u4(raw_080, off, 32u));
+                            float v33_s = uintBitsToFloat(rec_u1(raw_080, off, 48u));
                             vec3 v80 = vec3(
                                 fma(-v76.y, v70.z, v76.z * v70.y),
                                 fma(-v76.z, v70.x, v76.x * v70.z),
@@ -1952,7 +1999,7 @@ float acos_neg_approx(float x) {
 }
 
 // Clip plane attenuation for clustered lights (0x13794..0x139e0, also used in lights_C)
-float eval_clip_planes(uvec4 buf_320, uint light_base, uint flags_s70, vec3 l_vec) {
+float eval_clip_planes(Rows buf_320, uint light_base, uint flags_s70, vec3 l_vec) {
     float base_w = (((flags_s70 >> 20) & 1u) == 0u) ? 1.0 : 0.0;
     if (((flags_s70 >> 24) & 1u) == 0u) {
         return base_w;
@@ -1962,7 +2009,7 @@ float eval_clip_planes(uvec4 buf_320, uint light_base, uint flags_s70, vec3 l_ve
     if (cnt > 0u) {
         uint n = min(cnt, 8u);
         COMPACT for (uint i = 0u; i < n; i++) {
-            vec4 pl = lane_f4(buf_320, light_base + 0xa0u + (i << 5));
+            vec4 pl = plane_f4(buf_320, light_base, i);
             float d = clamp(fma(-pl.x, l_vec.x, fma(-pl.y, l_vec.y, fma(-pl.z, l_vec.z, pl.w))), 0.0, 1.0);
             float d2 = d * d;
             mask = (i == 0u) ? d2 : (d2 * mask);
@@ -1989,9 +2036,9 @@ void eval_atmo_segment(
     float planet_r,
     vec4 atmo,
     vec3 world_origin,
-    uvec4 cb_b80,
-    uvec4 cb_bc0,
-    uvec4 cb_ba0,
+    Cb cb_b80,
+    Cb cb_bc0,
+    Cb cb_ba0,
     uvec4 buf_280,
     uvec4 buf_2e0,
     vec4 b80_e0,
@@ -2110,7 +2157,7 @@ void eval_atmo_segment(
     float v34_w = v57;
     if (gmax < 1.0 && gmin > 0.0) {
         TSharp tex_7e0 = table_tsharp(4u, 0x07e0u);
-        uvec4 buf_180 = table_vsharp(4u, 0x0180u);
+        Cell buf_180 = table_cell(4u, 0x0180u);
         float max_i = g_info.x - 1.0;
         int ix = int(f2uSat(min(max_i, float(f2uSat(g_info.x * gcx)))));
         int iy = int(f2uSat(min(max_i, float(f2uSat(g_info.x * gcy)))));
@@ -2118,20 +2165,17 @@ void eval_atmo_segment(
 
         COMPACT for (uint batch = 0u; batch < 2u; batch++) {
             uint cell_mask = fetchVolume(tex_7e0, ivec3(ix, iy, iz0 + int(batch)));
-            uint wave_mask = subgroupOr(cell_mask);
-            COMPACT while (wave_mask != 0u) {
-                uint bit = uint(findLSB(wave_mask));
-                wave_mask ^= (1u << bit);
+            EACH_VOLUME(bit, cell_mask)
                 uint vol_idx = (batch << 5) + bit;
                 uint vbase = 0x5a30u + vol_idx * 0x90u;
 
                 vec3 vcol = fmt_f3(buf_180, (vol_idx << 1) | 1u);
-                uvec4 q0a = lane_u4(cb_ba0, vbase + 0x00u);
-                uvec4 q0b = lane_u4(cb_ba0, vbase + 0x10u);
-                uvec4 q1a = lane_u4(cb_ba0, vbase + 0x4cu);
-                uvec4 q1b = lane_u4(cb_ba0, vbase + 0x5cu);
-                vec4 q2a = lane_f4(cb_ba0, vbase + 0x70u);
-                vec4 q2b = lane_f4(cb_ba0, vbase + 0x80u);
+                uvec4 q0a = row_u4(cb_ba0, vbase, 0x00u);
+                uvec4 q0b = row_u4(cb_ba0, vbase, 0x10u);
+                uvec4 q1a = row_u4(cb_ba0, vbase, 0x4cu);
+                uvec4 q1b = row_u4(cb_ba0, vbase, 0x5cu);
+                vec4 q2a = row_f4(cb_ba0, vbase, 0x70u);
+                vec4 q2b = row_f4(cb_ba0, vbase, 0x80u);
 
                 vec3 dp = mid_world - uintBitsToFloat(q0a.xyz);
                 float lx = fma(q2a.x, dp.z, fma(uintBitsToFloat(q1b.y), dp.y, uintBitsToFloat(q1a.y) * dp.x));
@@ -2174,7 +2218,7 @@ void eval_atmo_segment(
 
                 float u_w = float(bitfieldExtract(v_flags, 8, 5));
                 v33 = fma(fma((v33 - 1.0) * uintBitsToFloat(0x3d042108u), u_w, 1.0 - v33), alpha, v33);
-            }
+            EACH_VOLUME_END
         }
     }
 
@@ -2188,7 +2232,7 @@ void eval_atmo_segment(
     // Outdoor sun/sky volumetric scattering
     vec3 L_scat = vec3(0.0);
     if (v33 == 0.0) {
-        uvec4 cb_s5_200 = table_vsharp(5u, CB_S5_SUN_OFF);
+        Cb cb_s5_200 = table_cb(5u, CB_S5_SUN_OFF);
         vec4 m0 = sbuf_f4(cb_s5_200, 0x0210u);
         vec4 m1 = sbuf_f4(cb_s5_200, 0x0220u);
         vec4 m2 = sbuf_f4(cb_s5_200, 0x0230u);
@@ -2282,7 +2326,7 @@ vec3 eval_water_cluster_lights(vec3 wpos, uvec4 buf_280) {
         cell_id = int(((lv * uint(dim) + cx) * uint(dim) + cy) * uint(dim) + cz);
     }
 
-    uvec4 buf_3e0 = table_vsharp(4u, 0x03e0u);
+    Cell buf_3e0 = table_cell(4u, 0x03e0u);
     uint w0_hi = 0u;
     uint word_mask = 0u;
     uint base_idx = (cell_id == -1) ? 0xffffffffu : (uint(cell_id) << 3);
@@ -2299,30 +2343,17 @@ vec3 eval_water_cluster_lights(vec3 wpos, uvec4 buf_280) {
         return acc;
     }
 
-    uvec4 buf_320 = table_vsharp(4u, 0x0320u);
-    uvec4 buf_360 = table_vsharp(4u, 0x0360u);
+    Rows buf_320 = table_rows(4u, 0x0320u);
+    Rows buf_360 = table_rows(4u, 0x0360u);
     float dist = sqrt(dist2);
 
-    COMPACT for (uint w = 0u; w < 8u; w++) {
-        uint bits = 0u;
-        if (w == 0u) {
-            bits = w0_hi;
-        } else if (bitfieldExtract(word_mask, int(w - 1u), 1) != 0u) {
-            bits = fmt_u1(buf_3e0, base_idx + w);
-        }
-        uint wave_bits = subgroupOr(bits);
-        COMPACT while (wave_bits != 0u) {
-            uint bit = uint(findLSB(wave_bits));
-            wave_bits ^= (1u << bit);
-            if (bitfieldExtract(bits, int(bit), 1) == 0u) {
-                continue;
-            }
+    EACH_LIGHT(w, bit, w0_hi, word_mask, buf_3e0, base_idx)
             uint lidx = (w << 5) + bit;
             uint lbase = (lidx << 9) + 0xfffff000u;
 
-            uvec4 ld0 = lane_u4(buf_320, lbase + 0x00u);
-            uvec4 ld1 = lane_u4(buf_320, lbase + 0x10u);
-            uvec4 ld2 = lane_u4(buf_320, lbase + 0x20u);
+            uvec4 ld0 = row_u4(buf_320, lbase, 0x00u);
+            uvec4 ld1 = row_u4(buf_320, lbase, 0x10u);
+            uvec4 ld2 = row_u4(buf_320, lbase, 0x20u);
 
             vec3 l_vec = uintBitsToFloat(ld0.xyz) - wpos;
             float l_dist2 = fma(l_vec.z, l_vec.z, fma(l_vec.x, l_vec.x, l_vec.y * l_vec.y));
@@ -2361,8 +2392,8 @@ vec3 eval_water_cluster_lights(vec3 wpos, uvec4 buf_280) {
             float contrib = 0.0;
             vec3 lcol = vec3(0.0);
             if (clip_w != 0.0) {
-                uvec2 ld58 = lane_u2(buf_320, lbase + 0x58u);
-                uvec4 ld38 = lane_u4(buf_320, lbase + 0x38u);
+                uvec2 ld58 = row_u2(buf_320, lbase, 0x58u);
+                uvec4 ld38 = half_row_u4(buf_320, lbase, 0x38u);
                 float s58_f = uintBitsToFloat(ld58.x);
                 float rad_x2 = rad_x * rad_x;
                 float l_dot_ax0 = fma(l_vec.x, ax0.x, fma(l_vec.y, ax0.y, l_vec.z * ax0.z));
@@ -2474,15 +2505,14 @@ vec3 eval_water_cluster_lights(vec3 wpos, uvec4 buf_280) {
                     contrib = att_q * sa;
                 }
 
-                vec4 c4 = lane_f4(buf_360, (ld1.x & 0x1ffu) << 4);
+                vec4 c4 = light_colour(buf_360, ld1.x & 0x1ffu);
                 lcol = c4.rgb * c4.w;
             }
 
             if (contrib > 0.0) {
                 acc = fma(vec3(uintBitsToFloat(0x3da2f983u) * contrib), lcol, acc);
             }
-        }
-    }
+    EACH_LIGHT_END
     return acc;
 }
 
@@ -2501,7 +2531,7 @@ vec3 apply_atmosphere(
     float hit_vis_atten,
     vec3 hit_pos_rel,
     vec3 world_origin,
-    uvec4 cb_bc0,
+    Cb cb_bc0,
     uvec4 buf_280
 ) {
     if ((flags & 0x00400020u) == 0u) {
@@ -2533,6 +2563,7 @@ vec3 apply_atmosphere(
             vec2 dxy0 = pos_rel.xy - cam_xy;
             float rz0 = planet.x + pos_rel.z;
             float r2_0 = fma(dxy0.x, dxy0.x, fma(dxy0.y, dxy0.y, rz0 * rz0));
+            float len2_0 = r2_0;
             float b0 = fma(dxy0.x, ray_dir.x, fma(dxy0.y, ray_dir.y, rz0 * ray_dir.z)) * 2.0;
             float R_top = atmo.x + planet.x;
             float disc0 = fma(b0, b0, -(4.0 * d2) * fma(-R_top, R_top, r2_0));
@@ -2543,13 +2574,14 @@ vec3 apply_atmosphere(
             float t_lo = min(t0a, t0b);
             float t_hi = max(t0a, t0b);
 
-            float h0 = (sqrt(r2_0) - planet.x - atmo.x) * atmo.z;
+            float h0 = (sqrt(len2_0) - planet.x - atmo.x) * atmo.z;
             bool above_top = h0 > 0.0;
-            float t_start = above_top ? min((!(0.0 > t_lo)) ? t_lo : max_dist, t_max_air) : 0.0;
+            float t_miss = max_dist;
+            float t_start = above_top ? min((!(0.0 > t_lo)) ? t_lo : t_miss, t_max_air) : 0.0;
             float t_end_lim = min(above_top ? t_max_air : t_hi, t_max_air);
 
             if (t_start < t_end_lim) {
-                uvec4 cb_b80 = table_vsharp(4u, 0x0b80u);
+                Cb cb_b80 = table_cb(4u, 0x0b80u);
                 vec4 b80_20 = sbuf_f4(cb_b80, 0x0020u);
                 vec3 p_start = p_air_w - world_origin;
 
@@ -2596,7 +2628,7 @@ vec3 apply_atmosphere(
                 vec4 b80_e0 = sbuf_f4(cb_b80, 0x00e0u);
                 vec4 b80_b0 = sbuf_f4(cb_b80, 0x00b0u);
                 vec2 b80_c0 = sbuf_f2(cb_b80, 0x00c0u);
-                uvec4 cb_ba0 = table_vsharp(4u, 0x0ba0u);
+                Cb cb_ba0 = table_cb(4u, 0x0ba0u);
                 uvec4 buf_2e0 = table_vsharp(4u, 0x02e0u);
 
                 float inv_len = inversesqrt(d2);
@@ -2650,7 +2682,7 @@ vec3 apply_atmosphere(
             if (dist0 < abs(sky_lim)) {
                 TSharp tex_8e0 = table_tsharp(4u, 0x08e0u);
                 TSharp tex_a40 = table_tsharp(4u, 0x0a40u);
-                vec3 cproj = cube_proj(ray_dir);
+                vec3 cproj = cube_at(ray_dir);
                 vec3 inscat = sampleCube_lz(tex_8e0, S_CLAMP_LIN_14, cproj).rgb;
                 vec3 trans = sampleCube_lz(tex_a40, S_CLAMP_LIN_14, cproj).rgb;
 
@@ -2734,7 +2766,7 @@ vec3 apply_atmosphere(
             if (h > 0.0) {
                 TSharp tex_8e0 = table_tsharp(4u, 0x08e0u);
                 TSharp tex_a40 = table_tsharp(4u, 0x0a40u);
-                vec3 cproj = cube_proj(ray_dir);
+                vec3 cproj = cube_at(ray_dir);
                 uvec4 buf_220 = table_vsharp(4u, 0x0220u);
                 float exposure = sbuf_f1(buf_220, 0x0008u);
                 vec3 inscat = sampleCube_lz(tex_8e0, S_CLAMP_LIN_14, cproj).rgb * exposure;
@@ -2761,7 +2793,7 @@ vec3 eval_sky_ray(
     float sin_ang,
     float rad_xy,
     float dist_from_origin,
-    uvec4 cb_bc0,
+    Cb cb_bc0,
     uvec4 buf_280,
     float s20_fade_base,
     vec2 s22_planet,
@@ -2791,7 +2823,7 @@ vec3 eval_sky_ray(
         if (h > 0.0) {
             TSharp tex_8e0 = table_tsharp(4u, 0x08e0u);
             TSharp tex_a40 = table_tsharp(4u, 0x0a40u);
-            vec3 cproj = cube_proj(dir);
+            vec3 cproj = cube_at(dir);
             vec3 inscat = sampleCube_lz(tex_8e0, S_CLAMP_LIN_14, cproj).rgb * exposure;
             vec3 trans = sampleCube_lz(tex_a40, S_CLAMP_LIN_14, cproj).rgb;
             col = fma(trans, col, inscat);
@@ -2863,7 +2895,7 @@ vec3 eval_sky_ray(
         if (blend < 1.0) {
             TSharp tex_b40 = table_tsharp(4u, 0x0b40u);
             uvec4 buf_220 = table_vsharp(4u, 0x0220u);
-            vec3 cproj = cube_proj(dir);
+            vec3 cproj = cube_at(dir);
             vec3 sky_c = sampleCube_lz(tex_b40, S_CLAMP_LIN_14, cproj).rgb;
             float exposure = sbuf_f1(buf_220, 0x0008u);
             col = fma(vec3(exposure), sky_c * (1.0 - blend), col);
@@ -2877,14 +2909,24 @@ vec3 eval_sky_ray(
 }
 
 #ifdef IRRADIANCE_CACHE_SHADE
-#ifdef REBASED
-shared uint waveScore;
+#ifdef PENGVIN_NVK
+// The probe's 64 rays run as two waves here.
+shared uint halves[2];
+
+uint groupAdd(uint value) {
+    uint sum = subgroupAdd(value);
+    if (subgroupElect()) halves[gl_LocalInvocationID.x >> 5] = sum;
+    barrier();
+    return halves[0] + halves[1];
+}
+#else
+#define groupAdd subgroupAdd
 #endif
 
 void main() {
-    uvec4 srv_s5_0 = table_vsharp(5u, 0x0000u);
-    uvec4 cb_s5_200 = table_vsharp(5u, 0x0200u);
-    uvec4 srv_s4_2c0 = table_vsharp(4u, 0x02c0u);
+    Cell srv_s5_0 = table_cell(5u, 0x0000u);
+    Cb cb_s5_200 = table_cb(5u, 0x0200u);
+    Cell srv_s4_2c0 = table_cell(4u, 0x02c0u);
 
     uvec2 item = fmt_u2(srv_s5_0, gl_WorkGroupID.x);
     uint packed = subgroupBroadcastFirst(item.x);
@@ -2905,27 +2947,20 @@ void main() {
     uint v6_cy = lane >> 3;
     uint v16_hash = 0x00c083c5u * lane + 0x3c6ef35fu;
 
-    uvec4 srv_s5_0e0 = table_vsharp(5u, 0x00e0u);
+    Cell srv_s5_0e0 = table_cell(5u, 0x00e0u);
     uint vb_base = ((probe_id << 6) + lane) * 6u;
-#ifdef REBASED
-    uvec2 record = visibilityRecord(srv_s5_0e0, vb_base);
-    uint b0 = record.x & 255u, b1 = bitfieldExtract(record.x, 8, 8);
-    uint b2 = bitfieldExtract(record.x, 16, 8), b3 = record.x >> 24;
-    uint b4 = record.y & 255u, b5 = record.y >> 8;
-#else
     uint b0 = fmt_u1(srv_s5_0e0, vb_base + 0u);
     uint b1 = fmt_u1(srv_s5_0e0, vb_base + 1u);
     uint b2 = fmt_u1(srv_s5_0e0, vb_base + 2u);
     uint b3 = fmt_u1(srv_s5_0e0, vb_base + 3u);
     uint b4 = fmt_u1(srv_s5_0e0, vb_base + 4u);
     uint b5 = fmt_u1(srv_s5_0e0, vb_base + 5u);
-#endif
 
-    uvec4 cb_s5_1e0 = table_vsharp(5u, 0x01e0u);
+    Cb cb_s5_1e0 = table_cb(5u, 0x01e0u);
     TSharp tex_s5_120 = table_tsharp(5u, 0x0120u);
     uvec4 buf_s4_280 = table_vsharp(4u, 0x0280u);
     uvec4 raw_s4_280 = struct_to_raw(buf_s4_280);
-    uvec4 srv_s4_040 = table_vsharp(4u, 0x0040u);
+    Cell srv_s4_040 = table_cell(4u, 0x0040u);
 
     uint casc_off = cascade << 4;
     uvec2 grid_xy = sbuf_u2(buf_s4_280, 0x058cu);
@@ -3053,20 +3088,11 @@ void main() {
                     fma(uintBitsToFloat(0x3f372474u) * exp_scale, emissive.y, lum_b));
         if (0.25 < lum) lane_score += 1u;
     }
-#ifdef REBASED
-    uint wave_sum = subgroupAdd(lane_score);
-    if (lane == 0u) waveScore = 0u;
-    barrier();
-    if (subgroupElect()) atomicAdd(waveScore, wave_sum);
-    barrier();
-    uint probe_score = waveScore;
-#else
-    uint probe_score = subgroupAdd(lane_score);
-#endif
+    uint probe_score = groupAdd(lane_score);
 
     vec3 out_rgb = vec3(0.0);
     if (active_sample) {
-        uvec4 srv_s5_060 = table_vsharp(5u, 0x0060u);
+        Cell srv_s5_060 = table_cell(5u, 0x0060u);
         float water_h = unpackHalf2x16(probeHeight(srv_s5_060, probe_id)).x;
         if (water_h == uintBitsToFloat(0xc47a0000u)) {
             water_h = sbuf_f1(cb_s5_200, 0x013cu);
@@ -3075,12 +3101,12 @@ void main() {
         float pos_z_rel = probe_pos.z - world_origin.z;
         bool under_water = (water_h != uintBitsToFloat(0xc47a0000u)) && (pos_z_rel < water_h);
 
-        uvec4 cb_bc0 = table_vsharp(4u, 0x0bc0u);
+        Cb cb_bc0 = table_cb(4u, 0x0bc0u);
         float vis_atten = 1.0;
         if (!under_water && hmap_idx != 0u) {
             vec2 hm_scale = sbuf_f2(cb_bc0, 0x0210u);
             vec2 hm_off = sbuf_f2(cb_bc0, 0x0220u);
-            TSharp tex_hm = bindless_tsharp(hmap_idx);
+            Picked tex_hm = bindless_tsharp(hmap_idx);
             vec2 uv = vec2(
                 fma(hm_scale.x, probe_pos.x - world_origin.x, hm_off.x),
                 fma(-hm_scale.y, probe_pos.y - world_origin.y, 1.0 - hm_off.y)
@@ -3159,7 +3185,7 @@ void main() {
                 if ((s30 & 0x00400020u) != 0u && !hit_under_water && hmap_idx != 0u) {
                     vec2 hm_s = sbuf_f2(cb_bc0, 0x0210u);
                     vec2 hm_o = sbuf_f2(cb_bc0, 0x0220u);
-                    TSharp tex_hm = bindless_tsharp(hmap_idx);
+                    Picked tex_hm = bindless_tsharp(hmap_idx);
                     vec2 uv = vec2(fma(hm_s.x, hit_pos_rel.x, hm_o.x), fma(-hm_s.y, hit_pos_rel.y, 1.0 - hm_o.y));
                     float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
                     float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
@@ -3176,7 +3202,7 @@ void main() {
                 if (!under_water && hmap_idx != 0u) {
                     vec2 hm_s = sbuf_f2(cb_bc0, 0x0210u);
                     vec2 hm_o = sbuf_f2(cb_bc0, 0x0220u);
-                    TSharp tex_hm = bindless_tsharp(hmap_idx);
+                    Picked tex_hm = bindless_tsharp(hmap_idx);
                     vec2 uv = vec2(fma(hm_s.x, hit_pos_rel.x, hm_o.x), fma(-hm_s.y, hit_pos_rel.y, 1.0 - hm_o.y));
                     float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
                     float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
@@ -3372,7 +3398,7 @@ void main() {
         uint val = active_sample
             ? f2uSat(clamp(uintBitsToFloat(0x3d800000u) * float(probe_score), 0.0, 1.0) * 255.0)
             : 0u;
-        uvec4 uav_180 = table_vsharp(5u, 0x0180u);
+        Cell uav_180 = table_cell(5u, 0x0180u);
         storeScore(uav_180, probe_id, val);
     }
 }
@@ -3383,10 +3409,10 @@ void main() {
     uint tid = (gl_WorkGroupID.x << 5) + gl_LocalInvocationID.x;
     if (tid >= item_count) return;
 
-    uvec4 srv_s5_0 = table_vsharp(5u, 0x0000u);
-    uvec4 srv_s4_2c0 = table_vsharp(4u, 0x02c0u);
-    uvec4 srv_s4_040 = table_vsharp(4u, 0x0040u);
-    uvec4 cb_s5_240 = table_vsharp(5u, 0x0240u);
+    Cell srv_s5_0 = table_cell(5u, 0x0000u);
+    Cell srv_s4_2c0 = table_cell(4u, 0x02c0u);
+    Cell srv_s4_040 = table_cell(4u, 0x0040u);
+    Cb cb_s5_240 = table_cb(5u, 0x0240u);
 
     uvec2 item = fmt_u2(srv_s5_0, tid);
     uint v2 = item.x;
@@ -3414,13 +3440,13 @@ void main() {
     bool failed_verify = false;
 
     if (valid) {
-        uvec4 srv_s5_0e0 = table_vsharp(5u, 0x00e0u);
+        Cell srv_s5_0e0 = table_cell(5u, 0x00e0u);
         uvec4 buf_s4_280 = table_vsharp(4u, 0x0280u);
         uvec4 raw_s4_280 = struct_to_raw(buf_s4_280);
 
         uint casc_off = v10_q << 4;
         float probe_spacing = uintBitsToFloat(buf_u1(raw_s4_280, casc_off + 1440u));
-        vec4 casc_bounds = uintBitsToFloat(buf_u4(raw_s4_280, casc_off + 1508u));
+        vec4 casc_bounds = uintBitsToFloat(cell_u4(raw_s4_280, casc_off, 1508u));
 
         // PCG hash -> ray index (0..63) in 8x8 octahedral grid
         uint h0 = s31_seed * 0x915f77f5u + 0x3c6ef35fu;
@@ -3451,7 +3477,7 @@ void main() {
         TSharp tex_s5_120 = table_tsharp(5u, 0x0120u);
         float hit_dist_raw = fetchPlane(tex_s5_120, ivec2(atlas_x, atlas_y)).x;
 
-        uvec4 cb_s5_220 = table_vsharp(5u, 0x0220u);
+        Cb cb_s5_220 = table_cb(5u, 0x0220u);
         uvec2 grid_xy = sbuf_u2(buf_s4_280, 0x058cu);
         vec4 world_origin = sbuf_f4(cb_s5_220, 0x00c0u);
         vec2 cb240_08 = sbuf_f2(cb_s5_240, 0x0008u);
@@ -3556,7 +3582,7 @@ void main() {
         bool is_interior = (interior_id != 0u) && (interior_id != 0x1ffdu);
 
         if (active_sample) {
-            uvec4 srv_s5_060 = table_vsharp(5u, 0x0060u);
+            Cell srv_s5_060 = table_cell(5u, 0x0060u);
             float water_h = unpackHalf2x16(probeHeight(srv_s5_060, v19_probe)).x;
             if (water_h == uintBitsToFloat(0xc47a0000u)) {
                 water_h = sbuf_f1(cb_s5_240, 0x013cu);
@@ -3567,10 +3593,10 @@ void main() {
 
             float vis_atten = 1.0;
             if (!under_water && hmap_idx != 0u) {
-                uvec4 cb_bc0 = table_vsharp(4u, 0x0bc0u);
+                Cb cb_bc0 = table_cb(4u, 0x0bc0u);
                 vec2 hm_scale = sbuf_f2(cb_bc0, 0x0210u);
                 vec2 hm_off = sbuf_f2(cb_bc0, 0x0220u);
-                TSharp tex_hm = bindless_tsharp(hmap_idx);
+                Picked tex_hm = bindless_tsharp(hmap_idx);
                 vec2 uv = vec2(
                     fma(hm_scale.x, probe_pos.x - world_origin.x, hm_off.x),
                     fma(-hm_scale.y, probe_pos.y - world_origin.y, 1.0 - hm_off.y)
@@ -3584,7 +3610,7 @@ void main() {
             bool s56_tint_flag = (v1_raw & 0x1ffe0000u) != 0u;
             float hit_dist = max(0.0, abs(hit_dist_raw));
 
-            uvec4 cb_bc0 = table_vsharp(4u, 0x0bc0u);
+            Cb cb_bc0 = table_cb(4u, 0x0bc0u);
             vec3 pos_rel = vec3(probe_pos.x - world_origin.x, probe_pos.y - world_origin.y, pos_z_rel);
 
             vec3 atmo_col = vec3(0.0);
@@ -3650,7 +3676,7 @@ void main() {
                     if ((s30 & 0x00400020u) != 0u && !hit_under_water && hmap_idx != 0u) {
                         vec2 hm_s = sbuf_f2(cb_bc0, 0x0210u);
                         vec2 hm_o = sbuf_f2(cb_bc0, 0x0220u);
-                        TSharp tex_hm = bindless_tsharp(hmap_idx);
+                        Picked tex_hm = bindless_tsharp(hmap_idx);
                         vec2 uv = vec2(fma(hm_s.x, hit_pos_rel.x, hm_o.x), fma(-hm_s.y, hit_pos_rel.y, 1.0 - hm_o.y));
                         float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
                         float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
@@ -3668,7 +3694,7 @@ void main() {
                     if (!under_water && hmap_idx != 0u) {
                         vec2 hm_s = sbuf_f2(cb_bc0, 0x0210u);
                         vec2 hm_o = sbuf_f2(cb_bc0, 0x0220u);
-                        TSharp tex_hm = bindless_tsharp(hmap_idx);
+                        Picked tex_hm = bindless_tsharp(hmap_idx);
                         vec2 uv = vec2(fma(hm_s.x, hit_pos_rel.x, hm_o.x), fma(-hm_s.y, hit_pos_rel.y, 1.0 - hm_o.y));
                         float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
                         float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
@@ -3858,8 +3884,8 @@ void main() {
         uint count = subgroupBallotBitCount(ballot);
         uint base = 0u;
         if (subgroupElect()) {
-#if defined(REBASED)
-            base = appendRecords(uav_1e0, count);
+#ifdef PENGVIN_NVK
+            base = addRecord(uav_1e0, 18u, count);
 #elif defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
             uvec4 atomic_1e0 = uvec4(uav_1e0.x, uav_1e0.y & 0x3fffffffu, uav_1e0.z,
                                      (uav_1e0.w & 0x30000000u) | 0x00016facu);
@@ -3872,10 +3898,10 @@ void main() {
         uint wave_base = subgroupBroadcastFirst(base);
         uint out_idx = wave_base + subgroupBallotExclusiveBitCount(ballot);
 
-        uvec4 uav_1c0 = table_vsharp(5u, 0x01c0u);
-        uvec4 uav_1a0 = table_vsharp(5u, 0x01a0u);
+        Cell uav_1c0 = table_cell(5u, 0x01c0u);
+        Cell uav_1a0 = table_cell(5u, 0x01a0u);
         uint packed = (v6_q << 29) | (v2_rem & 0x0fffffffu);
-#if defined(REBASED) || defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
+#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12) || defined(PENGVIN_NVK)
         fmt_store(uav_1c0, out_idx, uvec4(packed, v13_id, packed, packed));
         fmt_store(uav_1a0, tid, uvec4(0xffffffffu));
 #else

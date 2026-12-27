@@ -75,9 +75,16 @@ const PLAYSTATION_BASE: u32 = 400;
 const NINTENDO_BASE: u32 = 500;
 const CONTROLLER_BASE: u32 = 600;
 const CAP_ART_BASE: u32 = 700;
+/// The Steam Controller pictures of the title's pad pictures. Cap art starts at `CAP_ART_BASE + KEY_CAP_BASE`,
+/// so the hundred numbers under it are free.
+const STEAM_BASE: u32 = CAP_ART_BASE;
 pub(crate) const LIVE_BASE: u32 = 1000;
 const _: () = assert!(CAP_ART_BASE + KEY_CAP_BASE + KEY_CAPS.len() as u32 <= LIVE_BASE);
 const _: () = assert!(KEY_CAP_BASE + KEY_CAPS.len() as u32 <= KEY_ART_BASE);
+const _: () = assert!(
+    CONTROLLER_BASE + KEY_CAP_BASE <= STEAM_BASE
+        && STEAM_BASE + KEY_CAP_BASE <= CAP_ART_BASE + KEY_CAP_BASE
+);
 
 #[derive(Default)]
 struct Drawn {
@@ -86,6 +93,7 @@ struct Drawn {
     redrawn: Vec<u32>,
     sony: Vec<u32>,
     switch: Vec<u32>,
+    steam: Vec<u32>,
 }
 
 static DRAWN: RwLock<Option<Drawn>> = RwLock::new(None);
@@ -170,7 +178,7 @@ pub(crate) fn pressed_picture(number: i32) -> Option<i32> {
     }
     let asked = u32::try_from(number).ok()?;
     let to = PRESSABLE.iter().find(|p| p.0 == asked).and_then(|p| Button::of_control(p.1))?;
-    match layout::pressed_by(to) {
+    match layout::pressed_by(to).map(|from| from.position(events::switch_labels())) {
         Some(from) if from == to => None,
         Some(from) => {
             let control = from.control()?;
@@ -319,11 +327,20 @@ pub(crate) fn controller_picture(number: i32) -> Option<i32> {
 }
 
 fn controller_art(n: u32) -> i32 {
-    let (sony, switch) = drawn(|d| (d.sony.contains(&n), d.switch.contains(&n))).unwrap_or_default();
+    let (sony, switch, steam) = drawn(|d| {
+        (
+            d.sony.contains(&n),
+            d.switch.contains(&n),
+            d.steam.contains(&n),
+        )
+    })
+    .unwrap_or_default();
     let base = if events::playstation() && sony {
         PLAYSTATION_BASE
     } else if events::nintendo() && switch {
         NINTENDO_BASE
+    } else if events::steam() && steam {
+        STEAM_BASE
     } else {
         CONTROLLER_BASE
     };
@@ -882,9 +899,10 @@ fn icon_art(
     if !missing.is_empty() || !kept.is_empty() {
         tracing::warn!(?missing, pad_pictures_kept = ?kept, "prompts: key caps not drawn (no art or no glyph)");
     }
-    let pads: [(u32, &mut Vec<u32>, Painter); 2] = [
+    let pads: [(u32, &mut Vec<u32>, Painter); 3] = [
         (PLAYSTATION_BASE, &mut drawn.sony, playstation::art),
         (NINTENDO_BASE, &mut drawn.switch, playstation::nintendo_art),
+        (STEAM_BASE, &mut drawn.steam, playstation::steam_art),
     ];
     for (base, pictures, paint) in pads {
         for number in playstation::PICTURES {

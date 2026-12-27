@@ -515,6 +515,50 @@ impl LoweringCtx<'_> {
         out
     }
 
+    fn folded_reduction(&mut self, inst: &Instruction, act: Act) -> Result<(), SpirvError> {
+        let mut done = Ok(());
+        let whole = matches!(act, Act::Settle { .. });
+        self.each_half(|ctx| {
+            if done.is_ok() {
+                done = if whole { ctx.lower_with_reductions(inst, Some(act)) } else { ctx.lower_inst(inst) };
+            }
+        });
+        done?;
+        let word = self.b.ty_u32();
+        match act {
+            Act::Capture { slot, reg, op } => {
+                let zero = self.b.const_u32(0);
+                let values: [u32; 4] = std::array::from_fn(|row| {
+                    self.set_half(Some(row as u8 / 2));
+                    let masked = self.read_vgpr(reg);
+                    self.reduce_over_row(op, masked, row as u32)
+                });
+                self.set_half(None);
+                let lower = self.reduce_combine(op, values[0], values[1]);
+                let upper = self.reduce_combine(op, values[2], values[3]);
+                let mut keep = |value: u32| {
+                    let var = self.b.local_var_init(word, zero);
+                    self.b.store(var, value);
+                    var
+                };
+                let rows = values.map(&mut keep);
+                let (lo, hi) = (keep(lower), keep(upper));
+                self.reductions.insert(slot, Reduction { rows, lo, hi });
+            }
+            Act::Fold { slot, op, high } => {
+                let Some(r) = self.reductions.get(&slot).copied() else { return Ok(()) };
+                let [lo, hi] = [r.lo, r.hi].map(|var| self.b.load(word, var));
+                let read = if high { hi } else { lo };
+                for (var, value) in [(r.lo, lo), (r.hi, hi)] {
+                    let folded = self.reduce_combine(op, read, value);
+                    self.b.store(var, folded);
+                }
+            }
+            Act::Settle { .. } | Act::Read { .. } => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn lower_with_reductions(
         &mut self,
         inst: &Instruction,
@@ -523,6 +567,9 @@ impl LoweringCtx<'_> {
         let Some(act) = act else {
             return self.lower_inst(inst);
         };
+        if self.w64.folded && self.outside_halves() && !matches!(act, Act::Read { .. }) {
+            return self.folded_reduction(inst, act);
+        }
         // The reduction's own code, around the instruction and after it, is charged to the instruction.
         let _tally = super::op_tally::structure(inst.name().unwrap_or(super::op_tally::OUTSIDE), "reduction");
         let u32_ty = self.b.ty_u32();

@@ -49,6 +49,7 @@ impl<const N: usize, L: std::borrow::Borrow<PipelineLayout<'static>>> Kernels<N,
         let pipe = self.slots[slot].get_or_try_init(|| {
             let layout = self.layout.borrow();
             let (words, label) = shader();
+            super::warps::name(&words, label);
             let raw = layout.compute(&words)?;
             probe::ours(label, false, raw, true);
             Ok::<_, VkError>(Pipeline { ctx: layout.ctx, raw })
@@ -124,7 +125,9 @@ impl<const I: usize, const B: usize, const W: usize, const S: usize> Storage<I, 
         }).collect();
         let range = VkPushConstantRange { stageFlags: VK_SHADER_STAGE_COMPUTE_BIT, offset: 0, size: (W * 4) as u32 };
         let layout = ctx.push_layout(&bindings, (W != 0).then_some(range).as_slice())?;
-        let pass = Compute::new(layout, &shader_words(shader))?;
+        let words = shader_words(shader);
+        super::warps::name(&words, label);
+        let pass = Compute::new(layout, &words)?;
         probe::ours(label, false, pass.pipeline, true);
         Ok(Self(pass))
     }

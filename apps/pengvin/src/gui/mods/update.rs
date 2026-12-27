@@ -133,7 +133,7 @@ fn bring(
     snapshot: Option<&CatalogSnapshot>,
     root: &Path,
     cancel: &AtomicBool,
-    progress: impl FnMut(String),
+    progress: impl FnMut(mod_browser::InstallProgress),
 ) -> Result<(), String> {
     let catalog = || snapshot.ok_or_else(|| "The catalog is not loaded.".to_owned());
     match via {
@@ -295,7 +295,9 @@ impl App {
                 run_in_turn(&steps, &stop, |via| outstanding(via, snapshot, &root), |index, step| {
                     let name = step.name.clone();
                     post(move |app| app.queue_reached(index, name));
-                    bring(&step.via, snapshot, &root, &cancel, |doing| post(move |app| app.mods_ui().set_browser_status(s(doing))))
+                    bring(&step.via, snapshot, &root, &cancel, |update| {
+                        post(move |app| app.show_browser_progress(update))
+                    })
                 })
             },
             |app, outcome| app.queue_ended(&outcome),
@@ -314,7 +316,7 @@ impl App {
     fn queue_reached(&self, index: usize, name: String) {
         if let Some(queue) = &mut self.mods.borrow_mut().queue {
             (queue.at, queue.name) = (index + 1, name);
-            self.mods_ui().set_browser_status(s(""));
+            self.clear_browser_progress();
         }
         self.show_queue();
     }
@@ -331,7 +333,7 @@ impl App {
         ui.set_build_busy(false);
         ui.set_updating_all(false);
         ui.set_stopping(false);
-        ui.set_browser_status(s(""));
+        self.clear_browser_progress();
         self.show_queue();
         let says = s(outcome.says());
         if outcome.failed.is_empty() {

@@ -124,6 +124,7 @@ impl Seen<'_> {
 pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "graphics.directional_shadow_quality", now: Now::Computed(sun_shadow_quality) },
     Retired { key: "display.fsr4", now: Now::Computed(fsr4) },
+    Retired { key: "display.full_regeneration", now: Now::Computed(full_regeneration) },
     Retired { key: "dev.anti_lag", now: Now::Computed(anti_lag) },
     Retired { key: "display.hdr_paper_white", now: Now::Gone(Kind::Number, "HDR passes through, so set paper white in the title") },
     Retired { key: "dev.shadow_batch", now: Now::Switch("experiments.shadow_batch") },
@@ -140,6 +141,7 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "dev.pager_vram", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.targets_on_card", now: Now::Always(Lit::Str("auto")) },
     Retired { key: "dev.glass_scene", now: Now::Always(Lit::Bool(true)) },
+    Retired { key: "graphics.vrs_enabled", now: Now::Gone(Kind::Bool, "Variable Rate Shading did nothing before 0.3.2 and now blurs textures; turn it on again to use it") },
     Retired { key: "graphics.rt_local_shadow_fix", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.dlss_frame_generation_camera", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.arena", now: Now::Always(Lit::Bool(false)) },
@@ -170,6 +172,7 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "title.mod_menu_dir", now: Now::Gone(Kind::Str, "the cheat menu is now a native mod on the Mods page") },
     Retired { key: "title.villain_wear", now: Now::Gone(Kind::BoolOrStr, "Villain Wear is now a native mod on the Mods page") },
     Retired { key: "title.villain_wear_dir", now: Now::Gone(Kind::Str, "Villain Wear is now a native mod on the Mods page") },
+    Retired { key: "display.load_ray_tracing", now: Now::Computed(load_ray_tracing) },
     Retired { key: "display.detail_distance", now: Now::Computed(detail_distance) },
     Retired { key: "display.grass_distance", now: Now::Computed(grass_distance) },
     Retired { key: "graphics.preset", now: Now::Computed(console_preset) },
@@ -183,6 +186,11 @@ fn console_preset(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
     let console = seen.get("title.console").or_else(|| seen.above("title.console"));
     let preset = if console.as_ref().and_then(Value::as_str) == Some("series-s") { "series_s" } else { "series_x" };
     Some(vec![Assign::over("graphics.preset", preset)])
+}
+
+/// Ray tracing can no longer be off: Minimal, saved as `off`, is the least.
+fn load_ray_tracing(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
+    Some(if value.as_bool()? { Vec::new() } else { vec![Assign::over("display.ray_tracing", "off")] })
 }
 
 fn detail_distance(value: &Value, seen: &Seen<'_>) -> Option<Vec<Assign>> {
@@ -229,6 +237,11 @@ fn sun_shadow_quality(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
         other => other,
     };
     Some(vec![Assign::unless_set("graphics.sun_shadow_quality", quality)])
+}
+
+fn full_regeneration(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {
+    let quality = if value.as_bool()? { "native" } else { "performance" };
+    Some(vec![Assign::unless_set("display.regeneration_quality", quality)])
 }
 
 fn fsr4(value: &Value, _: &Seen<'_>) -> Option<Vec<Assign>> {

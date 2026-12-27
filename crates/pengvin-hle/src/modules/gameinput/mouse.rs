@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,31 @@ pub(super) fn native_input() -> bool {
     rico::keyboard_events::started()
 }
 
+const UNSET: u32 = 0;
+static MOUSE_SENSITIVITY: AtomicU32 = AtomicU32::new(UNSET);
+static AIM_SENSITIVITY: AtomicU32 = AtomicU32::new(UNSET);
+
+pub fn set_mouse_sensitivity(sensitivity: crate::settings::Sensitivity) {
+    MOUSE_SENSITIVITY.store(sensitivity.get().to_bits(), Ordering::Relaxed);
+}
+
+pub fn set_aim_sensitivity(sensitivity: crate::settings::Sensitivity) {
+    AIM_SENSITIVITY.store(sensitivity.get().to_bits(), Ordering::Relaxed);
+}
+
+fn live(sensitivity: &AtomicU32) -> Option<f32> {
+    match sensitivity.load(Ordering::Relaxed) {
+        UNSET => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
 pub(super) fn sensitivity() -> f32 {
-    crate::settings::settings().mouse_sensitivity.get()
+    live(&MOUSE_SENSITIVITY).unwrap_or_else(|| crate::settings::settings().mouse_sensitivity.get())
+}
+
+fn aim_sensitivity() -> f32 {
+    live(&AIM_SENSITIVITY).unwrap_or_else(|| crate::settings::settings().mouse_aim_sensitivity.get())
 }
 
 fn aiming() -> bool {
@@ -75,7 +98,7 @@ impl Motion {
         let mut deltas = std::mem::take(&mut self.pending);
         let t = rico::mouse_tune::current();
         let sens = t.sens.unwrap_or(sens);
-        let aim_sens = t.aim_sens.unwrap_or_else(|| crate::settings::settings().mouse_aim_sensitivity.get());
+        let aim_sens = t.aim_sens.unwrap_or_else(aim_sensitivity);
         let sens = if aiming() { sens * aim_sens } else { sens };
         deltas[0] *= sens;
         deltas[1] *= sens * t.y_ratio;
@@ -340,7 +363,7 @@ fn route_motion(minigame: &mut Option<(f32, f32)>, dx: f32, dy: f32) {
             if route.cue { 0.0 } else { dx },
             dy,
             sensitivity(),
-            crate::settings::settings().mouse_aim_sensitivity.get(),
+            aim_sensitivity(),
         );
     }
 }

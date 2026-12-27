@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
-use crate::bpf::{self, Shape};
+use crate::bpf::{self, Hook, Shape};
 use crate::btf::{self, Btf, Map};
 use crate::elf::Elf;
 
@@ -19,11 +19,14 @@ const DOMAIN_CPUS: usize = 64;
 const MAX_UNEVEN: usize = 64;
 const RESTART: u64 = 1 << 48;
 
-const EARLIER_NAMES: [(&str, &[&str]); 4] = [
+const EARLIER_NAMES: [(&str, &[&str]); 7] = [
     ("scx_bpf_dsq_insert", &["scx_bpf_dispatch"]),
     ("scx_bpf_dsq_insert_vtime", &["scx_bpf_dispatch_vtime"]),
     ("scx_bpf_dsq_move_to_local", &["scx_bpf_dsq_move_to_local___v2", "scx_bpf_dsq_move_to_local", "scx_bpf_consume"]),
     ("scx_bpf_task_set_slice", &["scx_bpf_task_set_slice"]),
+    ("scx_bpf_dsq_move", &["scx_bpf_dispatch_from_dsq"]),
+    ("scx_bpf_dsq_move_vtime", &["scx_bpf_dispatch_vtime_from_dsq"]),
+    ("scx_bpf_dsq_move_set_vtime", &["scx_bpf_dispatch_from_dsq_set_vtime"]),
 ];
 
 fn cpus(text: &str) -> Vec<usize> {
@@ -113,6 +116,13 @@ fn fixed<'a>(elf: &'a Elf<'a>, kernel: &Btf, title: u32, root: &Path) -> Result<
     fixed.write("inserts_packed", &[u8::from(known("__scx_bpf_dsq_insert_vtime"))])?;
     fixed.write("sets_slice", &[u8::from(known("scx_bpf_task_set_slice"))])?;
     fixed.write("title", &title.to_le_bytes())?;
+    let field = |of: &str, name: &str| Some(kernel.member(kernel.structure(of)?, name.as_bytes())?.0);
+    let groups = [("task_group_at", "task_struct", "sched_task_group"), ("group_idle_at", "task_group", "idle"), ("group_parent_at", "task_group", "parent")];
+    if let Some(groups) = groups.iter().map(|&(name, of, member)| Some((name, field(of, member)?))).collect::<Option<Vec<_>>>() {
+        for (name, at) in groups {
+            fixed.write(name, &at.to_le_bytes())?;
+        }
+    }
     let domains = domains(root);
     if domains.is_empty() || domains.len() > MAX_DOMAINS {
         return Err(format!("{} groups of cores", domains.len()));
@@ -220,6 +230,7 @@ pub struct Scheduler {
     ending: usize,
     _operations: OwnedFd,
     _link: OwnedFd,
+    _traces: Vec<OwnedFd>,
 }
 
 impl Scheduler {
@@ -258,9 +269,17 @@ impl Scheduler {
         put("name", b"pengvin");
         put("timeout_ms", &10_000u32.to_le_bytes());
         let mut programs = Vec::new();
+        let mut traces = Vec::new();
         for (index, section) in elf.sections.iter().enumerate() {
-            let Some((kind, name)) = section.name.split_once('/').filter(|(kind, _)| kind.starts_with("struct_ops")) else { continue };
-            let Some(member) = kernel.position(operations, name) else { continue };
+            let Some((kind, name)) = section.name.split_once('/') else { continue };
+            let hook = match kind {
+                "struct_ops" | "struct_ops.s" => {
+                    kernel.position(operations, name).map(|member| Hook::Operation { of: operations, member: member as u32, sleeps: kind.ends_with(".s") })
+                }
+                "tp_btf" => kernel.find(btf::TYPEDEF, &format!("btf_trace_{name}")).map(Hook::Tracepoint),
+                _ => None,
+            };
+            let Some(hook) = hook else { continue };
             let mut code = relocate(section.bytes);
             for moved in moves.iter().filter(|moved| moved.section == section.name) {
                 let was = code[moved.code];
@@ -290,7 +309,11 @@ impl Scheduler {
                 code[at] = with(code[at], source, map.as_raw_fd() as u32);
                 code[at + 1] = with(code[at + 1], 0, offset);
             }
-            let program = bpf::program(name, &code, operations, member as u32, kind.ends_with(".s"))?;
+            if let Hook::Tracepoint(_) = hook {
+                traces.push(bpf::program(name, &code, &hook));
+                continue;
+            }
+            let program = bpf::program(name, &code, &hook)?;
             put(name, &u64::from(program.as_raw_fd() as u32).to_le_bytes());
             programs.push(program);
         }
@@ -311,6 +334,11 @@ impl Scheduler {
             Some(libc::EBUSY) => "busy".to_owned(),
             _ => format!("starting the scheduler: {error}"),
         })?;
+        let traces: Result<Vec<_>, String> = traces.into_iter().map(|program| bpf::trace(&program?).map_err(|error| error.to_string())).collect();
+        let traces = traces.unwrap_or_else(|why| {
+            eprintln!("programs stopped inside the kernel are not moved ahead: {why}");
+            Vec::new()
+        });
         let ending = elf.symbols.iter().find(|symbol| symbol.name == "ending").map(|symbol| symbol.value as usize);
         Ok(Self {
             hints,
@@ -319,6 +347,7 @@ impl Scheduler {
             ending: ending.ok_or("the scheduler does not say how it ends")?,
             _operations: all,
             _link: link,
+            _traces: traces,
         })
     }
 

@@ -5,13 +5,16 @@ fn variable(entry: &Entry) -> bool {
     let Some((section, key)) = entry.key.split_once('.') else {
         return false;
     };
+    if entry.key.starts_with(pengvin_core::switch::PREFIX) {
+        return true;
+    }
     if key.contains('.') || matches!(entry.shape, Shape::Path) {
         return false;
     }
     match section {
         "graphics" | "experiments" | "audio" => true,
         "display" => !matches!(key, "monitor" | "window_system" | "hud"),
-        "input" => !matches!(key, "key_binds" | "mark_key"),
+        "input" => !matches!(key, "key_binds" | "mark_key" | "rotate_phone_key"),
         "title" => !matches!(key, "mod_menu" | "mods"),
         "run" => matches!(key, "precompile" | "warm_objects"),
         "dev" => matches!(
@@ -57,6 +60,15 @@ pub(crate) fn catalog() -> serde_json::Value {
             }
             (entry.key, detail)
         })
+        .chain(pengvin_core::switch::all().into_iter().map(|switch| {
+            let detail = json!({
+                "help": switch.help(),
+                "live": switch.applies() == pengvin_core::switch::Applies::Live,
+                "parameter": true,
+                "values": [0, 1],
+            });
+            (switch.key().to_owned(), detail)
+        }))
         .collect::<serde_json::Map<_, _>>();
     controls.into()
 }
@@ -185,6 +197,7 @@ impl Settings {
                     entry.key.as_str(),
                     "title.console"
                         | "title.affinity"
+                        | "title.docked_power"
                         | "title.fast_simulation"
                         | "title.fast_lighting"
                         | "run.precompile"
@@ -200,8 +213,12 @@ impl Settings {
                 && !(entry.key == "display.frame_catch_up" && settings.display.frame_catch_up)
                 && !(entry.key == "display.fsr_graphics_present" && !settings.display.fsr_graphics_present)
                 && !(entry.key == "display.hud_placement" && settings.display.hud_placement == HudPlacement::Edges)
+                && !(entry.key == "display.cutscenes" && settings.display.cutscenes == Cutscenes::default())
                 && !(entry.key.starts_with("display.neural_") && !settings.display.neural_rendering)
                 && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)
+                && !(entry.key == "display.water_filter" && settings.display.water_filter)
+                && !(entry.key == "display.menu_frame_rate" && settings.display.menu_frame_rate == MenuFrameRate::Off)
+                && !(entry.key == "display.fog_smoothing" && settings.display.fog_smoothing == FogSmoothing::Filter)
                 && !(legacy
                     && (entry.diagnostic
                         || key.contains('.')

@@ -15,8 +15,8 @@ impl Chunk {
         Self { size, physical, kind: physical.unwrap_or(Kind::Cpu) }
     }
 
-    pub fn virtual_for_card(size: u64) -> Self {
-        Self { size, physical: None, kind: Kind::Gpu }
+    pub fn virtual_for_card(size: u64, kind: Kind) -> Self {
+        Self { size, physical: None, kind }
     }
 
     pub fn resized(self, size: u64) -> Self {

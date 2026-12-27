@@ -12,6 +12,7 @@ use crate::object::{
     guid,
 };
 use crate::resource::PAGEABLE_IIDS;
+use crate::vk::sent::idle;
 
 const FENCE_IIDS: [Iid; 5] = [
     guid(
@@ -93,6 +94,10 @@ impl FenceRef {
 
     pub(crate) fn this(&self) -> This {
         self.0 as This
+    }
+
+    pub(crate) fn polled_at(&self) -> u64 {
+        (self.0 + std::mem::offset_of!(Fence, value)) as u64
     }
 
     pub(crate) fn submitted_value(&self) -> u64 {
@@ -314,11 +319,15 @@ fn watch_loop() {
             advance_fences_after_drain(
                 &mut state.fences,
                 |sem| vk.semaphore_value(sem),
-                super::readback::drain_completed,
+                || {
+                    let _copying = idle::doing(idle::What::Readback);
+                    super::readback::drain_completed();
+                },
                 |ptr, now| {
                     let f = fence(ptr as This);
                     f.value.fetch_max(now, Ordering::Release);
                     dispatch_events(f, now);
+                    idle::told(f.semaphore, now);
                 },
             );
             (state.end_wait(), finished)

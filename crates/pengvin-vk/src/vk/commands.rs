@@ -321,7 +321,51 @@ impl VkQueueHandle {
             signals.push(VkSemaphoreSubmitInfo::point(semaphore, value));
             raw[index] = Submission { signals: &signals, ..last }.raw();
         }
-        unsafe { (ctx.dev.queue_submit2)(**queue, raw.len() as u32, raw.as_ptr(), fence) }
+        super::sent::note(**queue, submits);
+        let frame = super::reflex::submission();
+        if let Some(frame) = &frame {
+            raw.iter_mut().for_each(|submit| submit.pNext = std::ptr::from_ref(frame).cast());
+        }
+        super::sent::submit(|| ctx.queue_by_handle(**queue), submits, signal, "submit", || {
+            let send = |batch: &[VkSubmitInfo2], fence| {
+                super::stalls::timed(super::stalls::Call::Submit, || unsafe { (ctx.dev.queue_submit2)(**queue, batch.len() as u32, batch.as_ptr(), fence) })
+            };
+            // Only while frames are generated: without them there is no pair to even out.
+            let cuts = ctx.driver_id == VK_DRIVER_ID_MESA_RADV
+                && !raw.is_empty()
+                && super::dlssg::frame_catch_up()
+                && super::dlssg::serving()
+                && ctx.queue_by_handle(**queue).is_some_and(|q| ctx.is_graphics_queue(q.family(), q.index()));
+            let Some(backlog) = cuts.then(|| ctx.backlog()).flatten() else { return send(&raw, fence) };
+            let lock = || backlog.lock().unwrap_or_else(|e| e.into_inner());
+            // Not held during the calls: the pacing thread looks at it at each present.
+            let (plan, done) = lock().plan(ctx, &raw);
+            let last = raw.last_mut().unwrap();
+            // SAFETY: the infos of a submission just made from slices that are still borrowed.
+            let own = unsafe { std::slice::from_raw_parts(last.pSignalSemaphoreInfos, last.signalSemaphoreInfoCount as usize) };
+            let mut signals = SmallVec::<[_; 4]>::from_slice(own);
+            signals.push(done);
+            last.signalSemaphoreInfoCount = signals.len() as u32;
+            last.pSignalSemaphoreInfos = signals.as_ptr();
+            let began = std::time::Instant::now();
+            if plan.cuts() {
+                // A call each: the driver joins the submissions of one call. The caller holds the queue throughout.
+                let all = plan.apply(&raw);
+                for (k, piece) in all.iter().enumerate() {
+                    let sent = send(std::slice::from_ref(piece), if k + 1 == all.len() { fence } else { VK_NULL_HANDLE });
+                    if sent != VK_SUCCESS {
+                        return sent;
+                    }
+                }
+            } else {
+                let sent = send(&raw, fence);
+                if sent != VK_SUCCESS {
+                    return sent;
+                }
+            }
+            lock().sent(&plan, began.elapsed());
+            VK_SUCCESS
+        })
     }
 
     pub(super) fn submit_copy(
@@ -338,7 +382,9 @@ impl VkQueueHandle {
             signals: &[VkSemaphoreSubmitInfo::point(done.0, done.1)],
         };
         let queue = self.lock();
-        let sent = unsafe { send(*queue, 1, &batch.raw(), VK_NULL_HANDLE) };
+        let sent = super::sent::submit(|| Some(self), &[batch], None, "copy", || unsafe {
+            send(*queue, 1, &batch.raw(), VK_NULL_HANDLE)
+        });
         if sent != VK_SUCCESS {
             return Err(sent);
         }
@@ -452,11 +498,18 @@ impl VkContext {
         let info = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: null(),
-            flags,
+            flags: usage(flags),
             pInheritanceInfo: null(),
         };
         VkError::check("vkBeginCommandBuffer", unsafe { (self.dev.begin_command_buffer)(cmd, &info) })
     }
+}
+
+pengvin_core::switch!(PLAIN_COMMANDS = "dev.gpu.plain_commands", Nvidia, Live,
+    "Our own command buffers begin as ones that may be sent again, which the driver leaves out of the analysis one of its threads spins on.");
+
+pub(crate) fn usage(flags: VkFlags) -> VkFlags {
+    if PLAIN_COMMANDS.on() { flags | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT } else { flags }
 }
 
 struct Recording<'a> {

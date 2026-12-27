@@ -318,6 +318,8 @@ const PULLED_M: f32 = 50.0;
 /// Placings after a pull-back before the route is lost.
 const PULLED_TRIES: u8 = 3;
 const TELEPORT_WAIT_MS: u128 = 60_000;
+const FRAME_COUNTS_MOST_MS: u128 = 100;
+const WALL_WAIT_MOST_MS: u128 = 30 * 60_000;
 const TELEPORT_RETRY_TICKS: u32 = 60;
 const FALL_MAX: u32 = 1800;
 const FELL_THROUGH: f32 = -100.0;
@@ -396,14 +398,39 @@ impl Switches {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct Patience {
+    last: u128,
+    wall: u128,
+    spent: u128,
+    frames: u32,
+}
+
+impl Patience {
+    fn new(now: u128) -> Self {
+        Patience { last: now, wall: 0, spent: 0, frames: 0 }
+    }
+
+    fn tick(&mut self, now: u128) {
+        let took = now.saturating_sub(self.last);
+        self.last = now;
+        self.wall += took;
+        self.spent += took.min(FRAME_COUNTS_MOST_MS);
+        self.frames += 1;
+    }
+
+    fn lasts(&self, most: u128, wall_most: u128) -> bool {
+        self.spent < most && self.wall < wall_most
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Trip {
     stop: usize,
     waited: u32,
     begun: bool,
     recovered: bool,
     asked: u32,
-    /// The machine's clock at the first ask.
-    since: u128,
+    patience: Patience,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -429,22 +456,16 @@ enum Phase {
 
 /// The wait for gameplay ends the route this long after it began, or after the last shader the title waited for.
 const OPENING_STUCK_MS: u128 = 240_000;
-/// The longest that wait takes, however many shaders are still built.
+/// New shaders make that wait longer until this long after it began.
 const OPENING_MOST_MS: u128 = 900_000;
 
 #[derive(Default)]
 pub(crate) struct Opening {
     visible_since: Option<u128>,
     waiting: Option<&'static str>,
-    opened: Option<Opened>,
-}
-
-/// When the wait began and last saw a new shader, with the title's count of shaders at both.
-struct Opened {
-    at: u128,
-    moved: u128,
-    first: u64,
-    last: u64,
+    waited_for: Vec<&'static str>,
+    patience: Option<Patience>,
+    shaders: Option<[u64; 2]>,
 }
 
 impl Opening {
@@ -458,17 +479,26 @@ impl Opening {
         shaders: u64,
         now: u128,
     ) -> Result<bool, String> {
-        let opened = self.opened.get_or_insert(Opened { at: now, moved: now, first: shaders, last: shaders });
-        if shaders > opened.last {
-            (opened.last, opened.moved) = (shaders, now);
+        let patience = self.patience.get_or_insert_with(|| Patience::new(now));
+        patience.tick(now);
+        if let Some(reason) = waiting.filter(|reason| !self.waited_for.contains(reason)) {
+            self.waited_for.push(reason);
+            patience.spent = 0;
         }
-        let (elapsed, quiet) = (now.saturating_sub(opened.at), now.saturating_sub(opened.moved));
-        if quiet > OPENING_STUCK_MS || elapsed > OPENING_MOST_MS {
+        let [first, last] = self.shaders.get_or_insert([shaders; 2]);
+        if shaders > *last {
+            *last = shaders;
+            if patience.wall < OPENING_MOST_MS {
+                patience.spent = 0;
+            }
+        }
+        if !patience.lasts(OPENING_STUCK_MS, WALL_WAIT_MOST_MS) {
             let reason = waiting.unwrap_or("a stable gameplay camera");
-            let built = opened.last - opened.first;
+            let built = *last - *first;
             return Err(format!(
-                "Timed out waiting for {reason} after {} s, in which {built} shaders the title waited for became ready",
-                elapsed / 1000
+                "Timed out waiting for {reason} after {} frames in {} s, in which {built} shaders the title waited for became ready",
+                patience.frames,
+                patience.wall / 1000
             ));
         }
         if let Some(reason) = waiting {
@@ -540,6 +570,7 @@ pub(crate) struct Machine {
     relevels: u128,
     pan: Option<Pan>,
     load: Option<Load>,
+    loading_ms: u128,
     replacing: bool,
     /// Placings made after the title pulled a scene's player back.
     pulled: u8,
@@ -631,9 +662,11 @@ pub const SPIN_TURN_MS: u32 = 11_300;
 const PAN_STEP_MOST_US: u64 = 50_000;
 /// Before a stop's spin the player stands still until the place has loaded: collision around the player, and
 /// fewer than `LOAD_QUIET_UNSHOWN` reads of texture memory not yet shown in a `LOAD_WINDOW_MS` window;
-/// never less than `LOAD_LEAST_MS`, never more than `LOAD_MOST_MS`.
+/// never less than `LOAD_LEAST_MS`, never more than `LOAD_MOST_MS` with a frame counting at most
+/// `FRAME_COUNTS_MOST_MS`, nor than `LOAD_WALL_MOST_MS` on the clock over all the placings of a stop.
 const LOAD_LEAST_MS: u128 = 2_000;
 const LOAD_MOST_MS: u128 = 20_000;
+const LOAD_WALL_MOST_MS: u128 = 120_000;
 const LOAD_WINDOW_MS: u128 = 1_000;
 const LOAD_QUIET_UNSHOWN: u64 = 100;
 
@@ -716,7 +749,7 @@ struct Load {
     /// Reads of unshown texture memory in the last closed window.
     last: Option<u64>,
     windows: u32,
-    frames: u32,
+    patience: Patience,
 }
 
 impl Load {
@@ -727,8 +760,12 @@ impl Load {
             window_unshown: unshown,
             last: None,
             windows: 0,
-            frames: 0,
+            patience: Patience::new(now_ms),
         }
+    }
+
+    fn lasts(&self) -> bool {
+        self.patience.lasts(LOAD_MOST_MS, LOAD_WALL_MOST_MS)
     }
 
     /// One frame of the wait. Gives the reads of the window that closed on this frame (`Some(None)` when the
@@ -739,7 +776,7 @@ impl Load {
         unshown: Option<u64>,
         collision: bool,
     ) -> (Option<Option<u64>>, Loaded) {
-        self.frames += 1;
+        self.patience.tick(now_ms);
         let mut closed = None;
         if now_ms.saturating_sub(self.window_ms) >= LOAD_WINDOW_MS {
             let reads = unshown.zip(self.window_unshown).map(|(now, was)| now.saturating_sub(was));
@@ -754,7 +791,7 @@ impl Load {
         let waited = now_ms.saturating_sub(self.from_ms);
         let verdict = if waited >= LOAD_LEAST_MS && collision && quiet {
             Loaded::Ready
-        } else if waited >= LOAD_MOST_MS {
+        } else if !self.lasts() {
             Loaded::TimedOut
         } else {
             Loaded::Waiting
@@ -826,6 +863,7 @@ impl Machine {
             relevels: 0,
             pan: None,
             load: None,
+            loading_ms: 0,
             replacing: false,
             pulled: 0,
             cost: Cost::default(),
@@ -1031,13 +1069,14 @@ impl Machine {
             begun: false,
             recovered: false,
             asked: 0,
-            since: (self.ms)(),
+            patience: Patience::new((self.ms)()),
         });
     }
 
     fn teleport(&mut self, frame: u32, world: &dyn World, mut trip: Trip) {
         let i = trip.stop;
         trip.waited += 1;
+        trip.patience.tick((self.ms)());
         let active = world.teleport_active();
         trip.begun |= active;
         let asked = self.sw.stops[i].at();
@@ -1048,12 +1087,12 @@ impl Machine {
         if waited < 3 {
             return;
         }
-        let elapsed = (self.ms)().saturating_sub(trip.since);
-        let waiting = elapsed < TELEPORT_WAIT_MS;
+        let elapsed = trip.patience.wall;
+        let waiting = trip.patience.lasts(TELEPORT_WAIT_MS, WALL_WAIT_MOST_MS);
         let there = away <= ARRIVE_M;
         // Under way, the player is at the place for a few ticks and then put back, so a place reached meanwhile is not an arrival.
         if active && waiting {
-            if !there && !trip.recovered && elapsed >= TELEPORT_WAIT_MS / 2 {
+            if !there && !trip.recovered && trip.patience.spent >= TELEPORT_WAIT_MS / 2 {
                 world.stop_teleport();
                 world.request_collision(asked);
                 let asked = waited.saturating_sub(TELEPORT_RETRY_TICKS);
@@ -1170,10 +1209,12 @@ impl Machine {
                 self.pan_camera(world, i, 0.0, 0.0);
             }
             let unshown = self.timed(|| world.unshown());
-            self.load = Some(Load::new(now, unshown));
+            let mut load = Load::new(now, unshown);
+            load.patience.wall = self.loading_ms;
+            self.load = Some(load);
             self.say(i, frame, format_args!(
                 "waits for the place to load: collision, under {LOAD_QUIET_UNSHOWN} reads of unshown texture memory in {LOAD_WINDOW_MS} ms, \
-                 {LOAD_LEAST_MS} to {LOAD_MOST_MS} ms"
+                 {LOAD_LEAST_MS} to {LOAD_MOST_MS} ms (a frame counts at most {FRAME_COUNTS_MOST_MS} ms), at most {LOAD_WALL_MOST_MS} ms on the clock"
             ));
             return;
         };
@@ -1198,7 +1239,7 @@ impl Machine {
             Loaded::TimedOut => "NOT loaded",
         };
         if align && !self.aligned(world, i) {
-            if now.saturating_sub(load.from_ms) >= LOAD_MOST_MS {
+            if now.saturating_sub(load.from_ms) >= LOAD_MOST_MS && !load.lasts() {
                 release_pad();
                 let why = format!("{} the camera did not align before the turn", self.label(i));
                 self.lose(why);
@@ -1208,10 +1249,11 @@ impl Machine {
         self.say(i, frame, format_args!(
             "{done} after {} ms over {} frames (collision {collision}, last window {} reads of unshown texture memory)",
             now.saturating_sub(load.from_ms),
-            load.frames,
+            load.patience.frames,
             count(load.last)
         ));
         self.load = None;
+        self.loading_ms = load.patience.wall;
         if self.sw.fixed_pan(i) && !self.check_pan(i, world.coords(world.player())) {
             return;
         }
@@ -1389,6 +1431,7 @@ impl Machine {
             return;
         }
         self.replacing = false;
+        self.loading_ms = 0;
         checkpoint(i, &self.sw.stops[i].name, RouteStep::Left);
         self.phase = if i + 1 < self.sw.stops.len() {
             Phase::Place(i + 1)

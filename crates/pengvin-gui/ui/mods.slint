@@ -66,6 +66,9 @@ export struct BrowserMod {
     other-source: bool,
     // Its tile, as an installed mod's.
     icon: image, wordmark: bool, initial: string, tint: int,
+    favorite: bool,
+    // How long ago it was updated: English with {count} in it, or empty when nothing dates it.
+    updated: string, updated-count: int,
 }
 
 // A catalog or mod source: PengVIn's own catalog, or a GitHub, GTAHub or Radicle link the user added.
@@ -80,6 +83,9 @@ export struct BrowserSource {
     link: string,
     builtin: bool,
 }
+
+// A mod the removal dialog lists, and whether it is ticked.
+export struct RemovalChoice { name: string, ticked: bool }
 
 export struct ModEntry {
     file: string, title: string, label: string, byline: string, description: string,
@@ -99,6 +105,9 @@ export struct ModEntry {
     readme: string,
     // Its programs may use the network.
     network: bool,
+    // Browse installed it, so it can be removed.
+    removable: bool,
+    favorite: bool,
     // Under its title in the list: its author, or what kind of mod it is when it has none or has a problem.
     caption: string, author: string,
     // What switching it on means, when nothing is wrong with it.
@@ -162,6 +171,25 @@ export global Mods {
     // A start loads mods or the mods folder has a problem, so Play without mods is offered.
     in property <bool> modded;
     in-out property <string> query;
+    // The mods that are on come first, rather than every mod by name.
+    in property <bool> enabled-first;
+    callback sort-enabled-first(bool);
+    // Only the starred mods are listed.
+    in-out property <bool> favorites-only;
+    // Stars the mod with this id, or takes its star.
+    callback star(string, bool);
+    // How many mods from Browse are off.
+    in property <int> removable-count;
+    // Asks before removing the row with this file, or with "", every mod from Browse that is off.
+    callback ask-remove(string);
+    in-out property <bool> remove-open;
+    // The mods the dialog asks about, and how many of them are ticked.
+    in property <[RemovalChoice]> remove-choices;
+    in property <int> remove-count;
+    // Ticks the choice at this index, or takes its tick.
+    callback tick-removal(int, bool);
+    in property <string> remove-needed-by;
+    callback remove();
     // The chosen mod's README, in place of its description.
     in property <[ReadmeBlock]> readme;
     in-out property <length> scrolled;
@@ -211,9 +239,19 @@ export global Mods {
     in property <bool> browser-loading;
     in property <string> browser-error;
     in property <string> browser-status;
+    in property <string> browser-status-detail;
+    // 0..1 when known, negative for indeterminate progress.
+    in property <float> browser-progress: -1;
+    in property <bool> browser-cancelling;
     in-out property <string> browser-query;
     in property <[string]> browser-categories;
     in-out property <int> browser-category;
+    // The mods updated last come first, rather than the catalog's own order.
+    in property <bool> newest-first;
+    callback sort-newest-first(bool);
+    in-out property <bool> browser-favorites-only;
+    // Nothing is starred, rather than nothing found.
+    out property <bool> browser-unstarred: root.browser-favorites-only && root.browser-query == "" && root.browser-category == 0;
     in property <[BrowserMod]> browser-items;
     in-out property <BrowserMod> browser-chosen;
     in property <[BrowserDep]> browser-deps;
@@ -228,6 +266,7 @@ export global Mods {
     callback browser-install(string);
     callback browser-install-source(string);
     callback browser-update(string);
+    callback browser-cancel();
     callback browser-remove(string);
     // Sources: extra catalogs or single mods added by GitHub, GTAHub or Radicle link.
     in-out property <bool> browser-sources-open;
@@ -252,6 +291,33 @@ export global Mods {
 }
 
 component Rule inherits Rectangle { height: 1px; background: Ink.line; }
+
+// Beside a list's search: whether the list shows only the starred mods.
+component StarFilter inherits IconButton {
+    in property <bool> on;
+    icon-size: 22px;
+    icon: root.on ? "starred" : "star"; colour: root.on ? Ink.accent : Ink.muted;
+    accessible-label: root.on ? Locale.t("Show all mods") : Locale.t("Show favorites only");
+}
+
+// The star that marks the chosen mod as a favorite.
+component StarButton inherits IconButton {
+    in property <bool> starred;
+    in property <string> id;
+    quiet: true; size: 32px; icon-size: 24px;
+    icon: root.starred ? "starred" : "star"; colour: root.starred ? Ink.accent : Ink.muted;
+    accessible-label: root.starred ? Locale.t("Remove from favorites") : Locale.t("Add to favorites");
+    activate => { Mods.star(root.id, !root.starred); }
+}
+
+// A mod's name in a list, with its star.
+component ModName inherits HorizontalLayout {
+    in property <string> name;
+    in property <bool> favorite;
+    spacing: 6px; alignment: start;
+    Text { text: root.name; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; vertical-alignment: center; }
+    if root.favorite: VerticalLayout { alignment: center; Glyph { name: "starred"; colour: Ink.accent; width: 18px; height: 18px; } }
+}
 
 // A mod's tile in a list.
 component ModIcon inherits Rectangle {
@@ -311,7 +377,7 @@ component ModRow inherits Rectangle {
                 }
             }
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
-                Text { text: root.entry.title; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
+                ModName { name: root.entry.title; favorite: root.entry.favorite; }
                 // The badge on the tile already marks a problem.
                 Caption { text: Mods.caption-of(root.entry);
                     color: root.entry.problem == "" && root.entry.update != "" ? Ink.accent : Ink.muted; wrap: no-wrap; overflow: elide; }
@@ -346,14 +412,24 @@ component Library inherits Card {
             enabled: root.editable && !Mods.build-busy && !Mods.browser-loading;
             activate => { Mods.update-all(); }
         }
-        if Mods.installed-count > 4 || Mods.query != "": TextField {
-            label: Locale.t("Search mods"); placeholder: Locale.t("Search by mod, author or API");
-            text <=> Mods.query;
-            edited(value) => { Mods.filter(); }
+        if Mods.installed-count > 4 || Mods.query != "" || Mods.favorites-only: HorizontalLayout { spacing: Ink.space-2;
+            TextField {
+                horizontal-stretch: 1;
+                label: Locale.t("Search mods"); placeholder: Locale.t("Search by mod, author or API");
+                text <=> Mods.query;
+                edited(value) => { Mods.filter(); }
+            }
+            StarFilter { on: Mods.favorites-only; activate => { Mods.favorites-only = !Mods.favorites-only; Mods.filter(); } }
         }
-        if Mods.items.length == 0 || (Mods.no-files && Mods.query == ""): VerticalLayout {
+        // Still there for a short list while it is in effect, so it can be undone.
+        if Mods.installed-count > 4 || Mods.enabled-first: Select {
+            model: [Locale.t("By name"), Locale.t("Enabled first")];
+            current-index: Mods.enabled-first ? 1 : 0;
+            picked(i) => { Mods.sort-enabled-first(i == 1); }
+        }
+        if Mods.items.length == 0 || (Mods.no-files && Mods.query == "" && !Mods.favorites-only): VerticalLayout {
             vertical-stretch: Mods.items.length == 0 ? 1 : 0; padding: 12px; alignment: start;
-            Caption { text: Mods.query != "" ? Locale.t("No matching mods") : Mods.busy ? Locale.t("Reading mods…") : Mods.folder == "" ? Locale.t("No folder selected.") : Locale.t("Nothing installed yet."); }
+            Caption { text: Mods.query != "" ? Locale.t("No matching mods") : Mods.favorites-only ? Locale.t("No favorites yet") : Mods.busy ? Locale.t("Reading mods…") : Mods.folder == "" ? Locale.t("No folder selected.") : Locale.t("Nothing installed yet."); }
         }
         if Mods.items.length > 0: ListView { vertical-stretch: 1; min-height: 85px;
             // The rows stop short of the scroll bar.
@@ -367,6 +443,10 @@ component Library inherits Card {
                 Action { kind: ActionKind.quiet; icon: "folder"; label: Mods.in-profile ? Locale.t("Change folder") : Locale.t("Choose folder"); enabled: root.editable;
                     activate => { Mods.choose-folder(); } }
                 Action { kind: ActionKind.quiet; icon: "terminal"; label: Locale.t("Run logs"); activate => { root.logs(); } }
+            }
+            if Mods.removable-count > 0: HorizontalLayout { alignment: start;
+                Action { kind: ActionKind.quiet; icon: "trash"; label: Locale.fill(Locale.t("Remove disabled mods ({count})"), "count", Mods.removable-count);
+                    enabled: root.editable && !Mods.build-busy; activate => { Mods.ask-remove(""); } }
             }
             if Mods.own-folder: HorizontalLayout { alignment: start;
                 Action { kind: ActionKind.quiet; label: Locale.t("Stop using folder"); enabled: root.editable; activate => { Mods.drop-open = true; Mods.ask-drop-folder(); } }
@@ -620,6 +700,9 @@ component Detail inherits Card {
                 enabled: root.editable && !Mods.build-busy;
                 activate => { Mods.update(Mods.chosen.file); }
             }
+            if Mods.chosen.id != "": StarButton { id: Mods.chosen.id; starred: Mods.chosen.favorite; }
+            if Mods.chosen.removable: IconButton { quiet: true; size: 32px; icon: "trash"; colour: Ink.muted; accessible-label: Locale.t("Remove");
+                enabled: root.editable && !Mods.build-busy; activate => { Mods.ask-remove(Mods.chosen.file); } }
             // A mod PengVIn has yet to build is neither: its row's switch builds it.
             if !Mods.chosen.offered: VerticalLayout { alignment: center;
                 Pill { label: Mods.chosen.enabled ? Locale.t("Enabled") : Locale.t("Disabled");
@@ -796,7 +879,7 @@ component BrowserRow inherits Rectangle {
             }
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 3px;
                 HorizontalLayout { spacing: Ink.space-2;
-                    Text { text: root.entry.name; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                    ModName { name: root.entry.name; favorite: root.entry.favorite; horizontal-stretch: 1; }
                     if root.entry.status == BrowserStatus.installed: VerticalLayout { alignment: center; Pill { label: Locale.t("Installed"); variant: PillVariant.ok; } }
                     if root.entry.status == BrowserStatus.update: VerticalLayout { alignment: center; Pill { label: Locale.t("Update"); variant: PillVariant.warn; } }
                 }
@@ -830,22 +913,37 @@ component BrowserLibrary inherits Card {
             IconButton { quiet: true; size: 36px; icon: "refresh"; colour: Ink.muted; accessible-label: Locale.t("Refresh catalog");
                 enabled: !Mods.build-busy; activate => { Mods.browser-refresh(); } }
         }
-        TextField {
-            search: true;
-            label: Locale.t("Search catalog"); placeholder: Locale.t("Search mods, authors or category");
-            text <=> Mods.browser-query;
-            edited(value) => { Mods.browser-filter(); }
+        HorizontalLayout { spacing: Ink.space-2;
+            TextField {
+                horizontal-stretch: 1;
+                search: true;
+                label: Locale.t("Search catalog"); placeholder: Locale.t("Search mods, authors or category");
+                text <=> Mods.browser-query;
+                edited(value) => { Mods.browser-filter(); }
+            }
+            StarFilter { on: Mods.browser-favorites-only; activate => { Mods.browser-favorites-only = !Mods.browser-favorites-only; Mods.browser-filter(); } }
         }
-        if Mods.browser-categories.length > 1: Select {
-            model: Mods.browser-categories;
-            current-index: Mods.browser-category;
-            picked(i) => { Mods.browser-category = i; Mods.browser-filter(); }
+        HorizontalLayout { spacing: Ink.space-2;
+            // Both as wide, whatever they say.
+            if Mods.browser-categories.length > 1: Select {
+                preferred-width: 0px; horizontal-stretch: 1;
+                model: Mods.browser-categories;
+                current-index: Mods.browser-category;
+                picked(i) => { Mods.browser-category = i; Mods.browser-filter(); }
+            }
+            Select {
+                preferred-width: 0px; horizontal-stretch: 1;
+                model: [Locale.t("Catalog order"), Locale.t("Newest first")];
+                current-index: Mods.newest-first ? 1 : 0;
+                picked(i) => { Mods.sort-newest-first(i == 1); }
+            }
         }
         if Mods.browser-items.length == 0: VerticalLayout {
             vertical-stretch: 1; padding: 12px; alignment: start;
             Caption {
                 text: Mods.browser-loading ? Locale.t("Loading catalog…")
                     : Mods.browser-error != "" ? Locale.t("Catalog unavailable.")
+                    : Mods.browser-unstarred ? Locale.t("No favorites yet")
                     : Locale.t("No matching mods.");
             }
         }
@@ -886,7 +984,8 @@ component BrowserHero inherits Rectangle {
             }
         }
         Text {
-            text: Mods.browser-chosen.byline;
+            text: Mods.browser-chosen.byline + (Mods.browser-chosen.updated == "" ? "" : (Mods.browser-chosen.byline == "" ? "" : "  ·  ")
+                + Locale.fill(Locale.t("Updated {when}"), "when", Locale.fill(Locale.t(Mods.browser-chosen.updated), "count", Mods.browser-chosen.updated-count)));
             font-size: Ink.label-size; font-weight: Ink.medium; color: #efd6e9; overflow: elide;
         }
     }
@@ -905,6 +1004,7 @@ component BrowserDetail inherits Card {
                 SectionTitle { text: root.item.id; overflow: elide; }
                 Caption { text: root.item.library; wrap: no-wrap; overflow: elide; }
             }
+            if !root.asking: VerticalLayout { alignment: center; StarButton { id: root.item.id; starred: root.item.favorite; } }
             if root.asking: BodyText { text: Locale.fill(Locale.t("Remove {mod} from your mods folder?"), "mod", root.item.name); vertical-alignment: center; horizontal-stretch: 0; }
             if root.asking: Action {
                 label: Locale.t("Remove"); icon: "x"; kind: ActionKind.danger; enabled: root.can-act;
@@ -953,9 +1053,47 @@ component BrowserDetail inherits Card {
             VerticalLayout { alignment: start; spacing: 16px; padding-right: Ink.space-4;
                 if Mods.browser-status != "": Rectangle {
                     background: Ink.well; border-radius: Ink.control-radius;
-                    HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-2;
-                        VerticalLayout { alignment: center; Glyph { name: "activity"; colour: Ink.accent; } }
-                        BodyText { text: Locale.t(Mods.browser-status); vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { padding: Ink.space-3; spacing: Ink.space-2;
+                        HorizontalLayout { spacing: Ink.space-2;
+                            VerticalLayout { alignment: center; Glyph { name: "activity"; colour: Ink.accent; } }
+                            BodyText {
+                                text: Mods.browser-cancelling ? Locale.t("Cancelling…") : Locale.t(Mods.browser-status);
+                                vertical-alignment: center; horizontal-stretch: 1;
+                            }
+                            if Mods.browser-progress >= 0 && !Mods.browser-cancelling: Caption {
+                                text: Math.round(clamp(Mods.browser-progress, 0, 1) * 100) + "%";
+                                vertical-alignment: center; horizontal-alignment: right;
+                            }
+                            if Mods.build-busy && !Mods.updating-all: VerticalLayout { alignment: center;
+                                Action {
+                                    label: Locale.t("Cancel");
+                                    target-height: 32px;
+                                    enabled: !Mods.browser-cancelling;
+                                    activate => { Mods.browser-cancel(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; height: Ink.space-2; border-radius: self.height / 2; background: Ink.line; clip: true;
+                            accessible-role: progress-indicator;
+                            accessible-label: Mods.browser-cancelling ? Locale.t("Cancelling") : Locale.t(Mods.browser-status);
+                            accessible-value: Mods.browser-progress >= 0 ? Math.round(clamp(Mods.browser-progress, 0, 1) * 100) + "%" : "";
+                            if Mods.browser-progress >= 0: Rectangle {
+                                property <float> progress: clamp(Mods.browser-progress, 0, 1);
+                                animate progress { duration: Motion.quick; easing: linear; enabled: Ink.motion; }
+                                x: 0; width: parent.width * self.progress; height: parent.height;
+                                border-radius: self.height / 2; background: Ink.accent;
+                            }
+                            if Mods.browser-progress < 0: Rectangle {
+                                property <float> phase: Ink.motion && !Mods.browser-cancelling ? mod(animation-tick(), 2s) / 1s : 0.0;
+                                x: (parent.width - self.width) * (1 - abs(1 - self.phase)); width: parent.width * 0.25; height: parent.height;
+                                border-radius: self.height / 2; background: Ink.accent;
+                            }
+                        }
+                        if Mods.browser-status-detail != "": Caption {
+                            text: Mods.browser-status-detail;
+                            wrap: no-wrap; overflow: elide;
+                        }
                     }
                 }
                 if Mods.folder == "": BodyText {
@@ -1193,20 +1331,21 @@ export component ModsPage inherits Rectangle {
             }
             if Mods.items.length == 0: Card { horizontal-stretch: 1;
                 // Why nothing is listed, most specific first.
-                property <string> why: Mods.query != "" ? "search" : Mods.unread ? "config" : !root.listed ? "unset" : Mods.busy ? "reading" : "folder";
+                property <string> why: Mods.query != "" ? "search" : Mods.favorites-only ? "favorites" : Mods.unread ? "config" : !root.listed ? "unset" : Mods.busy ? "reading" : "folder";
                 VerticalLayout { alignment: center; spacing: 14px; padding: 32px;
                     PageTitle {
-                        text: why == "search" ? Locale.t("No matching mods") : why == "config" ? Locale.t("Check your settings") : why == "unset" ? Locale.t("No mods folder")
+                        text: why == "search" ? Locale.t("No matching mods") : why == "favorites" ? Locale.t("No favorites yet") : why == "config" ? Locale.t("Check your settings") : why == "unset" ? Locale.t("No mods folder")
                             : why == "reading" ? Locale.t("Reading mods…") : Mods.problem != "" ? Locale.t("Can't read this folder") : Locale.t("No mods in this folder");
                         horizontal-alignment: center;
                     }
                     if why != "reading": BodyText {
-                        text: why == "search" ? Locale.t("Try a different name or author.") : why == "config" ? Locale.t("Fix the config file to manage mods.")
+                        text: why == "search" ? Locale.t("Try a different name or author.") : why == "favorites" ? Locale.t("Star a mod to list it here.") : why == "config" ? Locale.t("Fix the config file to manage mods.")
                             : Locale.t("Choose the folder your mods are in.");
                         color: Ink.muted; horizontal-alignment: center;
                     }
                     HorizontalLayout { alignment: center;
                         if why == "search": Action { label: Locale.t("Clear search"); activate => { Mods.query = ""; Mods.filter(); } }
+                        if why == "favorites": Action { label: Locale.t("Show all mods"); activate => { Mods.favorites-only = false; Mods.filter(); } }
                         if why == "config": Action { label: Locale.t("Review settings"); icon: "sliders"; activate => { root.setup(); } }
                         if why == "unset" || why == "folder": Action {
                             label: Mods.in-profile ? Locale.t("Change folder") : Locale.t("Choose folder"); icon: "folder"; enabled: root.editable;
@@ -1228,12 +1367,14 @@ export component ModsPage inherits Rectangle {
                     PageTitle {
                         text: Mods.browser-loading ? Locale.t("Loading mod catalog…")
                             : Mods.browser-error != "" ? Locale.t("Could not load catalog")
+                            : Mods.browser-unstarred ? Locale.t("No favorites yet")
                             : Locale.t("No matching mods");
                         horizontal-alignment: center;
                     }
                     BodyText {
                         text: Mods.browser-loading ? Locale.fill(Locale.t("Fetching community mods from {source}…"), "source", Mods.browser-source)
                             : Mods.browser-error != "" ? Mods.browser-error
+                            : Mods.browser-unstarred ? Locale.t("Star a mod to list it here.")
                             : Locale.t("Try clearing the search or choosing another category.");
                         color: Mods.browser-error != "" ? Ink.warn-text : Ink.muted;
                         horizontal-alignment: center;
@@ -1249,7 +1390,7 @@ export component ModsPage inherits Rectangle {
                         }
                         if !Mods.browser-loading && Mods.browser-error == "": Action {
                             label: Locale.t("Clear filters");
-                            activate => { Mods.browser-query = ""; Mods.browser-category = 0; Mods.browser-filter(); }
+                            activate => { Mods.browser-query = ""; Mods.browser-category = 0; Mods.browser-favorites-only = false; Mods.browser-filter(); }
                         }
                     }
                 }
@@ -1288,11 +1429,13 @@ export component ModsPage inherits Rectangle {
     if Mods.zoomed >= 0 && Mods.zoomed < Mods.gallery.length: PictureView {}
 }
 
-// Stop using folder, before the list leaves the folder: the mods in it stay there.
-export component DropFolderModal inherits Modal {
+// A question over the page. Escape, B on a controller and a click beside it all leave things as they are.
+component Question inherits Modal {
     // B on a controller, wherever the focus went: Nav's count, which this file cannot import.
     in property <int> cancel;
-    changed cancel => { Mods.drop-open = false; }
+    in property <string> title;
+    callback dismissed();
+    changed cancel => { root.dismissed(); }
     FocusScope {
         width: parent.width; height: parent.height;
         focus-on-tab-navigation: false;
@@ -1300,12 +1443,12 @@ export component DropFolderModal inherits Modal {
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
-                Mods.drop-open = false;
+                root.dismissed();
                 return accept;
             }
             reject
         }
-        TouchArea { clicked => { Mods.drop-open = false; } }
+        TouchArea { clicked => { root.dismissed(); } }
         Rectangle {
             width: round(min(parent.width - 96px, 520px) / 1px) * 1px;
             height: round(min(parent.height - 96px, body.preferred-height) / 1px) * 1px;
@@ -1319,21 +1462,83 @@ export component DropFolderModal inherits Modal {
             TouchArea {}
             body := VerticalLayout {
                 padding: Ink.space-5; spacing: Ink.space-4;
-                Text { text: Locale.t("Stop using this folder?"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; wrap: word-wrap; }
-                Rectangle {
-                    border-radius: Ink.control-radius;
-                    background: Ink.well;
-                    height: folder.preferred-height + Ink.space-2 * 2;
-                    folder := MonoText { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; text: Mods.folder; overflow: elide; vertical-alignment: center; }
-                }
-                BodyText { text: Locale.fill(Locale.fill(Locale.t(Mods.drop-detail), "count", Mods.installed-count), "folder", Mods.drop-next); }
-
-                HorizontalLayout {
-                    spacing: Ink.space-2; alignment: end;
-                    Action { label: Locale.t("Cancel"); kind: ActionKind.secondary; activate => { Mods.drop-open = false; } }
-                    Action { label: Locale.t("Stop using it"); kind: ActionKind.primary; activate => { Mods.drop-open = false; Mods.drop-folder(); } }
-                }
+                Text { text: root.title; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; wrap: word-wrap; }
+                @children
             }
         }
+    }
+}
+
+// Stop using folder, before the list leaves the folder: the mods in it stay there.
+export component DropFolderModal inherits Question {
+    title: Locale.t("Stop using this folder?");
+    dismissed => { Mods.drop-open = false; }
+    Rectangle {
+        border-radius: Ink.control-radius;
+        background: Ink.well;
+        height: folder.preferred-height + Ink.space-2 * 2;
+        folder := MonoText { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; text: Mods.folder; overflow: elide; vertical-alignment: center; }
+    }
+    BodyText { text: Locale.fill(Locale.fill(Locale.t(Mods.drop-detail), "count", Mods.installed-count), "folder", Mods.drop-next); }
+    HorizontalLayout {
+        spacing: Ink.space-2; alignment: end;
+        Action { label: Locale.t("Cancel"); kind: ActionKind.secondary; activate => { Mods.drop-open = false; } }
+        Action { label: Locale.t("Stop using it"); kind: ActionKind.primary; activate => { Mods.drop-open = false; Mods.drop-folder(); } }
+    }
+}
+
+// A name to tick in a list: the whole row takes the click.
+component TickRow inherits Pressable {
+    in property <string> label;
+    in property <bool> ticked;
+    callback toggled(bool);
+    height: Ink.compact-height;
+    accessible-role: checkbox; accessible-label: root.label; accessible-checked: root.ticked;
+    HorizontalLayout {
+        padding-left: Ink.space-2; padding-right: Ink.space-2; spacing: Ink.space-3;
+        VerticalLayout { alignment: center;
+            Rectangle {
+                width: 18px; height: 18px; border-radius: 4px;
+                background: root.ticked ? Ink.accent : transparent;
+                border-width: root.ticked ? 0px : 1.5px; border-color: Ink.muted;
+                if root.ticked: Glyph { name: "check"; colour: Ink.on-accent; width: 14px; height: 14px; stroke-width: 2.5px; }
+            }
+        }
+        Text { text: root.label; color: root.ticked ? Ink.text : Ink.muted; font-size: Ink.body-size; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+    activate => { root.toggled(!root.ticked); }
+}
+
+// Before mods from Browse leave the folder: one, or every one that is off.
+export component RemoveModsModal inherits Question {
+    in property <bool> editable;
+    property <int> choices: Mods.remove-choices.length;
+    title: root.choices == 1 ? Locale.fill(Locale.t("Remove {mod}?"), "mod", Mods.remove-choices[0].name)
+        : Locale.fill(Locale.t("Remove disabled mods ({count})"), "count", Mods.remove-count);
+    dismissed => { Mods.remove-open = false; }
+    if root.choices > 1: Rectangle {
+        border-radius: Ink.control-radius;
+        background: Ink.well;
+        height: min(root.choices * Ink.compact-height + Ink.space-1 * 2, 260px);
+        list := ScrollView {
+            x: Ink.space-1; y: Ink.space-1;
+            width: parent.width - Ink.space-1 * 2; height: parent.height - Ink.space-1 * 2;
+            content-width: self.visible-width;
+            content-height: root.choices * Ink.compact-height;
+            for choice[i] in Mods.remove-choices: TickRow {
+                x: 0; y: i * self.height;
+                // The row stops short of the scroll bar.
+                width: list.visible-width - (list.content-height > list.visible-height ? Ink.space-3 : 0px);
+                label: choice.name; ticked: choice.ticked;
+                toggled(on) => { Mods.tick-removal(i, on); }
+            }
+        }
+    }
+    if Mods.remove-needed-by != "": BodyText { text: Locale.fill(Locale.t("Needed by {mods}."), "mods", Mods.remove-needed-by); color: Ink.warn-text; }
+    BodyText { text: Locale.t("Settings are kept for the next install."); }
+    HorizontalLayout {
+        spacing: Ink.space-2; alignment: end;
+        Action { label: Locale.t("Cancel"); kind: ActionKind.secondary; activate => { Mods.remove-open = false; } }
+        Action { label: Locale.t("Remove"); kind: ActionKind.danger; enabled: root.editable && Mods.remove-count > 0; activate => { Mods.remove-open = false; Mods.remove(); } }
     }
 }

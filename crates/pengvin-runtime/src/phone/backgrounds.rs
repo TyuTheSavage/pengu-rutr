@@ -146,15 +146,16 @@ pub(super) fn title(key: u64) -> Option<Icon> {
 }
 
 type Made = (Behind, Option<Arc<Icon>>);
+type Small = (Behind, (u32, u32), Option<Arc<Icon>>);
 /// The last picture read whole, and the small ones, the latest last.
 static LAST: Mutex<Option<Made>> = Mutex::new(None);
-static SMALL: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+static SMALL: Mutex<Vec<Small>> = Mutex::new(Vec::new());
 
-/// The small picture of `behind`; `None` while [`make_small`] has not made it.
-pub(super) fn small(behind: &Behind) -> Option<Option<Arc<Icon>>> {
+/// The small picture of `behind` in `size`; `None` while [`make_small`] has not made it.
+pub(super) fn small(behind: &Behind, size: (u32, u32)) -> Option<Option<Arc<Icon>>> {
     let small = lock(&SMALL);
-    let found = small.iter().find(|(of, _)| of == behind);
-    found.map(|(_, icon)| icon.clone())
+    let found = small.iter().find(|(of, s, _)| of == behind && *s == size);
+    found.map(|(.., icon)| icon.clone())
 }
 
 pub(super) fn make_small(behind: &Behind, size: (u32, u32)) {
@@ -163,17 +164,17 @@ pub(super) fn make_small(behind: &Behind, size: (u32, u32)) {
     if small.len() >= MOST_SMALL {
         small.remove(0);
     }
-    small.push((behind.clone(), made));
+    small.push((behind.clone(), size, made));
 }
 
 /// Forgets the player's files, which can have changed.
 pub(super) fn forget_files() {
-    let file = |(of, _): &Made| matches!(of, Behind::File(_));
+    let file = |of: &Behind| matches!(of, Behind::File(_));
     let mut small = lock(&SMALL);
-    small.retain(|made| !file(made));
+    small.retain(|(of, ..)| !file(of));
     drop(small);
     let mut last = lock(&LAST);
-    last.take_if(|made| file(made));
+    last.take_if(|(of, _)| file(of));
 }
 
 /// The part `view` of `picture`, scaled to fill `size`; zoomed out past its sides, all of it with
@@ -241,4 +242,22 @@ fn edge(picture: &Icon) -> [u8; 3] {
         return GROUND;
     }
     sum.map(|sum| (sum / all) as u8)
+}
+
+/// [`cover`] for one of the title's in the picture of a phone on its side: a pixel of the title's is
+/// wider than it is high.
+pub(super) fn cover_on_side(picture: &Icon, size: (u32, u32), view: View) -> Icon {
+    const WIDER: f32 = (78.4 / 512.0) / (137.4 / 1024.0);
+    let (width, height) = size;
+    let tall = (height as f32 * WIDER).round() as u32;
+    let cut = cover(picture, (width, tall), view);
+    let cut = ImageBuffer::<Rgba<u8>, _>::from_raw(width, tall, cut.rgba);
+    let rgba = cut.map_or_else(Vec::new, |cut| {
+        imageops::resize(&cut, width, height, FilterType::Triangle).into_raw()
+    });
+    Icon {
+        width,
+        height,
+        rgba,
+    }
 }

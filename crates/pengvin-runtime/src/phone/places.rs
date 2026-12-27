@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::layout;
 use super::penguins::Look;
-use super::state::MAX_FOLDERS;
+use super::state::FOLDERS;
 
 /// The most apps remembered; past them, the ones that are not there go, the oldest first.
 const MOST: usize = 256;
@@ -103,7 +102,7 @@ impl Setup {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Folder {
-    /// Its own number, below [`MAX_FOLDERS`], while it is there.
+    /// Its own number, below [`FOLDERS`], while it is there.
     pub number: u32,
     pub setup: Setup,
     /// The keys of the apps the player put in it.
@@ -202,11 +201,6 @@ impl Places {
         at.unwrap_or(usize::MAX)
     }
 
-    /// Whether the player changed the phone in a way that shows without PengVIn's apps.
-    pub(super) fn changed(&self) -> bool {
-        self.phone.is_some() || !self.folders.is_empty()
-    }
-
     pub(super) fn folder(&self, number: u32) -> Option<&Folder> {
         self.folders.iter().find(|f| f.number == number)
     }
@@ -215,22 +209,13 @@ impl Places {
         self.folders.iter_mut().find(|f| f.number == number)
     }
 
-    /// The number for one more folder: a free one, else that of the first with nothing to show, whose
-    /// mods may never be back.
-    fn next_folder(&self) -> Option<u32> {
-        let shows = |key: &String| self.here.contains(key) || layout::is_title_key(key);
-        let free = (0..MAX_FOLDERS).find(|&n| self.folder(n).is_none());
-        let idle = || self.folders.iter().find(|f| !f.apps.iter().any(shows));
-        free.or_else(|| idle().map(|f| f.number))
-    }
-
     /// The icon one more folder has at first.
     pub(super) fn new_look(&self) -> Look {
-        self.next_folder()
-            .map_or_else(Look::default, Look::numbered)
+        let free = (0..FOLDERS).find(|&n| self.folder(n).is_none());
+        free.map_or_else(Look::default, Look::numbered)
     }
 
-    /// These places with the app of `key` moved to `to`; none when there can be no more folders. A
+    /// These places with the app of `key` moved to `to`; none when there is no such folder. A
     /// folder that is left empty goes.
     pub(super) fn moved(&self, key: &str, to: Place) -> Option<Self> {
         let mut new = self.clone();
@@ -241,8 +226,7 @@ impl Places {
             Place::Home => None,
             Place::Folder(number) => Some(number),
             Place::NewFolder => {
-                let number = new.next_folder()?;
-                new.folders.retain(|f| f.number != number);
+                let number = (0..FOLDERS).find(|&n| new.folder(n).is_none())?;
                 new.folders.push(Folder::new(number));
                 Some(number)
             }
@@ -275,7 +259,7 @@ impl Places {
         self.folders.clear();
         for folder in kept.folders {
             let number = folder.number;
-            if number >= MAX_FOLDERS || folder.apps.is_empty() {
+            if number >= FOLDERS || folder.apps.is_empty() {
                 continue;
             }
             if self.folder(number).is_none() {

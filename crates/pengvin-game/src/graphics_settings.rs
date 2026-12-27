@@ -36,6 +36,8 @@ pub const ADVANCED: usize = SYSTEM + 0x90;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
+    /// Series S, with less than any console draws, for the graphics of a handheld's processor.
+    Handheld,
     SeriesS,
     #[default]
     SeriesX,
@@ -45,6 +47,7 @@ pub enum Preset {
 }
 
 pengvin_core::choices!(Preset {
+    Preset::Handheld => "Handheld",
     Preset::SeriesS => "Xbox Series S",
     Preset::SeriesX => "Xbox Series X",
     Preset::Ps5 => "PS5",
@@ -56,7 +59,7 @@ impl Preset {
     pub fn key(self) -> u32 {
         use crate::console_preset as key;
         match self {
-            Preset::SeriesS => key::SERIES_S,
+            Preset::Handheld | Preset::SeriesS => key::SERIES_S,
             Preset::SeriesX => key::SERIES_X,
             Preset::Ps5 => key::PS5,
             Preset::Ps5Pro => key::PS5_PRO,
@@ -260,7 +263,7 @@ macro_rules! graphics {
     )*) => {
         pengvin_core::section! {
             pub struct Graphics / GraphicsLayer {
-                #[title = "Graphics preset"]
+                #[title = "Graphics Preset"]
                 #[help = "A preset replaces all graphics settings."]
                 pub preset: Preset = Preset::SeriesX,
                 $(
@@ -281,6 +284,7 @@ macro_rules! graphics {
             pub fn preset_values(preset: Preset) -> Graphics {
                 use {Quality::{High, Low, Medium, Ultra}, Switch::{Off, On}};
                 let column = match preset {
+                    Preset::Handheld => return Self::handheld(),
                     Preset::SeriesS => 0,
                     Preset::SeriesX => 1,
                     Preset::Ps5 => 2,
@@ -297,6 +301,10 @@ macro_rules! graphics {
                     $(stringify!($key) => Some(|value| <$ty as serde::Deserialize>::deserialize(value).is_ok_and(Member::valid)),)*
                     _ => None,
                 }
+            }
+
+            fn fill(&mut self, from: &Self) {
+                $(self.$key = self.$key.or(from.$key);)*
             }
 
             pub fn validate(&self) -> Result<(), String> {
@@ -377,7 +385,7 @@ macro_rules! graphics {
 graphics! {
     ambient_lighting_quality: Quality = "ambientLightingQuality", FW_GRAPHICS, 8, 0x34, 0x6c36_c3f, [Medium, Medium, Medium, Medium], "Ambient Lighting Quality", "The quality of ambient lighting and ambient occlusion.";
     sun_shadow_quality: Quality = "directionalShadowQuality", FW_GRAPHICS, 11, 0x40, 0x6c36_cce, [Medium, Medium, Medium, Low], "Sun Shadow Quality", "Medium keeps Series X shadows, High extends fine detail farther, and Ultra sharpens it.";
-    global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off.";
+    global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting.";
     hair_quality: Quality = "hairQuality", FW_GRAPHICS, 15, 0x50, 0x6c36_d94, [Medium, High, High, High], "Hair Quality", "The detail of hair rendering on characters.";
     lighting_quality: Quality = "lightingQuality", FW_GRAPHICS, 16, 0x54, 0x6c36_dcb, [Medium, Medium, Medium, Medium], "Lighting Quality", "The quality of direct lighting from light sources.";
     local_shadow_quality: Quality = "localShadowQuality", FW_GRAPHICS, 17, 0x58, 0x6c36_e02, [Low, High, High, Low], "Local Shadow Quality", "The resolution and detail of shadows cast by lamps, headlights and other local lights.";
@@ -398,10 +406,10 @@ graphics! {
     grass_lod: f32 = "grassLod", FW_ADVANCED, 9, 0x38, 0x6c37_84a, [0.8, 1.0, 1.0, 1.0], "Grass Detail Distance", "How far out grass keeps its full detail.";
     hair_gpu_memory_budget: Quality = "hairGpuMemoryBudget", FW_ADVANCED, 10, 0x3c, 0x6c37_876, [Low, High, High, High], "Hair Memory Budget", "Probably: memory for hair detail.";
     hair_simulation_quality: Quality = "hairSimulationQuality", FW_ADVANCED, 11, 0x40, 0x6c37_8ad, [Low, High, High, High], "Hair Simulation Quality", "The detail of hair movement on characters.";
-    lod_scale: f32 = "lodScale", FW_ADVANCED, 12, 0x44, 0x6c37_8e4, [1.0, 1.0, 1.0, 1.0], "Level of Detail", "How far out objects keep their detailed models.";
-    max_tex_upgrades_per_frame: u32 = "maxTexUpgradesPerFrame", FW_ADVANCED, 27, 0x80, 0x6c37_b78, [5, 5, 5, 5], "Texture Upgrades per Frame", "Textures sharpened per frame. Higher fills in detail faster.";
+    lod_scale: f32 = "lodScale", FW_ADVANCED, 12, 0x44, 0x6c37_8e4, [1.0, 1.0, 1.0, 1.0], "Level of Detail", "How far buildings and objects keep their detailed models.";
+    max_tex_upgrades_per_frame: u32 = "maxTexUpgradesPerFrame", FW_ADVANCED, 27, 0x80, 0x6c37_b78, [5, 5, 5, 5], "Texture Upgrades Per Frame", "Textures sharpened per frame. Higher fills in detail faster.";
     texture_streaming_quality: Quality = "textureStreamingQuality", FW_ADVANCED, 28, 0x84, 0x6c37_ba4, [Low, Medium, Medium, Medium], "Texture Streaming Quality", "How far away textures load at full detail.";
-    motion_blur: bool = "motionBlur", FW_ADVANCED, 30, 0x8c, 0x6c37_c07, [On, On, On, On], "Motion Blur", "Blurs fast movement.";
+    motion_blur: bool = "motionBlur", FW_ADVANCED, 30, 0x8c, 0x6c37_c07, [On, On, On, On], "Motion Blur", "Blurs fast movement of the camera and of objects.";
     motion_blur_limit: f32 = "motionBlurLimit", FW_ADVANCED, 31, 0x90, 0x6c37_c33, [16.0, 16.0, 16.0, 16.0], "Motion Blur Limit", "Probably: the longest blur streak.";
     motion_blur_scale: f32 = "motionBlurScale", FW_ADVANCED, 32, 0x94, 0x6c37_c5f, [1.0, 1.0, 1.0, 1.5], "Motion Blur Strength", "How strong motion blur is.";
     particle_lighting_quality: Quality = "particleLightingQuality", FW_ADVANCED, 33, 0x98, 0x6c37_c8b, [Low, High, High, High], "Particle Lighting Quality", "The quality of lighting applied to particle effects.";
@@ -417,7 +425,7 @@ graphics! {
     shadow_long_shadows: bool = "shadowLongShadows", FW_ADVANCED, 46, 0xc8, 0x6c37_f35, [Off, Off, Off, Off], "Long Shadows", "Extends distant sun and moon shadows and keeps smaller objects visible in them.";
     shadow_particle_shadows: bool = "shadowParticleShadows", FW_ADVANCED, 47, 0xc9, 0x6c37_f61, [On, On, On, On], "Particle Shadows", "Choose whether particle effects such as smoke cast shadows.";
     shadow_soft_shadows: Quality = "shadowSoftShadows", FW_ADVANCED, 48, 0xcc, 0x6c37_f8d, [High, High, High, High], "Soft Shadows", "The quality of shadow edge softening.";
-    sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [Off, Off, Off, Off], "Built-in Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
+    sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [Off, Off, Off, Off], "Built-In Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
     ssro_sample_count: u32 = "ssroSampleCount", FW_ADVANCED, 51, 0xd8, 0x6c38_01c, [2, 2, 2, 2], "SSRO Samples", "Probably: samples for screen-space reflection occlusion.";
     terrain_quality: Quality = "terrainQuality", FW_ADVANCED, 52, 0xdc, 0x6c38_048, [Low, Medium, Medium, Medium], "Terrain Quality", "The geometric detail of the ground.";
     terrain_shadow_quality: Quality = "terrainShadowQuality", FW_ADVANCED, 53, 0xe0, 0x6c38_07f, [Medium, Medium, Medium, Medium], "Terrain Shadow Quality", "The quality of shadows cast by the ground itself.";
@@ -440,9 +448,52 @@ graphics! {
     water_tessellation_quality: Quality = "waterTessellationQuality", FW_ADVANCED, 72, 0x12c, 0x6c38_43c, [Low, Low, Low, Low], "Water Tessellation", "The amount of geometric detail added to water surfaces.";
     weapon_max_texture_quality: Quality = "weaponMaxTextureQuality", FW_ADVANCED, 73, 0x130, 0x6c38_473, [Low, Medium, Medium, Medium], "Weapon Texture Quality", "Probably: top texture detail for weapons.";
     world_height_shadow_quality: f32 = "worldHeightShadowQuality", FW_ADVANCED, 74, 0x134, 0x6c38_4aa, [0.0, 0.0, 0.0, 0.0], "World Height Shadows", "The quality of the large scale shadows cast by the height of the world.";
-    vrs_enabled: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "Shades selected areas at lower pixel rates to reduce GPU load.";
+    coarse_shading: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "Shades the ground, scenery and plants in blocks of pixels, which is faster but blurs textures.";
     timecycle_quality: Quality = "timecycleQuality", FW_ADVANCED, 77, 0x13c, 0x6c38_52e, [Low, Medium, Medium, Medium], "Time of Day Quality", "Probably: detail of time-of-day lighting and sky.";
     manual_mip_bias: f32 = "manualMipBias", FW_ADVANCED, 78, 0x140, 0x6c38_565, [-1.5, 0.0, 0.0, 0.0], "Texture Mip Bias", "Negative sharpens textures but can shimmer.";
+}
+
+impl Graphics {
+    fn handheld() -> Self {
+        use Quality::{Low, Medium};
+        Self {
+            ambient_lighting_quality: Some(Low),
+            sun_shadow_quality: Some(Low),
+            hair_quality: Some(Low),
+            lighting_quality: Some(Low),
+            mirror_quality: Some(Low),
+            particle_quality: Some(Low),
+            subsurface_scatter_quality: Some(Low),
+            alpha_transmission: Some(Low),
+            decal_quality: Some(Medium),
+            deepsurface_quality: Some(Low),
+            fur_display_quality: Some(Low),
+            grass_lod: Some(0.5),
+            pom_quality: Some(Low),
+            rt_dynamic_shadows: Some(false),
+            scattering_volume_quality: Some(Low),
+            shadow_soft_shadows: Some(Low),
+            terrain_shadow_quality: Some(Low),
+            volumetrics_raymarch_quality: Some(Low),
+            water_lighting_quality: Some(Low),
+            water_reflection_res_x: Some(256),
+            water_reflection_res_y: Some(128),
+            water_reflection_ssr: Some(false),
+            water_simulation_quality: Some(Low),
+            water_surface_wave_sim_quality: Some(Low),
+            ..Self::preset_values(Preset::SeriesS)
+        }
+    }
+
+    /// These settings with every one the player left alone at its preset's value, where the title has no such preset.
+    pub fn over_the_console_preset(&self) -> Self {
+        if self.preset != Preset::Handheld {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.fill(&Self::handheld());
+        out
+    }
 }
 
 /// The parser's member name hash: Jenkins one-at-a-time over the name as written (case kept).

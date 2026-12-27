@@ -1,0 +1,59 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "glare.glsl"
+#define MORE_CONSTANTS Exposure exposure;
+#include "geometry.glsl"
+#include "pane.glsl"
+#include "glazing.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D shown;
+layout(binding = 1, rgba16f) writeonly uniform image2D slow;
+layout(binding = 2, rgba32f) writeonly uniform image2D arcs;
+layout(binding = 3) uniform texture2D scene;
+layout(binding = 4) uniform texture2D motion;
+
+const float TURN = 0.78539816;
+
+// Whether the glass at a pixel moves. The title says nothing of that, but the car or the wall that holds the glass is as
+// far away: in each of eight directions, the first such thing counts.
+bool moves(ivec2 p, float z) {
+    ivec2 size = textureSize(scene, 0);
+    vec2 invSize = 1.0 / vec2(size);
+    int moving = 0;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        vec2 reach = vec2(cos(float(i) * TURN), sin(float(i) * TURN)) * 0.02 * float(size.y);
+        for (int far = 0; far < 7; ++far, reach *= 1.7) {
+            ivec2 q = p + ivec2(round(reach));
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) break;
+            float d = texelFetch(scene, q, 0).x, there = d > 0.0 ? linear(d) : 0.0;
+            if (abs(there - z) > 0.3 + 0.1 * z) continue;
+            moving += own(texelFetch(motion, q, 0).xy, (vec2(q) + 0.5) * invSize, there, invSize) == vec2(0.0) ? -1 : 1;
+            break;
+        }
+    }
+    return moving > 0;
+}
+
+// Glass changes so slowly along a pane that one place of each 8x8 pixels will do. The third of `arcs` is one over how far
+// away the pane is there, 0 where there is none and below 0 where it moves.
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(slow)))) return;
+    // The middle lies between four pixels, or past the edge.
+    ivec2 last = textureSize(shown, 0) - 1;
+    float near = texelFetch(shown, min(p * 8 + 3, last), 0).a, far = texelFetch(shown, min(p * 8 + 4, last), 0).a;
+    vec4 first = vec4(0.0), second = vec4(0.0);
+    if (near > 0.0 && far > 0.0) {
+        vec2 size = vec2(textureSize(shown, 0));
+        float inverse = 0.5 / near + 0.5 / far, pixels = 0.5 * size.y / projection.y * inverse;
+        Glass glass = glassAt(vec3(right.w, up.w, forward.w) + viewRay((vec2(p) + 0.5) * 8.0 / size) / inverse, pixels);
+        first = vec4(glass.slow, glass.there.x);
+        second = vec4(glass.away, moves(p * 8 + 4, 1.0 / inverse) ? -inverse : FINE * pixels < 16.0 ? 0.0 : inverse, glass.there.y);
+    }
+    imageStore(slow, p, first);
+    imageStore(arcs, p, second);
+}

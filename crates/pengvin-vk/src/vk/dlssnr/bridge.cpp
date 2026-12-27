@@ -10,11 +10,12 @@ void report(char* error, size_t capacity, const std::exception& cause) {
 }
 }
 
-extern "C" __attribute__((visibility("default"))) nr::Runtime* pengvin_dlssnr_create_v1(
+// `network` and `layers` are numbered as in nr::RuntimeConfig.
+extern "C" __attribute__((visibility("default"))) nr::Runtime* pengvin_dlssnr_create_v2(
     VkInstance instance, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
     uint32_t family, const void* queue_context, void* (*lock_queue)(const void*), void (*unlock_queue)(void*),
     const char* root, uint32_t width, uint32_t height, VkFormat format,
-    int network, char* error, size_t capacity) noexcept {
+    int network, int layers, char* error, size_t capacity) noexcept {
     try {
         nr::HostDevice host{};
         host.instance = instance;
@@ -33,6 +34,7 @@ extern "C" __attribute__((visibility("default"))) nr::Runtime* pengvin_dlssnr_cr
         config.height = height;
         config.colour_format = format;
         config.network = network;
+        config.layers = layers;
         // As NVIDIA's DLL reads a title's vectors; estimated ones are not read through it.
         config.motion_point = true;
         nr::TemporalConfig temporal{};
@@ -42,6 +44,16 @@ extern "C" __attribute__((visibility("default"))) nr::Runtime* pengvin_dlssnr_cr
         report(error, capacity, cause);
         return nullptr;
     }
+}
+
+// Older PengVIn builds can still use the same installation.
+extern "C" __attribute__((visibility("default"))) nr::Runtime* pengvin_dlssnr_create_v1(
+    VkInstance instance, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
+    uint32_t family, const void* queue_context, void* (*lock_queue)(const void*), void (*unlock_queue)(void*),
+    const char* root, uint32_t width, uint32_t height, VkFormat format,
+    int network, char* error, size_t capacity) noexcept {
+    return pengvin_dlssnr_create_v2(instance, physical, device, queue, family, queue_context, lock_queue, unlock_queue,
+                                    root, width, height, format, network, 0, error, capacity);
 }
 
 // Matches the C layout of dlssnr::Controls. Upstream's nr::Controls owns C++ objects.

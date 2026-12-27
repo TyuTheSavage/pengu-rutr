@@ -747,7 +747,9 @@ impl<'a> Capture<'a> {
             Event::Bench { result, why } => {
                 self.data.route_completed = result == "done";
                 if !self.data.route_completed {
-                    self.data.end = End::RouteLost;
+                    if self.data.end != End::DeviceLost {
+                        self.data.end = End::RouteLost;
+                    }
                     self.data.route_reason = match result.as_str() {
                         "lost" => why.as_deref().and_then(route_reason),
                         "unfinished" => Some("The title closed before the route ended".into()),
@@ -793,7 +795,7 @@ impl<'a> Capture<'a> {
                             Some("gpu_memory_rebar_off") => Some(
                                 "The GPU ran out of system memory with Resizable BAR off".into(),
                             ),
-                            _ => None,
+                            _ => self.data.route_reason.take(),
                         };
                     }
                     "failed" | "title_failed" if self.data.end != End::RouteLost => {

@@ -2,26 +2,26 @@
 
 use super::HostGfx;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Descriptors {
     Raw,
     Indexed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Addresses {
     Identity,
     Rebased,
     Direct,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Wave64 {
     Native,
     Paired,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RayNodes {
     Native,
     Lowered,
@@ -64,7 +64,24 @@ impl Default for LdsLimits {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NvkFeatures(pub u32);
+
+impl NvkFeatures {
+    pub const TEXTURE_MIRROR: u32 = 1 << 0;
+    pub const BUFFER_MIRROR: u32 = 1 << 1;
+    pub const CONSTANT_BUFFERS: u32 = 1 << 2;
+    pub const NULL_WINDOW: u32 = 1 << 3;
+    pub const NIR_MODULES: u32 = 1 << 4;
+    pub const WAVE_PHASES: u32 = 1 << 5;
+    pub const JOINED_GROUPS: u32 = 1 << 6;
+
+    pub fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Target {
     pub gfx: HostGfx,
     pub nir: bool,
@@ -101,13 +118,24 @@ pub struct Target {
     /// NVIDIA's analyses that shrink the module: the dominator cache across diamonds, branchless lane regions and
     /// hoisted exports (#755 U14). Hashed only when set, as `f2i_sat` is.
     pub nvidia_shapes: bool,
+    pub nvidia_sm: u8,
+    pub nvidia_tuning: u32,
+    pub shared_loads: bool,
     pub compute_ssa: bool,
     pub nvk_ir: bool,
     pub nvk_constants: bool,
     pub nvk_blocks: bool,
     pub nvk_vectors: bool,
     pub nvk_texel_slots: bool,
+    pub nvk_features: NvkFeatures,
     pub texel_windows: bool,
+    pub card_windows: bool,
+    pub joined_images: bool,
+    pub card_cells: bool,
+    /// Every image array of set 0 begins at the same place, so a slot needs nothing added for its type.
+    pub flat_images: bool,
+    pub short_stores: bool,
+    pub lane_textures: bool,
     /// RADV's sine and cosine of turns (`RADV.alu`); without them the translation computes them itself (`turns.rs`).
     pub turns: bool,
     /// Use the host's `Log2` for `v_log_f32` on RADV. Other drivers use compensated f32 arithmetic.
@@ -138,6 +166,13 @@ pub struct Target {
     /// compiler leaves an all-zero instruction in the place of one `SAbs` of `TAA2`'s resolve (`7b1e86f0`), and the
     /// card stops on it with Xid 13 "Illegal Instruction Encoding". Hashed only when set.
     pub abs_as_select: bool,
+    pub constant_phi_as_select: bool,
+    pub view_facts: bool,
+    pub root_buffers: bool,
+    pub half_by_bit: bool,
+    pub pixels: super::PixelPaths,
+    pub fold_waves: bool,
+    pub card_math: bool,
     /// The card has no per-pixel sample mask a draw can set (patched RADV's `vkCmdSetQuadMaskPENGVIN` writes the
     /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
     pub quad_mask_word: bool,
@@ -146,6 +181,32 @@ pub struct Target {
     pub ray_traversal_primitive_culling: bool,
     pub fast_shaders: bool,
     pub automatic_shaders: bool,
+    pub lane_flow: bool,
+    pub lane_ir: bool,
+    pub whole_waves: WholeWaves,
+    pub lone_lanes: bool,
+    pub image_handles: bool,
+    /// A program with ray queries keeps the masks of its lanes as each lane's own flag.
+    pub ray_lanes: bool,
+    /// Rays are told that no structure holds anything but triangles.
+    pub ray_triangles: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WholeWaves {
+    pub pixels: bool,
+    pub compute: bool,
+    pub geometry: bool,
+}
+
+impl WholeWaves {
+    pub fn has(self, stage: super::ShaderStage) -> bool {
+        match stage {
+            super::ShaderStage::Pixel => self.pixels,
+            super::ShaderStage::Compute => self.compute,
+            _ => self.geometry,
+        }
+    }
 }
 
 impl Default for Target {
@@ -177,13 +238,23 @@ impl Default for Target {
             guarded_lane_shuffle: false,
             widen_rcp_f16: false,
             nvidia_shapes: false,
+            nvidia_sm: 0,
+            nvidia_tuning: 0,
+            shared_loads: true,
             compute_ssa: false,
             nvk_ir: false,
             nvk_constants: false,
             nvk_blocks: false,
             nvk_vectors: false,
             nvk_texel_slots: false,
+            nvk_features: NvkFeatures(0),
             texel_windows: false,
+            card_windows: false,
+            joined_images: false,
+            card_cells: false,
+            flat_images: false,
+            short_stores: false,
+            lane_textures: false,
             turns: true,
             log2: true,
             flushes_f32_denormals: true,
@@ -195,15 +266,33 @@ impl Default for Target {
             f2i_sat: false,
             rtz_f32: false,
             abs_as_select: false,
+            constant_phi_as_select: false,
+            view_facts: false,
+            root_buffers: false,
+            half_by_bit: false,
+            pixels: super::PixelPaths::default(),
+            fold_waves: false,
+            card_math: false,
             quad_mask_word: false,
             ray_traversal_primitive_culling: false,
             fast_shaders: true,
             automatic_shaders: false,
+            lane_flow: false,
+            lane_ir: false,
+            whole_waves: WholeWaves::default(),
+            lone_lanes: false,
+            image_handles: false,
+            ray_lanes: false,
+            ray_triangles: false,
         }
     }
 }
 
 impl Target {
+    pub fn tunes(&self, bit: u32) -> bool {
+        bit < 32 && self.nvidia_tuning & (1 << bit) != 0
+    }
+
     pub(super) fn rdna1_boxes(&self) -> bool {
         self.gfx == HostGfx::Gfx10_1 && self.ray_nodes == RayNodes::Lowered && self.rtz_f32
     }
@@ -222,6 +311,10 @@ impl Target {
         self.native_lanes() && self.ray_nodes == RayNodes::Native
     }
 
+    pub(super) fn rounds_halves_itself(&self) -> bool {
+        self.fragment_barycentric && !self.lane_ir
+    }
+
     pub fn native_lanes(&self) -> bool {
         self.descriptors == Descriptors::Raw
             && self.addresses == Addresses::Identity
@@ -235,6 +328,14 @@ impl Target {
                 Addresses::Direct => self.nvk_ir,
                 Addresses::Identity => false,
             }
+    }
+
+    pub fn reads_views(&self) -> bool {
+        self.nvk_ir || self.lane_ir || self.view_facts || self.root_buffers || self.card_windows
+    }
+
+    pub fn joins_groups(&self) -> bool {
+        self.nvk_ir && self.lane_ir && self.nvk_features.has(NvkFeatures::JOINED_GROUPS)
     }
 
     pub fn unported(&self) -> Option<&'static str> {
@@ -280,6 +381,19 @@ impl Target {
         self.recode && self.native_lanes() && !self.nvidia_shapes && !self.mesh_via_compute
     }
 
+    /// Whether this is NVK reading the title's memory at its own addresses and images by their numbers.
+    pub fn on_nvk(&self) -> bool {
+        self.nvk_ir
+            && self.lane_ir
+            && self.image_handles
+            && self.addresses == Addresses::Direct
+            && self.descriptors == Descriptors::Indexed
+    }
+
+    pub fn joins_dispatches(&self) -> bool {
+        self.nvk_ir && self.lane_ir && self.image_handles
+    }
+
     pub fn card_buffers(&self) -> bool {
         self.card_formats && matches!(self.gfx, HostGfx::Gfx11 | HostGfx::Gfx12)
     }
@@ -293,6 +407,18 @@ impl Target {
         }
         if self.card_buffers() {
             state.write(b"pengvin-card-formats");
+        }
+    }
+
+    pub(super) fn hash_nvk_features<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.nvidia_sm != 0 || self.nvidia_tuning != 0 {
+            state.write(b"pengvin-nvidia-target-v1");
+            state.write_u8(self.nvidia_sm);
+            state.write(&self.nvidia_tuning.to_le_bytes());
+        }
+        if self.nvk_features.0 != 0 {
+            state.write(b"pengvin-nvk-features-v2");
+            state.write(&self.nvk_features.0.to_le_bytes());
         }
     }
 
@@ -320,9 +446,57 @@ impl Target {
         }
     }
 
+    pub(super) fn hash_constant_phi_as_select<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.constant_phi_as_select {
+            state.write(b"pengvin-target-constant-phi-as-select-v1");
+        }
+    }
+
+    pub(super) fn hash_half_by_bit<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.half_by_bit {
+            state.write(b"pengvin-target-half-by-bit-v1");
+        }
+    }
+
+    pub(super) fn hash_fold_waves<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.fold_waves {
+            state.write(b"pengvin-target-fold-waves-v1");
+        }
+    }
+
+    pub(super) fn hash_card_math<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.card_math {
+            state.write(b"pengvin-target-card-math-v1");
+        }
+    }
+
+    pub(super) fn hash_short_stores<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.short_stores {
+            state.write(b"pengvin-target-short-stores-v1");
+        }
+    }
+
+    pub(super) fn hash_lone_lanes<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.lane_ir && self.lone_lanes {
+            state.write(b"pengvin-target-lone-lanes-v1");
+        }
+    }
+
     pub(super) fn hash_nvidia_shapes<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.nvidia_shapes {
             state.write(b"pengvin-target-nvidia-shapes-v1");
+        }
+    }
+
+    pub(super) fn hash_shared_loads<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.nvidia_shapes && !self.shared_loads {
+            state.write(b"pengvin-target-shared-loads-off-v1");
+        }
+    }
+
+    pub(super) fn hash_lane_textures<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.lane_textures {
+            state.write(b"pengvin-target-lane-textures-v1");
         }
     }
 

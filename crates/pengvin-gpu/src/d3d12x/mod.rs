@@ -2,22 +2,34 @@ pub(crate) use pengvin_vk::d3d12x::accounts;
 pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
+mod binoculars;
+pub mod waves;
+mod frame;
+mod fog_tiles;
+mod reach;
 pub(crate) mod bindless_split;
 mod buffer_pool;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod reached;
+mod standstill;
 mod stood;
 mod fault;
-pub use fault::on_device_fault;
-pub(crate) mod marks;
+mod lost;
+pub use lost::on_lost_measured;
+pub use fault::{on_device_fault, on_fault_note};
+pub mod marks;
 pub(crate) mod capture;
 mod c2;
 pub use c2::{SunMaps, configure_sun_maps};
+pub mod command_stats;
 pub(crate) mod compiler;
 mod console_side;
 pub(crate) mod crumbs;
 pub(crate) mod descriptors;
 pub mod dispatch_time;
+pub mod pass_time;
+pub mod readback_probe;
 pub use pengvin_vk::d3d12x::discard_zero;
 pub mod draw_probe;
 pub(crate) mod draw_state;
@@ -28,7 +40,9 @@ mod floating_ui;
 pub use floating_ui::{WorldWidget, begin_world_widget, end_world_widget};
 pub(crate) mod heap;
 pub(crate) mod card_formats;
+mod hit_cutouts;
 mod imposters;
+pub use imposters::world_mip_bias as tree_mip_bias;
 pub(crate) mod indirect;
 mod light_cache;
 pub(crate) mod list;
@@ -40,10 +54,13 @@ pub(crate) mod object_store;
 pub(crate) mod objects;
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
+pub mod loop_cap;
+pub use crate::vk::warps::on_told as on_trail;
 pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;
 mod screen_look;
 pub(crate) mod screens;
+pub mod sky;
 pub(crate) mod streamed_textures;
 pub(crate) mod host_textures;
 pub mod streamed;
@@ -75,7 +92,7 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
+pub use compiler::{building, compiled, drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
 #[doc(hidden)]
 pub use pipeline::{
     DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
@@ -239,6 +256,7 @@ fn sun_resolve_words(fit: u8) -> [u32; 2] {
     [scale.to_bits(), inset.to_bits()]
 }
 
+pub use object_store::filled_beside;
 pub fn enable_shadow_batch() {
     list::depth::TABLES.register("shadows-tables");
     list::rows::ROWS.register("rows-color");
@@ -251,6 +269,7 @@ pub(crate) fn on_failure(report: fn(&str) -> !) {
 }
 
 static ON_DEVICE_LOST: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+static ON_CARD_STOPPED: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
 
 pub fn on_shader_object_cache_opened(report: fn(pengvin_core::bench_stats::ShaderObjectCache)) {
     object_store::on_cache_opened(report);
@@ -262,6 +281,10 @@ pub fn shader_object_cache() -> Option<pengvin_core::bench_stats::ShaderObjectCa
 
 pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
+}
+
+pub fn on_card_stopped(tell: fn(String)) {
+    let _ = ON_CARD_STOPPED.set(tell);
 }
 
 const LOSS_REPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -323,6 +346,12 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     if LOST_REASON.swap(0x887A_0006_u32 as i32, Ordering::AcqRel) != 0 {
         return;
     }
+    loop_cap::report();
+    if device_lost {
+        marks::lost();
+        crate::vk::warps::lost(marks::oldest_programs());
+        crate::vk::warps::queue_report(&sync::told_at_loss());
+    }
     GUARDED.store(true, Ordering::Release);
     let card = device_lost.then(|| accounts::refresh_budget_sample(std::time::Duration::ZERO));
     let told = card.and_then(|card| ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached()));
@@ -331,8 +360,18 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
         tell(told);
     }
+    if device_lost && let Some(tell) = ON_CARD_STOPPED.get() {
+        tell(sync::stopped_at());
+    }
     let (send, done) = std::sync::mpsc::channel();
-    let report = move || LOSS_REPORT.write(|| report_diagnostics(why, card, send));
+    let report = move || {
+        LOSS_REPORT.write(|| {
+            if device_lost {
+                lost::measure(fault::operation(why));
+            }
+            report_diagnostics(why, card, send);
+        });
+    };
     let _ = std::thread::Builder::new().name("gpu loss".into()).spawn(report);
     let list = || device_lost.then(last_binds::at_crash).flatten();
     let (facts, binds) = LOSS_REPORT.found(&done, list, LOSS_REPORT_PATIENCE);
@@ -389,10 +428,16 @@ fn report_diagnostics(
     let device_lost = card.is_some();
     let mut title = fault::unfinished(why, card);
     let mut found = Resources::default();
-    let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan) } else { Vec::new() };
+    let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan, fault::note) } else { Vec::new() };
+    if device_lost {
+        lost::faults();
+    }
     let looked = !faults.is_empty();
-    for (index, reported, precision) in faults {
+    for (index, reported, precision, alias) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);
+        if let Some(alias) = alias {
+            tracing::error!(address = format_args!("{reported:#x}"), ?alias, "device fault: looking up where the scalar load meant to read");
+        }
         match crate::host_rt::report_fault(at, len) {
             Some(owners) => owners.into_iter().for_each(|owner| found.overlap(index, owner, State::Live, None)),
             None => found.unchecked(Owner::RayTracingBuffer),
@@ -466,6 +511,7 @@ fn report_diagnostics(
             }
         }
         title.shaders = last_binds::tell("device fault", why);
+        reached::tell();
         LOSS_REPORT.named.store(true, Ordering::Release);
     }
     title.resources = looked.then_some(found);
@@ -479,6 +525,14 @@ const FREEZE_REPORT_PATIENCE: std::time::Duration = std::time::Duration::from_se
 static TITLE_FROZE: AtomicBool = AtomicBool::new(false);
 
 pub fn title_froze() {
+    if lost().is_none() {
+        let _ = std::thread::Builder::new().name("card stopped".into()).spawn(|| {
+            if let Some(tell) = ON_CARD_STOPPED.get() {
+                tell(sync::stopped_at());
+            }
+            lost::measure(pengvin_core::diagnostics::gpu::Operation::Other);
+        });
+    }
     if !fault::enabled() || lost().is_some() || TITLE_FROZE.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -490,6 +544,13 @@ pub fn title_froze() {
     match done.recv_timeout(FREEZE_REPORT_PATIENCE) {
         Ok(title) => fault::tell(&title),
         Err(_) => tracing::warn!("title froze: what the card had left was not read in time"),
+    }
+}
+
+pub(crate) fn card_moves() {
+    TITLE_FROZE.store(false, Ordering::Release);
+    if fault::enabled() && lost().is_none() {
+        fault::tell(&Default::default());
     }
 }
 

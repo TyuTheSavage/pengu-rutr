@@ -12,6 +12,7 @@ pub struct Settings {
     pub style: Style,
     pub key_binds: KeyBinds,
     pub mouse_tune: Option<Place>,
+    pub mouse_invert_y: bool,
     pub rico: Rico,
 }
 
@@ -140,7 +141,7 @@ pengvin_core::section! {
         pub arrows_dpad: bool = true,
         #[help = "Milliseconds keyboard steering takes from 28% to full lock; 0 is off. With a ramp, steering stays near its first steps."]
         pub steer_ramp_ms: SteerRamp = SteerRamp::default(),
-        #[help = "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and mouse is off."]
+        #[help = "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and Mouse is off."]
         pub menu_mouse_step: bool = false,
     }
 }

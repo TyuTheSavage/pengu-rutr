@@ -42,6 +42,7 @@ pub(super) struct Launcher {
     instance: Option<File>,
     last_start: Option<libc::time_t>,
     same_second: usize,
+    replaced_driver: bool,
 }
 
 impl Launcher {
@@ -80,6 +81,10 @@ impl Launcher {
         let fd = file.as_raw_fd();
         self.instance = Some(file);
         Ok(fd)
+    }
+
+    pub(super) fn replaces_driver(&mut self, said: &[Message]) -> bool {
+        self.instance.is_some() && said.contains(&Message::OtherDriver) && !std::mem::replace(&mut self.replaced_driver, true)
     }
 
     pub(super) fn after(

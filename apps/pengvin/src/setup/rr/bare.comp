@@ -1,0 +1,22 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "glare.glsl"
+#define MORE_CONSTANTS Exposure exposure;
+#include "geometry.glsl"
+#include "light.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, r32ui) readonly uniform uimage2D reflection;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rgba16f) writeonly uniform image2D shown;
+
+// The reflections as `paint.comp` reads them: without the exposure, and with the depth.
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(shown)))) return;
+    float d = texelFetch(depth, p, 0).x, scale = exposure.read * exposure.write;
+    if (!(scale > 0.0 && scale < 1e30)) scale = 1.0;
+    imageStore(shown, p, vec4(min(unpackLight(imageLoad(reflection, p).x) / scale, vec3(65504.0)), d > 0.0 ? 1.0 / inverseZ(d) : 0.0));
+}

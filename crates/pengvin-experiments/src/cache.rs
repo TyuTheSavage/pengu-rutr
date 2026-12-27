@@ -58,7 +58,7 @@ fn disposable() -> Result<Vec<PathBuf>> {
         let name = item.file_name();
         let Some(name) = name.to_str() else { continue; };
         let path = item.path();
-        if matches!(name, "builds" | "shader-sets" | "radv")
+        if matches!(name, "builds" | "shader-sets" | "radv" | "nvk")
             || (name.strip_prefix(".tmp").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
                 && path.join("base.tar").is_file() && path.join("source.diff").is_file())
         {
@@ -510,7 +510,7 @@ impl Locality {
         } else {
             passes * prep
         };
-        let drivers = study.radv.as_ref().map_or(0, |r| {
+        let drivers = study.mesa.as_ref().map_or(0, |r| {
             variants
                 .iter()
                 .map(|&i| r.key(i))
@@ -518,7 +518,7 @@ impl Locality {
                 .len() as u64
         });
         let seconds = builds as u64 * t.seconds("build", 120)
-            + drivers * t.seconds("radv", 600)
+            + drivers * t.seconds("driver", 600)
             + match study.scenario {
                 Scenario::Device => passes * t.seconds("device", 20),
                 Scenario::ShaderReplay if !study.timed() => {

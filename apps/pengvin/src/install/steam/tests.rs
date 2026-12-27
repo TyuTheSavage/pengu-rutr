@@ -19,10 +19,11 @@ fn entry(bytes: &[u8], name: &str) -> Map {
         .unwrap()
 }
 
-fn launcher() -> Shortcut {
+fn launcher(distrobox: Option<&super::super::Distrobox>) -> Shortcut {
     Shortcut::prepare(
         Target::Launcher,
         Path::new("/opt/PengVIn/pengvin"),
+        distrobox,
         Path::new("/opt/PengVIn"),
         Path::new("/config with spaces.toml"),
         Some("My \"profile\" $HOME `test`"),
@@ -33,7 +34,7 @@ fn launcher() -> Shortcut {
 
 #[test]
 fn shortcuts_preserve_other_entries_and_user_fields_when_added_again() {
-    let shortcut = launcher();
+    let shortcut = launcher(None);
     let (bytes, appid) = shortcut
         .update(EXISTING, Path::new("/steam/config"))
         .unwrap();
@@ -78,6 +79,37 @@ fn shortcuts_preserve_other_entries_and_user_fields_when_added_again() {
         vdf::get(&kept, "tags"),
         vdf::get(&entry(&customized, "PengVIn Launcher"), "tags")
     );
+
+    let boxed = launcher(Some(&super::super::Distrobox {
+        enter: "/usr/bin/distrobox".to_owned(),
+        name: "pengvin".to_owned(),
+    }));
+    let (taken, boxed_id) = boxed.update(&updated, Path::new("/steam/config")).unwrap();
+    let (taken_again, _) = boxed.update(&taken, Path::new("/steam/config")).unwrap();
+    assert_eq!(boxed_id, 0x87654321);
+    assert_eq!(taken_again, taken);
+    let taken_root = vdf::parse(&taken).unwrap();
+    let Some(Value::Map(taken_entries)) = vdf::get(&taken_root, "shortcuts") else {
+        panic!("shortcuts map")
+    };
+    assert_eq!(taken_entries.len(), 2);
+    assert_eq!(entry(&taken, "Other app"), entry(EXISTING, "Other app"));
+    let migrated = entry(&taken, "PengVIn Launcher");
+    assert_eq!(
+        vdf::get(&migrated, "Exe"),
+        Some(&vdf::string("\"/usr/bin/env\""))
+    );
+    assert_eq!(
+        vdf::get(&migrated, "LaunchOptions"),
+        Some(&vdf::string(
+            "-u LD_PRELOAD \"/usr/bin/distrobox\" enter -n \"pengvin\" -- \"/opt/PengVIn/pengvin\" gui --config \"/config with spaces.toml\" --profile \"My \\\"profile\\\" \\$HOME \\`test\\`\""
+        ))
+    );
+    assert_eq!(vdf::get(&migrated, "LastPlayTime"), Some(&vdf::int(42)));
+    assert_eq!(
+        vdf::get(&migrated, "tags"),
+        vdf::get(&entry(&customized, "PengVIn Launcher"), "tags")
+    );
 }
 
 #[test]
@@ -89,7 +121,7 @@ fn malformed_vdf_is_rejected_without_rewriting_any_account() {
         fs::create_dir(config).unwrap();
     }
     fs::write(a.join("shortcuts.vdf"), EXISTING).unwrap();
-    let shortcut = launcher();
+    let shortcut = launcher(None);
     for bad in [
         b"\0shortcuts\0\x08".as_slice(),
         b"\0wrong\0\x08\x08",

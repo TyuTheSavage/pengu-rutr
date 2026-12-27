@@ -323,13 +323,18 @@ fn explain(trace: &Trace, told: &[Message], alive: u64, report: &mut Stability) 
         let gpus = pengvin_core::gpu::gpus();
         let bus = Bus::of(&gpus);
         let title = Some(trace.title);
-        let dump = (boot().as_deref() == Some(trace.boot.as_str()))
+        let same_boot = boot().as_deref() == Some(trace.boot.as_str());
+        let dump = same_boot
             .then(|| gpus.iter().map(|gpu| gpu.sysfs.join("devcoredump/data")))
             .and_then(|mut dumps| dumps.find(|dump| dump.exists()));
         let facts = record::scan_kernel(Some(log.path()), title, &gpus);
+        if same_boot && facts.compute_dead {
+            run::hung::compute_lost();
+        }
         let found = gpu::collect(&gpu::Evidence {
             said: told,
             kernel_log: Some(log.path()),
+            log: None,
             kernel: &facts,
             dump: dump.as_deref(),
             title_pid: title,

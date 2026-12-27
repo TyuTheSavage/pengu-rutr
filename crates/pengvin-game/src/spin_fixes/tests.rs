@@ -47,20 +47,20 @@ fn spin(stub: usize, lock: &AtomicU64, want: u64, count: u32) -> (u64, u32) {
     let way: u64;
     let left: u64;
     // SAFETY: the stub touches RAX, R14, EBP and the flags, and leaves by a jump to code that
-    // returns to the call; RBP is saved and put back around it.
+    // returns to the call; RBP is saved and put back around it. Every operand names its register:
+    // the compiler may pick RBP for a `reg` one, which the count then overwrites.
     unsafe {
         std::arch::asm!(
             "push rbp",
-            "mov ebp, {count:e}",
-            "call {stub}",
-            "mov {left}, rbp",
+            "mov ebp, ecx",
+            "call rax",
+            "mov rdx, rbp",
             "pop rbp",
-            stub = in(reg) stub,
-            count = in(reg) count,
-            left = out(reg) left,
+            in("ecx") count,
+            out("rdx") left,
             in("rsi") lock.as_ptr(),
             in("r15") want,
-            out("rax") way,
+            inlateout("rax") stub as u64 => way,
             out("r14") _,
         );
     }

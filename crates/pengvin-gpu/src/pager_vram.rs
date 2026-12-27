@@ -30,12 +30,22 @@
 //!   the card runs is out, the bytes also go to card memory at once, as a placement's do.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::accounts::BudgetSample;
 use crate::um::{GTT_BIND_FLOOR, PagerHeap, PagerRequest};
+use crate::vk::sent::idle;
+
+pengvin_core::switch!(SMALL_BLOCK_RESERVE = "dev.gpu.small_block_reserve", Nvk, Live,
+    "Keeps 8 empty blocks ready on the card for streamed models instead of 32, and makes more as soon as they run low.");
+
+pengvin_core::switch!(STREAMED_RETURNS = "dev.gpu.streamed_returns", Always, Live,
+    "Streamed models that fell into RAM go back to the card once it has room. Off, each stays in RAM until the title frees it.");
+
+pengvin_core::switch!(STREAMED_SHARE = "dev.gpu.streamed_share", NvidiaAndNvk, Live,
+    "Streamed models keep an eighth of a full card and other memory leaves it instead. Off, they are the first to leave.");
 
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
@@ -45,7 +55,10 @@ const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
 const REUSE_HEADROOM: u64 = 1 << 30;
 const REUSE_LIMIT: u64 = 2 << 30;
+const SHORT_AT_MOST: Duration = Duration::from_secs(2);
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
+const FEW_BLOCKS: usize = 8;
+static REFILLER: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
 
@@ -132,6 +145,8 @@ impl Growth {
     }
 }
 
+const STARVED_HOLD: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct Budget {
     pressure: Pressure,
@@ -141,6 +156,14 @@ struct Budget {
     above_floor: bool,
     ceiling: u64,
     retain: u64,
+    share: u64,
+    starved: bool,
+    starved_until: Option<Instant>,
+    short: Option<Instant>,
+}
+
+fn share_of(heap: &PagerHeap) -> u64 {
+    if STREAMED_SHARE.on() { heap.capacity / 8 / GROWTH * GROWTH } else { 0 }
 }
 
 impl Budget {
@@ -152,6 +175,9 @@ impl Budget {
         issued: u64,
         pager_card: bool,
         restorable: u64,
+        held: u64,
+        waiting: u64,
+        promote_reserve: u64,
     ) {
         let previous = self.sampled.replace(now);
         let recently_above = std::mem::take(&mut self.above_floor)
@@ -160,13 +186,35 @@ impl Budget {
         self.retain = 0;
         let gtt_tight = sample.gtt_deficit() != 0;
         let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
+        self.share = heap.as_ref().map_or(0, share_of);
+        let waiting_now = waiting >= GROWTH;
+        if waiting_now {
+            self.starved_until = Some(now + STARVED_HOLD);
+        }
+        let starved = waiting_now || self.starved_until.is_some_and(|until| now < until);
+        if !starved {
+            self.starved_until = None;
+        }
+        self.starved = starved;
+        let starved_floor = (self.share / 4 / GROWTH) * GROWTH;
+        let target_share = if starved { starved_floor } else { self.share };
+        let lack = target_share.saturating_sub(held);
         let mut placement_room = 0;
+        let mut owed = 0;
+        let mut short = sample.displaced() != 0;
+        let mut starved_drain = false;
         let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.displaced() != 0), |card| {
             let heap = card.budget;
             let free = sample.card_free(heap.free);
-            let room = free.saturating_sub(heap.reserve);
+            let room = heap.beyond(sample, heap.reserve);
             let floor = heap.headroom + GROWTH;
+            let promote_floor = promote_reserve.max(2 * heap.headroom).max(floor) + GROWTH;
             self.above_floor = free >= floor;
+            starved_drain = waiting_now && free < promote_floor && held > starved_floor;
+            short |= free < heap.headroom / 2 || starved_drain;
+            if pager_card && lack != 0 {
+                owed = lack.min(card.room(sample, PagerRequest::Share)) / GROWTH * GROWTH;
+            }
             if self.above_floor && pager_card {
                 let request = if restorable > room { PagerRequest::Restore } else { PagerRequest::Bind };
                 placement_room = card.room(sample, request);
@@ -187,21 +235,27 @@ impl Budget {
             && sample.vram_total >= 11 << 30
             && sample.evicted_vram == 0
             && room >= REUSE_HEADROOM + GROWTH
-            && heap.is_some_and(|heap| heap.rdna == crate::vk::host::Rdna::Rdna2)
+            && heap.as_ref().is_some_and(|heap| heap.rdna == crate::vk::host::Rdna::Rdna2)
         {
             self.retain = issued.min(REUSE_LIMIT.saturating_sub(issued)) / GROWTH * GROWTH;
         }
-        let room = if sample.evicted_vram == 0 { room } else { 0 };
+        self.short = if short { self.short.or(Some(now)) } else { None };
+        let waited = self.short.is_some_and(|since| now.duration_since(since) >= SHORT_AT_MOST);
+        let keeps = !waited && self.share != 0 && held <= self.share;
+        let room = if starved { 0 } else { room };
         let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
-        let place = self.placement.limit(now, placement_room);
-        let place = place.min(room.max(restorable));
-        self.pressure = if urgent || evicting {
+        let place = self.placement.limit(now, if starved { 0 } else { placement_room });
+        let place = place.min(room.max(if starved { 0 } else { restorable }));
+        self.pressure = if (urgent || evicting || starved_drain) && !keeps {
             Pressure::Drain
         } else if preallocate != 0 {
             self.ceiling += preallocate;
             Pressure::Open
         } else if place != 0 {
             self.ceiling += place;
+            Pressure::OnDemand
+        } else if owed != 0 {
+            self.ceiling += owed;
             Pressure::OnDemand
         } else {
             Pressure::Tight
@@ -325,6 +379,9 @@ pub struct Counts {
     pub slabs_freed: u64,
     pub slabs_made_in_bind: u64,
     pub pressure: Pressure,
+    pub starved: bool,
+    pub waiting_bytes: u64,
+    pub cold_waiting_bytes: u64,
     pub budget_skips: u64,
     /// The blocks' prefaults, made before the CPU's first copy into each: first-touch faults taken
     /// (one per 64 KiB expected: the kernel maps ahead 16 pages) and the time they took, in all.
@@ -360,6 +417,8 @@ pub struct Counts {
     pub placed_card_bytes: u64,
     pub placed_cpu: u64,
     pub placed_cpu_bytes: u64,
+    pub bind_ns: u64,
+    pub slowest_bind_ns: u64,
 }
 
 #[derive(Default)]
@@ -757,11 +816,23 @@ pub fn refresh_budget(pager_card: bool) -> Pressure {
     let issued = store(|s| s.issued);
     let sample = crate::d3d12x::accounts::refresh_budget();
     let heap = crate::um::pager_heap();
+    let waiting = crate::um::geometry_waiting();
+    let promote_reserve = crate::um::residency_reserve();
     store(|s| {
         use pengvin_core::diagnostics::perf::shared::Gauge;
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerBytes, s.counts.slab_bytes);
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerSkips, s.counts.budget_skips);
-        s.budget.update(Instant::now(), sample, heap, issued, pager_card, s.restorable());
+        s.budget.update(
+            Instant::now(),
+            sample,
+            heap,
+            issued,
+            pager_card,
+            s.restorable(),
+            s.counts.slab_bytes,
+            waiting,
+            promote_reserve,
+        );
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;
         }
@@ -799,6 +870,24 @@ pub fn can_pregrow() -> bool {
     })
 }
 
+pub fn spare_blocks() -> usize {
+    if SMALL_BLOCK_RESERVE.on() { FEW_BLOCKS } else { SPARE_BLOCKS }
+}
+
+pub fn refills_here() {
+    let _ = REFILLER.set(std::thread::current());
+}
+
+fn runs_low() -> bool {
+    SMALL_BLOCK_RESERVE.on() && store(|s| s.free.len() < FEW_BLOCKS)
+}
+
+pub fn refill_if_low() {
+    if runs_low() {
+        keep_free(FEW_BLOCKS);
+    }
+}
+
 fn grant() -> Result<Grant, Bind> {
     enum Source {
         Free(Grant),
@@ -809,7 +898,9 @@ fn grant() -> Result<Grant, Bind> {
         if let Some(g) = s.take(s.budget.pressure) {
             Source::Free(g)
         } else if let Some(bytes) = s.reserve_slab() {
-            let request = if s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable() {
+            let request = if s.counts.slab_bytes + s.allocating <= s.budget.share {
+                PagerRequest::Share
+            } else if s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable() {
                 PagerRequest::Restore
             } else {
                 PagerRequest::Bind
@@ -821,7 +912,12 @@ fn grant() -> Result<Grant, Bind> {
         }
     });
     let (bytes, request) = match source {
-        Source::Free(g) => return Ok(g),
+        Source::Free(g) => {
+            if runs_low() && let Some(refiller) = REFILLER.get() {
+                refiller.unpark();
+            }
+            return Ok(g);
+        }
         Source::Grow(bytes, request) => (bytes, request),
         Source::Budget => return Err(Bind::Budget),
     };
@@ -839,12 +935,71 @@ fn grant() -> Result<Grant, Bind> {
 }
 
 pub fn bind(b: usize) -> Bind {
-    let g = match grant() {
-        Ok(g) => g,
-        Err(why) => return why,
-    };
+    let began = idle::asked_ns();
+    let bound = bind_block(b);
+    if began != 0 {
+        let ns = idle::asked_ns().saturating_sub(began);
+        store(|s| {
+            s.counts.bind_ns += ns;
+            s.counts.slowest_bind_ns = s.counts.slowest_bind_ns.max(ns);
+        });
+    }
+    bound
+}
+
+fn bind_block(b: usize) -> Bind {
+    match grant() {
+        Ok(g) => show_block(g, b),
+        Err(why) => why,
+    }
+}
+
+pub struct Reserved(Grant);
+
+pub fn reserve() -> Result<Reserved, Bind> {
+    grant().map(Reserved)
+}
+
+/// # Safety
+/// `[a, a + BLOCK)` is readable, and no write into it is told before this returns.
+pub unsafe fn bind_live(Reserved(g): Reserved, a: usize, b: usize) -> Bind {
+    let to = store(|s| s.slabs[g.slab as usize].cpu) + Store::offset(g) as usize;
+    unsafe { copy_fenced(a, to, BLOCK) };
+    show_block(g, b)
+}
+
+pub fn returns_one() -> bool {
+    let (pressure, keeps, fills) = store(|s| {
+        let target_share = if s.budget.starved { (s.budget.share / 4 / GROWTH) * GROWTH } else { s.budget.share };
+        let held = s.counts.slab_bytes;
+        (s.budget.pressure, held < target_share, held <= target_share && !s.free.is_empty())
+    });
+    STREAMED_RETURNS.on()
+        && ((fills && pressure != Pressure::Drain)
+            || (matches!(pressure, Pressure::Open | Pressure::OnDemand)
+                && (keeps || crate::um::take_streamed_room(BLOCK as u64))))
+}
+
+pub fn wait_in_ram(blocks: usize) {
+    const ROOM: u64 = 4 * GROWTH;
+    let (waits, owed) = crate::um::pager_heap().filter(|_| blocks != 0).map_or((0, 0), |heap| {
+        let (held, share, starved) = store(|s| (s.counts.slab_bytes, s.budget.share, s.budget.starved));
+        let asked = (blocks * BLOCK) as u64;
+        let target_share = if starved { (share / 4 / GROWTH) * GROWTH } else { share };
+        let owed = target_share.saturating_sub(held).min(asked.next_multiple_of(GROWTH));
+        let waits = if starved { 0 } else { (heap.capacity / 6).saturating_sub(held).min(ROOM).min(asked) };
+        (waits, owed)
+    });
+    crate::um::streamed_wait(waits, owed);
+}
+
+fn show_block(g: Grant, b: usize) -> Bind {
     let memory = store(|s| s.slabs[g.slab as usize].memory);
-    let bound = crate::um::map_gpu_only_keep_cpu(memory, Store::offset(g), BLOCK, b);
+    let bound = if crate::um::joins_binds() {
+        crate::um::map_gpu_only_at_queue_point(memory, Store::offset(g), BLOCK, b)
+    } else {
+        crate::um::map_gpu_only_keep_cpu(memory, Store::offset(g), BLOCK, b)
+    };
     let refused = store(|s| {
         s.after_bind(b, g, bound);
         s.counts.refused
@@ -962,6 +1117,28 @@ pub fn unbind(b: usize) -> Unbound {
         return Unbound::NotBound;
     }
     let restored = crate::um::restore_gpu_identity(b, BLOCK);
+    let (unbound, retired) = let_go(b, restored);
+    if let Some(retired) = retired {
+        crate::d3d12x::sync::retire_submitted(retired);
+    }
+    unbound
+}
+
+pub fn unbind_all(blocks: &[usize]) -> Vec<Unbound> {
+    if blocks.len() < 2 || !crate::um::joins_binds() || !store(|s| blocks.iter().all(|b| s.bound.contains_key(b))) {
+        return blocks.iter().map(|&b| unbind(b)).collect();
+    }
+    let ranges: Vec<(usize, usize)> = blocks.iter().map(|&b| (b, BLOCK)).collect();
+    let restored = crate::um::restore_gpu_identities(&ranges);
+    let (unbound, retired): (Vec<_>, Vec<_>) = blocks.iter().zip(restored).map(|(&b, restored)| let_go(b, restored)).unzip();
+    let retired: Vec<Retired> = retired.into_iter().flatten().collect();
+    if !retired.is_empty() {
+        crate::d3d12x::sync::retire_submitted(retired);
+    }
+    unbound
+}
+
+fn let_go(b: usize, restored: bool) -> (Unbound, Option<Retired>) {
     let Some((g, upto)) = store(|s| {
         let g = s.bound.remove(&b)?;
         s.cancel(b, BLOCK);
@@ -975,17 +1152,16 @@ pub fn unbind(b: usize) -> Unbound {
         }
         Some((g, s.next_upload))
     }) else {
-        return Unbound::NotBound;
+        return (Unbound::NotBound, None);
     };
     if restored {
-        crate::d3d12x::sync::retire_submitted(Retired(g, upto));
-        Unbound::Restored
+        (Unbound::Restored, Some(Retired(g, upto)))
     } else {
         tracing::error!(
             b = format_args!("{b:#x}"),
             "pager vram: the card could not be given the RAM back under a block; its card memory is kept out of use"
         );
-        Unbound::Refused
+        (Unbound::Refused, None)
     }
 }
 
@@ -1031,10 +1207,14 @@ pub unsafe fn place(a: usize, b: usize, len: usize) -> Placed {
         }
         crate::um::transfer_buffer_at(at as u64, len as u64)
     };
-    store(|s| {
+    let placed = store(|s| {
         // SAFETY: the caller's; slabs' CPU mappings are writable for the process.
         unsafe { place_in(s, &STAGED, crate::d3d12x::queue::card_waits_running, a, b, len, source) }
-    })
+    });
+    if crate::um::joins_binds() && crate::d3d12x::queue::card_waits_running() {
+        crate::um::flush_pending_reveals_overlapping(b, len);
+    }
+    placed
 }
 
 /// [`place`] into `s`, `staged` its [`STAGED`] and `card_waits` its `card_waits_running`.
@@ -1132,8 +1312,13 @@ pub fn after_active_submits<T: Send + 'static>(thing: T) {
 }
 
 pub fn counts() -> Counts {
+    let waiting_bytes = crate::um::geometry_waiting();
+    let cold_waiting_bytes = crate::um::cold_geometry_waiting();
     store(|s| Counts {
         pressure: s.budget.pressure,
+        starved: s.budget.starved,
+        waiting_bytes,
+        cold_waiting_bytes,
         bound: s.bound.len() as u64,
         free: s.free.len() as u64,
         pending: s.pending.len() as u64,
@@ -1146,10 +1331,33 @@ pub(crate) fn staged() -> bool {
     STAGED.load(Ordering::SeqCst)
 }
 
+pub(crate) fn waiting_bytes() -> u64 {
+    if !staged() {
+        return 0;
+    }
+    store(|s| s.pending.iter().map(|w| w.len() as u64).sum())
+}
+
 /// A recorded upload: its staging buffer and id, kept until its prologue finished on the card.
 pub(crate) struct Upload {
     id: u64,
     staging: Option<crate::vk::VkBufferAlloc>,
+    writes: Vec<Write>,
+}
+
+impl Upload {
+    pub(crate) fn recorded(&mut self) {
+        self.writes = Vec::new();
+    }
+
+    pub(crate) fn give_back(mut self) {
+        let writes = std::mem::take(&mut self.writes);
+        store(|s| {
+            s.requeue(self.id, writes);
+            STAGED.store(!s.pending.is_empty(), Ordering::Release);
+            s.counts.upload_failed += 1;
+        });
+    }
 }
 
 impl Drop for Upload {
@@ -1231,6 +1439,9 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
     if !staged() {
         return None;
     }
+    if crate::um::joins_binds() {
+        crate::um::flush_at_queue_point();
+    }
     let (writes, spare, id, buffers) = store(|s| {
         // SAFETY: a waiting piece's chunk is live (a release cancels its piece under this lock);
         // slabs' CPU mappings are writable.
@@ -1248,7 +1459,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         (writes, spare, id, buffers)
     });
     if writes.is_empty() {
-        drop(Upload { id, staging: spare });
+        drop(Upload { id, staging: spare, writes });
         return None;
     }
     let (steps, total, all) = plan(&writes);
@@ -1272,7 +1483,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
                         s.counts.upload_failed += 1;
                     });
                     tracing::error!(bytes = total, "pager vram: no staging buffer for the title's writes; they wait for the next prologue");
-                    drop(Upload { id, staging: None });
+                    drop(Upload { id, staging: None, writes: Vec::new() });
                     return None;
                 }
             }
@@ -1289,6 +1500,9 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
             }
         }
     }
+    crate::d3d12x::pass_time::about(|| "streamed blocks".to_owned());
+    crate::d3d12x::pass_time::inner(cmd, crate::d3d12x::pass_time::Inner::Uploads);
+    crate::d3d12x::pass_time::copied(cmd, all);
     let mut regions: Vec<crate::d3d12x::backend::VkBufferCopy> = Vec::with_capacity(steps.len().min(32));
     let mut cur_pair: Option<(u64, u64)> = None;
     let flush_copies = |pair: &mut Option<(u64, u64)>, regs: &mut Vec<crate::d3d12x::backend::VkBufferCopy>| {
@@ -1337,7 +1551,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         s.counts.uploads += 1;
         s.counts.uploaded_bytes += all;
     });
-    Some(Upload { id, staging })
+    Some(Upload { id, staging, writes })
 }
 
 #[cfg(test)]

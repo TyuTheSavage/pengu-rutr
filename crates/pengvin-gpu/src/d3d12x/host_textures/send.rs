@@ -13,7 +13,7 @@ use super::{
 use crate::d3d12x::slot_map::FastHasher;
 use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
-use crate::vk::image::NativeImage;
+use crate::vk::image::{NativeImage, RetileViews};
 use crate::vk::retile::{GpuRetiler, cmd_image_barriers, image_transition};
 
 pub trait ShowSeam {
@@ -38,6 +38,8 @@ pub struct Show {
     pub handle: u64,
     pub first: u32,
     pub texture: Arc<HostTexture>,
+    /// When the show was recorded (instrumentation).
+    pub recorded: std::time::Instant,
 }
 
 #[must_use = "the shows are made with Shows::made once their submission is sent or retired"]
@@ -74,12 +76,36 @@ fn publish(owner: &HostTextures, shows: &[Show], seam: &mut dyn ShowSeam, pendin
     seam.shows_batch(shows, pending);
 }
 
+/// the level views an upload writes through.
+struct Written {
+    texture: Arc<HostTexture>,
+    views: Arc<RetileViews>,
+}
+
+impl Written {
+    fn hold(texture: &Arc<HostTexture>) -> Option<Self> {
+        let views = texture.image()?.hold_retile_views();
+        Some(Self { texture: texture.clone(), views })
+    }
+}
+
 #[must_use = "what the ops hold is kept until the card is done with their submission"]
 #[derive(Default)]
 pub struct Sent {
+    written: Vec<Written>,
     _textures: Vec<Arc<HostTexture>>,
     _staged: Vec<Staged>,
     _images: Vec<Arc<NativeImage>>,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        for Written { texture, views } in self.written.drain(..) {
+            if let Some(image) = texture.image() {
+                image.release_retile_views(views);
+            }
+        }
+    }
 }
 
 #[must_use = "the shows are made with Recorded::submitted"]
@@ -91,6 +117,7 @@ pub struct Recorded<'m> {
     inited: Vec<usize>,
     unwritten: Vec<Arc<HostTexture>>,
     images: Vec<Arc<NativeImage>>,
+    written: Vec<Written>,
     tally: Tally,
     owner: Arc<HostTextures>,
     model: &'m Model,
@@ -137,6 +164,12 @@ impl Recorded<'_> {
     }
 
     pub fn submitted(mut self) -> (Sent, Shows) {
+        for s in &self.shows {
+            self.model.stage_fold(
+                crate::d3d12x::streamed_textures::STAGE_REC_SUB,
+                s.recorded.elapsed().as_nanos() as u64,
+            );
+        }
         let shows = std::mem::take(&mut self.shows);
         let made = std::mem::take(&mut self.made);
         let owner = self.owner.clone();
@@ -176,6 +209,7 @@ impl Recorded<'_> {
             })
             .collect();
         let sent = Sent {
+            written: std::mem::take(&mut self.written),
             _textures: std::mem::take(&mut self.textures),
             _staged: staged,
             _images: std::mem::take(&mut self.images),
@@ -307,6 +341,7 @@ impl HostTextures {
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
         let mut images = Vec::new();
+        let mut written = Vec::new();
         let mut regions = Vec::new();
         let mut tally = Tally::default();
         let mut last_pipeline = VK_NULL_HANDLE;
@@ -342,6 +377,7 @@ impl HostTextures {
                 }
                 Step::Upload(i) => {
                     if let Op::Upload { into, upload } = &ops[i] {
+                        written.extend(Written::hold(into));
                         let pipeline = &mut last_pipeline;
                         let _timer =
                             pengvin_core::measurement::instruments::sum_ns("stream.upload_ns");
@@ -374,6 +410,7 @@ impl HostTextures {
                         handle,
                         first,
                         texture,
+                        queued,
                     } = &ops[i]
                     {
                         if texture.left_out() {
@@ -387,11 +424,16 @@ impl HostTextures {
                             );
                             continue;
                         }
+                        model.stage_fold(
+                            crate::d3d12x::streamed_textures::STAGE_OPQ_REC,
+                            queued.elapsed().as_nanos() as u64,
+                        );
                         shows.push(Show {
                             order: self.next_show.fetch_add(1, Relaxed) + 1,
                             handle: *handle,
                             first: *first,
                             texture: texture.clone(),
+                            recorded: std::time::Instant::now(),
                         });
                     }
                 }
@@ -414,6 +456,7 @@ impl HostTextures {
             inited,
             unwritten,
             images,
+            written,
             tally,
             owner: self.clone(),
             model,
@@ -565,6 +608,7 @@ mod tests {
             handle,
             first: 0,
             texture: texture.clone(),
+            queued: std::time::Instant::now(),
         }
     }
 

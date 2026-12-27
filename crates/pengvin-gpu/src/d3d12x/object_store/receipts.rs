@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 use pengvin_shader::dependencies::{self, COMMON, UNITS};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::super::objects::warm::keep_binary;
 use super::catalog::{Catalog, Key};
@@ -217,6 +217,44 @@ impl Catalog {
             valid().insert(key);
         }
         Some(key)
+    }
+
+    pub(super) fn late(&self, input: &Key) -> Option<Key> {
+        if !super::is_filled_beside() {
+            return None;
+        }
+        let receipts = &self.receipts;
+        let traced = |db: &Connection, key: &Key| -> rusqlite::Result<bool> {
+            let paths: Option<Vec<u8>> = db
+                .prepare_cached("SELECT paths FROM traces WHERE translator=? AND proof=?")?
+                .query_row([receipts.id, *key], |row| row.get(0))
+                .optional()?;
+            Ok(paths.is_some_and(|paths| proof(&receipts.id, &paths) == *key))
+        };
+        let content = self.access(|db| {
+            let mut found = db.prepare_cached("SELECT proof,content,seal FROM stages WHERE root=? AND input=?")?;
+            let mut rows = found.query(params![self.root, input])?;
+            'rows: while let Some(row) = rows.next()? {
+                let signature = row.get_ref(0)?.as_blob()?;
+                let (proofs, tail) = signature.as_chunks::<32>();
+                let content: Key = row.get(1)?;
+                if proofs.is_empty()
+                    || !tail.is_empty()
+                    || seal(&self.root, input, signature, &content) != row.get::<_, Key>(2)?
+                {
+                    continue;
+                }
+                for key in proofs {
+                    if !receipts.accepts(key) && !traced(db, key)? {
+                        continue 'rows;
+                    }
+                }
+                return Ok(Some(content));
+            }
+            Ok(None)
+        })??;
+        receipts.stages.current.write().unwrap_or_else(|e| e.into_inner()).insert(*input, content);
+        Some(content)
     }
 
     fn write_trace(&self, key: &Key, paths: &[u8]) -> Option<usize> {

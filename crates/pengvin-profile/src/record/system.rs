@@ -82,7 +82,7 @@ impl System {
         for hwmon in std::fs::read_dir("/sys/class/hwmon").into_iter().flatten().flatten() {
             let dir = hwmon.path();
             let chip = std::fs::read_to_string(dir.join("name")).unwrap_or_default().trim().to_owned();
-            if !["k10temp", "coretemp", "zenpower", "amdgpu", "nvidia"].contains(&chip.as_str()) {
+            if !["k10temp", "coretemp", "zenpower", "amdgpu", "nouveau", "nvidia"].contains(&chip.as_str()) {
                 continue;
             }
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -101,13 +101,15 @@ impl System {
                 };
                 system.add(&format!("{chip} {label}"), unit, entry.path(), number);
             }
-            if chip == "amdgpu" {
-                system.add("amdgpu power", "µW", dir.join("power1_average"), number);
+            if ["amdgpu", "nouveau"].contains(&chip.as_str()) {
+                system.add(&format!("{chip} power"), "µW", dir.join("power1_average"), number);
             }
         }
         for (index, gpu) in gpus.iter().enumerate() {
             let named = |what: &str| if gpus.len() > 1 { format!("gpu {index} {what}") } else { format!("gpu {what}") };
             system.add(&named("busy"), "%", gpu.join("gpu_busy_percent"), number);
+            system.add(&named("performance state"), "P", gpu.join("gpu_pstate"), number);
+            system.add(&named("throttle reasons"), "mask", gpu.join("gpu_throttle_reasons"), number);
             system.add(&named("memory busy"), "%", gpu.join("mem_busy_percent"), number);
             system.add(&named("vram used"), "bytes", gpu.join("mem_info_vram_used"), number);
             system.add(&named("vram total"), "bytes", gpu.join("mem_info_vram_total"), number);

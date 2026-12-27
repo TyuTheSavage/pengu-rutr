@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Copies FSR 4's colour, or with MOTION its motion vectors, without what would spread through its history: a NaN, an
+// infinity or a negative colour. Every other texel keeps its value.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D src;
+#ifdef MOTION
+layout(binding = 1, rg16f) writeonly uniform image2D dst;
+#else
+layout(binding = 1, rgba16f) writeonly uniform image2D dst;
+#endif
+
+const uint INFINITE = 0x7f800000u;
+const float LARGEST_HALF = 65504.0;
+
+// On the bits: a compiler may take a float to be a number.
+bvec3 finite(vec3 v) {
+    return notEqual(floatBitsToUint(v) & INFINITE, uvec3(INFINITE));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(src, 0);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    vec4 texel = texelFetch(src, p, 0);
+#ifdef MOTION
+    if (!all(finite(vec3(texel.xy, 0.0)))) {
+        texel.xy = vec2(0.0);
+    }
+#else
+    vec3 c = texel.rgb;
+    if (all(finite(c))) {
+        // FSR 3.1 takes a negative colour as black itself.
+        c = max(c, vec3(0.0));
+    } else {
+        vec3 sum = vec3(0.0);
+        float count = 0.0;
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                ivec2 q = p + ivec2(x, y);
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+                    continue;
+                }
+                vec3 near = texelFetch(src, q, 0).rgb;
+                if (all(finite(near))) {
+                    sum += max(near, vec3(0.0));
+                    count += 1.0;
+                }
+            }
+        }
+        if (count > 0.0) {
+            c = sum / count;
+        } else {
+            // Each channel for itself: one that overflowed stays bright, a NaN is black.
+            bvec3 overflowed = equal(floatBitsToUint(c), uvec3(INFINITE));
+            c = max(mix(vec3(0.0), c, finite(c)), vec3(0.0));
+            c = mix(c, vec3(LARGEST_HALF), overflowed);
+        }
+    }
+    texel = vec4(c, finite(texel.aaa).x ? texel.a : 1.0);
+#endif
+    imageStore(dst, p, texel);
+}

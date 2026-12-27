@@ -11,6 +11,9 @@ use crate::run::failure::{At, Failure};
 #[serde(default)]
 struct Stored {
     notify_updates: bool,
+    auto_update: bool,
+    /// The release commit whose last automatic update failed to install or open; skipped until a newer one is offered.
+    auto_update_failed: Option<String>,
     update_channel: Channel,
     theme: String,
     /// The windows' language by its code, as `pt_BR`; empty follows the desktop.
@@ -30,6 +33,7 @@ struct Stored {
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
     priority_dismissed: bool,
+    nvidia_preview: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
@@ -38,12 +42,20 @@ struct Stored {
     christmas_year: i32,
     /// Where updates come from.
     update_source: UpdateSource,
+    /// The starred mods, by id: the same mod is starred in the mods folder and in the catalog.
+    favorite_mods: std::collections::BTreeSet<String>,
+    /// The Installed list shows the mods that are on first, rather than every mod by name.
+    enabled_mods_first: bool,
+    /// The catalog shows what was updated last first, rather than its own order.
+    newest_mods_first: bool,
 }
 
 impl Default for Stored {
     fn default() -> Self {
         Self {
             notify_updates: true,
+            auto_update: false,
+            auto_update_failed: None,
             update_channel: Channel::Stable,
             theme: String::new(),
             language: String::new(),
@@ -56,10 +68,14 @@ impl Default for Stored {
             card_dismissed: None,
             lab_gpu: None,
             priority_dismissed: false,
+            nvidia_preview: false,
             snow: true,
             christmas_splash: true,
             christmas_year: 0,
             update_source: UpdateSource::default(),
+            favorite_mods: std::collections::BTreeSet::new(),
+            enabled_mods_first: false,
+            newest_mods_first: false,
         }
     }
 }
@@ -160,8 +176,62 @@ impl Preferences {
         self.update(|stored| stored.priority_dismissed = true)
     }
 
+    /// Whether the player read what the NVIDIA preview can do to the computer.
+    pub fn nvidia_preview(&self) -> bool {
+        self.stored.nvidia_preview
+    }
+
+    pub fn accept_nvidia_preview(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.nvidia_preview = true)
+    }
+
     pub fn notify_updates(&self) -> bool {
         self.stored.notify_updates
+    }
+
+    pub fn auto_update(&self) -> bool {
+        self.stored.auto_update
+    }
+
+    pub fn set_auto_update(&mut self, enabled: bool) -> Result<(), Failure> {
+        let source = self.update_source().clone();
+        self.update(|stored| {
+            if !enabled || stored.update_source == source {
+                stored.auto_update = enabled;
+                stored.auto_update_failed = None;
+            }
+        })
+    }
+
+    /// Remember a release commit that failed to install or open so startup does not retry it in a loop.
+    pub fn record_auto_update_failure(
+        &mut self,
+        channel: Channel,
+        source: &UpdateSource,
+        commit: String,
+    ) -> Result<(), Failure> {
+        self.update(|stored| {
+            if stored.auto_update && stored.update_channel == channel && stored.update_source == *source {
+                stored.auto_update_failed = Some(commit);
+            }
+        })
+    }
+
+    pub fn clear_auto_update_failure(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.auto_update_failed = None)
+    }
+
+    /// A check can take long enough for another window to change the update settings.
+    pub fn still_auto_updating(&self, channel: Channel, source: &UpdateSource, offer: &str) -> bool {
+        self.auto_update()
+            && self.update_source() == source
+            && self.stored.auto_update_failed.as_deref() != Some(offer)
+            && read(&self.file).is_ok_and(|stored| {
+                stored.auto_update
+                    && stored.update_channel == channel
+                    && stored.update_source == *source
+                    && stored.auto_update_failed.as_deref() != Some(offer)
+            })
     }
 
     pub fn update_channel(&self) -> Channel {
@@ -173,11 +243,23 @@ impl Preferences {
     }
 
     pub fn set_update_source(&mut self, source: UpdateSource) -> Result<(), Failure> {
-        self.update(|stored| stored.update_source = source)
+        self.update(|stored| {
+            // A different source can supply unsigned builds or run a custom fetch command.
+            if stored.update_source != source {
+                stored.auto_update = false;
+                stored.auto_update_failed = None;
+                stored.update_source = source;
+            }
+        })
     }
 
     pub fn set_update_channel(&mut self, channel: Channel) -> Result<(), Failure> {
-        self.update(|stored| stored.update_channel = channel)
+        self.update(|stored| {
+            if stored.update_channel != channel {
+                stored.auto_update_failed = None;
+                stored.update_channel = channel;
+            }
+        })
     }
 
     pub fn theme(&self) -> Theme {
@@ -210,6 +292,36 @@ impl Preferences {
 
     pub fn set_language(&mut self, code: &str) -> Result<(), Failure> {
         self.update(|stored| stored.language = code.to_owned())
+    }
+
+    pub fn favorite_mods(&self) -> &std::collections::BTreeSet<String> {
+        &self.stored.favorite_mods
+    }
+
+    pub fn set_favorite_mod(&mut self, id: &str, on: bool) -> Result<(), Failure> {
+        self.update(|stored| {
+            if on {
+                stored.favorite_mods.insert(id.to_owned());
+            } else {
+                stored.favorite_mods.remove(id);
+            }
+        })
+    }
+
+    pub fn enabled_mods_first(&self) -> bool {
+        self.stored.enabled_mods_first
+    }
+
+    pub fn set_enabled_mods_first(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.enabled_mods_first = on)
+    }
+
+    pub fn newest_mods_first(&self) -> bool {
+        self.stored.newest_mods_first
+    }
+
+    pub fn set_newest_mods_first(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.newest_mods_first = on)
     }
 
     pub fn snow(&self) -> bool {

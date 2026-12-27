@@ -1,4 +1,5 @@
 use super::{DriverRules, ShaderRules};
+use crate::vk::context::MAX_FAMILY_QUEUES;
 use crate::vk::host::{CompilePolicy, HeadroomRule, PrecompileBuckets, RssWatermark};
 
 pub(super) const RULES: DriverRules = DriverRules {
@@ -38,6 +39,8 @@ pub(super) const RULES: DriverRules = DriverRules {
         precompile_heavy_bytes_per_word: 896,
         precompile_heavy_min_bytes: 64 << 20,
     },
+    imports_title_memory: false,
+    compute_queues: [MAX_FAMILY_QUEUES; 2],
     probes_f32_flush: false,
     neural_reconstruction: false,
     shader: ShaderRules {
@@ -51,6 +54,7 @@ pub(super) const RULES: DriverRules = DriverRules {
         split_utof: false,
         log2: false,
         abs_as_select: false,
+        constant_phi_as_select: false,
     },
     imports_dma_buf_heap: false,
 };

@@ -173,6 +173,7 @@ rows! {
     ]
     SID_WIN_MODE = 1: window_mode, set_window_mode, i32, [FULLSCREEN] s => i32::from(!s.display.fullscreen);
     SID_FPS_CAP = 3: frame_rate_interval, set_frame_rate_interval, Interval, [FRAME_INTERVAL] s => s.display.frame_interval;
+    SID_MENU_RATE = 22: menu_frame_rate, set_menu_frame_rate, i32, [MENU_FRAME_RATE] s => s.display.menu_frame_rate as i32;
     SID_VSYNC = 4: vsync_enabled, set_vsync_enabled, bool, [VSYNC] s => s.display.vsync;
     SID_GAMMA = 5: gamma, set_gamma, f32, [GAMMA] s => s.display.gamma.map_or_else(engine::boot_gamma, |gamma| gamma.title() as f32);
     SID_FOV_THIRD_FOOT = 68: fov_third_foot, set_fov_third_foot, i32, [FOV_THIRD_FOOT] s => fov(s.display.fov_third_person_foot);
@@ -190,6 +191,7 @@ rows! {
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, [UPSCALER_QUALITY] s => shared::quality_index(s.display.upscaler_quality);
     SID_NEURAL_RENDERING = 86: neural_rendering, set_neural_rendering, bool, [NEURAL_RENDERING] s => s.display.neural_rendering;
     SID_NEURAL_MODEL = 87: neural_model, set_neural_model, i32, [NEURAL_MODEL] s => s.display.neural_model as i32;
+    SID_NEURAL_LAYERS = 55: neural_layers, set_neural_layers, i32, [NEURAL_LAYERS] s => s.display.neural_layers as i32;
     SID_NEURAL_STYLE = 88: neural_style, set_neural_style, i32, [NEURAL_STYLE] s => s.display.neural_style as i32;
     SID_NEURAL_INTENSITY = 89: neural_intensity, set_neural_intensity, f32, [NEURAL_INTENSITY] s => s.display.neural_intensity.get();
     SID_NEURAL_LOCAL_TONE = 91: neural_local_tone, set_neural_local_tone, f32, [NEURAL_LOCAL_TONE] s => s.display.neural_local_tone.get();
@@ -211,7 +213,7 @@ rows! {
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, [REFRESH_SLOTS] s => s.display.refresh_slots;
     SID_XEFG_ASYNC = 99: xefg_async, set_xefg_async, bool, [XEFG_ASYNC] s => s.display.xefg_async;
     SID_FRAME_CATCH_UP = 21: frame_catch_up, set_frame_catch_up, bool, [FRAME_CATCH_UP] s => s.display.frame_catch_up;
-    SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(s.display.frame_start as i32);
+    SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(super::shared::frame_start_row(s.display.frame_start));
     SID_TAA = 30: taa_mode, set_taa_mode, i32, [ANTI_ALIASING] s => s.display.anti_aliasing.map_or_else(engine::boot_taa, |aa| aa as i32);
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, [MOTION_BLUR] s => super::picture_of(s).blur;
     SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, [MOTION_BLUR_SCALE] s => super::picture_of(s).blur_scale;
@@ -225,6 +227,7 @@ rows! {
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();
+    SID_STEAM_HAPTICS = 6: steam_haptics, set_steam_haptics, bool, [STEAM_HAPTICS] s => s.input.steam_haptics;
     SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength, f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
     SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, [MOUSE_SENSITIVITY] s => s.input.mouse_sensitivity.get();
     SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, [AIM_SENSITIVITY] s => s.input.mouse_aim_sensitivity.get();
@@ -235,6 +238,16 @@ rows! {
     SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, [MENU_VERBOSE] s => s.dev.menu_verbose;
     SID_VIGNETTE = 48: vignette, set_vignette, bool, [VIGNETTE] s => s.display.vignette;
     SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, [COLOUR_FILTER] s => s.display.colour_filter;
+    SID_WATER_FILTER = 45: water_filter, set_water_filter, bool, [WATER_FILTER] s => s.display.water_filter;
+    SID_WINDOW_GLASS = 27: window_glass, set_window_glass, bool, [WINDOW_GLASS] s => s.display.window_glass;
+    SID_WINDOW_GLASS_STRENGTH = 28: window_glass_strength, set_window_glass_strength, f32, [WINDOW_GLASS_STRENGTH] s => s.display.window_glass_strength.get();
+    SID_WINDOW_GLASS_DISTANCE = 43: window_glass_distance, set_window_glass_distance, f32, [WINDOW_GLASS_DISTANCE] s => s.display.window_glass_distance.get();
+    SID_FOG_SMOOTHING = 44: fog_smoothing, set_fog_smoothing, i32, [FOG_SMOOTHING] s => s.display.fog_smoothing as i32;
+    SID_RAY_REGENERATION = 24: ray_regeneration, set_ray_regeneration, bool, [RAY_REGENERATION] s => s.display.ray_regeneration;
+    SID_REGENERATION_QUALITY = 25: regeneration_quality, set_regeneration_quality, i32, [REGENERATION_QUALITY] s => shared::quality_index(s.display.regeneration_quality);
+    SID_FULL_REFLECTIONS = 26: full_reflections, set_full_reflections, bool, [FULL_REFLECTIONS] s => s.display.full_reflections;
+    SID_CAR_PAINT = 29: car_paint, set_car_paint, bool, [CAR_PAINT] s => s.display.car_paint;
+    SID_CAR_PAINT_STRENGTH = 35: car_paint_strength, set_car_paint_strength, f32, [CAR_PAINT_STRENGTH] s => s.display.car_paint_strength.get();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, [HEAT_HAZE] s => s.display.heat_haze;
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, [TREE_LOD] s => s.display.tree_lod_distance.get() as f32;
@@ -263,6 +276,10 @@ pub fn ray_traced(part: usize) -> bool {
         Edit::Set(value) => value,
         Edit::Reset => inherited_ray_traced(part),
     }
+}
+
+pub fn traces_shadows() -> bool {
+    crate::settings::traces_shadows(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
 }
 
 pub fn set_ray_traced(part: usize, value: bool) {
@@ -392,6 +409,22 @@ fn preview_light_bar() {
     }
 }
 
+/// The model that runs for the picked one with what is installed.
+pub fn neural_model_running() -> i32 {
+    let picked = crate::settings::NeuralModel::at(neural_model());
+    pengvin_gpu::vk::dlssnr::models().map_or(picked, |models| picked.running(models)) as i32
+}
+
+pub fn neural_layers_running() -> i32 {
+    let model = crate::settings::NeuralModel::at(neural_model_running());
+    let picked = crate::settings::NeuralLayers::at(neural_layers());
+    pengvin_gpu::vk::dlssnr::models().map_or(picked, |models| picked.running(models, model)) as i32
+}
+
+pub fn neural_optimized() -> bool {
+    crate::settings::NeuralModel::at(neural_model_running()).optimized()
+}
+
 /// Only rows already deferred by the menu. A saved pick from an earlier visit is not a new edit,
 /// and putting it back to the running value does not require a restart.
 pub fn needs_restart() -> bool {
@@ -399,6 +432,18 @@ pub fn needs_restart() -> bool {
     let model = neural_model();
     if model != super::neural_model() && model != boot.display.neural_model as i32
         && neural_rendering() && !super::pinned(shared::NEURAL_MODEL)
+    {
+        return true;
+    }
+    let layers = neural_layers();
+    if layers != super::neural_layers() && layers != boot.display.neural_layers as i32
+        && neural_rendering() && neural_optimized() && !super::pinned(shared::NEURAL_LAYERS)
+    {
+        return true;
+    }
+    let regeneration = ray_regeneration();
+    if regeneration != super::ray_regeneration() && regeneration != boot.display.ray_regeneration
+        && !pengvin_gpu::external::rr::attached() && !super::pinned(shared::RAY_REGENERATION)
     {
         return true;
     }
@@ -421,18 +466,12 @@ pub fn needs_restart() -> bool {
     {
         return true;
     }
-    let input = &boot.input;
-    for (i, picked, running) in [
-        (0, mouse_sensitivity(), input.mouse_sensitivity.get()),
-        (1, aim_sensitivity(), input.mouse_aim_sensitivity.get()),
-    ] {
-        let saved = super::sensitivity(i);
-        if picked != saved && !super::pinned(super::SENSITIVITY_KEYS[i]) {
-            let snapped = super::on(picked, super::SENSITIVITY_STEPS);
-            if snapped != saved && snapped != running {
-                return true;
-            }
-        }
+    let shadows = traces_shadows();
+    if super::shadows_at_launch().is_some_and(|running| running != shadows)
+        && shadows != crate::settings::traces_shadows(super::ray_tracing_mode(), [0, 1, 2].map(super::ray_traced))
+        && !super::pinned(shared::RAY_TRACED[2])
+    {
+        return true;
     }
     let dof = depth_of_field();
     let rate = frame_rate_interval();

@@ -282,6 +282,23 @@ fn synthetic_bvh64_opaque_lifts_all_attr_landmines_and_respects_flags() {
     }
     spirv_val(&compiled.words).expect("lifted opaque bvh64 must pass spirv-val");
 
+    let mut unloaded = opts.clone();
+    unloaded.rq_null_tlas_counter = Some(0);
+    let off = translate_gfx10_to_spirv(&code, &unloaded).expect("translate unloaded ray query");
+    assert!(
+        !spirv_opcodes(&off.words).contains(&OP_ATOMIC_I_ADD),
+        "unloaded ray query must not emit null-TLAS atomic counter"
+    );
+    spirv_val(&off.words).expect("unloaded ray query SPIR-V must pass spirv-val");
+
+    unloaded.target.lane_ir = true;
+    let off_lane = crate::lane::translate(&code, &unloaded).expect("translate unloaded lane ray query");
+    assert!(
+        !spirv_opcodes(&off_lane.words).contains(&OP_ATOMIC_I_ADD),
+        "unloaded lane ray query must not emit null-TLAS atomic counter"
+    );
+    spirv_val(&off_lane.words).expect("unloaded lane ray query SPIR-V must pass spirv-val");
+
     opts.target.ray_nodes = RayNodes::Native;
     let native = translate_gfx10_to_spirv(&code, &opts).expect("translate native bvh64");
     assert!(native.uses_bvh64, "RayNodes::Native must keep native bvh64 path");

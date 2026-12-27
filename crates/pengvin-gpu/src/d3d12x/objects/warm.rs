@@ -426,8 +426,6 @@ pub(in crate::d3d12x) struct Inspection {
     pub work: smallvec::SmallVec<[Missing; 3]>,
     pub waiting: smallvec::SmallVec<[Arc<AtomicBool>; 3]>,
     pub shared: usize,
-    pub imported: usize,
-    pub prior: usize,
     pub fallback: bool,
 }
 
@@ -474,25 +472,11 @@ impl Inspection {
         false
     }
 
-    fn prior(&mut self, make: impl FnOnce(bool) -> Option<(Arc<StageObject>, Made)>) -> bool {
-        let live_only = self.live_only || HELD.len() >= object_limit();
-        let Some((object, made)) = make(live_only) else { return false };
-        if made == Made::Binary {
-            self.loaded += 1;
-            self.prior += 1;
-        }
-        if !live_only {
-            drop(HELD.keep(object));
-        }
-        true
-    }
-
     pub(in crate::d3d12x) fn revalidate(
         &mut self,
         vk: &backend::VkBackend,
         input: &StageInput,
         program: u32,
-        prior: impl FnOnce(bool) -> Option<(Arc<StageObject>, Made)>,
         translate: impl FnOnce() -> Arc<super::Spirv>,
     ) -> bool {
         let key = input.key();
@@ -511,7 +495,7 @@ impl Inspection {
             return false;
         }
         if self.live_only || !vk.keeps_objects() {
-            return self.prior(prior) || self.retry();
+            return self.retry();
         }
         let stored = vk.object_is_stored(&key);
         let result = if stored {
@@ -532,7 +516,7 @@ impl Inspection {
                     return ready;
                 }
                 if !vk.object_is_stored_by_spirv(&digest) && !store.peer_has_spirv(&digest) {
-                    return self.prior(prior) || self.missing(input, program, stage, verified);
+                    return self.missing(input, program, stage, verified);
                 }
                 (digest, Some(stage))
             };
@@ -545,11 +529,11 @@ impl Inspection {
                 store.restore_primary(&key, &spirv);
             } else if result.is_err() && let Some(stage) = prepared {
                 let verified = store.verified_spirv(&key) == Some(spirv);
-                return self.prior(prior) || self.missing(input, program, stage, verified);
+                return self.missing(input, program, stage, verified);
             }
             result
         };
-        let Ok((object, made)) = result else { return self.prior(prior) || self.retry() };
+        let Ok((object, made)) = result else { return self.retry() };
         if made == Made::Binary {
             self.loaded += 1;
             self.recovered += usize::from(!stored);
@@ -567,57 +551,6 @@ pub(in crate::d3d12x) fn current_ready(vk: &backend::VkBackend, input: &StageInp
         || vk.object_store.verified_spirv(&key).is_some_and(|content| {
             registry.compiled.live(&content).is_some() || vk.object_is_stored_by_spirv(&content)
         })
-}
-
-pub(in crate::d3d12x) fn recover_prior(
-    vk: &backend::VkBackend,
-    input: &StageInput,
-    live_only: bool,
-    check_layout: bool,
-    previous_available: impl FnOnce() -> bool,
-    translate: impl FnOnce() -> Arc<super::Spirv>,
-) -> Option<(Arc<StageObject>, Made)> {
-    let key = input.key();
-    let registry = Registry::global();
-    if let Some(object) = registry.objects.live(&key) {
-        return Some((object, Made::Registry));
-    }
-    if live_only || !vk.keeps_objects() {
-        return None;
-    }
-    let store = &vk.object_store;
-    let known = store.verified_spirv(&key);
-    if let Some(content) = known {
-        if vk.object_is_stored_by_spirv(&content) {
-            return restore_spirv(registry, vk, vk, input, content, None, &|_| None).ok();
-        }
-        if !store.peer_has_spirv(&content) {
-            return None;
-        }
-    } else if !store.has_prior_binary(&key) && !previous_available() {
-        return None;
-    }
-    let catalog = store.catalog.as_ref()?;
-    let prepared = registry.prepare(key, input, translate).ok()?;
-    let module = &prepared.module;
-    if module.proofs.is_empty() {
-        return None;
-    }
-    let words = module.words.as_deref().ok()?;
-    if check_layout && !super::super::object_store::set_zero_only(words) {
-        return None;
-    }
-    let content = prepared.content;
-    if !vk.object_is_stored_by_spirv(&content) && !store.peer_has_spirv(&content) {
-        return None;
-    }
-    catalog.associate(&key, &module.proofs, &content);
-    if store.verified_spirv(&key) != Some(content) {
-        return None;
-    }
-    let result = restore_spirv(registry, vk, vk, input, content, Some(words), &|_| None).ok()?;
-    store.restore_primary(&key, &content);
-    Some(result)
 }
 
 pub(in crate::d3d12x) fn restore_kernel(vk: &backend::VkBackend, words: &[u32]) {
@@ -1003,7 +936,6 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
             if nvk {
                 prefetch(|| super::super::kernels::warm(vk));
             }
-            vk.warm_families(warm);
             loop {
                 if warm && HELD.len() > 256 {
                     let cap = object_limit();

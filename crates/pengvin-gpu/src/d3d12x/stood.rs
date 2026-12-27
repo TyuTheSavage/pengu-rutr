@@ -5,7 +5,7 @@ use pengvin_core::diagnostics::gpu::{BINDS, Bind};
 use super::sync::{self, Sent};
 use crate::vk::trail::{self, Recording, Step};
 
-const AHEAD: usize = 32;
+const ROOM: usize = BINDS / 2;
 
 struct Seen {
     here: bool,
@@ -22,6 +22,7 @@ fn lanes(recording: &Recording, sent: &HashMap<u64, Sent>) -> Sent {
         return Sent {
             on,
             unconfirmed: if recording.finished() { 0 } else { on },
+            told: false,
         };
     }
     recording
@@ -32,25 +33,45 @@ fn lanes(recording: &Recording, sent: &HashMap<u64, Sent>) -> Sent {
 }
 
 fn unfinished(recording: &Recording, sent: &HashMap<u64, Sent>) -> Vec<Seen> {
-    let Sent { on, unconfirmed } = lanes(recording, sent);
+    let Sent { on, unconfirmed, told } = lanes(recording, sent);
+    if recording.finished() || told && on != 0 && unconfirmed == 0 {
+        return Vec::new();
+    }
     let stretch = recording.standing();
     let from = match recording.reached {
-        Some(reached) => reached,
+        Some(_) => stretch.start,
         None if on != 0 => 0,
         None => return Vec::new(),
     };
+    let late = |at| recording.late.iter().any(|range| range.contains(&at));
     recording
         .steps
         .iter()
-        .filter(|step| step.at >= from)
+        .filter(|step| step.at >= from || late(step.at))
         .map(|&step| Seen {
-            here: stretch.contains(&step.at),
+            here: stretch.contains(&step.at) || late(step.at),
             number: recording.number,
             lanes: if unconfirmed != 0 { unconfirmed } else { on },
             count: recording.count,
             step,
         })
         .collect()
+}
+
+fn shared(seen: Vec<Seen>) -> Vec<Seen> {
+    let mut taken = HashMap::<u16, usize>::new();
+    let mut turns: Vec<(usize, Seen)> = seen
+        .into_iter()
+        .map(|seen| {
+            let turn = taken.entry(seen.lanes).or_default();
+            *turn += 1;
+            (*turn, seen)
+        })
+        .collect();
+    turns.sort_by_key(|(turn, _)| *turn);
+    turns.truncate(ROOM);
+    turns.sort_by_key(|(_, seen)| seen.lanes);
+    turns.into_iter().map(|(_, seen)| seen).collect()
 }
 
 fn found() -> Vec<Seen> {
@@ -74,10 +95,9 @@ fn found() -> Vec<Seen> {
             here.push(seen);
         }
     }
-    here.truncate(BINDS);
-    ahead.truncate(AHEAD.saturating_sub(here.len()));
-    here.append(&mut ahead);
-    here
+    let mut found = shared(here);
+    found.append(&mut shared(ahead));
+    found
 }
 
 pub(super) fn at_crash() -> Option<String> {
